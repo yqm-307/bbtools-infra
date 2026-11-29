@@ -1,0 +1,9 @@
+# pub submodule 自动跟随 main：Dependabot 定时把固定指针 bump 到 pub main 最新 commit 并开 PR。
+# 指针仍是固定 SHA（可复现），这里只是把「手动 bump」自动化；启用/级别等门禁策略由各消费仓 .config/lint.toml 决定。
+version: 2
+updates:
+  - package-ecosystem: "gitsubmodule"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    target-branch: "main"
