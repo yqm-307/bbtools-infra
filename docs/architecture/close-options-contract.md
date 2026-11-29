@@ -13,7 +13,7 @@ result<void> Close(const CloseOptions& options = {});
 - `wait_release=true`：在模式完成后追加本对象真实物理回收等待，仍使用同一绝对期限；不等待共享 Engine，不续预算。
 - 所有需要等待的组合先校验有限期限，再校验模块能力、执行域与自等待；失败在封口、发布首因或关闭连接等任何副作用之前返回。无有限期限或不支持的组合为 `InvalidArgument`；合法组合处于不允许等待的执行域为 `InvalidContext`。
 - 受管 Co 域每轮以 `min(deadline, now + 50ms)` 挂起等待，不退回 native CV/join，不创建等待线程。模块明确支持的 native 宿主域可做同一谓词的有界等待。IO callback、driver worker 与本对象已接纳责任内部不能等待自身。
-- 重复关闭幂等、不可重开；首个原因固定。另一次显式调用允许 Graceful → Immediate，不允许逆转，也不由内部自动重试。
+- 重复关闭幂等、不可重开；首个原因固定。`CloseOptions::Immediate()` 和 `CloseOptions::Graceful(deadline)` 省略 `reason`（`nullopt`），由协议模块补默认 `Closed`。显式提供的 `Error` 即使消息为空也原样保留。另一次显式调用允许 Graceful → Immediate，不允许逆转，也不由内部自动重试。
 
 ## 2. 三种事实
 
@@ -42,7 +42,7 @@ result<void> Close(const CloseOptions& options = {});
 | net::Connection / ICoConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 wait_release，等待限 Co；非等待任意线程 |
 | net::Engine | 无业务 drain，不支持 Graceful | Close 只支持 Immediate、不等待。Run 返回后以 Stopped 确认回收，仍为 Closing 则按[宿主契约](native-lifecycle-seam-contract.md#4-关闭与回收)重试 |
 
-net 返回 `std::error_code`，协议 adapter 返回 `result<void>`；不强行合并错误层。连接 `Close(options, native_reason)` 保留原生首因，`options.reason` 的非空协议错误不是 native error，副作用前返回 invalid_argument；Engine 同样拒绝非空协议 reason。Engine 无业务排空或独立 runner；`wait_release` 与现有「主任务完成才关闭宿主」存在自依赖，因此在副作用前明确拒绝该参数，不创建 reaper/runner 或隐式等待 HostGate。此能力限制须由集成方独立确认，不能把 Engine 非等待成功当作物理回收。
+net 返回 `std::error_code`，协议 adapter 返回 `result<void>`；不强行合并错误层。连接 `Close(options, native_reason)` 保留原生首因；连接和 Engine 在副作用前拒绝任何显式 `options.reason`（即使消息为空），返回 `invalid_argument`。Engine 无业务排空或独立 runner；`wait_release` 与现有「主任务完成才关闭宿主」存在自依赖，因此在副作用前明确拒绝该参数，不创建 reaper/runner 或隐式等待 HostGate。此能力限制须由集成方独立确认，不能把 Engine 非等待成功当作物理回收。
 
 旧 `CoMongoCli` 与 `mongo::CoMongoColl` 保留各自的 `Close()` / `IsClosed()`，不是 owner 的第二条控制面。旧客户端仅在原生宿主等待已发布资源的物理回收，集合句柄只封自己的接纳；以各自头文件的执行域和状态承诺为准。socket `Shutdown` 是读写半关闭，不释放 fd，不替换为 Close。
 

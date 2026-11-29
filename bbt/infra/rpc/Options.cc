@@ -1,10 +1,12 @@
 #include <bbt/infra/rpc/Options.hpp>
+#include <bbt/infra/rpc/SessionCodec.hpp>
 
 namespace bbt::infra::rpc {
 
 result<void> ClientOptions::Validate() const
 {
-    if (m_local_identity.empty() || m_local_identity.size() > 256 || !infra::detail::IsValidUtf8(m_local_identity))
+    if (m_local_identity.empty() || m_local_identity.size() > kRpcV2MaxPeerIdentityBytes
+        || !infra::detail::IsValidUtf8(m_local_identity))
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "local_identity empty/too long/not UTF-8"));
     if (m_max_sessions == 0 || m_max_sessions > kMaxMaxSessions)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "max_sessions out of range"));

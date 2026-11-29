@@ -87,7 +87,7 @@ result<void> ValidateCloseOptions(const CloseOptions& options);
 template <typename WaitFn> inline result<void> FinishCloseWithRelease(const CloseOptions& options, WaitFn&& wait);
 
 /**
- * @brief 首个关闭原因：空时补模块默认 `Closed`。
+ * @brief 首个关闭原因：仅未提供原因时补模块默认 `Closed`。
  */
 Error SettleCloseError(const std::optional<Error>& reason, const char* default_message);
 

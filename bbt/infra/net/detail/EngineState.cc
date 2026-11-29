@@ -1392,8 +1392,7 @@ std::shared_ptr<Reactor> EngineImpl::MainReactor()
 
 std::error_code EngineImpl::Close(const CloseOptions& options) noexcept
 {
-    if (options.mode != CloseMode::Immediate || options.wait_release
-        || (options.reason && !options.reason->message.empty()))
+    if (options.mode != CloseMode::Immediate || options.wait_release || options.reason)
         return std::make_error_code(std::errc::invalid_argument);
     auto impl = shared_from_this();
     if (!impl) {

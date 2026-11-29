@@ -629,7 +629,7 @@ result<void> detail::SessionOwnerClose(const std::shared_ptr<SessionOwnerState>&
             return ErrV(ErrorCode::InvalidContext, "rpc client: Close rejected from an admitted call");
         }
     }
-    const auto reason = SettleCloseReason(options.reason.value_or(Error{}), "rpc client: closed by owner");
+    const auto reason = SettleCloseReason(options.reason, "rpc client: closed by owner");
     if (options.mode == CloseMode::Immediate) {
         SessionOwnerSeal(owner, reason);
         return bbt::infra::detail::FinishCloseWithRelease(
@@ -715,7 +715,7 @@ result<void> detail::ServerClose(const std::shared_ptr<ServerState>& state, cons
             return ErrV(ErrorCode::InvalidContext, "rpc server: Close rejected from an admitted handler task");
         }
     }
-    const auto reason = SettleCloseReason(options.reason.value_or(Error{}), "rpc server: closed by owner");
+    const auto reason = SettleCloseReason(options.reason, "rpc server: closed by owner");
     if (options.mode == CloseMode::Immediate) {
         ServerSeal(state, reason);
         return bbt::infra::detail::FinishCloseWithRelease(

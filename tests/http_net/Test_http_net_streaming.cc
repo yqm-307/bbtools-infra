@@ -748,6 +748,127 @@ void StartDeadline()
 }
 
 /**
+ * EOF 终止块与普通数据块共用同一个绝对期限。
+ *
+ * Next 等到期限届满才返回 EOF，服务端不得续期补发终止块；
+ * 对照用例在期限内返回 EOF，恰好写一次终止块且连接仍可复用。
+ */
+void EofDeadline()
+{
+
+    /**
+     * 迟 EOF 源：第一块正常发出后，Next 在传入期限上等待；
+     * 期限届满（TimedOut）作为「截止时间已过」的确定性证据，然后返回 EOF。
+     */
+    class LateEofBody : public http::ResponseBody {
+    public:
+        http::StreamStart start;
+        std::atomic<unsigned> starts{0}, nexts{0}, cancels{0};
+
+        static std::shared_ptr<LateEofBody> Make()
+        {
+            auto body = std::make_shared<LateEofBody>();
+            body->start = {http::StreamStart::Mode::Chunked, 200, {}, "", "first"};
+            return body;
+        }
+
+        bbt_co_async(result<http::StreamStart>) Start(const bbt::coroutine::WaitOptions&) override
+        {
+            return bbt_co_bind([=]() -> result<http::StreamStart> {
+                ++starts;
+                return result<http::StreamStart>::ok(start);
+            });
+        }
+
+        bbt_co_async(result<std::optional<std::string>>) Next(const bbt::coroutine::WaitOptions& options) override
+        {
+            return bbt_co_bind([=]() -> result<std::optional<std::string>> {
+                const auto index = nexts.fetch_add(1);
+                if (index == 0) {
+                    return result<std::optional<std::string>>::ok(std::optional<std::string>{std::string("second")});
+                }
+
+                /* 等待传入期限届满再返回 EOF，不用固定 sleep 猜测时序。 */
+                auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+                const auto status = waiter->WaitWithCallback(options, [] { return true; });
+                if (status != bbt::coroutine::WaitStatus::TimedOut) {
+
+                    /**
+                     * 未到期就被唤醒/取消：仍返回 EOF（例如关闭路径），
+                     * 本用例只依赖到期路径的区分。
+                     */
+                    return result<std::optional<std::string>>::ok(std::optional<std::string>{});
+                }
+                return result<std::optional<std::string>>::ok(std::optional<std::string>{});
+            });
+        }
+
+        void Cancel() noexcept override { ++cancels; }
+    };
+
+    auto body = LateEofBody::Make();
+    http::StreamingOptions streaming;
+    streaming.max_stream_lifetime = 250ms;
+    streaming.stream_write_timeout = 3s;
+    ServerHost host(
+        Route([&](IncomingCallContext, http::IncomingRequest request) {
+            if (request.target == "/late-eof") {
+                return Stream(body);
+            }
+            return Buffered(200, "plain");
+        }),
+        {},
+        streaming);
+
+    /**
+     * 首块已提交（响应头与 first/second 块已发出的证据先于 EOF 迟到）。
+     */
+    Peer peer(host.address);
+    peer.Send("GET /late-eof HTTP/1.1\r\nHost: a\r\n\r\n");
+    const auto early = peer.ReadRaw(200, 2s);
+    CHECK(early.find("HTTP/1.1 200") == 0);
+    CHECK(early.find("Transfer-Encoding: chunked") != std::string::npos);
+    CHECK(early.find("first") != std::string::npos);
+
+    /* 超过绝对期限才收到 EOF，服务端必须断开且不能补写终止块。 */
+    const auto rest = peer.Drain(4s);
+    CHECK(rest.find("0\r\n\r\n") == std::string::npos);
+    CHECK(peer.Eof());
+    CHECK(WaitUntil([&] { return host.server->Stats().sessions == 0; }, 5s));
+    host.Finish();
+
+    /* 对照：期限内的 EOF 恰好写一次终止块，且连接仍可复用。 */
+    auto normal = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, "", "first"}, {Chunk("second"), Eof()});
+    ServerHost control(
+        Route([&](IncomingCallContext, http::IncomingRequest request) {
+            if (request.target == "/normal-eof") {
+                return Stream(normal);
+            }
+            return Buffered(200, "plain");
+        }),
+        {},
+        streaming);
+    Peer peer2(control.address);
+    peer2.Send("GET /normal-eof HTTP/1.1\r\nHost: a\r\n\r\n");
+    const auto wire_bytes = peer2.Drain(1500ms);
+    const auto body_start = wire_bytes.find("\r\n\r\n");
+    CHECK(body_start != std::string::npos);
+    const std::string chunks = wire_bytes.substr(body_start + 4);
+    CHECK(chunks.size() >= 5 && chunks.compare(chunks.size() - 5, 5, "0\r\n\r\n") == 0);
+    CHECK(chunks.find("second") != std::string::npos);
+
+    /**
+     * 期限未过期时终止块之后连接仍活：同连接普通请求继续被服务。
+     */
+    peer2.Send("GET /plain HTTP/1.1\r\nHost: a\r\n\r\n");
+    const auto plain = peer2.ReadRaw(200, 2s);
+    CHECK(plain.find("HTTP/1.1 200") == 0 && plain.find("plain") != std::string::npos);
+    ::shutdown(peer2.fd, SHUT_RDWR);
+    CHECK(WaitUntil([&] { return control.server->Stats().sessions == 0; }));
+    control.Finish();
+}
+
+/**
  * Close-during-handler：handler 内 Close 后返回 ResponseBody；source 注册时
  *     closing 已置位，ServeStream 检测后取消一次、不 Start、连接关闭。
  */
@@ -991,6 +1112,8 @@ int Run(int argc, char** argv)
             StreamLifetime();
         } else if (name == "stream_start_deadline") {
             StartDeadline();
+        } else if (name == "stream_eof_deadline") {
+            EofDeadline();
         } else if (name == "stream_close_in_handler") {
             CloseDuringHandler();
         } else if (name == "stream_pipeline_order") {

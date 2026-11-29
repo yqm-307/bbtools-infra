@@ -10,7 +10,7 @@
  *     不自动升级为 Immediate。
  *   - `wait_release`：默认 false。true 时在模式工作完成后，继续在本对象自己的
  *     物理回收责任上等待到同一绝对期限（同样要求有限期限），不改模式、不续预算。
- *   - `reason` 是首个发布的关闭原因；空时由各模块补默认 `Closed`。
+ *   - `reason` 是首个发布的关闭原因；仅省略时由协议模块补默认 `Closed`。
  *
  * 三种终态（逻辑封口 / 用户责任终态 / 物理回收）由模块成员 `Close`、
  * `Close(Immediate)` 与 `Close(wait_release=true)` 分别表达，不能互相替代。
@@ -49,9 +49,7 @@ struct CloseOptions {
      */
     bool wait_release{false};
 
-    /**
-     * 首个关闭原因；空时由各模块补默认 Closed。
-     */
+    /* 协议关闭原因；nullopt 时补默认 Closed，显式原因即使无消息也保留。 */
     std::optional<Error> reason;
 
     /**
@@ -62,10 +60,11 @@ struct CloseOptions {
     /**
      * @brief 立即关闭：只发布原因，不读 deadline。
      */
-    static CloseOptions Immediate(Error reason = {})
+    static CloseOptions Immediate() { return {}; }
+
+    static CloseOptions Immediate(Error reason)
     {
-        CloseOptions options;
-        options.mode = CloseMode::Immediate;
+        auto options = Immediate();
         options.reason = std::move(reason);
         return options;
     }
@@ -73,12 +72,18 @@ struct CloseOptions {
     /**
      * @brief 优雅关闭：在绝对期限前排空用户可见责任。
      */
-    static CloseOptions Graceful(bbt::coroutine::Deadline deadline, Error reason = {})
+    static CloseOptions Graceful(bbt::coroutine::Deadline deadline)
     {
         CloseOptions options;
         options.mode = CloseMode::Graceful;
-        options.reason = std::move(reason);
         options.deadline = deadline;
+        return options;
+    }
+
+    static CloseOptions Graceful(bbt::coroutine::Deadline deadline, Error reason)
+    {
+        auto options = Graceful(deadline);
+        options.reason = std::move(reason);
         return options;
     }
 };

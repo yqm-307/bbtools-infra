@@ -12,7 +12,7 @@ namespace bbt::infra::mongo {
  *
  * Close 默认 Immediate 任意线程非等待封口；Graceful 等已提交 op 的逻辑结果发布。
  * wait_release=true 在同一有限 deadline 等 native finalizer 退出 worker、join 并归还 lease；
- * Co 调用只挂起等待信号，不自己 join。超时保留真实责任；IsClosed 只在物理回收完成时为 true。
+ * Co 调用只挂起等待信号，不自己 join。超时保留真实责任。
  * Collection 只拥有目标集合和 runtime 引用，关闭句柄不影响兄弟句柄。
  */
 class CoMongoDb : public ICoNetwork {
@@ -45,6 +45,10 @@ public:
      * @brief 默认非等待；等待组合须有限绝对期限，Co 域以 50ms 上限分片挂起。
      */
     virtual result<void> Close(const CloseOptions& options = {}) = 0;
+
+    /**
+     * @brief 仅在 owner 完成物理回收（worker 已退出并 join、lease 已归还）后为 true。
+     */
     virtual bool IsClosed() const noexcept = 0;
 
     /**

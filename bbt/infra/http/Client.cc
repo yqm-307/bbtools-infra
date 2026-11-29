@@ -683,12 +683,12 @@ bbt_co_async(result<Response>)
                     gate == std::errc::operation_canceled ? ErrorCode::Cancelled : ErrorCode::TimedOut,
                     "http client: call ended before submission"));
             }
+            if (state->options.max_request_body_bytes && request.body.size() > *state->options.max_request_body_bytes) {
+                return result<Response>::err(InvalidArgument("request body exceeds max_request_body_bytes"));
+            }
             auto serialized = detail::SerializeRequest(request);
             if (!serialized) {
                 return result<Response>::err(std::move(serialized.error()));
-            }
-            if (state->options.max_request_body_bytes && request.body.size() > *state->options.max_request_body_bytes) {
-                return result<Response>::err(InvalidArgument("request body exceeds max_request_body_bytes"));
             }
             const auto deadlines = detail::ResolveDeadlines(request, call.deadline, std::chrono::steady_clock::now());
             auto leased = bbt_co_await state->pool.Acquire(valid.value().origin, request.address, deadlines);

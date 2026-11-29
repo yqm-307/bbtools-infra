@@ -132,18 +132,6 @@ struct CoRedisPool::State {
     std::size_t borrowed{0};
     std::unordered_map<bbt::coroutine::detail::CoroutineId, std::uint32_t> borrowers;
 
-    void NotifyLocked() noexcept
-    {
-        for (auto& waiter : waiters) {
-            if (waiter->gate) {
-                waiter->gate->Notify();
-            }
-        }
-        if (close_signal) {
-            close_signal->Notify();
-        }
-    }
-
     State(std::shared_ptr<net::Engine> e, net::Address a, PoolOptions opt)
         : engine(std::move(e))
         , address(std::move(a))

@@ -7,6 +7,8 @@
 
 #include <algorithm>
 
+#include <bbt/infra/detail/CloseWait.hpp>
+
 namespace bbt::infra::rpc {
 
 std::size_t LaneIndex(TrafficClass traffic) noexcept
@@ -58,12 +60,9 @@ Error WaitFailure(bbt::coroutine::WaitStatus status, const char* message)
     return Err(ErrorCode::InternalError, message);
 }
 
-Error SettleCloseReason(Error reason, const char* default_message)
+Error SettleCloseReason(const std::optional<Error>& reason, const char* default_message)
 {
-    if (reason.message.empty()) {
-        return MakeError(ErrorCode::Closed, default_message);
-    }
-    return reason;
+    return bbt::infra::detail::SettleCloseError(reason, default_message);
 }
 
 std::error_code CheckCall(bbt::coroutine::Deadline deadline)
