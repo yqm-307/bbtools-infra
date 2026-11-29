@@ -93,6 +93,8 @@ ctest --test-dir build -j1 --output-on-failure -R '^rpc\.net\.'
 - RPC 不要求 `BBT_INFRA_HTTP_NET`，`rpc_net` 不链接 HTTP 栈。
 - 自检目标：`bbt_infra_rpc_net_header_selfcheck` 验证公开头可独立编译；`bbt_infra_rpc_public_header_leak_check` 要求 core 头不拉入 HTTP/net 物理栈或 protobuf。
 
+RPC 的本地设计检查见 [设计检查指南](design-lint.md)。
+
 ## 测试入口
 
 - 测试位于 `tests/rpc_net/`，CTest 名为 `rpc.net.*`。

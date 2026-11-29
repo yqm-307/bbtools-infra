@@ -1,0 +1,28 @@
+# net 设计 lint 扩展回放配置；独立于 .config/lint.toml，不接入 hook 或 CI。
+# 运行 root 为 bbt/infra/net，因此 cdb 路径回到仓根的 build-design。
+schema_version = 2
+timeout_seconds = 60
+
+[scan]
+rules = []
+
+[commit]
+rules = []
+
+[push]
+rules = []
+
+[scope]
+exclude = ["*.pb.h", "*.pb.cc"]
+
+[format]
+binary = "clang-format"
+
+[design]
+rules = [
+  "design.cross-object-lock",
+  "design.resource-release-paths",
+  "design.caller-maintains-owner-state",
+]
+manual = []
+cdb = "../../../build-design/compile_commands.json"
