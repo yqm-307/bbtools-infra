@@ -919,6 +919,18 @@ void TestConcurrentCloseEvidenceSnapshot()
  */
 constexpr std::size_t kCalibrationMaxPending = 4U << 20;
 
+/**
+ * 缩管并读回实际容量：F_SETPIPE_SZ 失败或读回不符时返回 0（夹具按失败处理），
+ * 否则返回 F_GETPIPE_SZ 的实际值——满管判据必须用实际容量，不能假定 4096。
+ */
+int ShrinkPipeOrFail(int fd)
+{
+    if (::fcntl(fd, F_SETPIPE_SZ, 4096) < 0)
+        return 0;
+    const int cap = ::fcntl(fd, F_GETPIPE_SZ);
+    return cap < 0 ? 0 : cap;
+}
+
 std::size_t CalibrateBigFrameBytes()
 {
     auto server = MakeServer();
@@ -972,8 +984,12 @@ struct FilledStdioRig {
 };
 
 /**
- * 活跃订阅 + 可判定的满队：max_pending = 单帧 + 1，队列驻留恰好一帧，剩余 1 字节
- * 容不下任何订阅结束帧；第三条大响应在 Enqueue 满队等待（reader 协程被证明阻塞）。
+ * 活跃订阅 + 可判定的满队：max_pending = 单帧，writer 卡在在途帧、队列驻留
+ * 恰好一帧后容量归零，任何订阅结束帧都进不了队列。
+ *
+ * 排序必须确定性：先发 fill-00 并证明 writer 已卡在在途帧（pipe 满且稳定），
+ * 此时发 fill-01 必落在空队列且 writer 无法弹出；若三条一起发，fill-01 的
+ * Enqueue 会撞在尚未出队的 fill-00 上进入满队等待，与后续断言的驻留位置错位。
  */
 FilledStdioRig MakeFilledRig(std::size_t frame_bytes)
 {
@@ -981,11 +997,14 @@ FilledStdioRig MakeFilledRig(std::size_t frame_bytes)
     rig.frame_bytes = frame_bytes;
     rig.server = MakeServer();
     rig.pipes = MakePipes();
-    ::fcntl(rig.pipes.res[1], F_SETPIPE_SZ, 4096);
+    const int pipe_cap = ShrinkPipeOrFail(rig.pipes.res[1]);
+    CHECK(pipe_cap > 0);
+    if (pipe_cap <= 0)
+        return rig;
     StdioOptions options;
     options.stdin_fd = rig.pipes.req[0];
     options.stdout_fd = rig.pipes.res[1];
-    options.max_pending_bytes = frame_bytes + 1;
+    options.max_pending_bytes = frame_bytes;
     options.write_deadline = std::chrono::milliseconds{5000};
     options.wait_granularity = std::chrono::milliseconds{50};
     auto started = McpStdioTransport::Start(rig.server, options);
@@ -1012,20 +1031,40 @@ FilledStdioRig MakeFilledRig(std::size_t frame_bytes)
     CHECK(event.size() == 1);
 
     WriteAll(rig.pipes.req[1], ReadFrame("fill-00", "mem://big") + "\n");
+
+    /*
+     * 证明 writer 已卡在在途帧：pipe 满（实际容量口径，FIONREAD 只观测、不读取）
+     * 且连续 20ms 不变。pipe 一旦满且无人消费，writer 不可能再前进一步，此后
+     * 状态只能收敛。
+     */
+    const auto stuck_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    bool writer_stuck = false;
+    while (std::chrono::steady_clock::now() < stuck_deadline && !writer_stuck) {
+        if (AvailableBytes(rig.pipes.res[0]) >= pipe_cap) {
+            ::usleep(20000);
+            writer_stuck = AvailableBytes(rig.pipes.res[0]) >= pipe_cap;
+        } else {
+            ::usleep(2000);
+        }
+    }
+    CHECK(writer_stuck);
+    if (!writer_stuck)
+        return rig;
+
+    /**
+     * writer 卡在在途帧 ⇒ 队列此刻必空（在途帧不计入队列字节）⇒ fill-01 的
+     * Enqueue 必一次成功且永不被弹出：pending 收敛到恰好一帧后不再变化。
+     * fill-02 的响应在 Enqueue 满队等待（reader 协程被证明阻塞）。
+     */
     WriteAll(rig.pipes.req[1], ReadFrame("fill-01", "mem://big") + "\n");
     WriteAll(rig.pipes.req[1], ReadFrame("fill-02", "mem://big") + "\n");
 
-    /**
-     * 先证明 writer 已写满 stdout pipe 并阻塞（FIONREAD 只观测、不读取），再证明
-     * 队列驻留一帧；两个条件连续 20ms 不变才说明驻留的是 writer 无法再取走的第二帧
-     * （而不是恰在出队的首帧），此后队列字节数在 Close 期间不再变化。
-     */
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
     bool filled = false;
     while (std::chrono::steady_clock::now() < deadline && !filled) {
-        if (AvailableBytes(rig.pipes.res[0]) >= 4096 && rig.transport->PendingOutputBytes() == rig.frame_bytes) {
+        if (rig.transport->PendingOutputBytes() == rig.frame_bytes) {
             ::usleep(20000);
-            filled = AvailableBytes(rig.pipes.res[0]) >= 4096 && rig.transport->PendingOutputBytes() == rig.frame_bytes;
+            filled = rig.transport->PendingOutputBytes() == rig.frame_bytes;
         } else {
             ::usleep(2000);
         }
