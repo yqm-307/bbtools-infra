@@ -3,6 +3,8 @@
 # 秒级代表用例；label 调整时同步更新本清单，缺项直接 FATAL。
 contract.basics
 config.unit
+mcp.server
+mcp.registry
 
 http.net.get_post_reuse
 http.net.close_cancel_race

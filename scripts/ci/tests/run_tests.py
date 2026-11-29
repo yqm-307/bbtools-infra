@@ -637,7 +637,7 @@ class SmokeSelectionTests(unittest.TestCase):
 
     def _labels(self):
         labels = {}
-        for module in ("", "net", "http_net", "redis_net"):
+        for module in ("", "net", "http_net", "redis_net", "mcp"):
             text = raw(os.path.join(WORKTREE, "tests", module, "CMakeLists.txt"))
             # Expand the actual flat foreach case lists before parsing properties.
             def expand(match):

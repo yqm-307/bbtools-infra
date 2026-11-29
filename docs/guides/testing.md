@@ -21,6 +21,7 @@ smoke 是各层性质的选集子集（本仓当前 smoke 项均同为 `unit`）
 ## 2. smoke 选集口径
 
 - 新 HTTP 的请求/错误/关闭与 Redis 的分帧/错误/关闭采用秒级真实 loopback 代表项；net 原语、contract/config/iowait/payload 一并冒烟。
+- MCP 核心冒烟为 `mcp.server`/`mcp.registry`（秒级准入与注册面）；stdio/HTTP transport 与 schema 归聚焦/深度验证。
 - Mongo worker 与 config watch 归聚焦/深度验证。
 - 必选清单钉死：`scripts/ci/required_smoke.txt`；label 改动必须同步清单，
   契约测试（`scripts/ci/tests/run_tests.py` 的 `SmokeSelectionTests`）
