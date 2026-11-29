@@ -94,12 +94,14 @@ bbt_co_async(result<void>) CoRpcServer::Close(const CloseOptions& options)
 
 result<void> CoRpcServer::CloseImmediate(const CloseOptions& options)
 {
-    return detail::ServerClose(m_state, CloseOptions::Immediate(options.reason.value_or(Error{})));
+    auto immediate = CloseOptions::Immediate();
+    immediate.reason = options.reason;
+    return detail::ServerClose(m_state, immediate);
 }
 
 CoRpcServer::~CoRpcServer() noexcept
 {
-    detail::ServerSeal(m_state, SettleCloseReason(Error{}, "rpc server: closed by owner"));
+    detail::ServerSeal(m_state, SettleCloseReason(std::nullopt, "rpc server: closed by owner"));
 }
 
 bool CoRpcServer::IsClosed() const noexcept

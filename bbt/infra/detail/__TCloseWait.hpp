@@ -68,7 +68,7 @@ template <typename WaitFn> inline result<void> FinishCloseWithRelease(const Clos
 
 inline Error SettleCloseError(const std::optional<Error>& reason, const char* default_message)
 {
-    if (reason && !reason->message.empty()) {
+    if (reason) {
         return *reason;
     }
     return MakeError(ErrorCode::Closed, default_message);

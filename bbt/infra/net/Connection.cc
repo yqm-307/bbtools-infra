@@ -169,8 +169,7 @@ std::error_code Connection::CloseReason() const
 
 std::error_code Connection::Close(const CloseOptions& options, std::error_code reason)
 {
-    if (!bbt::infra::detail::ValidateCloseOptions(options) || options.mode != CloseMode::Immediate
-        || (options.reason && !options.reason->message.empty()))
+    if (!bbt::infra::detail::ValidateCloseOptions(options) || options.mode != CloseMode::Immediate || options.reason)
         return std::make_error_code(std::errc::invalid_argument);
 
     /**

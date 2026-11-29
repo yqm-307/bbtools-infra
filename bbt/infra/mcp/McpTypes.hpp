@@ -224,7 +224,11 @@ public:
     /**
      * @brief 字符串形态的原值（未持有字符串时为空串）。
      */
-    std::string_view AsString() const { return std::get<0>(m_value); }
+    std::string_view AsString() const
+    {
+        const auto* value = std::get_if<0>(&m_value);
+        return value ? std::string_view{*value} : std::string_view{};
+    }
 
     /**
      * @brief 有符号整数原值。

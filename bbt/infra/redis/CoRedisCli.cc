@@ -10,6 +10,7 @@
 #include <hiredis/hiredis.h>
 
 #include <bbt/infra/NetError.hpp>
+#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/net/CoTcpConnection.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/ICoConnection.hpp>
@@ -865,7 +866,7 @@ result<void> CoRedisCli::Close(const CloseOptions& options)
     if (options.mode != CloseMode::Immediate || options.wait_release)
         return result<void>::err(
             MakeError(ErrorCode::InvalidArgument, "redis client: graceful/release waiting unsupported"));
-    _CloseConnection(options.reason.value_or(MakeError(ErrorCode::Closed, "redis: client closed by owner")));
+    _CloseConnection(bbt::infra::detail::SettleCloseError(options.reason, "redis: client closed by owner"));
     return result<void>::ok();
 }
 

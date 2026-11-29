@@ -380,7 +380,7 @@ public:
         const CallOptions& call = {bbt::coroutine::Deadline::max()});
 
     /**
-     * @brief 任意方法的请求，body 由 RequestBody 承载（无 body 语义时传空 content）。
+     * @brief 发送任意方法的无 body 请求。需要 body 时，用 BuildRequest 装配、设置 body 后交给 Send。
      *
      * @param method 请求方法
      * @param url 绝对 URL 或相对 base_url 的路径

@@ -1020,6 +1020,72 @@ void TestNotificationClassificationOutParam()
     CHECK(recognized);
 }
 
+/**
+ * RequestId::AsString() 公共头承诺「未持有字符串时为空视图」，
+ * 不是抛 std::bad_variant_access；IsString() 仍须区分空字符串与数字 id。
+ */
+void TestAsStringEmptyView()
+{
+
+    /**
+     * 整数/无符号整数 id：AsString() 必须返回空视图且不抛异常。
+     * 抛异常按检查失败计数（不是让进程崩溃），保证其余反例仍可观测。
+     */
+    for (const RequestId& id : {RequestId(std::int64_t(1)), RequestId(std::uint64_t(1)), RequestId(std::int64_t(-3))}) {
+        bool thrown = false;
+        std::string_view view("\xff", 1);
+        try {
+            view = id.AsString();
+        } catch (const std::exception&) {
+            thrown = true;
+        }
+        CHECK(!thrown);
+        if (!thrown)
+            CHECK(view.empty());
+    }
+
+    /**
+     * 空字符串 id：AsString() 为空视图但 IsString() 为真，
+     * 与整数 id（IsString() 为假）可区分。
+     */
+    const RequestId empty_string(std::string(""));
+    CHECK(empty_string.IsString());
+    CHECK(empty_string.AsString().empty());
+    const RequestId numeric(std::int64_t(0));
+    CHECK(!numeric.IsString());
+
+    /* 经协议解析得到的整数 id 也必须返回空视图，不抛异常。 */
+    auto parsed = bbt::infra::mcp::ParseRequestFrame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}", kLimits);
+    CHECK(parsed);
+    if (parsed) {
+        JsonRpcRequest request = std::move(parsed).value();
+        bool thrown = false;
+        std::string_view view("\xff", 1);
+        try {
+            view = request.id.AsString();
+        } catch (const std::exception&) {
+            thrown = true;
+        }
+        CHECK(!thrown);
+        if (!thrown)
+            CHECK(view.empty());
+        CHECK(!request.id.IsString());
+        CHECK(request.id.AsInt64() == 7);
+    }
+
+    /**
+     * 字符串 id 不受影响：仍返回原值视图。
+     */
+    auto parsed_string =
+        bbt::infra::mcp::ParseRequestFrame("{\"jsonrpc\":\"2.0\",\"id\":\"s-1\",\"method\":\"ping\"}", kLimits);
+    CHECK(parsed_string);
+    if (parsed_string) {
+        JsonRpcRequest request = std::move(parsed_string).value();
+        CHECK(request.id.IsString());
+        CHECK(request.id.AsString() == "s-1");
+    }
+}
+
 // clang-format off
 }
 // clang-format on
@@ -1035,6 +1101,7 @@ int main()
     TestResultConstruction();
     TestDiscoverResult();
     TestNotificationClassificationOutParam();
+    TestAsStringEmptyView();
 
     std::printf("mcp.protocol: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

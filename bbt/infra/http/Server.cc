@@ -442,13 +442,14 @@ private:
         const std::shared_ptr<Session>& session,
         const std::shared_ptr<RequestRecord>& record,
         bool keep_alive);
-    bool FinishStream(const std::shared_ptr<Session>& session);
     void CancelSource(const std::shared_ptr<RequestRecord>& record);
 
     void SettleLocked(const std::shared_ptr<RequestRecord>& record);
-    void SettleAbandonedLocked(const std::shared_ptr<RequestRecord>& record);
     void HandlerExit(const std::shared_ptr<Session>& session, const std::shared_ptr<RequestRecord>& record);
     void AbandonSession(const std::shared_ptr<Session>& session);
+    void AbandonSessionLocked(
+        const std::shared_ptr<Session>& session,
+        std::vector<std::shared_ptr<ResponseBody>>& cancels);
     void CloseSessionLocked(const std::shared_ptr<Session>& session);
     void Stop(bool force, const Error* reason = nullptr);
 
@@ -1466,16 +1467,7 @@ void Server::State::WriterLoop(const std::shared_ptr<Session>& session)
             }
             close_after = !served || !record->keep_alive || (stopping && session->queue.empty());
             if (close_after) {
-                CloseSessionLocked(session);
-                for (const auto& rest : session->queue) {
-                    rest->abandoned = true;
-                    if (rest->source && !rest->source_cancelled) {
-                        rest->source_cancelled = true;
-                        cancels.push_back(rest->source);
-                    }
-                    SettleAbandonedLocked(rest);
-                }
-                session->queue.clear();
+                AbandonSessionLocked(session, cancels);
             }
             NotifyLocked();
         }
@@ -1655,7 +1647,11 @@ bool Server::State::WriteStream(
          * EOF：0-chunk 收尾
          */
         if (!next.value()) {
-            return FinishStream(session);
+            if (!Write(session, "0\r\n\r\n", stream_deadline, streaming.stream_write_timeout)) {
+                CancelSource(record);
+                return false;
+            }
+            return true;
         }
 
         if (!write_chunk(next.value().value())) {
@@ -1663,15 +1659,6 @@ bool Server::State::WriteStream(
             return false;
         }
     }
-}
-
-bool Server::State::FinishStream(const std::shared_ptr<Session>& session)
-{
-
-    /**
-     * 正常 EOF：写 0-chunk 终止流。
-     */
-    return Write(session, "0\r\n\r\n", Clock::now() + streaming.stream_write_timeout, streaming.stream_write_timeout);
 }
 
 void Server::State::CancelSource(const std::shared_ptr<RequestRecord>& record)
@@ -1703,15 +1690,25 @@ void Server::State::SettleLocked(const std::shared_ptr<RequestRecord>& record)
 }
 
 /**
- * 放弃/关闭路径的结算：handler 协程仍存活时额度继续由它持有，不能把
- * max_inflight 名额提前放回给新连接/新请求；退出时由 HandlerExit 恰好结算一次。
+ * 放弃整条连接时，仍在执行的 handler 持有名额直到 HandlerExit。
+ * 锁内只登记待取消的流源；调用方解锁后再执行 Cancel，以免回调重入。
  */
-void Server::State::SettleAbandonedLocked(const std::shared_ptr<RequestRecord>& record)
+void Server::State::AbandonSessionLocked(
+    const std::shared_ptr<Session>& session,
+    std::vector<std::shared_ptr<ResponseBody>>& cancels)
 {
-    if (record->handler_active) {
-        return;
+    CloseSessionLocked(session);
+    for (const auto& record : session->queue) {
+        record->abandoned = true;
+        if (record->source && !record->source_cancelled) {
+            record->source_cancelled = true;
+            cancels.push_back(record->source);
+        }
+        if (!record->handler_active) {
+            SettleLocked(record);
+        }
     }
-    SettleLocked(record);
+    session->queue.clear();
 }
 
 /**
@@ -1738,20 +1735,7 @@ void Server::State::AbandonSession(const std::shared_ptr<Session>& session)
     std::vector<std::shared_ptr<ResponseBody>> cancels;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        session->no_more_requests = true;
-        if (!session->closed) {
-            session->closed = true;
-            (void)session->connection.Close();
-        }
-        for (const auto& record : session->queue) {
-            record->abandoned = true;
-            if (record->source && !record->source_cancelled) {
-                record->source_cancelled = true;
-                cancels.push_back(record->source);
-            }
-            SettleAbandonedLocked(record);
-        }
-        session->queue.clear();
+        AbandonSessionLocked(session, cancels);
         NotifyLocked();
     }
 
@@ -1783,21 +1767,8 @@ void Server::State::Stop(bool force, const Error* reason)
             close_reason = *reason;
         }
         for (const auto& session : sessions) {
-            session->no_more_requests = true;
             if (force) {
-                if (!session->closed) {
-                    session->closed = true;
-                    (void)session->connection.Close();
-                }
-                for (const auto& record : session->queue) {
-                    record->abandoned = true;
-                    if (record->source && !record->source_cancelled) {
-                        record->source_cancelled = true;
-                        cancels.push_back(record->source);
-                    }
-                    SettleAbandonedLocked(record);
-                }
-                session->queue.clear();
+                AbandonSessionLocked(session, cancels);
             } else if (session->queue.empty()) {
 
                 /**
@@ -1805,6 +1776,8 @@ void Server::State::Stop(bool force, const Error* reason)
                  * writer 按序写完，reader 读到封口后自行退出。
                  */
                 CloseSessionLocked(session);
+            } else {
+                session->no_more_requests = true;
             }
         }
         NotifyLocked();

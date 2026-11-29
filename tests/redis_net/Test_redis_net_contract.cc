@@ -909,7 +909,7 @@ void CloseOptionsCase()
             char byte;
             CHECK(::recv(fd, &byte, 1, 0) == 0);
         },
-        2);
+        3);
     Host host;
     auto created = redis::CoRedisPool::Create(host.engine, backend.address, {1, 2});
     CHECK(created);
@@ -1045,6 +1045,97 @@ void CloseOptionsCase()
             bbt::infra::CloseOptions{
                 bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 2s});
     }));
+
+    /**
+     * 省略关闭原因与显式传入空消息的错误必须区分。
+     *
+     * 1) client 裸 Close()（reason=nullopt）与 Close(CloseOptions::Immediate())
+     *    （工厂同样不得伪造 Error{}）首因都必须是默认 Closed，而不是
+     *    Error{} 自带的 InternalError；两个 client 创建即关，不联网。
+     * 2) 显式传 Cancelled 且 message 为空仍是 Cancelled，
+     *    不得被 message.empty() 启发式改写为 Closed。
+     * 3) 再次关闭不覆盖首因。
+     * 4) 池经 Immediate() 省略原因的首因同理：借出责任未归还时，
+     *    升级后的 Graceful 返回首因（应为 Closed，而非伪造的 InternalError）。
+     *
+     * 观测先采集后断言：任一旧行为失败不影响其余反例在同一次执行中被记录，
+     * 输出 observed 实际首因供新旧对照。
+     */
+    {
+        const auto observe = [](const std::optional<Error>& reason) -> int {
+            return reason ? static_cast<int>(reason->code) : -1;
+        };
+        const auto expect_observed = [](int observed, ErrorCode expected, const char* what) {
+            if (observed != static_cast<int>(expected)) {
+                std::cerr << "first-cause mismatch " << what << " observed=" << observed
+                          << " expected=" << static_cast<int>(expected) << '\n';
+            }
+            CHECK(observed == static_cast<int>(expected));
+        };
+
+        /* 裸 Close() 省略原因，应使用默认 Closed。 */
+        int observed_a = -1;
+        {
+            auto cli_a = host.Make();
+            CHECK(cli_a->Close());
+            observed_a = observe(cli_a->CloseReason());
+            cli_a.reset();
+        }
+
+        /* Immediate() 省略原因时也不能填入默认构造的错误。 */
+        int observed_b = -1;
+        {
+            auto cli_b = host.Make();
+            CHECK(cli_b->Close(bbt::infra::CloseOptions::Immediate()));
+            observed_b = observe(cli_b->CloseReason());
+            cli_b.reset();
+        }
+
+        /* 空消息不改变显式 Cancelled，第二次关闭也不覆盖首因。 */
+        int observed_c = -1;
+        {
+            auto cli_c = host.Make();
+            CHECK(cli_c->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Cancelled, ""))));
+            CHECK(cli_c->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "second close"))));
+            observed_c = observe(cli_c->CloseReason());
+            cli_c.reset();
+        }
+
+        /*
+         * 借用未归还时，Graceful 应返回此前 Immediate 发布的 Cancelled；
+         * 即使该错误没有消息，也不能改用默认 Closed。
+         */
+        int observed_pool = -1;
+        {
+            auto first_cause_created = redis::CoRedisPool::Create(host.engine, backend.address, {1, 1});
+            CHECK(first_cause_created);
+            auto first_cause_pool = std::move(first_cause_created).value();
+            CHECK(host.Call([&] { return bbt_co_await first_cause_pool->Connect(Until()); }));
+            auto first_borrow =
+                host.Call([&] { return bbt_co_await redis::PoolTestAccess::Take(*first_cause_pool, Until()); });
+            CHECK(first_borrow);
+            CHECK(first_cause_pool->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Cancelled, ""))));
+            auto first_cause = host.Call([&] {
+                return first_cause_pool->Close(
+                    bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s));
+            });
+            observed_pool = !first_cause ? static_cast<int>(first_cause.error().code) : -2;
+            first_borrow = result<redis::CoRedisPool::Borrow>::err(MakeError(ErrorCode::Closed, "test: return borrow"));
+            CHECK(host.Call([&] {
+                return first_cause_pool->Close(
+                    bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s));
+            }));
+            first_cause_pool.reset();
+        }
+
+        std::cout << "first-cause observed close_default=" << observed_a << " immediate_factory=" << observed_b
+                  << " explicit_cancelled_empty_message=" << observed_c
+                  << " pool_cancelled_empty_message=" << observed_pool << "\n";
+        expect_observed(observed_a, ErrorCode::Closed, "close_default");
+        expect_observed(observed_b, ErrorCode::Closed, "immediate_factory");
+        expect_observed(observed_c, ErrorCode::Cancelled, "explicit_cancelled_empty_message");
+        expect_observed(observed_pool, ErrorCode::Cancelled, "pool_cancelled_empty_message");
+    }
     pool.reset();
     upgrade_pool.reset();
     host.Finish();

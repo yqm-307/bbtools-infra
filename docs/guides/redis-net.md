@@ -71,7 +71,7 @@ key/value 二进制安全；拒绝空 key 和空 DEL 列表。PING 只接受 PON
 
 对应回复接纳规则扩充：PEXPIRE 只接受 0/1；PTTL、INCR 族与 HSET 只接受整数；AUTH/SELECT 只接受 +OK。数组回复由共享解码层 `bbt/infra/redis/detail/` 解成一维扁平快照：元素只接受 Bulk/Status/Nil/Integer（Integer 转十进制文本），元素数与元素字节合计上限为 `detail::kMaxArrayElements`（65536）与 `detail::kMaxArrayBytes`（16 MiB）；字节预算在复制每个元素负载前按剩余额度校验（checked-add，无回绕），空元素指针与 str/len 不一致同样拒绝。超限、嵌套数组或其他元素类型按现有协议错误规则退役连接，已接纳命令为 OutcomeUnknown、cause 为 ProtocolError。HGETALL 在 Array 之外还要求元素数为偶数且不含 nil 元素（field/value 对契约），奇数或含 nil 的完整数组同样退役为 ProtocolError。当前只有 HGETALL 放行数组回复，其余命令收到数组仍按协议错误退役；LRANGE 等数组命令未开放入口。
 
-一个 client 只允许一个活动 Connect 或命令，竞争立即 Overloaded；已经健康连接时重复 Connect 幂等。短锁保护接纳/封口/连接发布，不跨挂起。reader 由活动操作独占，Close 不抢先释放活动 reader。
+一个 client 只有一个活动位置，实际拨号的 `Connect` 和命令竞争该位置时立即返回 `Overloaded`。已健康连接上的 `Connect` 是例外：即使有命令在途，也幂等成功，不占活动位置、不触碰 reader；第二条争用中的命令仍返回 `Overloaded`。短锁保护接纳/封口/连接发布，不跨挂起。reader 由活动操作独占，Close 不抢先释放活动 reader。
 
 ## 错误与流同步
 

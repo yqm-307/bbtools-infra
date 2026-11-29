@@ -204,7 +204,9 @@ public:
     result<void> Close(const CloseOptions& options = {}) override;
 
     /**
-     * @brief 只读查询逻辑封口：Close() 已生效为 true；不代表连接已物理回收。
+     * @brief 只读查询逻辑封口：Close() 已生效为 true。
+     *
+     * 未连接或连接故障不等于封口；物理回收见 Released()。
      */
     bool IsClosed() const noexcept override;
 

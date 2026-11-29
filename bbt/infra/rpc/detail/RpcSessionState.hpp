@@ -66,9 +66,9 @@ bool ErasePending(Table& table, const std::string& key, const std::shared_ptr<Pe
 Error WaitFailure(bbt::coroutine::WaitStatus status, const char* message);
 
 /**
- * Close 使用默认 Closed 原因补齐空消息。
+ * Close 仅在未提供原因时补默认 Closed。
  */
-Error SettleCloseReason(Error reason, const char* default_message);
+Error SettleCloseReason(const std::optional<Error>& reason, const char* default_message);
 
 /**
  * 受管协程内检查点：域非法/取消/期限到。

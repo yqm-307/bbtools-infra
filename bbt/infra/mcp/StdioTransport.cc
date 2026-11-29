@@ -866,7 +866,7 @@ struct McpStdioTransport::Impl {
         std::lock_guard<std::mutex> life_lock(m_life_mtx);
         if (m_reason)
             return;
-        m_reason = reason && !reason->message.empty() ? *reason : MakeError(ErrorCode::Closed, fallback);
+        m_reason = bbt::infra::detail::SettleCloseError(reason, fallback);
     }
 
     std::optional<Error> ReasonSnapshot() const noexcept

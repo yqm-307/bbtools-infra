@@ -272,13 +272,50 @@ void Quotas()
     options.max_request_body_bytes = 3;
     auto bounded = http::Client::Create(f.host.engine, options);
     CHECK(bounded);
+
+    /* 恰好达到上限时仍须送出完整请求；随后用同一连接池验证超限拒绝。 */
+    auto prepared_n = bounded.value()->BuildRequest("POST", "/quota-exact", {});
+    CHECK(prepared_n);
+    prepared_n.value().body = "123";
+    auto accepted_n = f.host.Call([&] { return bbt_co_await bounded.value()->Send(prepared_n.value(), Until()); });
+    CHECK(accepted_n);
+    CHECK(accepted_n.value().status_code == 200);
+    {
+        const auto recorded = f.peer.requests();
+        CHECK(recorded.size() == 1);
+        CHECK(recorded.back().method == "POST" && recorded.back().target == "/quota-exact");
+        CHECK(recorded.back().body == "123");
+    }
+    const auto accepts_after_n = f.peer.accept_total();
+    const auto requests_after_n = f.peer.requests_total();
+
+    /* N 字节请求已归还连接，池中应只有一条待复用的 keep-alive 连接。 */
+    const auto pool_after_n = bounded.value()->Stats();
+    CHECK(pool_after_n.active == 0 && pool_after_n.idle == 1 && pool_after_n.budget == 1);
+
     auto prepared = bounded.value()->BuildRequest("POST", "/quota", {});
     CHECK(prepared);
     prepared.value().body = "1234";
     auto rejected = f.host.Call([&] { return bbt_co_await bounded.value()->Send(prepared.value(), Until()); });
     ExpectCode(rejected, ErrorCode::InvalidArgument);
-    CHECK(f.peer.accept_total() == 0);
-    CHECK(bounded.value()->Stats().budget == 0);
+
+    /**
+     * 拒绝发生在连接借用之前：连接池没有为此建立新连接（accept_total 不增），
+     * 既有 keep-alive 连接上也没有多出一个请求字节（requests_total 不增），
+     * 池内既有连接的占用状态与在册名额（budget）都不因拒绝改变。
+     */
+    CHECK(f.peer.accept_total() == accepts_after_n);
+    CHECK(f.peer.requests_total() == requests_after_n);
+    const auto pool_after_reject = bounded.value()->Stats();
+    CHECK(
+        pool_after_reject.active == pool_after_n.active && pool_after_reject.idle == pool_after_n.idle
+        && pool_after_reject.budget == pool_after_n.budget);
+
+    /* 拒绝不能污染连接池；随后合法请求仍须复用原连接。 */
+    auto after = f.host.Call([&] { return bbt_co_await bounded.value()->Send(prepared_n.value(), Until()); });
+    CHECK(after && after.value().status_code == 200);
+    CHECK(f.peer.accept_total() == accepts_after_n);
+    CHECK(f.peer.requests_total() == requests_after_n + 1);
 
     options.max_request_body_bytes.reset();
     options.max_header_bytes = 64;

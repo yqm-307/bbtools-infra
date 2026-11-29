@@ -233,6 +233,25 @@ void Roundtrip()
     }
 
     /**
+     * peer_identity 恰好 256 字节（kRpcV2MaxPeerIdentityBytes 上界）
+     * wire 必须接受并原值 roundtrip，不被边界差一拒绝。
+     */
+    {
+        auto hello = ValidHello();
+        hello.peer_identity = std::string(rpc::kRpcV2MaxPeerIdentityBytes, 'i');
+        auto bytes = rpc::EncodeSessionFrame(hello);
+        CHECK(bytes);
+        if (bytes) {
+            auto back = rpc::DecodeSessionFrame(bytes.value());
+            CHECK(back);
+            if (back) {
+                CHECK(back.value().peer_identity.size() == rpc::kRpcV2MaxPeerIdentityBytes);
+                CHECK(back.value().peer_identity == hello.peer_identity);
+            }
+        }
+    }
+
+    /**
      * SendAccepted：outcome + message_id；无 request_id。
      */
     {
@@ -382,6 +401,19 @@ void Reject()
         f = valid;
         f.connection_nonce = 1;
         ExpectCode(rpc::EncodeSessionFrame(f), ErrorCode::InvalidArgument);
+    }
+
+    /**
+     * peer_identity 257 字节（kRpcV2MaxPeerIdentityBytes+1）
+     * 与非法 UTF-8 在 wire 编码侧必须继续拒绝。
+     */
+    {
+        auto h = ValidHello();
+        h.peer_identity = std::string(rpc::kRpcV2MaxPeerIdentityBytes + 1, 'i');
+        ExpectCode(rpc::EncodeSessionFrame(h), ErrorCode::InvalidArgument);
+        h = ValidHello();
+        h.peer_identity = std::string("\xff\xfe", 2);
+        ExpectCode(rpc::EncodeSessionFrame(h), ErrorCode::InvalidArgument);
     }
 
     /**
@@ -1232,6 +1264,24 @@ void Values()
         ExpectCode(o.Validate(), ErrorCode::InvalidArgument);
         o.SetLocalIdentity(std::string(300, 'x'));
         ExpectCode(o.Validate(), ErrorCode::InvalidArgument);
+    }
+
+    /**
+     * 装配侧 local_identity 与 wire peer_identity 同一上界——
+     * 恰好 kRpcV2MaxPeerIdentityBytes（256）字节必须接受，+1（257）必须拒绝，
+     * 空值与非法 UTF-8 继续拒绝；两侧边界相容，不出现装配放行而 wire 必拒
+     * 或装配拒绝而 wire 合法的差一窗口。
+     */
+    {
+        rpc::ClientOptions exact;
+        exact.SetLocalIdentity(std::string(rpc::kRpcV2MaxPeerIdentityBytes, 'i'));
+        CHECK(exact.Validate());
+        rpc::ClientOptions over;
+        over.SetLocalIdentity(std::string(rpc::kRpcV2MaxPeerIdentityBytes + 1, 'i'));
+        ExpectCode(over.Validate(), ErrorCode::InvalidArgument);
+        rpc::ClientOptions bad_utf8;
+        bad_utf8.SetLocalIdentity(std::string("\xff", 1));
+        ExpectCode(bad_utf8.Validate(), ErrorCode::InvalidArgument);
     }
     {
         rpc::ClientOptions o;
