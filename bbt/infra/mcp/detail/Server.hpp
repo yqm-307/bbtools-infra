@@ -361,6 +361,14 @@ struct McpServer::Impl {
     std::function<void()> m_test_pre_callback_hook;
 
     /**
+     * 三种注册共用同一额度；调用方须持有 m_registry_mutex。
+     */
+    bool RegistrationLimitReachedLocked() const noexcept
+    {
+        return m_resources.size() + m_prompts.size() + m_tools.size() >= m_options.max_registrations;
+    }
+
+    /**
      * 注册表：有序 map → 稳定列表顺序（分页 cursor 可复现）。锁只保护表与冻结标志，
      * 不覆盖 handler 调用（回调在锁外执行）。
      */
