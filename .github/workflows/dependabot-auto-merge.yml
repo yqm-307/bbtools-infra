@@ -1,0 +1,22 @@
+# 给 Dependabot 的 submodule bump PR 开启原生 auto-merge：result（required check）绿后由 GitHub 自动合并。
+# 用 on: pull_request + 细粒度 token（Dependabot secret），不用 pull_request_target：
+#   - Dependabot 触发的 pull_request 按 fork 对待，GITHUB_TOKEN 只读、且读不到 Actions secret；
+#   - 故合并用一个只给本仓 PR 写权限的细粒度 PAT/App token，存为 Dependabot secret（Dependabot 事件可读）；
+#   - 不用 pull_request_target，避开 public 仓 2026-12-02 起的默认拦截。
+# 安全 posture：job 不 checkout、不执行任何 PR 代码、不用第三方 action，只跑预装 gh；仅 dependabot[bot] 的 PR 执行。
+name: Dependabot auto-merge
+
+on: pull_request
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-latest
+    if: github.actor == 'dependabot[bot]'
+    steps:
+      - name: Enable auto-merge for Dependabot PR
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.DEPENDABOT_AUTO_MERGE_TOKEN }}
