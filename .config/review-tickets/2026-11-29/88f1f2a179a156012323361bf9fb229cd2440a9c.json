@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-11-29",
+  "commit": "88f1f2a179a156012323361bf9fb229cd2440a9c",
+  "base": "e0203169163c7e3085d7876e2693f22780b9756c",
+  "result": "pass",
+  "reviewer": "GPT-6.2 Astra（独立审查 deleg_554ef256，复审 deleg_d8219e7e）",
+  "summary": "首轮核对完整配置改动，发现 Dependabot 默认令牌权限问题；复审核对修复后未发现阻断项。未实跑 GitHub 上的 Dependabot 更新或自动合并。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "核对固定 gitlink、main 跟踪和定时更新配置；复审确认合并步骤改用 Dependabot secret，且不检出 PR 代码。",
+      "evidence": {
+        "reviewer": "GPT-6.2 Astra（deleg_554ef256，deleg_d8219e7e）",
+        "scope": "首轮静态审查 e020316..c12ed5f；复审 88f1f2a 相对 c12ed5f 的合并工作流修复；未验证远端设置、凭据权限或真实合并。"
+      }
+    }
+  ]
+}
