@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-11-29",
+  "commit": "e52aeec907c0484175227d8f95bfa6d5efaa8df7",
+  "base": "e0203169163c7e3085d7876e2693f22780b9756c",
+  "result": "pass",
+  "reviewer": "GPT-6.2 Astra（独立审查）",
+  "summary": "独立审查未发现阻断项；HTTP 迟到 EOF 用例的断言覆盖建议不阻断。提交门禁修正仅涉及注释和空行。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "核对依赖指针、手动设计检查范围和已验证的协议行为，未包含未验证的 MCP 注册额度变更。",
+      "evidence": {
+        "reviewer": "GPT-6.2 Astra",
+        "scope": "e020316..e52aeec 的 37 个文件；独立审查快照后仅调整 5 个文件的注释与空行，去注释对照确认无代码变更。"
+      }
+    }
+  ]
+}
