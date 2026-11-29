@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-11-29",
+  "commit": "1a709c2c45a8aa057e1b594fb81529e168b70234",
+  "base": "78b45aaa9513a738355cd07240bab265c7b0ff09",
+  "result": "pass",
+  "reviewer": "gpt-6.2-astra (deleg_f4807087/deleg_d2be4210)",
+  "summary": "两轮独立审查：首轮发现丢唤醒窗口（登记与容量重查不在同一临界区）与 pipe 容量判据不严谨两条 blocking，修复后复审 ship、0 blocking、置信度高。修复点：WriterLoop 出队后锁外唤醒等空间者；WaitSpace 登记与容量重查同一临界区；MakeFilledRig 确定性序列 + 实际 pipe 容量判据。验证：mcp.stdio_transport 连续 3 次通过（9.7s/次）；全套 9/9 mcp 用例绿。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "两轮独立审查：首轮发现丢唤醒窗口（登记与容量重查不在同一临界区）与 pipe 容量判据不严谨两条 blocking，修复后复审 ship、0 blocking、置信度高。修复点：WriterLoop 出队后锁外唤醒等空间者；WaitSpace 登记与容量重查同一临界区；MakeFilledRig 确定性序列 + 实际 pipe 容量判据。验证：mcp.stdio_transport 连续 3 次通过（9.7s/次）；全套 9/9 mcp 用例绿。",
+      "evidence": {
+        "reviewer": "gpt-6.2-astra (deleg_f4807087 首轮 needs-changes，两条 blocking 修复后 deleg_d2be4210 复审 ship)",
+        "scope": "78b45aa..1a709c2，2 个文件（StdioTransport.cc、Test_mcp_stdio_transport.cc）。"
+      }
+    }
+  ]
+}

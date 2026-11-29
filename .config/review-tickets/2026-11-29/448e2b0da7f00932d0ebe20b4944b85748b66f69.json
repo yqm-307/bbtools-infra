@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-11-29",
+  "commit": "448e2b0da7f00932d0ebe20b4944b85748b66f69",
+  "base": "1a709c2c45a8aa057e1b594fb81529e168b70234",
+  "result": "pass",
+  "reviewer": "gpt-6.2-astra (deleg_f4807087/deleg_d2be4210)",
+  "summary": "同一审查覆盖 CI 面：required_smoke.txt 与 smoke;unit label 一致；run_tests.py 扫描器纳入 tests/mcp/CMakeLists.txt 且 foreach 展开逻辑未破坏；release_gate.sh 主 Release 构建启用 BBT_INFRA_MCP=ON，RPC/HTTP 专用构建段保持关闭符合其范围；mcp_http 默认关闭未纳入本轮 smoke，无注册遗漏。验证：run_tests.py 契约 60/60；focused 模拟 7/7；check_format --staged 通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "同一审查覆盖 CI 面：required_smoke.txt 与 smoke;unit label 一致；run_tests.py 扫描器纳入 tests/mcp/CMakeLists.txt 且 foreach 展开逻辑未破坏；release_gate.sh 主 Release 构建启用 BBT_INFRA_MCP=ON，RPC/HTTP 专用构建段保持关闭符合其范围；mcp_http 默认关闭未纳入本轮 smoke，无注册遗漏。验证：run_tests.py 契约 60/60；focused 模拟 7/7；check_format --staged 通过。",
+      "evidence": {
+        "reviewer": "gpt-6.2-astra (deleg_f4807087 首轮 needs-changes，两条 blocking 修复后 deleg_d2be4210 复审 ship)",
+        "scope": "1a709c2..448e2b0，5 个文件（release_gate.sh、required_smoke.txt、run_tests.py、tests/mcp/CMakeLists.txt、testing.md）。"
+      }
+    }
+  ]
+}
