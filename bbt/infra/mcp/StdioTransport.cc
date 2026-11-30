@@ -262,8 +262,12 @@ struct McpStdioTransport::Impl {
      *
      * Completed=被唤醒 / TimedOut=预算到 / Cancelled=封口 /
      * InvalidContext=非协程上下文（调用方据此立即丢弃）。
+     *
+     * 登记 waiter 与容量重查必须在同一临界区：否则「Enqueue 确认满队」与
+     * 「登记」之间出队方的唤醒会落空，等待者白等满预算后丢帧。重查命中时
+     * 直接返回 Completed，调用方回环重查谓词即入队，不进等待。
      */
-    CombinedWaitStatus WaitSpace(std::chrono::milliseconds budget)
+    CombinedWaitStatus WaitSpace(std::size_t frame_size, std::chrono::milliseconds budget)
     {
         auto waiter = CoWaiter::Create();
         {
@@ -271,6 +275,10 @@ struct McpStdioTransport::Impl {
             if (m_output_sealed)
                 return CombinedWaitStatus::Cancelled;
             m_space_waiters.push_back(waiter);
+            if (m_queue_bytes + frame_size <= m_options.max_pending_bytes) {
+                m_space_waiters.pop_back();
+                return CombinedWaitStatus::Completed;
+            }
         }
         CombinedWaitOptions wait;
         wait.deadline = DeadlineAfter(budget);
@@ -430,7 +438,7 @@ struct McpStdioTransport::Impl {
                 NoteDropLocked("write deadline exceeded");
                 return false;
             }
-            const auto status = WaitSpace(remaining);
+            const auto status = WaitSpace(frame.size(), remaining);
             if (status == CombinedWaitStatus::InvalidContext) {
                 std::lock_guard<std::mutex> lock(m_mtx);
                 NoteDropLocked("no coroutine context");
@@ -642,6 +650,12 @@ struct McpStdioTransport::Impl {
                 WaitData();
                 continue;
             }
+
+            /**
+             * 出队即释放队列空间（锁外唤醒）：在途帧写多久不影响后续帧入队，
+             * 否则满队等待者会白等满 write_deadline 后丢帧。
+             */
+            WakeSpaceWaiters();
             std::size_t offset = 0;
             bool failed = false;
 

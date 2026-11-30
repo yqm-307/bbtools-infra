@@ -84,9 +84,7 @@ struct ServerOptions {
      */
     std::size_t max_inflight_requests = 64;
 
-    /**
-     * resources + prompts 总数上限
-     */
+    /* resources、prompts、tools 共享的注册总数上限。 */
     std::size_t max_registrations = 256;
 
     /**
@@ -255,7 +253,7 @@ private:
 };
 
 /**
- * @brief 内部装配入口（transport 面用；不属公共契约，无公共头声明）：新建一个独立会话。
+ * @brief 为 transport 装配独立会话；声明在本头可见，但不属于稳定公共 API。
  */
 std::shared_ptr<McpSession> CreateSession(const std::shared_ptr<McpServer>& server);
 

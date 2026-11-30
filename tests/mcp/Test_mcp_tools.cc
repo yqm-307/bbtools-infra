@@ -59,7 +59,14 @@ using bbt::infra::mcp::InputRequired;
 using bbt::infra::mcp::JsonValue;
 using bbt::infra::mcp::McpServer;
 using bbt::infra::mcp::McpSession;
+using bbt::infra::mcp::PromptDefinition;
+using bbt::infra::mcp::PromptMessage;
+using bbt::infra::mcp::PromptResult;
+using bbt::infra::mcp::PromptRole;
 using bbt::infra::mcp::RequestContext;
+using bbt::infra::mcp::ResourceContents;
+using bbt::infra::mcp::ResourceDefinition;
+using bbt::infra::mcp::ResourceResult;
 using bbt::infra::mcp::ServerOptions;
 using bbt::infra::mcp::ToolDefinition;
 using bbt::infra::mcp::ToolHandler;
@@ -646,6 +653,129 @@ int main()
     }
 
     std::printf("mcp.tools: %d checks / %d failures\n", g_checks, g_failures);
+
+    /**
+     * @}
+     *
+     * @name 三类注册共享同一 max_registrations 总额
+     * @{
+     *
+     * 限额 2 下分别以 tool / resource / prompt 作为第三个注册项，三种混合
+     * 顺序的第三项都必须返回 Overloaded 且未插入；前两项仍可经
+     * tools/list、resources/list、prompts/list 查询。
+     * 旧实现（AddResource/AddPrompt 不计 m_tools）下，资源或提示词作第三项
+     * 会被错误接纳；仅 tool 作第三项的顺序新旧行为一致，作为配额语义对照。
+     */
+    {
+        auto make_tool = [](const std::string& name) {
+            ToolDefinition def;
+            def.name = name;
+            def.input_schema = JsonValue::Parse(R"({"type":"object"})", 1U << 20, 32).value();
+            return def;
+        };
+        auto resource_handler = [](const RequestContext&, const std::string& uri) -> result<ResourceResult> {
+            auto content = ResourceContents::Text(uri, "text/plain", "body");
+            if (!content)
+                return result<ResourceResult>::err(content.error());
+            ResourceResult out;
+            out.contents.push_back(std::move(content).value());
+            return result<ResourceResult>::ok(std::move(out));
+        };
+        auto prompt_handler = [](const RequestContext&, const JsonValue&) -> result<PromptResult> {
+            PromptResult out;
+            out.messages.push_back(PromptMessage{PromptRole::User, Content::Text("hello")});
+            return result<PromptResult>::ok(std::move(out));
+        };
+        auto make_resource = [](const std::string& name) {
+            ResourceDefinition def;
+            def.uri = "mem://" + name;
+            def.name = name;
+            return def;
+        };
+        auto make_prompt = [](const std::string& name) {
+            PromptDefinition def;
+            def.name = name;
+            return def;
+        };
+
+        /**
+         * 顺序 1：tool + resource 已满额，第三个 tool 必须 Overloaded（新旧同义对照）。
+         * 顺序 2：tool + resource 已满额，第三个 prompt 必须 Overloaded（旧实现会放行）。
+         * 顺序 3：tool + prompt 已满额，第三个 resource 必须 Overloaded（旧实现会放行）。
+         */
+        struct OrderCase {
+            std::string third_kind;
+        };
+
+        for (const OrderCase& order : {OrderCase{"tool"}, OrderCase{"prompt"}, OrderCase{"resource"}}) {
+            ServerOptions options;
+            options.max_registrations = 2;
+            auto server = McpServer::Create(options).value();
+            CHECK(EnableToolsSchemaValidation(*server));
+            int count = 0;
+            auto echo = [&count](const RequestContext&, JsonValue) -> result<HandlerResult<ToolResult>> {
+                ++count;
+                ToolResult produced;
+                produced.content.push_back(Content::Text("ok"));
+                return result<HandlerResult<ToolResult>>::ok(HandlerResult<ToolResult>::Completed(std::move(produced)));
+            };
+            CHECK(server->AddTool(make_tool("first-tool"), echo));
+            if (order.third_kind == "resource") {
+                CHECK(server->AddPrompt(make_prompt("first-prompt"), prompt_handler));
+                auto third = server->AddResource(make_resource("third-resource"), resource_handler);
+                CHECK(!third);
+                CHECK(third.error().code == bbt::infra::ErrorCode::Overloaded);
+            } else if (order.third_kind == "prompt") {
+                CHECK(server->AddResource(make_resource("first-resource"), resource_handler));
+                auto third = server->AddPrompt(make_prompt("third-prompt"), prompt_handler);
+                CHECK(!third);
+                CHECK(third.error().code == bbt::infra::ErrorCode::Overloaded);
+            } else {
+                CHECK(server->AddResource(make_resource("first-resource"), resource_handler));
+                auto third = server->AddTool(make_tool("third-tool"), echo);
+                CHECK(!third);
+                CHECK(third.error().code == bbt::infra::ErrorCode::Overloaded);
+            }
+            CHECK(server->Start());
+            auto session = CreateSession(server);
+
+            /* 前两项可查询：tools/list 恰好 1 条 first-tool。 */
+            auto list = Respond(*session, ModernList(60));
+            CHECK(list);
+            CHECK(!ErrorCodeOf(*list));
+            auto tools = Find(Find(*list, "result").value(), "tools");
+            CHECK(tools && tools->IsArray());
+            auto tool0 = Pick(tools->At(0));
+            auto tool_name = tool0 ? Find(*tool0, "name") : std::optional<JsonValue>();
+            CHECK(tool_name && tool_name->AsString() && tool_name->AsString().value() == "first-tool");
+
+            /**
+             * 失败项未插入：第三项按其种类在对应 list 中不可见（列表不存在或不含其名字）。
+             */
+            if (order.third_kind == "resource") {
+                auto resources_frame =
+                    "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"resources/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}";
+                auto resources = Respond(*session, resources_frame);
+                if (resources && !ErrorCodeOf(*resources)) {
+                    auto entries = Find(Find(*resources, "result").value(), "resources");
+                    CHECK(!entries || !entries->IsArray() || entries->Size() == 0);
+                }
+            }
+            if (order.third_kind == "prompt") {
+                auto prompts_frame =
+                    "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"prompts/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}";
+                auto prompts = Respond(*session, prompts_frame);
+                if (prompts && !ErrorCodeOf(*prompts)) {
+                    auto entries = Find(Find(*prompts, "result").value(), "prompts");
+                    CHECK(!entries || !entries->IsArray() || entries->Size() == 0);
+                }
+            }
+            if (order.third_kind == "tool") {
+                auto tools2 = Find(Find(*list, "result").value(), "tools");
+                CHECK(tools2 && tools2->IsArray() && tools2->Size() == 1);
+            }
+        }
+    }
 
     /**
      * @}

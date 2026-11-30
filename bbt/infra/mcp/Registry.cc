@@ -418,7 +418,7 @@ result<void> McpServer::Impl::AddResource(ResourceDefinition definition, Resourc
     if (m_resources.count(definition.uri) != 0)
         return result<void>::err(
             MakeCoreError(ErrorCode::InvalidArgument, "mcp.registry.duplicate", "resource uri already registered"));
-    if (m_resources.size() + m_prompts.size() >= m_options.max_registrations)
+    if (RegistrationLimitReachedLocked())
         return result<void>::err(
             MakeCoreError(ErrorCode::Overloaded, "mcp.registry.capacity", "max registrations reached"));
     ResourceEntry entry;
@@ -466,7 +466,7 @@ result<void> McpServer::Impl::AddPrompt(PromptDefinition definition, PromptHandl
     if (m_prompts.count(definition.name) != 0)
         return result<void>::err(
             MakeCoreError(ErrorCode::InvalidArgument, "mcp.registry.duplicate", "prompt name already registered"));
-    if (m_resources.size() + m_prompts.size() >= m_options.max_registrations)
+    if (RegistrationLimitReachedLocked())
         return result<void>::err(
             MakeCoreError(ErrorCode::Overloaded, "mcp.registry.capacity", "max registrations reached"));
     PromptEntry entry;
@@ -552,7 +552,7 @@ result<void> McpServer::Impl::AddTool(ToolDefinition definition, ToolHandler han
     if (m_tools.count(definition.name) != 0)
         return result<void>::err(
             MakeCoreError(ErrorCode::InvalidArgument, "mcp.registry.duplicate", "tool name already registered"));
-    if (m_resources.size() + m_prompts.size() + m_tools.size() >= m_options.max_registrations)
+    if (RegistrationLimitReachedLocked())
         return result<void>::err(
             MakeCoreError(ErrorCode::Overloaded, "mcp.registry.capacity", "max registrations reached"));
 
