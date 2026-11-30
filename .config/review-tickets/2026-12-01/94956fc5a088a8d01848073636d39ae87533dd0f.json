@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-01",
+  "commit": "94956fc5a088a8d01848073636d39ae87533dd0f",
+  "base": "fda50f4e92a91e14d8bef7dd9ba0fa4767965116",
+  "result": "pass",
+  "reviewer": "独立 reviewer（gpt-6.2-astra）",
+  "summary": "复核 config、Consul、HTTP pool、MCP、Mongo、Redis、RPC 和 net WaitSet 的等待唤醒、取消竞争、关闭与资源收口，以及公共 API 边界。未发现阻塞性问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "完整复核 base..commit 的等待、关闭、资源生命周期和公共 API 边界，未发现阻塞性问题。",
+      "evidence": {
+        "reviewer": "独立 reviewer（gpt-6.2-astra）",
+        "scope": "fda50f4e92a91e14d8bef7dd9ba0fa4767965116..94956fc5a088a8d01848073636d39ae87533dd0f，覆盖 config、Consul、HTTP pool、MCP HTTP/stdio、Mongo、Redis、RPC、net WaitSet 及 Mongo 单测访问接缝"
+      }
+    }
+  ]
+}
