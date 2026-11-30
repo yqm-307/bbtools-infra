@@ -101,6 +101,17 @@ using namespace bbt::infra;
 using bbt::coroutine::Deadline;
 using bbt::coroutine::SCHE_START_OPT_SCHE_THREAD;
 
+namespace bbt::infra::mongo_detail {
+struct MongoOpPublicationTest {
+    static bool Claim(MongoOp& op) { return op.TryClaimPublication(); }
+
+    static void Publish(MongoOp& op) { op.PublishOutcome(result<MongoOpOutcome>::ok(MongoOpOutcome{})); }
+};
+
+// clang-format off
+}
+// clang-format on
+
 namespace {
 
 constexpr int kBudgetMs = 45000;
@@ -1729,9 +1740,23 @@ BOOST_AUTO_TEST_CASE(t_dp_owner_close_drains_inflight)
      */
     BOOST_REQUIRE(WaitUntil([&] { return rt->DriverCallsInFlightForTest() == 1; }, 10000));
 
+    std::optional<result<std::optional<MongoDocument>>> queued_out;
+    std::atomic_bool queued_ready{false};
+    bool queued_task = false;
+    bbtco_noexcept(&queued_task) [&]() {
+        queued_out.emplace(bbt_co_await coll->FindOne(EmptyDoc(), Opt(40000)));
+        queued_ready.store(true, std::memory_order_release);
+    };
+    BOOST_REQUIRE(queued_task);
+    BOOST_REQUIRE(WaitUntil([&] { return rt->QueuedOpsForTest() == 1; }, 10000));
+
     BOOST_REQUIRE(db->Close(
         bbt::infra::CloseOptions{
             bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{20}}));
+    BOOST_REQUIRE(WaitUntil([&] { return queued_ready.load(std::memory_order_acquire); }, 30000));
+    BOOST_REQUIRE(!*queued_out);
+    BOOST_CHECK(queued_out->error().code == ErrorCode::Closed);
+    BOOST_CHECK_EQUAL(rt->QueuedOpsForTest(), 0);
     BOOST_REQUIRE(WaitUntil([&] { return out_ready.load(std::memory_order_acquire); }, 30000));
     BOOST_REQUIRE(!*out);
 
@@ -1782,6 +1807,43 @@ static void EnsureCloseOptionsRuntime()
     g_scheduler->Start(SCHE_START_OPT_SCHE_THREAD);
 }
 
+BOOST_AUTO_TEST_CASE(t_graceful_waits_for_claimed_mongo_outcome)
+{
+    EnsureCloseOptionsRuntime();
+    auto db = NewOwner(MakeRtCfg(1, 4, 1500));
+    auto rt = RuntimeOf(db);
+    auto op = std::make_shared<mongo_detail::MongoOp>(
+        rt, nullptr, mongo_detail::MongoOp::Kind::FindOne, EmptyDoc(), MongoDocument{});
+    op->sig = bbt::coroutine::sync::CoWaiter::Create();
+    BOOST_REQUIRE(op->sig);
+
+    /**
+     * 停在完成者认领结果之后、真正发布之前；后端可以先退出。
+     */
+    BOOST_REQUIRE(mongo_detail::MongoOpPublicationTest::Claim(*op));
+    BOOST_REQUIRE(rt->RegisterOp(op));
+    op->phase.store(mongo_detail::MongoOp::Phase::kDone);
+    op->MaybeUnregister();
+    const auto before =
+        db->Close(CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{50}));
+    BOOST_CHECK(!before);
+    if (!before)
+        BOOST_CHECK(before.error().code == ErrorCode::TimedOut);
+    BOOST_CHECK(!op->outcome);
+    BOOST_CHECK(!op->IsPublished());
+    BOOST_CHECK(!db->IsClosed());
+
+    mongo_detail::MongoOpPublicationTest::Publish(*op);
+    BOOST_REQUIRE(op->outcome && *op->outcome);
+    BOOST_CHECK(op->IsPublished());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    BOOST_CHECK(db->Close(CloseOptions::Graceful(deadline)));
+    BOOST_REQUIRE(rt->WaitStopped(deadline));
+    BOOST_CHECK(db->IsClosed());
+    BOOST_CHECK_EQUAL(rt->QueuedOpsForTest(), 0);
+    BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
+}
+
 BOOST_AUTO_TEST_CASE(t_owner_close_options_graceful_then_physical)
 {
     EnsureCloseOptionsRuntime();
@@ -1809,7 +1871,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_options_graceful_then_physical)
     BOOST_REQUIRE(succ);
     BOOST_REQUIRE(WaitUntil([&] { return rt->DriverCallsInFlightForTest() == 1; }, 10000));
 
-    /**
+    /*
      * Co 域 Close(Graceful)：等「已提交 op 发布结果」，不等 driver 物理返回。
      * 完成标志用 release/acquire 发布：测试线程只在 acquire 到 ready 后读 optional
      * 与耗时，避免协程写、测试线程读的无同步竞争。

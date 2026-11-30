@@ -26,9 +26,9 @@
  *   * 注册窗口最长 10s，过期未命中的注册（含 ThrowOnce）自动失效。
  *
  * 执行域与等待：四个点都在现有受管协程内、相关锁已释放之后进入。唯一允许
- * 的挂起是库自己的 CoWaiter：每个在途 Pause 独占一个等待者，按 10ms 分片
- * 检查注册状态、owner/server/link/conn 关闭、协程取消与原操作期限，并在
- * 每片重新计算 min(操作期限, 注册到期, now + 10ms)。这里只承诺库控制的
+ * 的挂起是库自己的 CoWaiter：注册变更与 owner/server/link 关闭唤醒对应的
+ * Pause。握手及发布前没有 reader 报告连接关闭，才按有界间隔复查连接状态。
+ * 每次等待受原操作期限、注册到期与协程取消约束。这里只承诺库控制的
  * 等待，不声称 timeout 能中止任意 C++ 代码；解除后仍走原封口检查与安装/
  * 提交事务，不重置业务期限、不伪造写成功。
  *
@@ -44,10 +44,17 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <list>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/Result.hpp>
+
+namespace bbt::coroutine::sync {
+class CoWaiter;
+}
 
 namespace bbt::infra::rpc {
 
@@ -56,6 +63,9 @@ class SessionOwnerState;
 namespace detail {
 class SessionHookAccess;
 }
+
+class ServerState;
+class SessionCore;
 
 /**
  * @brief 检查点位置：每个值对应生产路径上一处固定调用点。
@@ -92,7 +102,7 @@ enum class HookPoint {
 enum class HookAction {
 
     /**
-     * 在库的受管协程内分片等待，直到解除或操作终态。
+     * 在库的受管协程内等待，直到解除或操作终态。
      */
     Pause,
 
@@ -111,9 +121,7 @@ enum class HookAction {
  */
 struct HookSnapshot {
 
-    /**
-     * 生成代号；Clear 递增
-     */
+    /* 生成代号；每次 Arm 递增 */
     std::uint64_t generation{0};
 
     /**
@@ -190,10 +198,17 @@ private:
      */
     static constexpr std::chrono::milliseconds kMaxArmLifetime{10000};
 
-    /**
-     * 在途 Pause 的检查片长；每片都重算 min(操作期限, 注册到期, 片长)。
-     */
-    static constexpr std::chrono::milliseconds kPauseSlice{10};
+    /* 仅发布前复查底层连接关闭；此时还没有 reader 报告终态。 */
+    static constexpr std::chrono::milliseconds kHandshakeProgressSlice{10};
+
+    struct PauseWait {
+        std::uint64_t generation;
+        const ServerState* server;
+        const SessionCore* session;
+        std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
+    };
+
+    using PauseWaits = std::list<PauseWait>;
 
     struct PointState {
         std::uint64_t generation{0};
@@ -202,6 +217,9 @@ private:
         bool armed{false};
         std::uint64_t entered{0};
         std::uint64_t in_flight{0};
+        PauseWaits pauses;
+
+        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> TakeGenerationWaiters(std::uint64_t generation);
     };
 
     SessionHooks() = default;

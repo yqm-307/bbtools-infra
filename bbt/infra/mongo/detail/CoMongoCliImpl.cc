@@ -296,7 +296,11 @@ std::size_t CoMongoCliImpl::PeakDriverCallsForTest() const noexcept
 
 void MongoOp::MaybeUnregister()
 {
-    if (finished && phase.load() == Phase::kDone)
+
+    /**
+     * 两条路径先推进各自的原子状态再检查，顺序一致性保证至少一方看到两者都落定。
+     */
+    if (IsPublished() && phase.load() == Phase::kDone)
         runtime->UnregisterOp(shared_from_this());
 }
 

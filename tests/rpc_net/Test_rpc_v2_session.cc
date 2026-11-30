@@ -2950,6 +2950,11 @@ void QuotaReleaseRetry()
     auto c2 =
         SubmitCo([&] { return bbt_co_await a->client->Call(dead.Target(), MakeCall("d2", 2, "k"), UntilMs(1500ms)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::OutboundBeforeHandshake) == 1; }, 3s));
+    const auto short_wait = CallCo(
+        [&] { return bbt_co_await a->client->Call(dead.Target(), MakeCall("short", 1, "short"), UntilMs(50ms)); });
+    CHECK(!short_wait && short_wait.error().code == ErrorCode::TimedOut);
+    CHECK(c1.wait_for(0ms) != std::future_status::ready);
+    CHECK(c2.wait_for(0ms) != std::future_status::ready);
 
     /**
      * 两条调用共享一条建立中 conn：对端物理上只有一条连接。
@@ -3294,6 +3299,54 @@ void HookStateContract()
     std::cout << "hook state: owner isolation + generation + close contract ok\n";
 }
 
+void HookWriterGeneration()
+{
+    AppHost a("writer-a"), b("writer-b");
+    auto hooks = a.client->Hooks();
+    constexpr auto point = HookPoint::BeforeWrite;
+    const auto send = [&](const char* id, unsigned seq) {
+        CHECK(CallCo([&] {
+            return bbt_co_await a.client->Send(b.Target(), MakeSend(id, seq, "writer"), SendUntil(5s, false));
+        }));
+    };
+    const auto paused = [&] {
+        return WaitUntil(
+            [&] {
+                const auto state = HookState(hooks, point);
+                return state.entered == 1 && state.in_flight == 1;
+            },
+            2s);
+    };
+    send("boot", 1);
+    CHECK(WaitUntil([&] { return b.sends.load() == 1; }));
+
+    const auto first = hooks->Arm(point, HookAction::Pause, Clock::now() + 8s);
+    CHECK(first);
+    send("old", 2);
+    CHECK(paused());
+    const auto second = hooks->Arm(point, HookAction::Pause, Clock::now() + 8s);
+    CHECK(second && second.value() > first.value());
+    CHECK(WaitUntil([&] { return b.sends.load() == 2; }, 2s));
+
+    send("new", 3);
+    CHECK(paused());
+    CHECK(hooks->Clear(point, first.value()));
+    CHECK(HookState(hooks, point).armed);
+    CHECK(b.sends.load() == 2);
+    CHECK(hooks->Clear(point, second.value()));
+    CHECK(WaitUntil([&] { return b.sends.load() == 3; }, 2s));
+
+    const auto last = hooks->Arm(point, HookAction::Pause, Clock::now() + 8s);
+    CHECK(last);
+    send("peer-close", 4);
+    CHECK(paused());
+    CHECK(b.server->CloseImmediate(bbt::infra::CloseOptions::Immediate()));
+    CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 0; }, 2s));
+    CHECK(HookState(hooks, point).armed);
+    CHECK(b.sends.load() == 3);
+    std::cout << "writer generation: replace, stale clear, matching clear and reader close\n";
+}
+
 /**
  * 21. OutboundBeforeHandshake 的 Pause 受真实 Call deadline 解除；业务期限
  *     不被注册窗口续租，in_flight 退出后再清理注册。
@@ -3370,7 +3423,32 @@ void HookPauseCancelClose()
                    && HookState(hooks, HookPoint::OutboundBeforeHandshake).closed;
         }));
     }
-    std::cout << "hook pause cancel/close: real outbound checkpoint settled\n";
+    {
+        AppHost a("draining-a"), b("draining-b");
+        auto hooks = a.client->Hooks();
+        constexpr auto point = HookPoint::OutboundBeforeHandshake;
+        CHECK(hooks->Arm(point, HookAction::Pause, Clock::now() + 8s));
+        auto pending = SubmitCo(
+            [&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("owner-draining", 1, "k"), UntilMs(5s)); });
+        CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 1; }));
+        CHECK(CloseClient(a.client, bbt::infra::CloseOptions::Graceful(Clock::now() + 2s)));
+        const auto result = Get(pending);
+        CHECK(!result && result.error().code == ErrorCode::Closed);
+        CHECK(HookState(hooks, point).in_flight == 0);
+    }
+    {
+        AppHost b("server-draining");
+        auto hooks = b.client->Hooks();
+        constexpr auto point = HookPoint::InboundBeforeHandshake;
+        CHECK(hooks->Arm(point, HookAction::Pause, Clock::now() + 8s));
+        RawTcpPeer peer(b.address);
+        CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 1; }));
+        CHECK(CloseServer(b.server, bbt::infra::CloseOptions::Graceful(Clock::now() + 2s)));
+        CHECK(HookState(hooks, point).in_flight == 0);
+        CHECK(!HookState(hooks, point).closed);
+        CHECK(peer.Eof());
+    }
+    std::cout << "hook pause cancel/close: outbound cancel and immediate close; owner and server drain\n";
 }
 
 /**
@@ -5409,29 +5487,27 @@ void SettlePublishBeforeWaitErr()
 void SettleWaitThenPublishOk()
 {
     auto settle = std::make_shared<rpc::SessionCore::OutItem::Settle>();
-    std::atomic<bool> submitted{false};
-    std::atomic<bool> waiting{false};
-    std::atomic<bool> published{false};
-    auto fut = SubmitCo([&] {
-        /** 登记后发布：Wait 前自己提交发布协程，提交返回后直接进入 Wait，
-         *  中间无其他 yield；唯一 worker 于等待协程挂起并跑完 on-yield
-         *  注册回调后才执行发布协程。 */
-        SubmitCo([&] {
-            settle->Publish(result<void>::ok());
-            published.store(true, std::memory_order_release);
-        });
-        submitted.store(true, std::memory_order_release);
-        waiting.store(true, std::memory_order_release);
-        return settle->Wait(Clock::now() + 5s);
-    });
-    CHECK(WaitUntil([&] { return waiting.load(std::memory_order_acquire); }, 5s));
-    CHECK(submitted.load(std::memory_order_acquire));
     CHECK(g_scheduler->GetWorkerProcesserIds().size() == 1);
-    const auto r = Get(fut);
-    CHECK(r);
-    CHECK(published.load(std::memory_order_acquire));
-    std::cout
-        << "settle wait-then-publish ok (single worker, register-then-publish) -> Wait returns ok after publish\n";
+    std::atomic<unsigned> entering{0};
+    const auto wait = [settle, &entering](Clock::duration budget) {
+        return SubmitCo([settle, &entering, budget] {
+            ++entering;
+            return settle->Wait(Clock::now() + budget);
+        });
+    };
+    auto first = wait(5s);
+    auto second = wait(8s);
+    CHECK(WaitUntil([&] { return entering.load() == 2; }));
+
+    /* 唯一 worker：第三个任务进入时，前两个等待已登记或错误地提前返回。 */
+    const auto expired = CallCo([&] { return settle->Wait(Clock::now() + 50ms); });
+    CHECK(!expired && expired.error().code == ErrorCode::TimedOut);
+    CHECK(first.wait_for(0ms) != std::future_status::ready);
+    CHECK(second.wait_for(0ms) != std::future_status::ready);
+    settle->Publish(result<void>::ok());
+    CHECK(Get(first));
+    CHECK(Get(second));
+    std::cout << "settle broadcast: independent short deadline, both live waiters see publication\n";
 }
 
 void SettleWaitThenPublishErr()
@@ -5757,6 +5833,7 @@ int RunCase(const std::string& mode)
         QueueFullDrainStatsConcurrent();
     } else if (mode == "v2s_hook_state") {
         HookStateContract();
+        HookWriterGeneration();
     } else if (mode == "v2s_hook_pause_deadline") {
         HookPauseDeadline();
     } else if (mode == "v2s_hook_pause_cancel_close") {

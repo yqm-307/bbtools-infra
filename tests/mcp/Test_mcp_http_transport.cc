@@ -41,6 +41,8 @@
 #include <cstring>
 #include <condition_variable>
 #include <functional>
+#include <future>
+#include <deque>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -58,7 +60,18 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
+#include <bbt/coroutine/detail/LocalThread.hpp>
+#include <bbt/coroutine/detail/Processer.hpp>
 #include <bbt/coroutine/detail/Scheduler.hpp>
+#include "mcp/detail/Server.hpp"
+
+namespace bbt::infra::mcp {
+std::shared_ptr<http::ResponseBody> MakeMcpEventBody(
+    const std::shared_ptr<McpSession>& session,
+    std::deque<std::string> frames,
+    std::size_t max_events,
+    std::chrono::milliseconds keepalive);
+}
 
 namespace {
 
@@ -909,8 +922,55 @@ void ResponseMatrix()
      */
 }
 
+void SseWaitTerminals()
+{
+    using bbt::infra::ErrorCode;
+    auto server = mcp::McpServer::Create({}).value();
+    CHECK(server->Start());
+    for (const auto expected : {ErrorCode::Closed, ErrorCode::TimedOut, ErrorCode::Cancelled}) {
+        auto session = mcp::CreateSession(server);
+        auto body = mcp::MakeMcpEventBody(session, {}, 2, 10s);
+        mcp::McpSession::NotificationSink sink;
+        CHECK(session->CopyNotificationSink(sink));
+        if (expected == ErrorCode::Closed && sink) {
+            sink("queued before close");
+            body->Cancel();
+        }
+        auto completed = std::make_shared<std::promise<bool>>();
+        auto outcome = completed->get_future();
+        bool submitted = false;
+        bbtco_noexcept(&submitted) [body, completed, expected, session]() {
+            const auto suspended = std::make_shared<std::atomic<bool>>(false);
+            if (expected == ErrorCode::Cancelled) {
+                auto target = g_bbt_tls_coroutine_co;
+                g_scheduler->RegistCoroutineTaskOn(g_bbt_tls_processer->GetId(), [target, suspended] {
+                    suspended->store(target->GetStatus() == bbt::coroutine::detail::CO_SUSPEND);
+                    target->RequestCancel();
+                });
+            }
+            const auto budget = expected == ErrorCode::Cancelled ? 2s : 100ms;
+            const auto first = bbt_co_await body->Next({std::chrono::steady_clock::now() + budget});
+            mcp::McpSession::NotificationSink still_mounted;
+            const bool still_attached = session->CopyNotificationSink(still_mounted);
+            body->Cancel();
+            const auto second = bbt_co_await body->Next({});
+            completed->set_value(
+                (expected == ErrorCode::Closed || still_attached)
+                && (expected != ErrorCode::Cancelled || suspended->load()) && !first && first.error().code == expected
+                && !second && second.error().code == ErrorCode::Closed);
+        };
+        CHECK(submitted);
+        if (submitted && outcome.wait_for(3s) == std::future_status::ready) {
+            CHECK(outcome.get());
+            CHECK(!session->CopyNotificationSink(sink));
+        } else {
+            CHECK(false);
+        }
+    }
+}
+
 /**
- * 5) subscriptions/listen SSE：ack/事件/keepalive/断连收口（真实 chunked wire）。
+ * subscriptions/listen SSE：ack/事件/keepalive/断连收口（真实 chunked wire）。
  */
 void SseSubscription()
 {
@@ -1420,9 +1480,10 @@ int main(int argc, char** argv)
         McpNameMatrix();
     else if (name == "responses")
         ResponseMatrix();
-    else if (name == "sse")
+    else if (name == "sse") {
+        SseWaitTerminals();
         SseSubscription();
-    else if (name == "sse_queue")
+    } else if (name == "sse_queue")
         SseBoundedQueueAndClose();
     else if (name == "legacy")
         LegacySessionless();

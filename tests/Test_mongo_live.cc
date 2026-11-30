@@ -1360,6 +1360,7 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_owner_close_closed)
      * 状态堆所有权、线程按值捕获；JoinGuard 保证任何失败先 join 再展开。
      */
     struct CloserState {
+        std::optional<result<void>> close_result;
         std::atomic_bool closed_done{false};
         std::atomic_bool closed_at_return{false};
         std::atomic<long long> t_close_start_ns{0};
@@ -1371,7 +1372,8 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_owner_close_closed)
     auto cst = std::make_shared<CloserState>();
     JoinGuard joiner{std::thread([db, rt, cst] {
         cst->t_close_start_ns.store(NowNs());
-        (void)db->Close();
+        cst->close_result.emplace(db->Close(
+            CloseOptions{CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{20}}));
         cst->t_close_end_ns.store(NowNs());
 
         /**
@@ -1397,6 +1399,9 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_owner_close_closed)
      * 显式 join：等真实 driver 物理落定；析构兜底
      */
     joiner.Join();
+
+    BOOST_REQUIRE(cst->close_result.has_value());
+    BOOST_REQUIRE(*cst->close_result);
 
     /**
      * Close 返回当刻：物理收口已完成（IsClosed + worker/执行槽归零）。
@@ -2172,6 +2177,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_blocked_owner_close)
      * owner Close 从独立控制线程发起；JoinGuard 保证任何失败先 join。
      */
     struct CloserState {
+        std::optional<result<void>> close_result;
         std::atomic_bool closed_done{false};
         std::atomic_bool closed_at_return{false};
         std::atomic<long long> t_close_start_ns{0};
@@ -2183,7 +2189,8 @@ BOOST_AUTO_TEST_CASE(t_dp_find_blocked_owner_close)
     auto cst = std::make_shared<CloserState>();
     JoinGuard joiner{std::thread([db, rt, cst] {
         cst->t_close_start_ns.store(NowNs());
-        (void)db->Close();
+        cst->close_result.emplace(db->Close(
+            CloseOptions{CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{20}}));
         cst->t_close_end_ns.store(NowNs());
         cst->closed_at_return.store(db->IsClosed());
         cst->workers_at_return.store(static_cast<long long>(rt->LiveWorkersForTest()));
@@ -2205,6 +2212,9 @@ BOOST_AUTO_TEST_CASE(t_dp_find_blocked_owner_close)
      * 显式 join：等真实 driver 物理落定；析构兜底
      */
     joiner.Join();
+
+    BOOST_REQUIRE(cst->close_result.has_value());
+    BOOST_REQUIRE(*cst->close_result);
 
     /**
      * Close 返回当刻：物理收口已完成（IsClosed + worker/执行槽归零）。

@@ -20,7 +20,6 @@
 #include <arpa/inet.h>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
 /**
@@ -256,7 +255,6 @@ public:
         if (!m_entered) {
             return;
         }
-        std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
         bool published = false;
         bool settled = false;
         bool close_http = false;
@@ -267,20 +265,17 @@ public:
             /**
              * 归零即唤醒 Graceful 等待者：它只等在途责任发布结果，不等物理退役。
              */
-            settled = m_state->MarkSettledLocked(&woken);
+            settled = m_state->SettledLocked();
             close_http = m_state->BeginHttpCloseLocked();
-            if (!close_http) {
-                published = m_state->MarkTerminalLocked(&woken);
-            }
+            published = m_state->MarkTerminalLocked();
         }
 
         /**
          * 锁外关闭专属 HTTP Client；最后一个离开的操作负责启动它，随后再发布终态。
          */
+        m_state->NotifyClose(settled, published);
         if (close_http) {
             m_state->CompleteHttpClose();
-        } else if (settled || published) {
-            m_state->WakeAll(woken);
         }
     }
 
@@ -586,7 +581,7 @@ result<void> Client::WaitUntil(
          * 调用方持 state->mutex。
          */
         // clang-format on
-        return terminal ? state->terminal : state->inflight == 0;
+        return terminal ? state->terminal : state->SettledLocked();
     };
     const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
     if (domain == bbt::infra::detail::CloseWaitDomain::Invalid) {
@@ -601,41 +596,30 @@ result<void> Client::WaitUntil(
         return result<void>::ok();
     }
 
-    /**
-     * 协程域必须协作挂起：阻塞 Processer 线程会让在途操作无法恢复（单 worker
-     * 直接死锁；并发 Close 也能占满多 worker）。每轮绝对截止时间取
-     * min(deadline, now+50ms)，不退回 native CV。
-     */
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (satisfied()) {
-                return result<void>::ok();
-            }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (satisfied()) {
+            return result<void>::ok();
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return result<void>::err(MakeError(ErrorCode::TimedOut, "consul: close wait deadline expired"));
+    }
+    auto& signal = terminal ? state->terminal_signal : state->settled_signal;
+    using bbt::coroutine::WaitStatus;
+    switch (signal.Wait({deadline})) {
+    case WaitStatus::Completed:
+        return result<void>::ok();
+    case WaitStatus::TimedOut: {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (satisfied()) {
+            return result<void>::ok();
         }
-        auto waiter = bbt::coroutine::sync::CoWaiter::Create();
-        if (!waiter) {
-            return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "consul: close wait signal unavailable"));
-        }
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (satisfied()) {
-                return result<void>::ok();
-            }
-            state->co_waiters.push_back(waiter);
-        }
-        auto slice = bbt::infra::detail::WaitCloseSlice(waiter, bbt::infra::detail::NextCloseSlice(deadline));
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            auto& waiters = state->co_waiters;
-            waiters.erase(std::remove(waiters.begin(), waiters.end(), waiter), waiters.end());
-        }
-        if (!slice) {
-            return result<void>::err(std::move(slice).error());
-        }
+        return result<void>::err(MakeError(ErrorCode::TimedOut, "consul: close wait deadline expired"));
+    }
+    case WaitStatus::Cancelled:
+        return result<void>::err(MakeError(ErrorCode::Cancelled, "consul: close wait cancelled"));
+    case WaitStatus::InvalidContext:
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "consul: close wait requires coroutine context"));
+    default:
+        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "consul: close wait unavailable"));
     }
 }
 
@@ -643,7 +627,7 @@ void Client::_BeginClose(Error reason, bool immediate) noexcept
 {
     const auto state = m_state;
     bool close_http = false;
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
+    bool settled = false;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (!state->reason) {
@@ -651,19 +635,12 @@ void Client::_BeginClose(Error reason, bool immediate) noexcept
         }
         state->closed.store(true);
         state->immediate = state->immediate || immediate;
+        settled = state->SettledLocked();
         close_http = state->BeginHttpCloseLocked();
-        if (!close_http) {
-            state->MarkTerminalLocked(&woken);
-        }
     }
+    state->NotifyClose(settled, false);
     if (close_http) {
-
-        /**
-         * 已无在途操作：封口专属 HTTP Client（不等待物理退役）。
-         */
         state->CompleteHttpClose();
-    } else if (!woken.empty()) {
-        state->WakeAll(woken);
     }
 }
 

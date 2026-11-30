@@ -1219,7 +1219,7 @@ void TestS22Boundaries()
  * （Graceful 责任面）、物理收口（WaitStopped 的读/写协程退出 + fd 标志还原）。
  * 关键不变量：Graceful 到期不升级、不放弃队列、不伪造已收口。
  */
-void TestStdioCloseOptionsGracefulRetainsThenPhysical()
+void TestStdioCloseOptionsGracefulRetainsThenPhysical(bool upgrade)
 {
     std::fprintf(stderr, "PROGRESS T9 stdio close options graceful\n");
     int in_pipe[2];
@@ -1273,22 +1273,26 @@ void TestStdioCloseOptionsGracefulRetainsThenPhysical()
      */
     CHECK(!transport.value()->LastCloseEvidence().input_sealed);
     CHECK(!transport.value()->LastCloseEvidence().output_sealed);
-    auto early_stop = transport.value()->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{100}});
-    CHECK(!early_stop);
-    CHECK(early_stop.error().code == bbt::infra::ErrorCode::TimedOut);
+    if (upgrade) {
+        auto early_stop = transport.value()->Close(
+            bbt::infra::CloseOptions{
+                bbt::infra::CloseMode::Immediate,
+                true,
+                {},
+                std::chrono::steady_clock::now() + std::chrono::milliseconds{100}});
+        CHECK(!early_stop && early_stop.error().code == bbt::infra::ErrorCode::TimedOut);
+    }
 
     /**
-     * 放行 handler：已封口后的响应帧不落 wire，协程继续退出到物理收口。
+     * Graceful 保留已接纳请求的回包责任；只有升级 Immediate 才放弃。
      */
     rig.gate->Release();
     auto stopped = transport.value()->Close(
         bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+            upgrade ? bbt::infra::CloseMode::Immediate : bbt::infra::CloseMode::Graceful,
+            true,
+            {},
+            std::chrono::steady_clock::now() + std::chrono::seconds{5}});
     CHECK(stopped);
     const auto evidence = transport.value()->LastCloseEvidence();
     CHECK(evidence.reader_joined);
@@ -1298,10 +1302,7 @@ void TestStdioCloseOptionsGracefulRetainsThenPhysical()
     CHECK(!evidence.sink_mounted);
     CHECK(evidence.nonblock_restored);
 
-    /**
-     * 晚到响应：Graceful 已到期但责任保留，无需断言「必被放弃」——物理收口时
-     * 队列残余一律计入 abandoned（已排空则为 0），这里只要求渠道已封。
-     */
+    CHECK(evidence.abandoned_frames == (upgrade ? 1u : 0u));
     CHECK(evidence.pending_frames == 0);
     CHECK(::fcntl(in_pipe[0], F_GETFL) == saved_in);
     CHECK(::fcntl(out_pipe[1], F_GETFL) == saved_out);
@@ -1315,8 +1316,11 @@ void TestStdioCloseOptionsGracefulRetainsThenPhysical()
 
     ::fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
     char buf[4096];
-    while (::read(out_pipe[0], buf, sizeof(buf)) > 0) {
-    }
+    const auto n = ::read(out_pipe[0], buf, sizeof(buf));
+    if (upgrade)
+        CHECK(n < 0 && errno == EAGAIN);
+    else
+        CHECK(n > 0 && std::string_view(buf, static_cast<std::size_t>(n)).find("\"77\"") != std::string_view::npos);
     ::close(in_pipe[0]);
     ::close(in_pipe[1]);
     ::close(out_pipe[0]);
@@ -1488,7 +1492,8 @@ int main()
     config->m_cfg_stack_size = 1024 * 256;
     bbt::coroutine::detail::Scheduler::GetInstance()->Start(bbt::coroutine::SCHE_START_OPT_SCHE_THREAD);
 
-    TestStdioCloseOptionsGracefulRetainsThenPhysical();
+    TestStdioCloseOptionsGracefulRetainsThenPhysical(false);
+    TestStdioCloseOptionsGracefulRetainsThenPhysical(true);
     TestStdioCloseOptionsImmediateAndSelfWait();
     TestStdioCloseReturnTimeBound();
     TestStdioDrainDegradation();

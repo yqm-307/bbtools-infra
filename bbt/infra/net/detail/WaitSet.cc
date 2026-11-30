@@ -75,9 +75,17 @@ WaitChangeResult WaitChange(
     const std::shared_ptr<TestHooks>& hooks,
     const std::function<void()>& on_added)
 {
-    auto waiter = CreateWaiter(hooks);
     WaitChangeResult result;
-    if (!waiter) {
+    bbt::coroutine::sync::CoWaiter::SPtr waiter;
+    try {
+        waiter = CreateWaiter(hooks);
+    } catch (const std::bad_alloc&) {
+
+        /**
+         * Connect maps allocation exceptions to not_enough_memory and can retry the claim.
+         */
+        if (lane == WaitLane::Connect)
+            throw;
         result.problem = WaitProblem::CreateFailed;
         return result;
     }

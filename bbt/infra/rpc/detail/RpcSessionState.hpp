@@ -20,6 +20,7 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/Processer.hpp>
 #include <bbt/coroutine/detail/Define.hpp>
+#include <bbt/coroutine/sync/CoSignal.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
@@ -150,7 +151,7 @@ public:
         private:
             std::mutex m_mutex;
             std::optional<result<void>> m_outcome;
-            std::shared_ptr<bbt::coroutine::sync::CoWaiter> m_waiter = bbt::coroutine::sync::CoWaiter::Create();
+            bbt::coroutine::sync::CoSignal m_ready;
         };
 
         std::shared_ptr<Settle> settle;
@@ -297,6 +298,7 @@ public:
     struct Establishing {
         struct Completion {
             std::optional<result<std::shared_ptr<SessionCore>>> outcome;
+            bbt::coroutine::sync::CoSignal ready;
         };
 
         /* 只有拨号方和已加入的等待方持有结果；回收台账不能经赢家反向持有 owner。 */
@@ -566,7 +568,7 @@ private:
 
 /**
  * @brief 固定动作检查点的实现接缝（detail/SessionHooks.cc 定义）。
- * 只做三件事：未注册直接通过；Pause 在库自己的 CoWaiter 上分片等待；
+ * 只做三件事：未注册直接通过；Pause 等待注册变化或操作终态；
  * ThrowOnce 在锁内唯一认领并抛出内部标签。不执行用户代码。
  */
 result<void> RunHookCheckpoint(SessionHooks& hooks, HookPoint point, const HookGate& gate);
@@ -579,23 +581,27 @@ public:
      * @brief owner 封口/销毁：永久 closed 并解除全部注册，不等在途退出。
      */
     static void Close(SessionHooks& hooks) noexcept;
+    static void NotifyClosing(
+        SessionHooks& hooks,
+        const ServerState* server = nullptr,
+        const SessionCore* session = nullptr) noexcept;
 
 private:
-    static void Leave(SessionHooks& hooks, std::size_t index) noexcept;
-
     class Flight {
     public:
-        Flight(SessionHooks& hooks, std::size_t index)
+        Flight(SessionHooks& hooks, std::size_t index, std::optional<SessionHooks::PauseWaits::iterator> pause)
             : hooks(hooks)
             , index(index)
+            , pause(pause)
         {
         }
 
-        ~Flight() { Leave(hooks, index); }
+        ~Flight();
 
     private:
         SessionHooks& hooks;
         std::size_t index;
+        std::optional<SessionHooks::PauseWaits::iterator> pause;
     };
 
     static result<void> PauseUntil(
@@ -603,6 +609,7 @@ private:
         std::size_t index,
         std::uint64_t generation,
         bbt::coroutine::Deadline expires,
+        bbt::coroutine::sync::CoWaiter& waiter,
         const HookGate& gate);
 };
 

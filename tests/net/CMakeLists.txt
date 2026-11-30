@@ -116,7 +116,7 @@ target_compile_options(Test_net_freeze_contract PRIVATE -Wall -Wextra -Wpedantic
 target_link_options(Test_net_freeze_contract PRIVATE -rdynamic)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
 foreach(_case co_context_gate options_contract write_output_reuse
-        output_preservation connect_delivery connect_failure_cleanup accept_configuration)
+        output_preservation connect_delivery connect_failure_cleanup accept_configuration waiter_create_failure)
     add_test(NAME net.freeze_${_case} COMMAND Test_net_freeze_contract ${_case})
     set_tests_properties(net.freeze_${_case} PROPERTIES TIMEOUT 60
         LABELS "unit"

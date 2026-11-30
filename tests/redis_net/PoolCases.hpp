@@ -337,6 +337,7 @@ void PoolCancelHandoff()
 void PoolRepairWaiter()
 {
     std::atomic<bool> received{false}, fail{false};
+    std::atomic<bool> repaired_received{false}, release{false};
     unsigned sessions = 0;
     Peer peer(
         [&](int fd) {
@@ -347,6 +348,8 @@ void PoolRepairWaiter()
                 return;
             }
             CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"PING"}));
+            repaired_received.store(true);
+            CHECK(WaitUntil([&] { return release.load(); }));
             CHECK(Peer::Send(fd, "+PONG\r\n"));
         },
         2);
@@ -365,14 +368,31 @@ void PoolRepairWaiter()
     /**
      * 不发送第三个命令，显式恢复必须主动服务 B。
      */
+    CHECK(WaitUntil([&] { return repaired_received.load(); }));
+
+    /**
+     * 修复连接的首次 handoff 新增一笔借用；不能因旧连接退役已归零而越过它。
+     */
+    ExpectCode(
+        host.Call([&] {
+            return pool->Close(
+                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{30}));
+        }),
+        ErrorCode::TimedOut);
+    CHECK(pool->IsClosed());
+    release.store(true);
     CHECK(Get(b));
     CHECK(PoolAccess::Queued(*pool) == 0);
-    (void)pool->Close();
+    CHECK(host.Call([&] {
+        auto options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{2});
+        options.wait_release = true;
+        return pool->Close(options);
+    }));
     pool.reset();
     peer.Join();
     host.Finish();
     CHECK(sessions == 2);
-    std::cout << "pool_repair queued_before_failure=1 explicit_repair_wakes_without_new_command=1 no_replay=1\n";
+    std::cout << "pool_repair queued_before_failure=1 repair_handoff_counted=1 no_replay=1\n";
 }
 
 void PoolConnectRollback()

@@ -38,6 +38,8 @@
 #include "mcp/detail/StdioTestAccess.hpp"
 
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
+#include <bbt/coroutine/detail/LocalThread.hpp>
+#include <bbt/coroutine/detail/Processer.hpp>
 #include <bbt/coroutine/detail/Scheduler.hpp>
 #include <bbt/coroutine/syntax/SyntaxMacro.hpp>
 
@@ -1339,6 +1341,110 @@ void TestGracefulPreservesWritingFrame()
     CloseRigFds(rig);
 }
 
+void TestImmediateAbandonsWritingFrameOnce()
+{
+    auto rig = MakeWritingRig();
+    if (!rig.transport)
+        return;
+    auto options = bbt::infra::CloseOptions::Immediate();
+    options.wait_release = true;
+    options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    CHECK(rig.transport->Close(options));
+    const auto evidence = rig.transport->LastCloseEvidence();
+    CheckCleanEvidence(evidence, false);
+    CHECK(evidence.abandoned_frames == 1);
+    const auto reason = rig.transport->CloseReason();
+    CHECK(reason && reason->code == bbt::infra::ErrorCode::Closed);
+    CloseRigFds(rig);
+}
+
+void TestReaderRuntimeCancel(bool block_response)
+{
+    auto server = McpServer::Create({}).value();
+    CHECK(server->AddResource(
+        ResourceDefinition{"mem://cancel", "cancel", "", "text/plain"}, [](const auto&, const std::string& uri) {
+            auto current = g_bbt_tls_coroutine_co;
+            if (!current)
+                return bbt::infra::result<ResourceResult>::err(
+                    bbt::infra::MakeError(bbt::infra::ErrorCode::InvalidContext, "expected stdio reader coroutine"));
+            current->RequestCancel();
+            ResourceResult reply;
+            reply.contents.push_back(ResourceContents::Text(uri, "text/plain", "done").value());
+            return bbt::infra::result<ResourceResult>::ok(std::move(reply));
+        }));
+    CHECK(server->Start());
+    const auto pipes = MakePipes();
+    StdioOptions options;
+    options.stdin_fd = pipes.req[0];
+    options.stdout_fd = pipes.res[1];
+    if (block_response)
+        options.max_pending_bytes = 1;
+    auto started = McpStdioTransport::Start(server, options);
+    CHECK(started);
+    if (started) {
+        auto transport = std::move(started).value();
+        WriteAll(pipes.req[1], ReadFrame("cancel", "mem://cancel") + "\n");
+        WaitEvidenceJoined(transport, 2000);
+        const auto reason = transport->CloseReason();
+        CHECK(reason && reason->code == bbt::infra::ErrorCode::Cancelled);
+        const auto evidence = transport->LastCloseEvidence();
+        CheckCleanEvidence(evidence, false);
+        if (block_response)
+            CHECK(evidence.abandoned_frames == 1 && evidence.dropped_frames == 0);
+        auto close = bbt::infra::CloseOptions::Immediate();
+        close.wait_release = true;
+        close.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        CHECK(transport->Close(close));
+    }
+    for (int fd : {pipes.req[0], pipes.req[1], pipes.res[0], pipes.res[1]})
+        ::close(fd);
+}
+
+void TestWriterRuntimeCancel(bbt::infra::mcp::StdioTestAccess::WriterWait wait)
+{
+    using Access = bbt::infra::mcp::StdioTestAccess;
+    const bool block_output = wait == Access::WriterWait::WritableFd;
+    FilledStdioRig rig;
+    rig.server = MakeServer();
+    rig.pipes = MakePipes();
+    if (block_output)
+        CHECK(::fcntl(rig.pipes.res[1], F_SETPIPE_SZ, 4096) == 4096);
+    StdioOptions options;
+    options.stdin_fd = rig.pipes.req[0];
+    options.stdout_fd = rig.pipes.res[1];
+    options.max_pending_bytes = kCalibrationMaxPending;
+    const int in_flags = ::fcntl(options.stdin_fd, F_GETFL);
+    const int out_flags = ::fcntl(options.stdout_fd, F_GETFL);
+    CHECK(in_flags >= 0 && out_flags >= 0);
+    auto started = McpStdioTransport::Start(rig.server, options);
+    CHECK(started);
+    if (started) {
+        rig.transport = std::move(started).value();
+        auto cancel = Access::CancelOnWriterWait(*rig.transport, wait, [] { g_bbt_tls_coroutine_co->RequestCancel(); });
+        if (block_output)
+            WriteAll(rig.pipes.req[1], ReadFrame("writer-cancel", "mem://big") + "\n");
+
+        WaitEvidenceJoined(rig.transport, 2000);
+        CHECK(cancel->registered.load(std::memory_order_acquire));
+        CHECK(cancel->returned_cancelled.load(std::memory_order_acquire));
+        const auto reason = rig.transport->CloseReason();
+        CHECK(reason && reason->code == bbt::infra::ErrorCode::Cancelled);
+        const auto evidence = rig.transport->LastCloseEvidence();
+        CheckCleanEvidence(evidence, false);
+        CHECK(!evidence.eof && !evidence.write_failed);
+        CHECK(evidence.abandoned_frames == (block_output ? 1u : 0u));
+        CHECK(AvailableBytes(rig.pipes.res[0]) == (block_output ? 4096 : 0));
+        CHECK(::fcntl(options.stdin_fd, F_GETFL) == in_flags);
+        CHECK(::fcntl(options.stdout_fd, F_GETFL) == out_flags);
+
+        auto close = bbt::infra::CloseOptions::Immediate();
+        close.wait_release = true;
+        close.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        CHECK(rig.transport->Close(close));
+    }
+    CloseRigFds(rig);
+}
+
 /**
  * 两次 settle 检查之间完成写终态，但扣住 reader/writer 之后的物理收尾。
  * 第二次检查命中不能绕开 wait_release；原期限到时必须报 TimedOut。
@@ -1411,7 +1517,24 @@ int main(int argc, char** argv)
     config->m_cfg_stack_size = 1024 * 256;
     bbt::coroutine::detail::Scheduler::GetInstance()->Start(bbt::coroutine::SCHE_START_OPT_SCHE_THREAD);
 
+    using WriterWait = bbt::infra::mcp::StdioTestAccess::WriterWait;
+    if (argc > 1) {
+        if (std::strcmp(argv[1], "--writer-cancel-empty-queue") == 0)
+            TestWriterRuntimeCancel(WriterWait::EmptyQueue);
+        else if (std::strcmp(argv[1], "--writer-cancel-writable-fd") == 0)
+            TestWriterRuntimeCancel(WriterWait::WritableFd);
+        else
+            return 2;
+        std::printf("%s: %d checks, %d failures\n", argv[1], g_checks, g_failures);
+        return g_failures == 0 ? 0 : 1;
+    }
+
+    TestWriterRuntimeCancel(WriterWait::EmptyQueue);
+    TestWriterRuntimeCancel(WriterWait::WritableFd);
     TestGracefulPreservesWritingFrame();
+    TestImmediateAbandonsWritingFrameOnce();
+    TestReaderRuntimeCancel(false);
+    TestReaderRuntimeCancel(true);
     TestCoRecheckWaitsRelease();
     TestSplitUtf8AndMultiFrame();
     std::fprintf(stderr, "PROGRESS T1 done\n");

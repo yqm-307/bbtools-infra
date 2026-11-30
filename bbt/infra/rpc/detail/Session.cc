@@ -153,6 +153,7 @@ void detail::SessionOwnerSeal(const std::shared_ptr<SessionOwnerState>& owner, E
 {
     std::vector<std::shared_ptr<SessionCore>> sessions;
     std::vector<net::Connection> handshakes;
+    std::vector<std::shared_ptr<SessionOwnerState::Establishing::Completion>> completions;
     {
         std::lock_guard<std::mutex> lock(owner->mu);
         if (!owner->close_reason) {
@@ -176,27 +177,29 @@ void detail::SessionOwnerSeal(const std::shared_ptr<SessionOwnerState>& owner, E
              */
             for (auto& [key, est] : owner->establishing) {
                 (void)key;
+                if (auto completion = est->completion.lock()) {
+                    completions.push_back(std::move(completion));
+                }
                 if (est->conn.Valid()) {
                     handshakes.push_back(est->conn);
                 }
             }
         }
-        owner->close_signal->Notify();
     }
+    owner->close_signal->Notify();
+    for (auto& completion : completions) {
+        completion->ready.Notify();
+    }
+
+    /**
+     * 先发布 owner.closed，再封口 hook；两把锁不嵌套。
+     */
+    detail::SessionHookAccess::Close(*owner->hooks);
     for (auto& session : sessions) {
         session->Kill({});
     }
     for (auto& conn : handshakes) {
         (void)conn.Close({}, std::make_error_code(std::errc::connection_aborted));
-    }
-
-    /**
-     * 控制器永久 closed：无论本次是否首次封口都置位，保证 Close 返回后 Arm
-     * 一定看到 Closed；在途 Pause 由 runtime 的 owner.closed 检查退出。锁外
-     * 单独取 hook 锁，不与 owner.mu 形成嵌套锁序。
-     */
-    if (owner->hooks) {
-        detail::SessionHookAccess::Close(*owner->hooks);
     }
 }
 
@@ -597,6 +600,7 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
         }
         state->close_signal->Notify();
     }
+    SessionHookAccess::NotifyClosing(*state->owner->hooks, state.get());
     state->engine->RequestStopAccepting();
     if (queue) {
         (void)queue->Close();
@@ -667,6 +671,7 @@ result<void> detail::SessionOwnerClose(const std::shared_ptr<SessionOwnerState>&
         return bbt::infra::detail::FinishCloseWithRelease(
             options, [owner](bbt::coroutine::Deadline deadline) { return SessionOwnerWaitStopped(owner, deadline); });
     }
+    SessionHookAccess::NotifyClosing(*owner->hooks);
     if (const auto drained = OwnerWaitDrained(owner, options.deadline); !drained) {
         return drained;
     }
@@ -750,6 +755,7 @@ result<void> detail::ServerClose(const std::shared_ptr<ServerState>& state, cons
         return bbt::infra::detail::FinishCloseWithRelease(
             options, [state](bbt::coroutine::Deadline deadline) { return WaitServerReleased(state, deadline); });
     }
+    SessionHookAccess::NotifyClosing(*state->owner->hooks, state.get());
 
     /**
      * 拒新：stopping + admission 封口；原因已在同门发布。
