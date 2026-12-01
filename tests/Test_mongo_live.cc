@@ -1583,7 +1583,7 @@ BOOST_AUTO_TEST_CASE(t_dp_insert_many)
         fo.limit = 10;
         const auto filter = JsonDoc("{\"_id\":{\"$regex\":\"^" + tag + ":ok:\"}}");
         std::optional<result<std::vector<MongoDocument>>> f;
-        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->Find(filter, fo, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindAll(filter, fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_CHECK_EQUAL(f->value().size(), 3u);
     }
@@ -1639,7 +1639,7 @@ BOOST_AUTO_TEST_CASE(t_dp_insert_many)
         fo.limit = 10;
         std::optional<result<std::vector<MongoDocument>>> f;
         BOOST_REQUIRE(RunInCoroutine(
-            [&] { f.emplace(bbt_co_await coll->Find(JsonDoc("{\"_id\":\"" + id_first + "\"}"), fo, Opt())); }));
+            [&] { f.emplace(bbt_co_await coll->FindAll(JsonDoc("{\"_id\":\"" + id_first + "\"}"), fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_CHECK_EQUAL(f->value().size(), 1u);
     }
@@ -1648,7 +1648,7 @@ BOOST_AUTO_TEST_CASE(t_dp_insert_many)
         fo.limit = 10;
         std::optional<result<std::vector<MongoDocument>>> f;
         BOOST_REQUIRE(RunInCoroutine(
-            [&] { f.emplace(bbt_co_await coll->Find(JsonDoc("{\"_id\":\"" + id_third + "\"}"), fo, Opt())); }));
+            [&] { f.emplace(bbt_co_await coll->FindAll(JsonDoc("{\"_id\":\"" + id_third + "\"}"), fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_CHECK_EQUAL(f->value().size(), 0u);
     }
@@ -1700,7 +1700,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_semantics)
         fo.limit = 10;
         fo.sort = JsonDoc("{\"k\":-1}");
         std::optional<result<std::vector<MongoDocument>>> f;
-        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->Find(all, fo, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindAll(all, fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_REQUIRE_EQUAL(f->value().size(), 5u);
         for (std::size_t i = 0; i < 5; ++i) {
@@ -1718,7 +1718,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_semantics)
         fo.limit = 10;
         fo.sort = JsonDoc("{\"k\":1}");
         std::optional<result<std::vector<MongoDocument>>> f;
-        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->Find(all, fo, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindAll(all, fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_REQUIRE_EQUAL(f->value().size(), 5u);
         for (std::size_t i = 0; i < 5; ++i) {
@@ -1737,7 +1737,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_semantics)
         fo.sort = JsonDoc("{\"k\":1}");
         fo.projection = JsonDoc("{\"v\":0,\"_id\":0}");
         std::optional<result<std::vector<MongoDocument>>> f;
-        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->Find(all, fo, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindAll(all, fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_REQUIRE_EQUAL(f->value().size(), 5u);
         for (const auto& doc : f->value()) {
@@ -1756,7 +1756,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_semantics)
         fo.skip = 1;
         fo.sort = JsonDoc("{\"k\":1}");
         std::optional<result<std::vector<MongoDocument>>> f;
-        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->Find(all, fo, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindAll(all, fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_REQUIRE_EQUAL(f->value().size(), 2u);
         BOOST_CHECK_EQUAL(*FieldInt(f->value()[0], "k"), 1);
@@ -1771,7 +1771,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_semantics)
         fo.limit = 10;
         std::optional<result<std::vector<MongoDocument>>> f;
         BOOST_REQUIRE(RunInCoroutine(
-            [&] { f.emplace(bbt_co_await coll->Find(JsonDoc("{\"_id\":\"bbt:dp:find:none\"}"), fo, Opt())); }));
+            [&] { f.emplace(bbt_co_await coll->FindAll(JsonDoc("{\"_id\":\"bbt:dp:find:none\"}"), fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_CHECK_EQUAL(f->value().size(), 0u);
     }
@@ -1783,7 +1783,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_semantics)
         mongo::FindOptions fo;
         fo.limit = 10;
         std::optional<result<std::vector<MongoDocument>>> f;
-        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->Find(MongoDocument{}, fo, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindAll(MongoDocument{}, fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_CHECK_EQUAL(f->value().size(), 5u);
     }
@@ -1798,6 +1798,73 @@ BOOST_AUTO_TEST_CASE(t_dp_find_semantics)
  * ~400 KiB 的文档累计 ~19 MiB，逐条物化时总字节越界——返回明确
  * RemoteError(domain_code="result_too_large") 而不是 OOM/截断。
  */
+BOOST_AUTO_TEST_CASE(t_cursor_and_aggregate)
+{
+    if (!LiveEnabled() || !PhaseIs('A')) {
+        BOOST_TEST_MESSAGE("skip: 需要 BBT_TEST_MONGO_URI 且 PHASE=A");
+        return;
+    }
+    auto created = mongo::CoMongoDb::Create(LiveRuntimeConfig(2, 16));
+    BOOST_REQUIRE(created);
+    auto db = std::move(created).value();
+    OwnerCloseGuard guard{db};
+    BOOST_REQUIRE(db->Start());
+    DpNsGuard ns{DpDbName("cursor")};
+    auto coll = DpColl(db, ns.Name());
+    const auto run = [](auto operation) {
+        std::optional<decltype(operation())> outcome;
+        BOOST_REQUIRE(RunInCoroutine([&] { outcome.emplace(operation()); }));
+        return std::move(*outcome);
+    };
+    const std::vector<MongoDocument> docs{
+        JsonDoc(R"({"k":4})"),
+        JsonDoc(R"({"k":1})"),
+        JsonDoc(R"({"k":3})"),
+        JsonDoc(R"({"k":2})"),
+        JsonDoc(R"({"k":0})")};
+    BOOST_REQUIRE(run([&] { return bbt_co_await coll->InsertMany(docs, Opt()); }));
+
+    mongo::AggregateOptions aggregate{{JsonDoc(R"({"$match":{"k":{"$gt":0}}})"), JsonDoc(R"({"$sort":{"k":1}})")}, 2};
+    auto opened = run([&] { return bbt_co_await coll->Aggregate(aggregate, Opt()); });
+    BOOST_REQUIRE(opened);
+    auto cursor = std::move(opened).value();
+    auto first = run([&] { return bbt_co_await cursor->NextBatch({2}, Opt()); });
+    BOOST_REQUIRE(first);
+    BOOST_REQUIRE_EQUAL(first.value().documents.size(), 2u);
+    BOOST_CHECK(!first.value().exhausted);
+    std::int64_t expected = 1;
+    for (const auto& doc : first.value()) {
+        BOOST_CHECK(FieldInt(doc, "k") == expected);
+        ++expected;
+    }
+    auto item = run([&] { return bbt_co_await cursor->Next({}, Opt()); });
+    BOOST_REQUIRE(item && item.value());
+    BOOST_CHECK(FieldInt(*item.value(), "k") == 3);
+    auto last = run([&] { return bbt_co_await cursor->NextBatch({2}, Opt()); });
+    BOOST_REQUIRE(last);
+    BOOST_REQUIRE_EQUAL(last.value().documents.size(), 1u);
+    BOOST_CHECK(FieldInt(last.value().documents.front(), "k") == 4);
+    BOOST_CHECK(last.value().exhausted);
+    auto end = run([&] { return bbt_co_await cursor->Next({}, Opt()); });
+    BOOST_REQUIRE(end);
+    BOOST_CHECK(!end.value());
+
+    /* 关闭仍持有服务端游标的句柄，而不是前面已经耗尽的游标。 */
+    auto partial = run([&] { return bbt_co_await coll->Aggregate(aggregate, Opt()); });
+    BOOST_REQUIRE(partial);
+    auto progress = run([&] { return bbt_co_await partial.value()->Next({}, Opt()); });
+    BOOST_REQUIRE(progress && progress.value());
+    CloseOptions release;
+    release.wait_release = true;
+    release.deadline = Opt().deadline;
+    BOOST_REQUIRE(run([&] { return partial.value()->Close(release); }));
+    BOOST_CHECK(partial.value()->IsClosed());
+    BOOST_CHECK(partial.value()->Close());
+    auto closed = run([&] { return bbt_co_await partial.value()->Next({}, Opt()); });
+    BOOST_REQUIRE(!closed);
+    BOOST_CHECK(closed.error().code == ErrorCode::Closed);
+}
+
 BOOST_AUTO_TEST_CASE(t_dp_find_result_bytes)
 {
     if (!LiveEnabled() || !PhaseIs('A')) {
@@ -1839,7 +1906,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_result_bytes)
      */
     fo.limit = mongo::kMongoLimitsMaxFindLimit;
     std::optional<result<std::vector<MongoDocument>>> f;
-    BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->Find(MongoDocument{}, fo, Opt(30000))); }));
+    BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindAll(MongoDocument{}, fo, Opt(30000))); }));
     BOOST_REQUIRE(!*f);
     BOOST_CHECK(f->error().code == ErrorCode::RemoteError);
     BOOST_CHECK_EQUAL(f->error().domain_code, "result_too_large");
@@ -1896,7 +1963,7 @@ BOOST_AUTO_TEST_CASE(t_dp_update_many)
         mongo::FindOptions fo;
         fo.limit = 10;
         std::optional<result<std::vector<MongoDocument>>> f;
-        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->Find(all, fo, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindAll(all, fo, Opt())); }));
         BOOST_REQUIRE(f && *f);
         BOOST_REQUIRE_EQUAL(f->value().size(), 4u);
         for (const auto& doc : f->value()) {
@@ -2158,7 +2225,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_blocked_owner_close)
     fo.limit = 1;
     bool launched = false;
     bbtco_noexcept(&launched) [op, coll, rt, fo]() {
-        op->out.emplace(bbt_co_await coll->Find(MongoDocument{}, fo, Opt(30000)));
+        op->out.emplace(bbt_co_await coll->FindAll(MongoDocument{}, fo, Opt(30000)));
 
         /**
          * Closed 逻辑终态交付当刻：driver 仍在执行槽内。

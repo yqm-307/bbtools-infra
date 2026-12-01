@@ -5,6 +5,8 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/mongo/Aggregate.hpp>
+#include <bbt/infra/mongo/Cursor.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 
 namespace bbt::infra::mongo {
@@ -76,19 +78,23 @@ public:
         InsertMany(const std::vector<Document>& docs, const CallOptions& options) = 0;
 
     /**
-     * @brief 多文档读取。
-     *
-     * filter 可为空（匹配全部）；options.limit 必填且 ≤ kMongoLimitsMaxFindLimit，
-     * options.skip ≤ INT64_MAX，filter/sort/projection 各自 BSON ≤ kMongoLimitsMaxInputDocBytes，
-     * 否则 InvalidArgument（零接纳）。返回按游标顺序物化的命中页；无匹配返回空 vector
-     * （不是 NotFound）。返回总字节超 kMongoLimitsMaxFindResultBytes →
-     * RemoteError(domain_code="result_too_large")。
-     * @param filter 查询谓词文档，可为空。
-     * @param find_options 多文档选项，见 FindOptions。
-     * @param options 绝对期限选项。
+     * @brief 创建流式游标；空 filter 匹配全部，limit 为 0 时不设总行数上限。
+     */
+    virtual bbt_co_async(result<std::shared_ptr<Cursor>>)
+        Find(const Document& filter, const FindOptions& find_options, const CallOptions& options) = 0;
+
+    /**
+     * @brief 有界物化查询；要求 1 ≤ limit ≤ kMongoLimitsMaxFindLimit。
+     * 无匹配返回空 vector；超过 kMongoLimitsMaxFindResultBytes 返回 result_too_large。
      */
     virtual bbt_co_async(result<std::vector<Document>>)
-        Find(const Document& filter, const FindOptions& find_options, const CallOptions& options) = 0;
+        FindAll(const Document& filter, const FindOptions& find_options, const CallOptions& options) = 0;
+
+    /**
+     * @brief 执行聚合管线并返回流式游标。
+     */
+    virtual bbt_co_async(result<std::shared_ptr<Cursor>>)
+        Aggregate(const AggregateOptions& aggregate_options, const CallOptions& options) = 0;
 
     /**
      * @brief 批量更新：复用 UpdateOne 的 update 文档校验。

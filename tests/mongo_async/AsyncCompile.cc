@@ -37,7 +37,21 @@ void Consume(mongo::Collection& coll, const mongo::Document& doc, const CallOpti
     fo.limit = 10;
     const std::vector<mongo::Document> batch{doc};
     auto inserted_many = bbt_co_await coll.InsertMany(batch, options);
-    auto page = bbt_co_await coll.Find(doc, fo, options);
+    auto page = bbt_co_await coll.FindAll(doc, fo, options);
+    auto found_cursor = bbt_co_await coll.Find(doc, fo, options);
+    auto aggregate_cursor = bbt_co_await coll.Aggregate({{doc}, 2}, options);
+    if (found_cursor) {
+        auto first_batch = bbt_co_await found_cursor.value()->NextBatch({2}, options);
+        if (first_batch) {
+            for (const auto& document : first_batch.value())
+                (void)document;
+        }
+    }
+    if (aggregate_cursor) {
+        auto item = bbt_co_await aggregate_cursor.value()->Next({}, options);
+        (void)item;
+        (void)aggregate_cursor.value()->Close();
+    }
     auto updated_many = bbt_co_await coll.UpdateMany(doc, doc, options);
     auto removed_many = bbt_co_await coll.DeleteMany(doc, options);
     auto counted = bbt_co_await coll.CountDocuments(doc, options);

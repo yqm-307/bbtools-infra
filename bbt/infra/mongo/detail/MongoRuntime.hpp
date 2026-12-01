@@ -38,6 +38,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <forward_list>
+#include <bbt/infra/mongo/Cursor.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -65,6 +67,7 @@ class MongoClient;
 namespace bbt::infra::mongo_detail {
 
 class MongoRuntime;
+struct MongoCursorState;
 
 /**
  * 一次命令的堆上 operation state：晚到收口只访问它，不借用调用者栈。
@@ -79,10 +82,11 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
         UpdateOne,
         DeleteOne,
         InsertMany,
-        Find,
         UpdateMany,
         DeleteMany,
         CountDocuments,
+        CursorCreate,
+        CursorNext,
     };
 
     /**
@@ -110,25 +114,10 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
      */
     std::vector<mongo::Document> docs;
 
-    /**
-     * 仅 Find（必填）
-     */
-    std::size_t find_limit = 0;
-
-    /**
-     * 仅 Find
-     */
-    std::size_t find_skip = 0;
-
-    /**
-     * 仅 Find
-     */
-    mongo::Document find_sort;
-
-    /**
-     * 仅 Find
-     */
-    mongo::Document find_projection;
+    std::shared_ptr<MongoCursorState> cursor;
+    std::size_t cursor_batch_size = 0;
+    std::optional<std::size_t> worker_affinity;
+    bool cursor_exhausted = false;
     bbt::coroutine::sync::CoWaiter::SPtr sig;
     std::optional<result<MongoOpOutcome>> outcome;
 
@@ -200,11 +189,15 @@ public:
         mongo::Document doc,
         mongo::Document update,
         const CallOptions& options,
-        std::vector<mongo::Document> docs = {},
-        std::size_t find_limit = 0,
-        std::size_t find_skip = 0,
-        mongo::Document find_sort = {},
-        mongo::Document find_projection = {});
+        std::vector<mongo::Document> docs = {});
+
+    result<mongo::CursorBatch> SubmitCursor(
+        const std::shared_ptr<MongoCursorState>& cursor,
+        MongoOp::Kind kind,
+        std::size_t batch_size,
+        const CallOptions& options);
+    void RequestCursorClose(MongoCursorState& cursor) noexcept;
+    result<void> WaitCursorReleased(const MongoCursorState& cursor, bbt::coroutine::Deadline deadline);
 
     /**
      * 统一逻辑关闭入口：校验 → 封口 + 首因 + 唤醒全部挂起业务等待者（未派发 op
@@ -370,13 +363,17 @@ private:
     /**
      * worker 线程域
      */
-    void WorkerLoop() noexcept;
+    void WorkerLoop(std::size_t worker_index) noexcept;
 
     /**
      * 在同一 worker 上 acquire/use/release client 并执行阻塞调用；
      * 全部 driver/bson 异常分类为契约 Error，不向 worker 抛出。
      */
-    result<MongoOpOutcome> RunDriverCall(const MongoOp& op) noexcept;
+    using WorkerCursors = std::forward_list<std::shared_ptr<MongoCursorState>>;
+    result<MongoOpOutcome> Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options);
+    result<MongoOpOutcome> RunDriverCall(MongoOp& op, WorkerCursors& cursors) noexcept;
+    result<MongoOpOutcome> RunCursorCall(MongoOp& op, WorkerCursors& cursors);
+    void ReleaseCursor(MongoCursorState& cursor) noexcept;
 
     /**
      * 完成回投共享 executor 后落定；执行域不可达时 worker 直接落定。

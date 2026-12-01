@@ -4,6 +4,7 @@
 #pragma once
 
 #include <bbt/infra/mongo/MongoClient.hpp>
+
 #include <bbt/infra/mongo/detail/MongoRuntime.hpp>
 
 namespace bbt::infra::mongo_detail {
@@ -32,7 +33,7 @@ public:
 
     bbt_co_async(result<mongo::WriteResult>)
         InsertMany(const std::vector<mongo::Document>& docs, const CallOptions& options) override;
-    bbt_co_async(result<std::vector<mongo::Document>>)
+    bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
         Find(
             const mongo::Document& filter,
             const mongo::FindOptions& find_options,
@@ -43,6 +44,11 @@ public:
         DeleteMany(const mongo::Document& filter, const CallOptions& options) override;
     bbt_co_async(result<std::uint64_t>)
         CountDocuments(const mongo::Document& filter, const CallOptions& options) override;
+
+    bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
+        Aggregate(const mongo::AggregateOptions& options, const CallOptions& call) override;
+    bbt_co_async(result<std::vector<mongo::Document>>)
+        FindAll(const mongo::Document& filter, const mongo::FindOptions& options, const CallOptions& call) override;
 
     /**
      * 句柄关闭只做接纳门禁：封口后新命令前置校验返回 Closed；已提交的
@@ -59,6 +65,7 @@ public:
     std::shared_ptr<MongoRuntime> Runtime() const { return m_client->m_runtime; }
 
 private:
+    result<std::shared_ptr<mongo::Cursor>> OpenCursor(std::shared_ptr<MongoCursorState> state, const CallOptions& call);
     const std::shared_ptr<mongo::MongoClient> m_client;
     const MongoTarget m_target;
     ManagedCloseState m_close;

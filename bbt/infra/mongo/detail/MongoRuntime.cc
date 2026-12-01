@@ -1,4 +1,5 @@
 #include "bbt/infra/mongo/detail/MongoRuntime.hpp"
+#include "bbt/infra/mongo/detail/MongoCursorState.hpp"
 #include <bbt/infra/mongo/MongoClient.hpp>
 
 #include <algorithm>
@@ -24,7 +25,9 @@
 #include <bsoncxx/builder/basic/kvp.hpp>
 #include <mongocxx/exception/exception.hpp>
 #include <mongocxx/exception/operation_exception.hpp>
+#include <mongocxx/v1/aggregate_options.hpp>
 #include <mongocxx/v1/collection.hpp>
+#include <mongocxx/v1/pipeline.hpp>
 #include <mongocxx/v1/cursor.hpp>
 #include <mongocxx/v1/database.hpp>
 #include <mongocxx/v1/bulk_write.hpp>
@@ -43,6 +46,7 @@ namespace {
 
 thread_local MongoRuntime* g_worker_runtime = nullptr;
 thread_local std::thread::id g_worker_thread;
+thread_local std::size_t g_worker_index = 0;
 
 mongo::Document RawWriteReply(const mongocxx::v1::bulk_write::result& result)
 {
@@ -258,7 +262,8 @@ result<void> MongoRuntime::Start()
             for (std::size_t i = 0; i < m_config.worker_threads; ++i) {
                 if (m_spawn_fail_at.load(std::memory_order_relaxed) == i)
                     throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-                m_workers.emplace_back([this] { WorkerLoop(); });
+                const auto worker_index = i;
+                m_workers.emplace_back([this, worker_index] { WorkerLoop(worker_index); });
             }
         } catch (...) {
             spawn_failed = true;
@@ -320,11 +325,33 @@ result<MongoOpOutcome> MongoRuntime::Submit(
     mongo::Document doc,
     mongo::Document update,
     const CallOptions& options,
-    std::vector<mongo::Document> docs,
-    std::size_t find_limit,
-    std::size_t find_skip,
-    mongo::Document find_sort,
-    mongo::Document find_projection)
+    std::vector<mongo::Document> docs)
+{
+    auto op = std::make_shared<MongoOp>(shared_from_this(), std::move(target), kind, std::move(doc), std::move(update));
+    op->docs = std::move(docs);
+    return Submit(op, options);
+}
+
+result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
+    const std::shared_ptr<MongoCursorState>& cursor,
+    MongoOp::Kind kind,
+    std::size_t batch_size,
+    const CallOptions& options)
+{
+    if (cursor->closed.load())
+        return result<mongo::CursorBatch>::err(MakeError(ErrorCode::Closed, "mongo cursor is closed"));
+    auto op = std::make_shared<MongoOp>(shared_from_this(), cursor->target, kind, mongo::Document{}, mongo::Document{});
+    op->cursor = cursor;
+    op->cursor_batch_size = batch_size;
+    if (kind == MongoOp::Kind::CursorNext)
+        op->worker_affinity = cursor->worker_affinity;
+    auto outcome = Submit(op, options);
+    if (!outcome)
+        return result<mongo::CursorBatch>::err(std::move(outcome).error());
+    return result<mongo::CursorBatch>::ok({std::move(outcome).value().docs, op->cursor_exhausted, {}});
+}
+
+result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options)
 {
     auto pre = PreCheck();
     if (!pre)
@@ -334,13 +361,6 @@ result<MongoOpOutcome> MongoRuntime::Submit(
     if (!sig)
         return result<MongoOpOutcome>::err(
             MakeError(ErrorCode::RuntimeUnavailable, "mongo: coroutine waiter unavailable"));
-
-    auto op = std::make_shared<MongoOp>(shared_from_this(), std::move(target), kind, std::move(doc), std::move(update));
-    op->docs = std::move(docs);
-    op->find_limit = find_limit;
-    op->find_skip = find_skip;
-    op->find_sort = std::move(find_sort);
-    op->find_projection = std::move(find_projection);
     op->sig = sig;
 
     bbt::coroutine::WaitOptions wait;
@@ -369,7 +389,10 @@ result<MongoOpOutcome> MongoRuntime::Submit(
             std::lock_guard<std::mutex> lk(m_queue_mtx);
             if (!m_queue_stopping && m_queue.size() < m_config.max_queue) {
                 m_queue.push_back(op);
-                m_queue_cv.notify_one();
+                if (op->worker_affinity)
+                    m_queue_cv.notify_all();
+                else
+                    m_queue_cv.notify_one();
                 dispatched = true;
             } else {
                 fail = MakeError(
@@ -416,10 +439,11 @@ result<MongoOpOutcome> MongoRuntime::Submit(
 /**
  * worker 线程域
  */
-void MongoRuntime::WorkerLoop() noexcept
+void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
 {
     g_worker_runtime = this;
     g_worker_thread = std::this_thread::get_id();
+    g_worker_index = worker_index;
 
     /**
      * 起跑登记：在触碰任何 owner 状态之前完成，使 Start 的起跑闩可确定性
@@ -431,19 +455,41 @@ void MongoRuntime::WorkerLoop() noexcept
         ++m_started_workers;
     }
     m_workers_cv.notify_all();
+    WorkerCursors cursors;
+    const auto eligible = [worker_index](const auto& op) {
+        return !op->worker_affinity || *op->worker_affinity == worker_index;
+    };
+    const auto closed = [](const auto& cursor) {
+        return cursor->closed.load();
+    };
     for (;;) {
         std::shared_ptr<MongoOp> op;
+        std::shared_ptr<MongoCursorState> cleanup;
         {
             std::unique_lock<std::mutex> lk(m_queue_mtx);
-            m_queue_cv.wait(lk, [&] { return m_queue_stopping || !m_queue.empty(); });
-
-            /**
-             * stopping && 队列已空
-             */
-            if (m_queue.empty())
+            m_queue_cv.wait(lk, [&] {
+                return m_queue_stopping || std::any_of(cursors.begin(), cursors.end(), closed)
+                       || std::any_of(m_queue.begin(), m_queue.end(), eligible);
+            });
+            if (m_queue_stopping)
                 break;
-            op = std::move(m_queue.front());
-            m_queue.pop_front();
+            auto prev = cursors.before_begin();
+            for (auto it = cursors.begin(); it != cursors.end(); ++it, ++prev) {
+                if (closed(*it)) {
+                    cleanup = std::move(*it);
+                    cursors.erase_after(prev);
+                    break;
+                }
+            }
+            if (!cleanup) {
+                const auto it = std::find_if(m_queue.begin(), m_queue.end(), eligible);
+                op = std::move(*it);
+                m_queue.erase(it);
+            }
+        }
+        if (cleanup) {
+            ReleaseCursor(*cleanup);
+            continue;
         }
 
         /**
@@ -461,17 +507,149 @@ void MongoRuntime::WorkerLoop() noexcept
             op->MaybeUnregister();
             continue;
         }
-        auto r = RunDriverCall(*op);
+        auto r = RunDriverCall(*op, cursors);
+        if (op->cursor && op->cursor->lease && (!r || op->cursor_exhausted)) {
+            if (!r)
+                op->cursor->closed.store(true);
+            ReleaseCursor(*op->cursor);
+            cursors.remove(op->cursor);
+        }
         op->phase.store(MongoOp::Phase::kDone);
         Publish(std::move(op), std::move(r));
+    }
+
+    /**
+     * Teardown 摘下业务队列，但游标仍由其固定 worker 释放。
+     */
+    for (const auto& cursor : cursors) {
+        cursor->closed.store(true);
+        ReleaseCursor(*cursor);
     }
     m_live_workers.fetch_sub(1);
     DrainNotify();
     g_worker_runtime = nullptr;
     g_worker_thread = std::thread::id{};
+    g_worker_index = 0;
 }
 
-result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
+void MongoRuntime::RequestCursorClose(MongoCursorState& cursor) noexcept
+{
+    {
+
+        /**
+         * 与 worker 共用等待锁，避免封口落在谓词检查与进入等待之间。
+         */
+        std::lock_guard<std::mutex> lock(m_queue_mtx);
+        if (cursor.closed.exchange(true))
+            return;
+    }
+    m_queue_cv.notify_all();
+}
+
+void MongoRuntime::ReleaseCursor(MongoCursorState& cursor) noexcept
+{
+    cursor.position.reset();
+    cursor.cursor.reset();
+    cursor.lease.reset();
+    cursor.released.store(true);
+    WakePublishWaiters();
+}
+
+result<void> MongoRuntime::WaitCursorReleased(const MongoCursorState& cursor, bbt::coroutine::Deadline deadline)
+{
+    return WaitCloseProgress(
+        m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: cursor release deadline expired", [&] {
+            return cursor.released.load();
+        });
+}
+
+result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& cursors)
+{
+    constexpr std::size_t default_batch_size = 64;
+    auto& state = *op.cursor;
+    if (state.closed.load())
+        return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo cursor is closed"));
+
+    MongoOpOutcome out;
+    if (op.kind == MongoOp::Kind::CursorCreate) {
+
+        /**
+         * 先登记，保证创建失败或调用方取消时仍由本 worker 释放资源。
+         */
+        cursors.push_front(op.cursor);
+        state.worker_affinity = g_worker_index;
+        if (state.aggregate) {
+            mongocxx::v1::pipeline pipeline;
+            for (const auto& stage : state.aggregate->pipeline) {
+                auto view = ViewOf(stage, "aggregation stage");
+                if (!view)
+                    return result<MongoOpOutcome>::err(std::move(view).error());
+                pipeline.append_stage(view.value());
+            }
+            mongocxx::v1::aggregate_options options;
+            options.max_time(m_config.socket_timeout);
+            const auto size = state.aggregate->batch_size;
+            options.batch_size(static_cast<std::int32_t>(size ? size : default_batch_size));
+            state.lease.emplace(m_pool->pool.acquire());
+            auto coll = (**state.lease)[op.target.database].collection(op.target.collection);
+            state.cursor = std::make_unique<mongocxx::v1::cursor>(coll.aggregate(pipeline, options));
+        } else {
+            bsoncxx::v1::document::view filter;
+            if (!state.filter.bytes.empty()) {
+                auto view = ViewOf(state.filter, "filter");
+                if (!view)
+                    return result<MongoOpOutcome>::err(std::move(view).error());
+                filter = view.value();
+            }
+            mongocxx::v1::find_options options;
+            if (state.find_options.limit)
+                options.limit(static_cast<std::int64_t>(state.find_options.limit));
+            if (state.find_options.skip)
+                options.skip(static_cast<std::int64_t>(state.find_options.skip));
+            options.max_time(m_config.socket_timeout);
+            options.batch_size(default_batch_size);
+            if (!state.find_options.sort.bytes.empty()) {
+                auto view = ViewOf(state.find_options.sort, "sort");
+                if (!view)
+                    return result<MongoOpOutcome>::err(std::move(view).error());
+                options.sort(bsoncxx::v1::document::value{view.value()});
+            }
+            if (!state.find_options.projection.bytes.empty()) {
+                auto view = ViewOf(state.find_options.projection, "projection");
+                if (!view)
+                    return result<MongoOpOutcome>::err(std::move(view).error());
+                options.projection(bsoncxx::v1::document::value{view.value()});
+            }
+            state.lease.emplace(m_pool->pool.acquire());
+            auto coll = (**state.lease)[op.target.database].collection(op.target.collection);
+            state.cursor = std::make_unique<mongocxx::v1::cursor>(coll.find(filter, options));
+        }
+        state.position.emplace(state.cursor->begin());
+    } else if (!state.exhausted) {
+        auto& position = *state.position;
+        const auto end = state.cursor->end();
+        const auto batch_size = op.cursor_batch_size ? op.cursor_batch_size : default_batch_size;
+        std::size_t bytes = 0;
+        while (position != end && out.docs.size() < batch_size) {
+            const auto doc = *position;
+
+            /**
+             * 超出批次预算的下一条留在 worker 上，由后续读取取得。
+             */
+            if (!out.docs.empty() && doc.length() > mongo::kMongoLimitsMaxFindResultBytes - bytes)
+                break;
+            out.docs.push_back(DocOf(doc));
+            bytes += doc.length();
+            ++position;
+        }
+    }
+    if (state.position)
+        state.exhausted = *state.position == state.cursor->end();
+    op.cursor_exhausted = state.exhausted;
+    return result<MongoOpOutcome>::ok(std::move(out));
+}
+
+result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& cursors) noexcept
 {
     MongoOpOutcome out;
 #ifdef BBT_INFRA_STRINGENT_DEBUG
@@ -495,8 +673,8 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
          */
         bsoncxx::v1::document::view empty_doc_v{};
         bsoncxx::v1::document::view doc_v{};
-        if (op.kind != MongoOp::Kind::InsertMany) {
-            const bool empty_ok = op.kind == MongoOp::Kind::Find || op.kind == MongoOp::Kind::CountDocuments;
+        if (op.kind != MongoOp::Kind::InsertMany && !op.cursor) {
+            const bool empty_ok = op.kind == MongoOp::Kind::CountDocuments;
             if (empty_ok && op.doc.bytes.empty()) {
                 doc_v = empty_doc_v;
             } else {
@@ -564,6 +742,9 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
          * acquire / use / release 的真实顺序与语义不受观测影响：
          * 观测包裹仅在宏内，Release 下不存在 evidence/guard 等对象。
          */
+        if (op.cursor)
+            return RunCursorCall(op, cursors);
+
         auto entry = m_pool->pool.acquire();
 #ifdef BBT_INFRA_STRINGENT_DEBUG
         acquired = true;
@@ -614,43 +795,6 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
             out.doc = DocOf(r->view());
             return result<MongoOpOutcome>::ok(std::move(out));
         }
-        case MongoOp::Kind::Find: {
-            mongocxx::v1::find_options fo;
-            fo.limit(static_cast<std::int64_t>(op.find_limit));
-            if (op.find_skip > 0)
-                fo.skip(static_cast<std::int64_t>(op.find_skip));
-            fo.max_time(m_config.socket_timeout);
-            if (!op.find_sort.bytes.empty()) {
-                auto sv = ViewOf(op.find_sort, "sort");
-                if (!sv)
-                    return result<MongoOpOutcome>::err(std::move(sv).error());
-                fo.sort(bsoncxx::v1::document::value{sv.value()});
-            }
-            if (!op.find_projection.bytes.empty()) {
-                auto pv = ViewOf(op.find_projection, "projection");
-                if (!pv)
-                    return result<MongoOpOutcome>::err(std::move(pv).error());
-                fo.projection(bsoncxx::v1::document::value{pv.value()});
-            }
-            auto cursor = coll.find(doc_v, fo);
-            std::size_t total = 0;
-            for (auto&& doc : cursor) {
-                const std::size_t n = doc.length();
-
-                /**
-                 * checked-add：减法预算在复制进 out.docs 之前判定，溢出/
-                 * 超限不物化该文档，也不依赖 size_t 回绕后的比较。
-                 */
-                if (n > mongo::kMongoLimitsMaxFindResultBytes - total) {
-                    Error e = MakeError(ErrorCode::RemoteError, "mongo: find result exceeds result-bytes cap");
-                    e.domain_code = "result_too_large";
-                    return result<MongoOpOutcome>::err(std::move(e));
-                }
-                total += n;
-                out.docs.push_back(DocOf(doc));
-            }
-            return result<MongoOpOutcome>::ok(std::move(out));
-        }
         case MongoOp::Kind::UpdateOne: {
             const auto r = coll.update_one(doc_v, upd_v);
             if (!r)
@@ -699,6 +843,9 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
             out.counted = static_cast<std::int64_t>(coll.count_documents(doc_v));
             return result<MongoOpOutcome>::ok(std::move(out));
         }
+        case MongoOp::Kind::CursorCreate:
+        case MongoOp::Kind::CursorNext:
+            return result<MongoOpOutcome>::err(MakeError(ErrorCode::InternalError, "mongo: cursor dispatch error"));
         }
     } catch (const mongocxx::v_noabi::operation_exception& e) {
 

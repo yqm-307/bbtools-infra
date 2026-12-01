@@ -124,6 +124,20 @@ void Crud(const std::shared_ptr<mongo::Collection>& coll, const std::string& id)
         auto found = bbt_co_await coll->FindOne(filter.value(), Budget(5000));
         RequireOk(found, "FindOne");
         Require(found.value().has_value(), "FindOne: 插入的文档未命中");
+
+        mongo::FindOptions find_options;
+        find_options.limit = 1;
+        auto cursor = bbt_co_await coll->Find(filter.value(), find_options, Budget(5000));
+        RequireOk(cursor, "Find");
+        auto batch = bbt_co_await cursor.value()->NextBatch({1}, Budget(5000));
+        RequireOk(batch, "NextBatch");
+        std::size_t traversed = 0;
+        for (const auto& document : batch.value()) {
+            Require(!document.bytes.empty(), "NextBatch: BSON document is empty");
+            ++traversed;
+        }
+        Require(traversed == 1 && batch.value().exhausted, "NextBatch: expected exactly one match");
+        RequireOk(cursor.value()->Close(), "Cursor::Close");
         const mongo::Document& got = *found.value();
 
         /**

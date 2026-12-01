@@ -1,7 +1,11 @@
 #include <bbt/infra/mongo/detail/MongoCollImpl.hpp>
 #include <bbt/infra/mongo/detail/MongoDetail.hpp>
 #include <bbt/infra/mongo/detail/MongoSupport.hpp>
+#include <bbt/infra/mongo/detail/MongoCursorState.hpp>
+
 #include <bbt/infra/detail/CloseWait.hpp>
+
+#include <limits>
 
 namespace bbt::infra::mongo_detail {
 
@@ -20,25 +24,11 @@ result<MongoOpOutcome> CollSubmit(
     mongo::Document doc,
     mongo::Document update,
     const CallOptions& options,
-    std::vector<mongo::Document> docs = {},
-    std::size_t find_limit = 0,
-    std::size_t find_skip = 0,
-    mongo::Document find_sort = {},
-    mongo::Document find_projection = {})
+    std::vector<mongo::Document> docs = {})
 {
     if (!self->Accepting())
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
-    return self->Runtime()->Submit(
-        self->Target(),
-        kind,
-        std::move(doc),
-        std::move(update),
-        options,
-        std::move(docs),
-        find_limit,
-        find_skip,
-        std::move(find_sort),
-        std::move(find_projection));
+    return self->Runtime()->Submit(self->Target(), kind, std::move(doc), std::move(update), options, std::move(docs));
 }
 
 /**
@@ -175,63 +165,6 @@ bbt_co_async(result<mongo::WriteResult>)
     });
 }
 
-bbt_co_async(result<std::vector<mongo::Document>>) MongoCollImpl::Find(
-    const mongo::Document& filter,
-    const mongo::FindOptions& find_options,
-    const CallOptions& options)
-{
-    return bbt_co_bind(
-        [self = shared_from_this(), filter = filter, find_options = find_options, options]() mutable
-            -> result<std::vector<mongo::Document>> {
-            /**
-         * limit 必填且有上界：无界游标物化在本层拒绝（零接纳）。
-         */
-            if (find_options.limit == 0)
-                return result<std::vector<mongo::Document>>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo Find: limit is required"));
-            if (find_options.limit > mongo::kMongoLimitsMaxFindLimit)
-                return result<std::vector<mongo::Document>>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo Find: limit exceeds max find limit"));
-
-            /**
-         * skip 的 driver 表示是 int64：>INT64_MAX 的值无法表达，须在接纳前
-         * 拒绝，不做实现相关的有符号收缩转换。
-         */
-            if (find_options.skip > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
-                return result<std::vector<mongo::Document>>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo Find: skip exceeds int64 range"));
-
-            /**
-         * BSON 输入预算（CollSubmit 之前，零接纳）：filter/sort/projection 各
-         * 自不超 kMongoLimitsMaxInputDocBytes。
-         */
-            if (filter.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes
-                || find_options.sort.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes
-                || find_options.projection.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
-                return result<std::vector<mongo::Document>>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo Find: input BSON exceeds limit"));
-
-            /**
-         * sort/projection 的良构校验在 worker 侧 ViewOf 统一归类
-         * InvalidArgument；filter 空（未初始化或 {}）= 匹配全部。
-         */
-            auto r = CollSubmit(
-                self,
-                MongoOp::Kind::Find,
-                filter,
-                {},
-                options,
-                {},
-                find_options.limit,
-                find_options.skip,
-                find_options.sort,
-                find_options.projection);
-            if (!r)
-                return result<std::vector<mongo::Document>>::err(std::move(r).error());
-            return result<std::vector<mongo::Document>>::ok(std::move(r).value().docs);
-        });
-}
-
 bbt_co_async(result<mongo::WriteResult>)
     MongoCollImpl::UpdateMany(const mongo::Document& filter, const mongo::Document& update, const CallOptions& options)
 {
@@ -300,6 +233,98 @@ bbt_co_async(result<std::uint64_t>)
         if (!r)
             return result<std::uint64_t>::err(std::move(r).error());
         return result<std::uint64_t>::ok(static_cast<std::uint64_t>(r.value().counted < 0 ? 0 : r.value().counted));
+    });
+}
+
+bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
+    MongoCollImpl::Find(const mongo::Document& filter, const mongo::FindOptions& find_options, const CallOptions& call)
+{
+    return bbt_co_bind(
+        [self = shared_from_this(), filter, find_options, call]() -> result<std::shared_ptr<mongo::Cursor>> {
+            constexpr auto max_int64 = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+            if (find_options.skip > max_int64 || find_options.limit > max_int64)
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Find: skip or limit exceeds int64 range"));
+            if (filter.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes
+                || find_options.sort.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes
+                || find_options.projection.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Find: input BSON exceeds limit"));
+            auto state = std::make_shared<MongoCursorState>();
+            state->filter = filter;
+            state->find_options = find_options;
+            return self->OpenCursor(std::move(state), call);
+        });
+}
+
+bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
+    MongoCollImpl::Aggregate(const mongo::AggregateOptions& aggregate_options, const CallOptions& call)
+{
+    return bbt_co_bind(
+        [self = shared_from_this(), aggregate_options, call]() -> result<std::shared_ptr<mongo::Cursor>> {
+            if (aggregate_options.batch_size > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: batch size exceeds int32 range"));
+            for (const auto& stage : aggregate_options.pipeline) {
+                if (stage.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
+                    return result<std::shared_ptr<mongo::Cursor>>::err(
+                        MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: stage BSON exceeds limit"));
+            }
+            auto state = std::make_shared<MongoCursorState>();
+            state->aggregate = aggregate_options;
+            return self->OpenCursor(std::move(state), call);
+        });
+}
+
+result<std::shared_ptr<mongo::Cursor>> MongoCollImpl::OpenCursor(
+    std::shared_ptr<MongoCursorState> state,
+    const CallOptions& call)
+{
+    if (!Accepting())
+        return result<std::shared_ptr<mongo::Cursor>>::err(
+            MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
+    state->target = Target();
+    auto runtime = Runtime();
+
+    /* 取消可能先于 worker 发布；入队之前建立持有关闭责任的游标句柄。 */
+    auto cursor = std::shared_ptr<mongo::Cursor>(new mongo::Cursor(m_client, runtime, state));
+    auto created = runtime->SubmitCursor(state, MongoOp::Kind::CursorCreate, 0, call);
+    if (!created)
+        return result<std::shared_ptr<mongo::Cursor>>::err(std::move(created).error());
+    return result<std::shared_ptr<mongo::Cursor>>::ok(std::move(cursor));
+}
+
+bbt_co_async(result<std::vector<mongo::Document>>) MongoCollImpl::FindAll(
+    const mongo::Document& filter,
+    const mongo::FindOptions& find_options,
+    const CallOptions& call)
+{
+    return bbt_co_bind([self = shared_from_this(), filter, find_options, call]()
+                           -> result<std::vector<mongo::Document>> {
+        if (find_options.limit == 0 || find_options.limit > mongo::kMongoLimitsMaxFindLimit)
+            return result<std::vector<mongo::Document>>::err(
+                MakeError(ErrorCode::InvalidArgument, "mongo FindAll: a bounded positive limit is required"));
+        auto cursor = bbt_co_await self->Find(filter, find_options, call);
+        if (!cursor)
+            return result<std::vector<mongo::Document>>::err(std::move(cursor).error());
+        std::vector<mongo::Document> documents;
+        std::size_t bytes = 0;
+        for (;;) {
+            auto batch = bbt_co_await cursor.value()->NextBatch({}, call);
+            if (!batch)
+                return result<std::vector<mongo::Document>>::err(std::move(batch).error());
+            for (auto& document : batch.value().documents) {
+                if (document.bytes.size() > mongo::kMongoLimitsMaxFindResultBytes - bytes) {
+                    auto error = MakeError(ErrorCode::RemoteError, "mongo: find result exceeds result-bytes cap");
+                    error.domain_code = "result_too_large";
+                    return result<std::vector<mongo::Document>>::err(std::move(error));
+                }
+                bytes += document.bytes.size();
+                documents.push_back(std::move(document));
+            }
+            if (batch.value().exhausted || documents.size() == find_options.limit)
+                return result<std::vector<mongo::Document>>::ok(std::move(documents));
+        }
     });
 }
 

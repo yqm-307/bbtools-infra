@@ -155,7 +155,11 @@ public:
 
     bbt_co_async(result<std::vector<Document>>) FindAll(
         const Document& filter,
-        const FindAllOptions& options,
+        const FindOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<std::shared_ptr<Cursor>>) Aggregate(
+        const AggregateOptions& options,
         const CallOptions& call);
 
     bbt_co_async(result<WriteResult>) UpdateOne(
@@ -256,21 +260,18 @@ struct FindOneResult {
 
 struct CursorBatch {
     std::vector<Document> documents;
-    bool exhausted;
-    Document raw_result;
+    bool exhausted = false;
+    Document raw_reply;
 
     auto begin() const noexcept { return documents.begin(); }
     auto end() const noexcept { return documents.end(); }
 };
 ```
 
-`FindOne` 未命中返回成功的 `FindOneResult`，其中 `document` 为 `std::nullopt`。`raw_result` 保存对应命令的完整服务端回执。Cursor 的每次 `NextBatch` 返回 `CursorBatch`，同时给出当前 batch、是否耗尽和本次 find/getMore 的 raw reply。
+`FindOne` 未命中返回成功的 `FindOneResult`，其中 `document` 为 `std::nullopt`。`raw_result` 保存对应命令的完整服务端回执。
 
-查询操作使用 command 级回执而不是只依赖 driver 的高层 iterator。这样写操作、查询操作和 `RunCommand` 都能遵守“成功结果保留 raw BSON”的统一规则，同时仍提供 PyMongo 使用者熟悉的文档与批次结构。
-
-- 写操作公开结构化结果和 `raw_result`。
-- `FindOne` 公开可选文档、`raw_result` 和未命中语义。
-- Cursor batch 公开文档序列、`exhausted` 和当前 raw reply。
+- 写操作公开结构化结果和 `raw_reply`。
+- Cursor batch 公开 owning 文档和 `exhausted`。当前 `mongocxx::v1::cursor` 迭代器只暴露结果文档，不暴露 find/aggregate/getMore 的成功命令回执，因此 `raw_reply` 留空，不拿结果文档冒充回执。
 - `RunCommand` 直接返回完整 `Document`，作为未包装 Mongo 能力的入口。
 
 ### 错误结果
@@ -310,7 +311,7 @@ Find
             └─ owner Close → 取消接纳并等待 W 物理收口
 ```
 
-Cursor 的公开方法只表达批次和关闭，不暴露 batch cursor、iterator 或 driver view。
+Cursor 提供批次、单项读取和关闭，不暴露 driver iterator 或 view。
 
 ```cpp
 class Cursor {
@@ -319,17 +320,19 @@ public:
         const CursorOptions& options,
         const CallOptions& call);
 
-    bbt_co_async(result<bool>) HasNext(const CallOptions& call);
+    bbt_co_async(result<std::optional<Document>>) Next(
+        const CursorOptions& options,
+        const CallOptions& call);
     result<void> Close(const CloseOptions& options = {});
     bool IsClosed() const noexcept;
 };
 ```
 
-- `NextBatch` 返回空 batch 表示当前 cursor 已耗尽，并提供明确的 exhausted 状态，避免以空文档区分。
-- batch size、limit、skip、sort、projection、hint、collation 和 max await time 都在 `FindOptions` 或 `AggregateOptions` 中表达。
-- 取消、deadline 和 owner Close 只发布一次逻辑结果。driver getMore 不能被强杀，cursor state、lease 和 payload 保活到物理回收。
-- Cursor Close 是幂等的。已关闭 cursor 的新读取返回 `Closed`。
-- Cursor 析构只请求释放，不在析构线程等待 worker。
+- `NextBatch` 通过 `exhausted` 标记耗尽；最后一批可以非空。耗尽后继续读返回空 batch 或 `std::nullopt`。`Next` 和 `NextBatch` 推进同一个位置。
+- `FindOptions` 设置 limit、skip、sort 和 projection。`AggregateOptions` 持有有序 BSON stage 序列和服务端 batch size；`CursorOptions::batch_size` 限制单次 `NextBatch` 返回的文档数。
+- driver getMore 不能被强杀。若读取因取消或 deadline 结束，游标封口，防止后续读取跳过已被 driver 消费但未交付的文档。
+- `Close` 幂等封口；封口后新读取返回 `Closed`。默认立即请求固定 worker 释放 cursor 和 lease；`wait_release=true` 使用同一绝对期限等待实际释放。Cursor 不接受 `Graceful` 模式。
+- Cursor 析构只请求释放，不在析构线程等待 worker。耗尽和 client Close 也在固定 worker 上收口。
 
 ### 异步遍历与 range-for
 
@@ -389,7 +392,18 @@ bbt_co_return_void;
 
 ### `FindAll`
 
-`FindAll` 复用同一个 Cursor 管线，在一个有界调用内循环拉取 batch。它必须有明确的文档数量和字节上限。达到上限后返回结果，不以“driver 没有更多数据”作为无界内存预算。
+`FindAll` 复用 `Find` 和 `NextBatch`；要求 `1 ≤ FindOptions::limit ≤ kMongoLimitsMaxFindLimit`，并用同一个绝对期限。累计 BSON 字节超过 `kMongoLimitsMaxFindResultBytes` 返回 `result_too_large`，不交付部分结果。流式 `Find` 可以使用 `limit == 0`，无需把整个结果装入内存。
+
+```cpp
+FindOptions page;
+page.limit = 20;
+page.sort = sort;
+auto rows = bbt_co_await collection->FindAll(filter, page, call);
+if (!rows)
+    bbt_co_return result<void>::err(std::move(rows).error());
+for (const auto& document : rows.value())
+    Consume(document);
+```
 
 ## Database、命令与索引
 

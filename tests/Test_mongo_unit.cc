@@ -501,7 +501,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_single_worker_wait_release)
     std::atomic_bool out_ready{false};
     bool find_task = false;
     bbtco_noexcept(&find_task) [&, coll]() {
-        out.emplace(bbt_co_await coll->Find(EmptyDoc(), fo, Opt(40000)));
+        out.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(40000)));
         out_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(find_task);
@@ -1175,6 +1175,17 @@ void CloseOwner(OwnerHandle& oh)
 }
 // clang-format on
 
+BOOST_AUTO_TEST_CASE(t_cursor_batch_owning_range)
+{
+    const mongo::CursorBatch batch{{EmptyDoc(), EmptyDoc()}, true, {}};
+    std::size_t index = 0;
+    for (const auto& doc : batch) {
+        BOOST_REQUIRE_LT(index, batch.documents.size());
+        BOOST_CHECK(&doc == &batch.documents[index++]);
+    }
+    BOOST_CHECK_EQUAL(index, batch.documents.size());
+}
+
 BOOST_AUTO_TEST_CASE(t_dp_param_validation)
 {
     BOOST_REQUIRE(g_prepared.load());
@@ -1307,14 +1318,14 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
      */
     mongo::FindOptions fo0;
     std::optional<result<std::vector<Document>>> f0;
-    BOOST_REQUIRE(RunInCoroutine([&] { f0.emplace(bbt_co_await coll->Find(EmptyDoc(), fo0, Opt())); }));
+    BOOST_REQUIRE(RunInCoroutine([&] { f0.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo0, Opt())); }));
     BOOST_REQUIRE(!*f0);
     BOOST_CHECK(f0->error().code == ErrorCode::InvalidArgument);
 
     mongo::FindOptions fo_over;
     fo_over.limit = mongo::kMongoLimitsMaxFindLimit + 1;
     std::optional<result<std::vector<Document>>> f_over;
-    BOOST_REQUIRE(RunInCoroutine([&] { f_over.emplace(bbt_co_await coll->Find(EmptyDoc(), fo_over, Opt())); }));
+    BOOST_REQUIRE(RunInCoroutine([&] { f_over.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo_over, Opt())); }));
     BOOST_REQUIRE(!*f_over);
     BOOST_CHECK(f_over->error().code == ErrorCode::InvalidArgument);
 
@@ -1350,21 +1361,21 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
         mongo::FindOptions fo_big;
         fo_big.limit = 1;
         std::optional<result<std::vector<Document>>> f_big;
-        BOOST_REQUIRE(RunInCoroutine([&] { f_big.emplace(bbt_co_await coll->Find(oversized, fo_big, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f_big.emplace(bbt_co_await coll->FindAll(oversized, fo_big, Opt())); }));
         BOOST_REQUIRE(!*f_big);
         BOOST_CHECK(f_big->error().code == ErrorCode::InvalidArgument);
 
         mongo::FindOptions fo_sort;
         fo_sort.limit = 1;
         fo_sort.sort = oversized;
-        BOOST_REQUIRE(RunInCoroutine([&] { f_big.emplace(bbt_co_await coll->Find(EmptyDoc(), fo_sort, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f_big.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo_sort, Opt())); }));
         BOOST_REQUIRE(!*f_big);
         BOOST_CHECK(f_big->error().code == ErrorCode::InvalidArgument);
 
         mongo::FindOptions fo_proj;
         fo_proj.limit = 1;
         fo_proj.projection = oversized;
-        BOOST_REQUIRE(RunInCoroutine([&] { f_big.emplace(bbt_co_await coll->Find(EmptyDoc(), fo_proj, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f_big.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo_proj, Opt())); }));
         BOOST_REQUIRE(!*f_big);
         BOOST_CHECK(f_big->error().code == ErrorCode::InvalidArgument);
 
@@ -1399,7 +1410,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
         fo_skip.limit = 1;
         fo_skip.skip = static_cast<std::size_t>(INT64_MAX) + 1;
         std::optional<result<std::vector<Document>>> f_skip;
-        BOOST_REQUIRE(RunInCoroutine([&] { f_skip.emplace(bbt_co_await coll->Find(EmptyDoc(), fo_skip, Opt())); }));
+        BOOST_REQUIRE(RunInCoroutine([&] { f_skip.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo_skip, Opt())); }));
         BOOST_REQUIRE(!*f_skip);
         BOOST_CHECK(f_skip->error().code == ErrorCode::InvalidArgument);
     }
@@ -1414,7 +1425,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
         fo_edge.skip = static_cast<std::size_t>(INT64_MAX);
         std::optional<result<std::vector<Document>>> f_edge;
         BOOST_REQUIRE(
-            RunInCoroutine([&] { f_edge.emplace(bbt_co_await coll->Find(EmptyDoc(), fo_edge, Opt(30000))); }));
+            RunInCoroutine([&] { f_edge.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo_edge, Opt(30000))); }));
         BOOST_REQUIRE(!*f_edge);
         BOOST_CHECK(f_edge->error().code == ErrorCode::Unavailable);
     }
@@ -1454,7 +1465,7 @@ BOOST_AUTO_TEST_CASE(t_dp_invalid_context_plain)
         BOOST_CHECK(thrown);
     };
     expect_logic_error([&] { bbt_co_await coll->InsertMany(one, Opt()); });
-    expect_logic_error([&] { bbt_co_await coll->Find(EmptyDoc(), fo, Opt()); });
+    expect_logic_error([&] { bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt()); });
     expect_logic_error([&] { bbt_co_await coll->UpdateMany(NonEmptyDoc(), UpdateDoc(), Opt()); });
     expect_logic_error([&] { bbt_co_await coll->DeleteMany(NonEmptyDoc(), Opt()); });
     expect_logic_error([&] { bbt_co_await coll->CountDocuments(EmptyDoc(), Opt()); });
@@ -1481,7 +1492,7 @@ BOOST_AUTO_TEST_CASE(t_dp_queue_overloaded)
     auto submit_find = [&](int budget_ms) {
         bool succ = false;
         bbtco_noexcept(&succ) [&, budget_ms]() {
-            auto r = bbt_co_await coll->Find(EmptyDoc(), fo, Opt(budget_ms));
+            auto r = bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(budget_ms));
             if (!r && r.error().code == ErrorCode::Overloaded)
                 overloaded.fetch_add(1);
             done.fetch_add(1);
@@ -1550,7 +1561,7 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
     std::atomic_bool h1_done{false};
     bool succ = false;
     bbtco_noexcept(&succ) [&]() {
-        auto r = bbt_co_await c1->Find(EmptyDoc(), fo, Opt(30000));
+        auto r = bbt_co_await c1->FindAll(EmptyDoc(), fo, Opt(30000));
         (void)r;
         h1_done.store(true);
     };
@@ -1564,7 +1575,7 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
      * 已关句柄的新命令（多文档入口）→ Closed，不接触 owner 队列。
      */
     std::optional<result<std::vector<Document>>> out;
-    BOOST_REQUIRE(RunInCoroutine([&] { out.emplace(bbt_co_await c1->Find(EmptyDoc(), fo, Opt())); }));
+    BOOST_REQUIRE(RunInCoroutine([&] { out.emplace(bbt_co_await c1->FindAll(EmptyDoc(), fo, Opt())); }));
     BOOST_REQUIRE(!*out);
     BOOST_CHECK(out->error().code == ErrorCode::Closed);
     std::optional<result<std::uint64_t>> out_cnt;
@@ -1621,7 +1632,7 @@ BOOST_AUTO_TEST_CASE(t_dp_owner_close_drains_inflight)
     std::atomic_bool inflight_at_return{false};
     bool succ = false;
     bbtco_noexcept(&succ) [&]() {
-        out.emplace(bbt_co_await coll->Find(EmptyDoc(), fo, Opt(40000)));
+        out.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(40000)));
 
         /**
          * 逻辑终态交付当刻：该 op 仍在执行槽内（driver 未返回）。
@@ -1762,7 +1773,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_options_graceful_then_physical)
     std::atomic_bool out_ready{false};
     bool succ = false;
     bbtco_noexcept(&succ) [&]() {
-        out.emplace(bbt_co_await coll->Find(EmptyDoc(), fo, Opt(40000)));
+        out.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(40000)));
         out_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(succ);
@@ -1846,7 +1857,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_immediate_keeps_driver_thread)
     std::atomic_bool out_ready{false};
     bool succ = false;
     bbtco_noexcept(&succ) [&]() {
-        out.emplace(bbt_co_await coll->Find(EmptyDoc(), fo, Opt(40000)));
+        out.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(40000)));
         out_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(succ);
@@ -1966,7 +1977,7 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_release_co_suspends_until_physical)
     std::atomic_bool out_ready{false};
     bool succ = false;
     bbtco_noexcept(&succ) [&]() {
-        out.emplace(bbt_co_await coll->Find(EmptyDoc(), fo, Opt(40000)));
+        out.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(40000)));
         out_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(succ);
@@ -2059,7 +2070,7 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_release_timeout_keeps_worker)
     std::atomic_bool out_ready{false};
     bool succ = false;
     bbtco_noexcept(&succ) [&]() {
-        out.emplace(bbt_co_await coll->Find(EmptyDoc(), fo, Opt(40000)));
+        out.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(40000)));
         out_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(succ);
@@ -2179,7 +2190,7 @@ BOOST_AUTO_TEST_CASE(t_owner_immediate_close_in_coroutine_no_join)
     std::atomic_bool out_ready{false};
     bool succ = false;
     bbtco_noexcept(&succ) [&]() {
-        out.emplace(bbt_co_await coll->Find(EmptyDoc(), fo, Opt(40000)));
+        out.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(40000)));
         out_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(succ);
@@ -2291,7 +2302,7 @@ BOOST_AUTO_TEST_CASE(t_owner_runtime_last_ref_reclaimed)
     bool find_task = false;
     auto* hp = coll.get();
     bbtco_noexcept(&find_task) [&, hp]() {
-        out.emplace(bbt_co_await hp->Find(EmptyDoc(), fo, Opt(40000)));
+        out.emplace(bbt_co_await hp->FindAll(EmptyDoc(), fo, Opt(40000)));
         out_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(find_task);
