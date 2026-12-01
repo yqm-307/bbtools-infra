@@ -128,14 +128,19 @@ public:
 
 class Collection {
 public:
-    bbt_co_async(result<InsertOneResult>) InsertOne(
+    bbt_co_async(result<WriteResult>) InsertOne(
         const Document& document,
         const InsertOneOptions& options,
         const CallOptions& call);
 
-    bbt_co_async(result<InsertManyResult>) InsertMany(
+    bbt_co_async(result<WriteResult>) InsertMany(
         const std::vector<Document>& documents,
         const InsertManyOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<WriteResult>) BulkWrite(
+        const std::vector<WriteModel>& models,
+        const BulkWriteOptions& options,
         const CallOptions& call);
 
     bbt_co_async(result<FindOneResult>) FindOne(
@@ -153,30 +158,30 @@ public:
         const FindAllOptions& options,
         const CallOptions& call);
 
-    bbt_co_async(result<UpdateResult>) UpdateOne(
+    bbt_co_async(result<WriteResult>) UpdateOne(
         const Document& filter,
         const Document& update,
         const UpdateOptions& options,
         const CallOptions& call);
 
-    bbt_co_async(result<UpdateResult>) UpdateMany(
+    bbt_co_async(result<WriteResult>) UpdateMany(
         const Document& filter,
         const Document& update,
         const UpdateOptions& options,
         const CallOptions& call);
 
-    bbt_co_async(result<UpdateResult>) ReplaceOne(
+    bbt_co_async(result<WriteResult>) ReplaceOne(
         const Document& filter,
         const Document& replacement,
         const ReplaceOptions& options,
         const CallOptions& call);
 
-    bbt_co_async(result<DeleteResult>) DeleteOne(
+    bbt_co_async(result<WriteResult>) DeleteOne(
         const Document& filter,
         const DeleteOptions& options,
         const CallOptions& call);
 
-    bbt_co_async(result<DeleteResult>) DeleteMany(
+    bbt_co_async(result<WriteResult>) DeleteMany(
         const Document& filter,
         const DeleteOptions& options,
         const CallOptions& call);
@@ -200,47 +205,50 @@ public:
 
 ### 写入结果
 
-所有写操作结果都保留 `acknowledged` 和完整的 `raw_result`。结构化字段是便捷访问层，不替代原始回执。
+所有写操作返回同一个 `WriteResult`。操作差异通过计数是否有值和 ID 列表表达，调用者只需要理解一套写入结果契约。
 
 ```cpp
-struct InsertOneResult {
-    bool acknowledged;
-    Bson inserted_id;
-    Document raw_result;
-};
+using IndexedBson = std::pair<std::size_t, Bson>;
 
-struct InsertManyResult {
+struct WriteResult {
     bool acknowledged;
-    std::vector<Bson> inserted_ids;
-    bool ordered;
-    Document raw_result;
-};
 
-struct UpdateResult {
-    bool acknowledged;
-    std::uint64_t matched_count;
-    std::uint64_t modified_count;
-    std::optional<Bson> upserted_id;
-    Document raw_result;
-};
+    // 只在当前操作定义该计数时有值。值为 0 表示操作适用且没有对应结果。
+    std::optional<std::uint64_t> inserted_count;
+    std::optional<std::uint64_t> matched_count;
+    std::optional<std::uint64_t> modified_count;
+    std::optional<std::uint64_t> deleted_count;
 
-struct DeleteResult {
-    bool acknowledged;
-    std::uint64_t deleted_count;
-    Document raw_result;
-};
+    // pair.first 是输入操作下标。单条操作固定使用下标 0。
+    std::vector<IndexedBson> inserted_ids;
+    std::vector<IndexedBson> upserted_ids;
 
-struct BulkWriteResult {
-    bool acknowledged;
-    std::uint64_t inserted_count;
-    std::uint64_t matched_count;
-    std::uint64_t modified_count;
-    std::uint64_t deleted_count;
-    std::vector<Bson> inserted_ids;
-    std::vector<Bson> upserted_ids;
-    Document raw_result;
+    // 未收到服务端回执时为空，例如 unacknowledged write。
+    std::optional<Document> raw_result;
 };
+```
 
+字段约束固定如下。
+
+| 操作 | 有值的计数 | ID 列表 |
+|---|---|---|
+| `InsertOne` | `inserted_count` | `inserted_ids` 至多一个，下标为 0 |
+| `InsertMany` | `inserted_count` | `inserted_ids` 按输入下标记录 |
+| `UpdateOne`、`UpdateMany`、`ReplaceOne` | `matched_count`、`modified_count` | 发生 upsert 时记录 `upserted_ids` |
+| `DeleteOne`、`DeleteMany` | `deleted_count` | 空 |
+| `BulkWrite` | driver 回执提供的全部计数 | 插入和 upsert 分别按输入下标记录 |
+
+`acknowledged == false` 时不假设任何计数或 ID 已由服务端确认，`raw_result` 为空。服务端确认了零条匹配、零条修改或零条删除时，对应 optional 有值且为 0。这一区分避免把“该字段不适用”和“该操作结果为零”混在一起。
+
+`matched_count == 0`、`modified_count == 0` 和 `deleted_count == 0` 都是成功结果。它们不转换成 `NotFound` 或 infra 异常。
+
+`InsertMany` 和 `BulkWrite` 明确携带 ordered/unordered 选项。部分成功时错误结果保留请求数量、已完成数量、首个失败下标、服务端 `writeErrors` 和 `writeConcernError` 的 raw BSON。调用方必须以错误结果观察部分成功，不能根据返回错误推断“一个文档都没有写入”。
+
+### 查询结果
+
+查询结果也保留统一的回执对象，但它们不与写入结果混用。
+
+```cpp
 struct FindOneResult {
     std::optional<Document> document;
     Document raw_result;
@@ -252,12 +260,6 @@ struct CursorBatch {
     Document raw_result;
 };
 ```
-
-`matched_count == 0`、`modified_count == 0` 和 `deleted_count == 0` 都是成功结果。它们不转换成 `NotFound` 或 infra 异常。
-
-`InsertMany` 和 `BulkWrite` 明确携带 ordered/unordered 选项。部分成功时错误结果保留请求数量、已完成数量、首个失败下标、服务端 `writeErrors` 和 `writeConcernError` 的 raw BSON。调用方必须以错误结果观察部分成功，不能根据返回错误推断“一个文档都没有写入”。
-
-### 查询结果
 
 `FindOne` 未命中返回成功的 `FindOneResult`，其中 `document` 为 `std::nullopt`。`raw_result` 保存对应命令的完整服务端回执。Cursor 的每次 `NextBatch` 返回 `CursorBatch`，同时给出当前 batch、是否耗尽和本次 find/getMore 的 raw reply。
 
@@ -471,7 +473,7 @@ T1 到 T3 是第一可交付垂直切片。T4 到 T7 依次扩展能力。T8 必
 - 公共入口只包含 `MongoClient`、`Database`、`Collection`、`Document`、`Bson`、option、Result、Cursor、Session 和 Change Stream 等当前契约类型。
 - 公共头不出现 mongocxx、bsoncxx、pool、worker、thread 或 driver exception。
 - 同一 MongoClient 的多个 Database/Collection 共享 owner 资源，不随句柄数量创建 worker 或 pool。
-- 所有写 Result 保留 `acknowledged`、结构化字段和完整 `raw_result`。
+- 所有写操作统一返回 `WriteResult`，保留 `acknowledged`、适用的结构化字段和可用的完整 `raw_result`。
 - 服务端错误保留 raw BSON、code、codeName、error labels 和批量错误数组。
 - `matched_count == 0` 是正常结果，DuplicateKey、write concern、部分批量成功、网络失败、超时、取消、关闭和回复未知都有稳定分类。
 - Find、Aggregate 和 Change Stream 使用 Cursor/stream 语义，不强制无界物化。
