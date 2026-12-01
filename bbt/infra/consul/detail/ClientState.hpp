@@ -7,10 +7,10 @@
  * Client 契约注释），此处只写实现级约束：
  *   - inflight/http_closed/immediate/terminal/reason 都由 mutex 保护；closed 是
  *     原子封口位，IsClosed 无锁可读；
- *   - 三阶段发布顺序固定：在途归零（MarkSettledLocked）→ 专属 HTTP Client 封口
- *     （BeginHttpCloseLocked/CompleteHttpClose）→ 终态（MarkTerminalLocked，
- *     封口 && http_closed && inflight==0，单调不可逆）；
- *   - 锁内只登记与转移等待者，Notify/notify_all 一律锁外执行；
+ *   - 封口后不再接纳操作，在途归零（SettledLocked）即结算；Graceful 此时才封口
+ *     专属 HTTP Client，Immediate 可以提前封口它。两者都完成才发布 adapter 终态，
+ *     专属 HTTP Client 的物理退役另等；
+ *   - 锁内发布谓词，Notify/notify_all 一律锁外执行；
  *   - Immediate 后与结果交付共用 mutex：迟到结果只能消费，不能交付成功。
  *
  * 成员一律私有：跨线程不变量不允许按字段组合改动，入口只有 Client 及其嵌套
@@ -27,10 +27,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/coroutine/sync/CoWaiter.hpp>
+#include <bbt/coroutine/sync/CoSignal.hpp>
 #include <bbt/infra/consul/Client.hpp>
 #include <bbt/infra/http/Client.hpp>
 
@@ -72,16 +71,11 @@ private:
     std::shared_ptr<HealthDeliveryPause> TakeHealthDeliveryPause();
 
     /**
-     * 终态发布（锁内调用）：仅当三条件同时成立才置位，并摘下全部协程等待者。
-     * 返回 true 表示本次发布；woken 供调用方在锁外 Notify（不持锁唤醒）。
+     * 终态发布（锁内调用）；返回 true 时由调用方在锁外唤醒。
      */
-    bool MarkTerminalLocked(std::vector<bbt::coroutine::sync::CoWaiter::SPtr>* woken);
+    bool MarkTerminalLocked();
 
-    /**
-     * 在途归零发布（锁内调用）：Graceful 只等这个谓词，不等专属 HTTP Client 的
-     * 物理退役；终态未成立时被唤醒者复查后自行重新登记。
-     */
-    bool MarkSettledLocked(std::vector<bbt::coroutine::sync::CoWaiter::SPtr>* woken);
+    bool SettledLocked() const noexcept { return closed.load() && inflight == 0; }
 
     /**
      * Graceful 等已接纳操作离开后才关闭专属 HTTP Client；Immediate 立即中断交换，
@@ -96,10 +90,9 @@ private:
     void CompleteHttpClose() noexcept;
 
     /**
-     * 锁外唤醒：宿主线程 cv + 协程等待者。Notify 对已决议/已解绑的 waiter 返回
-     * -1，无副作用，可安全重复。
+     * 锁外唤醒：宿主线程使用 CV，协程分别等责任结算和 adapter 终态。
      */
-    void WakeAll(const std::vector<bbt::coroutine::sync::CoWaiter::SPtr>& woken) noexcept;
+    void NotifyClose(bool settled, bool finished) noexcept;
 
     const std::shared_ptr<bbt::infra::http::Client> http;
     const Options options;
@@ -111,7 +104,8 @@ private:
 
     std::condition_variable idle;
 
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> co_waiters;
+    bbt::coroutine::sync::CoSignal settled_signal;
+    bbt::coroutine::sync::CoSignal terminal_signal;
     std::size_t inflight{0};
 
     std::atomic<bool> closed{false};

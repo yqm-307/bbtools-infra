@@ -1104,10 +1104,7 @@ void CaseCloseContract(Host& host)
     }
 
     /**
-     * 4) 预取消协程中的 Close：取消位已置位时 CoWaiter 入口即返回 Cancelled、
-     * Hook_Sleep 也立即返回，不能靠线程 sleep/自旋等待终态。两个预取消 Close
-     * 足以占满本套件的两个 Processer，只有真正让出 worker（bbtco_yield），
-     * ticker 与在飞操作才能推进，Close 也才能等到真实终态。
+     * 预取消的 Close 返回 Cancelled，不占住 worker，也不替在途操作结算。
      */
     {
         CannedPeer peer(response, true);
@@ -1345,6 +1342,12 @@ void CaseCloseContract(Host& host)
         release.deadline = std::chrono::steady_clock::now();
         auto pending = client.Close(release);
         CHECK(!pending && pending.error().code == ErrorCode::TimedOut);
+        auto co_pending = Await(host, [&] {
+            auto options = release;
+            options.deadline = std::chrono::steady_clock::now() + 20ms;
+            return client.Close(options);
+        });
+        CHECK(!co_pending && co_pending.error().code == ErrorCode::TimedOut);
 
         pause->resume->Notify();
         auto snapshot = Get(op);
@@ -1353,6 +1356,7 @@ void CaseCloseContract(Host& host)
         CHECK(snapshot.error().message == first.message);
         release.deadline = std::chrono::steady_clock::now() + 5s;
         CHECK(client.Close(release));
+        CHECK(Await(host, [&] { return client.Close(release); }));
         std::cout << "health delivery: response parsed, Immediate retained first cause, physical close complete\n";
     }
 

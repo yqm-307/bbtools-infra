@@ -226,7 +226,7 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
 
 /**
  * 获取或建立 session（在调用方协程内；并发同 target 只建一次）。
- * CoWaiter 只有一个等待位；各等待方分片检查同一结果，独立响应期限和取消。
+ * 完成或 owner 封口广播给各等待方；各自的期限和取消独立仲裁。
  */
 result<std::shared_ptr<SessionCore>> GetSession(
     std::shared_ptr<SessionOwnerState> owner,
@@ -271,27 +271,20 @@ result<std::shared_ptr<SessionCore>> GetSession(
         }
     }
     if (!mine) {
-        auto self = bbt::coroutine::sync::CoWaiter::Create();
-        for (;;) {
-            {
-                std::lock_guard<std::mutex> lock(owner->mu);
-                if (owner->closed) {
-                    return R::err(Err(ErrorCode::Closed, "owner closed"));
-                }
-                if (completion->outcome) {
-                    return *completion->outcome;
-                }
-            }
-            if (RpcClock::now() >= deadline) {
-                return R::err(
-                    detail::TcpCallError(
-                        std::make_error_code(std::errc::timed_out), "session establish wait timed out", false));
-            }
-            const auto status = self->Wait({std::min(deadline, RpcClock::now() + 10ms)});
-            if (status != WaitStatus::TimedOut) {
-                return R::err(WaitFailure(status, "session establish wait ended"));
-            }
+        const auto status = completion->ready.Wait({deadline});
+        if (status == WaitStatus::TimedOut) {
+            return R::err(
+                detail::TcpCallError(
+                    std::make_error_code(std::errc::timed_out), "session establish wait timed out", false));
         }
+        if (status != WaitStatus::Completed) {
+            return R::err(WaitFailure(status, "session establish wait ended"));
+        }
+        std::lock_guard<std::mutex> lock(owner->mu);
+        if (owner->closed) {
+            return R::err(Err(ErrorCode::Closed, "owner closed"));
+        }
+        return *completion->outcome;
     }
 
     /**
@@ -323,6 +316,7 @@ result<std::shared_ptr<SessionCore>> GetSession(
         }
         owner->close_signal->Notify();
     }
+    completion->ready.Notify();
     return *completion->outcome;
 }
 

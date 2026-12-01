@@ -872,19 +872,15 @@ static void WriteOutputReuse()
      * 8) 发送错误直接由返回元组表达，用 EPIPE sink 制造真实写失败。
      */
     {
-        auto failed_state = std::make_shared<ConnectionState>(4, 4096, 4096, 4, nullptr);
+        std::promise<void> registered;
+        auto registration = registered.get_future();
+        auto hooks = std::make_shared<TestHooks>();
+        hooks->Arm(HookPoint::AfterWriteRegistered, [&] { registered.set_value(); }, true);
+        auto failed_state = std::make_shared<ConnectionState>(4, 4096, 4096, 4, nullptr, nullptr, hooks);
         Connection failed_conn = ConnectionTestAccess::Make(failed_state);
         std::atomic<int> failed_result{-1};
         auto failed_task = Task([&] {
-            std::thread pump([&] {
-                std::this_thread::sleep_for(20ms);
-                failed_state->PumpWrites(4, 4096, [](const std::string_view*, std::size_t, std::size_t) -> ssize_t {
-                    errno = EPIPE;
-                    return -1;
-                });
-            });
             const auto report = CoTcpConnection{failed_conn}.Write("boom", Until(2000ms));
-            pump.join();
             const auto wait_error = std::get<1>(report);
             const auto sent = std::get<0>(report);
 
@@ -894,6 +890,11 @@ static void WriteOutputReuse()
             if (wait_error.value() == EPIPE && sent == 0) {
                 failed_result.store(0);
             }
+        });
+        Get(registration);
+        failed_state->PumpWrites(4, 4096, [](const std::string_view*, std::size_t, std::size_t) -> ssize_t {
+            errno = EPIPE;
+            return -1;
         });
         Get(failed_task);
         CHECK(failed_result.load() == 0);
@@ -2153,6 +2154,122 @@ static void AcceptConfiguration()
     std::cout << "accept_configuration run_gate/phase_matrix/coexist/full/resume=ok\n";
 }
 
+static void WaiterCreateFailure()
+{
+    StartRuntime(2);
+    constexpr auto no_buffer = std::errc::no_buffer_space;
+
+    {
+        WaitSet set;
+        std::vector<bbt::coroutine::sync::CoWaiter::SPtr> keep;
+        static_assert(WaitSet::kMaxWaiters == 256);
+        for (std::size_t i = 0; i < WaitSet::kMaxWaiters; ++i) {
+            auto waiter = CreateWaiter();
+            CHECK(set.Add(WaitLane::Data, waiter));
+            keep.push_back(std::move(waiter));
+        }
+        bool registered = false;
+        WaitChangeResult failed;
+        WaitChangeResult full;
+        auto task = Task([&] {
+            const std::function<bool()> ready = [] {
+                return true;
+            };
+            const std::function<void()> on_added = [&] {
+                registered = true;
+            };
+            g_fail_alloc = true;
+            try {
+                failed = WaitChange(set, WaitLane::Data, Until(500ms), ready, {}, on_added);
+            } catch (...) {
+                g_fail_alloc = false;
+                throw;
+            }
+            g_fail_alloc = false;
+            full = WaitChange(set, WaitLane::Data, Until(500ms), ready, {}, on_added);
+        });
+        Get(task);
+        CHECK(failed.problem == WaitProblem::CreateFailed);
+        CHECK(full.problem == WaitProblem::RegisterFull);
+        CHECK(!registered);
+        CHECK(set.Add(WaitLane::Write, keep.front()));
+    }
+
+    {
+        auto hooks = std::make_shared<TestHooks>();
+        auto state = std::make_shared<ConnectionState>(1, 4096, 1024, 4, nullptr, nullptr, hooks);
+        CoTcpConnection connection{ConnectionTestAccess::Make(state)};
+
+        /**
+         * Publish after WouldBlock, before waiter creation: the failed read must leave the new bytes intact.
+         */
+        hooks->Arm(
+            HookPoint::BeforeDataWaiter,
+            [&] { CHECK(state->AppendReceived("payload").status == ReadStatus::Ok); },
+            true);
+        hooks->FailOnce(FaultPoint::CreateWaiter);
+        auto task = Task([&] {
+            auto [data, error] = connection.Read(Until(500ms));
+            CHECK(error == no_buffer && data.Empty());
+            CHECK(state->Inspect().readable_bytes == 7);
+            auto [retry_data, retry_error] = connection.Read(Until(500ms));
+            std::string text;
+            retry_data.AppendTo(text);
+            CHECK(!retry_error && text == "payload");
+        });
+        Get(task);
+    }
+
+    for (const bool full : {true, false}) {
+        auto hooks = std::make_shared<TestHooks>();
+        auto state = std::make_shared<ConnectionState>(2, 4096, 4, 4, nullptr, nullptr, hooks);
+        CoTcpConnection connection{ConnectionTestAccess::Make(state)};
+        std::uint64_t warm_id = 0;
+        if (full)
+            CHECK(!state->SubmitWrite("warm", warm_id));
+        hooks->FailOnce(FaultPoint::CreateWaiter);
+        auto task = Task([&] {
+            const auto [sent, error] = connection.Write("next", Until(500ms));
+            CHECK(error == no_buffer && sent == 0);
+        });
+        Get(task);
+        CHECK(state->HasPendingWrites() == full);
+        if (full) {
+            CHECK(state->ActiveOpCount() == 1);
+        } else {
+            CHECK(state->CanAcceptWrite(4));
+        }
+    }
+
+    {
+        Engine engine{std::make_shared<NullHandler>()};
+        EngineTestAccess::ArmFault(engine, FaultPoint::CreateWaiter);
+        CHECK(!engine.EnableAcceptHandoff(1));
+        EngineRunner runner(engine, ServerConfig(Loopback(0), 1));
+        CHECK(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 3000ms));
+        auto task = Task([&] {
+            const auto failure = engine.CoAccept(Until(500ms));
+            CHECK(failure.error == no_buffer && !failure.connection.Valid());
+        });
+        Get(task);
+        CHECK(engine.CountConnections() == 0);
+
+        std::vector<Address> addresses;
+        CHECK(!engine.LocalAddresses(addresses) && addresses.size() == 1);
+        auto client = ConnectClient(addresses.front());
+        auto retry = Task([&] {
+            auto accepted = engine.CoAccept(Until(3000ms));
+            CHECK(!accepted.error && accepted.connection.Valid());
+            const auto empty = engine.CoAccept(Until(40ms));
+            CHECK(empty.error == std::errc::timed_out && !empty.connection.Valid());
+            (void)accepted.connection.Close();
+        });
+        Get(retry);
+        runner.CloseAndJoin();
+        CHECK(!runner.error);
+    }
+}
+
 #include "ProcessRuntimeTestMain.hpp"
 
 static void DumpBacktrace(int signal_number)
@@ -2183,6 +2300,8 @@ static int RunCases(int argc, char** argv)
             ConnectFailureCleanup();
         } else if (test == "accept_configuration") {
             AcceptConfiguration();
+        } else if (test == "waiter_create_failure") {
+            WaiterCreateFailure();
         } else {
             throw std::runtime_error("unknown test: " + test);
         }

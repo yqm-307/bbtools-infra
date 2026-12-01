@@ -221,6 +221,7 @@ struct McpStdioTransport::Impl {
     std::size_t m_admitted = 0;
     std::shared_ptr<StdioTestPause> m_test_recheck;
     std::shared_ptr<StdioTestPause> m_test_release;
+    std::shared_ptr<StdioTestAccess::WriterCancel> m_test_writer_cancel;
 
     void PauseForTest(bool release)
     {
@@ -230,10 +231,12 @@ struct McpStdioTransport::Impl {
             pause = std::move(release ? m_test_release : m_test_recheck);
         }
         if (pause) {
-            pause->reached.store(true, std::memory_order_release);
             CombinedWaitOptions wait;
             wait.deadline = DeadlineAfter(std::chrono::seconds{10});
-            (void)pause->resume->Wait(wait);
+            (void)pause->resume->Wait(wait, [&] {
+                pause->reached.store(true, std::memory_order_release);
+                return true;
+            });
         }
     }
 
@@ -260,7 +263,7 @@ struct McpStdioTransport::Impl {
     /**
      * 队列信号等待（纯信号 + Deadline 兜底）
      *
-     * Completed=被唤醒 / TimedOut=预算到 / Cancelled=封口 /
+     * Completed=复查容量或封口 / TimedOut=预算到 / Cancelled=运行时取消 /
      * InvalidContext=非协程上下文（调用方据此立即丢弃）。
      *
      * 登记 waiter 与容量重查必须在同一临界区：否则「Enqueue 确认满队」与
@@ -273,7 +276,7 @@ struct McpStdioTransport::Impl {
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             if (m_output_sealed)
-                return CombinedWaitStatus::Cancelled;
+                return CombinedWaitStatus::Completed;
             m_space_waiters.push_back(waiter);
             if (m_queue_bytes + frame_size <= m_options.max_pending_bytes) {
                 m_space_waiters.pop_back();
@@ -282,9 +285,7 @@ struct McpStdioTransport::Impl {
         }
         CombinedWaitOptions wait;
         wait.deadline = DeadlineAfter(budget);
-        const auto status = waiter->Wait(wait);
-        ForgetWaiter(m_space_waiters, waiter);
-        return status;
+        return WaitRegistered(m_space_waiters, waiter, wait);
     }
 
     CombinedWaitStatus WaitData()
@@ -292,26 +293,57 @@ struct McpStdioTransport::Impl {
         auto waiter = CoWaiter::Create();
         {
             std::lock_guard<std::mutex> lock(m_mtx);
-            if (m_output_sealed || m_input_sealed)
-                return CombinedWaitStatus::Cancelled;
+            if (m_output_sealed || (m_input_sealed && m_admitted == 0) || !m_queue.empty())
+                return CombinedWaitStatus::Completed;
             m_data_waiters.push_back(waiter);
         }
         CombinedWaitOptions wait;
         wait.deadline = DeadlineAfter(m_options.wait_granularity);
-        const auto status = waiter->Wait(wait);
-        ForgetWaiter(m_data_waiters, waiter);
-        return status;
+        return WaitRegistered(m_data_waiters, waiter, wait);
     }
 
-    void ForgetWaiter(std::vector<CoWaiter::SPtr>& registry, const CoWaiter::SPtr& waiter)
+    CombinedWaitStatus WaitRegistered(
+        std::vector<CoWaiter::SPtr>& registry,
+        const CoWaiter::SPtr& waiter,
+        const CombinedWaitOptions& options)
     {
-        std::lock_guard<std::mutex> lock(m_mtx);
-        for (auto it = registry.begin(); it != registry.end(); ++it) {
-            if (*it == waiter) {
-                registry.erase(it);
-                return;
+        std::shared_ptr<StdioTestAccess::WriterCancel> cancel;
+        const auto status = waiter->Wait(options, [&] {
+            bool woken;
+            {
+                std::lock_guard<std::mutex> lock(m_mtx);
+                woken = std::find(registry.begin(), registry.end(), waiter) == registry.end();
+                if (m_test_writer_cancel && !woken) {
+                    const auto wait = m_test_writer_cancel->wait;
+                    using WriterWait = StdioTestAccess::WriterWait;
+                    if ((wait == WriterWait::EmptyQueue && &registry == &m_data_waiters)
+                        || (wait == WriterWait::WritableFd && options.want_writeable))
+                        cancel = std::move(m_test_writer_cancel);
+                }
             }
+
+            /**
+             * Notify 早于运行时登记时没有可唤醒的事件，登记后补发。
+             */
+            if (woken)
+                waiter->Notify();
+            if (cancel) {
+
+                /**
+                 * 登记回调仍在 writer 所在 worker 的 Resume 中；不把借用对象交给测试线程。
+                 */
+                cancel->registered.store(true, std::memory_order_release);
+                cancel->request_cancel();
+            }
+            return true;
+        });
+        if (cancel)
+            cancel->returned_cancelled.store(status == CombinedWaitStatus::Cancelled, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            registry.erase(std::remove(registry.begin(), registry.end(), waiter), registry.end());
         }
+        return status;
     }
 
     /**
@@ -364,7 +396,7 @@ struct McpStdioTransport::Impl {
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             if (m_output_sealed || (!writeable && m_input_sealed))
-                return CombinedWaitStatus::Cancelled;
+                return CombinedWaitStatus::Completed;
             m_fd_waiters.push_back(waiter);
         }
         CombinedWaitOptions wait;
@@ -372,9 +404,7 @@ struct McpStdioTransport::Impl {
         wait.want_readable = !writeable;
         wait.want_writeable = writeable;
         wait.deadline = DeadlineAfter(m_options.wait_granularity);
-        const auto status = waiter->Wait(wait);
-        ForgetWaiter(m_fd_waiters, waiter);
-        return status;
+        return WaitRegistered(m_fd_waiters, waiter, wait);
     }
 
     void WakeFdWaiters() { Wake(m_fd_waiters); }
@@ -387,7 +417,9 @@ struct McpStdioTransport::Impl {
      * 绝不阻塞调用方。首次封口的结束帧改用该次 Close 的绝对期限（m_seal_deadline），
      * 不再为每帧续 write_deadline。
      */
-    bool Enqueue(std::string frame)
+    enum class EnqueueResult { Queued, Discarded, Cancelled };
+
+    EnqueueResult Enqueue(std::string frame)
     {
         bbt::coroutine::Deadline deadline = DeadlineAfter(m_options.write_deadline);
         {
@@ -402,7 +434,7 @@ struct McpStdioTransport::Impl {
                 std::lock_guard<std::mutex> lock(m_mtx);
                 if (m_output_sealed) {
                     ++m_abandoned_frames;
-                    return false;
+                    return EnqueueResult::Discarded;
                 }
                 if (m_queue_bytes + frame.size() <= m_options.max_pending_bytes) {
                     m_queue_bytes += frame.size();
@@ -425,7 +457,7 @@ struct McpStdioTransport::Impl {
                  * 队列非空：Graceful 等待者复查谓词
                  */
                 WakeSettleWaiters();
-                return true;
+                return EnqueueResult::Queued;
             }
             auto remaining =
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
@@ -433,21 +465,22 @@ struct McpStdioTransport::Impl {
                 std::lock_guard<std::mutex> lock(m_mtx);
                 if (m_output_sealed) {
                     ++m_abandoned_frames;
-                    return false;
+                    return EnqueueResult::Discarded;
                 }
                 NoteDropLocked("write deadline exceeded");
-                return false;
+                return EnqueueResult::Discarded;
             }
             const auto status = WaitSpace(frame.size(), remaining);
             if (status == CombinedWaitStatus::InvalidContext) {
                 std::lock_guard<std::mutex> lock(m_mtx);
                 NoteDropLocked("no coroutine context");
-                return false;
+                return EnqueueResult::Discarded;
             }
-
-            /**
-             * Completed/Cancelled/TimedOut 都回到循环复查。
-             */
+            if (status == CombinedWaitStatus::Cancelled) {
+                std::lock_guard<std::mutex> lock(m_mtx);
+                ++m_abandoned_frames;
+                return EnqueueResult::Cancelled;
+            }
         }
     }
 
@@ -476,6 +509,8 @@ struct McpStdioTransport::Impl {
          */
         {
             std::lock_guard<std::mutex> lock(m_mtx);
+            if (m_input_sealed || m_output_sealed)
+                return false;
             ++m_admitted;
         }
 
@@ -489,8 +524,10 @@ struct McpStdioTransport::Impl {
             oversized ? std::string_view(raw).substr(0, m_options.max_line_bytes)
                       : std::string_view(raw).substr(begin, end - begin));
         if (outcome) {
-            if (outcome.value().has_response)
-                Enqueue(outcome.value().response + "\n");
+            if (outcome.value().has_response && Enqueue(outcome.value().response + "\n") == EnqueueResult::Cancelled) {
+                CancelIo();
+                return false;
+            }
             return true;
         }
 
@@ -505,7 +542,10 @@ struct McpStdioTransport::Impl {
             return false;
         }
         const auto failure = ToProtocolFailure(error);
-        Enqueue(MakeErrorResponse(std::nullopt, failure).Serialize() + "\n");
+        if (Enqueue(MakeErrorResponse(std::nullopt, failure).Serialize() + "\n") == EnqueueResult::Cancelled) {
+            CancelIo();
+            return false;
+        }
         return true;
     }
 
@@ -514,11 +554,13 @@ struct McpStdioTransport::Impl {
      */
     void FinishAdmitted()
     {
+        bool wake_data;
         {
             std::lock_guard<std::mutex> lock(m_mtx);
-            if (m_admitted != 0)
-                --m_admitted;
+            wake_data = --m_admitted == 0 && m_input_sealed;
         }
+        if (wake_data)
+            WakeDataWaiters();
         WakeSettleWaiters();
     }
 
@@ -554,7 +596,7 @@ struct McpStdioTransport::Impl {
         while (!dispatch_closed) {
             {
                 std::lock_guard<std::mutex> lock(m_mtx);
-                if (m_input_sealed)
+                if (m_input_sealed || m_output_sealed)
                     break;
             }
             const ssize_t n = ::syscall(SYS_read, m_in_fd, buffer.data(), buffer.size());
@@ -588,7 +630,10 @@ struct McpStdioTransport::Impl {
             if (errno == EINTR)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                WaitFd(m_in_fd, false);
+                if (WaitFd(m_in_fd, false) == CombinedWaitStatus::Cancelled) {
+                    CancelIo();
+                    break;
+                }
 
                 /**
                  * 复查 sealed 后再试 read（登记先于 EAGAIN，无边丢失）
@@ -636,7 +681,7 @@ struct McpStdioTransport::Impl {
                     m_queue.pop_front();
                     m_queue_bytes -= frame.size();
                     m_writing = true;
-                } else if (m_output_sealed || m_input_sealed) {
+                } else if (m_output_sealed || (m_input_sealed && m_admitted == 0)) {
 
                     /**
                      * 无新帧可来（EOF/封队）且队列已排空
@@ -647,7 +692,10 @@ struct McpStdioTransport::Impl {
             if (exit_now)
                 break;
             if (frame.empty()) {
-                WaitData();
+                if (WaitData() == CombinedWaitStatus::Cancelled) {
+                    CancelIo();
+                    break;
+                }
                 continue;
             }
 
@@ -658,6 +706,7 @@ struct McpStdioTransport::Impl {
             WakeSpaceWaiters();
             std::size_t offset = 0;
             bool failed = false;
+            bool cancelled = false;
 
             /**
              * SIGPIPE 按线程屏蔽：写端读侧已关时 syscall 得到 EPIPE 而非进程终止。
@@ -667,6 +716,11 @@ struct McpStdioTransport::Impl {
             ::sigaddset(&block, SIGPIPE);
             const bool mask_ok = ::pthread_sigmask(SIG_BLOCK, &block, &old) == 0;
             while (offset < frame.size()) {
+                {
+                    std::lock_guard<std::mutex> lock(m_mtx);
+                    if (m_output_sealed)
+                        break;
+                }
                 const ssize_t n = ::syscall(SYS_write, m_out_fd, frame.data() + offset, frame.size() - offset);
                 if (n > 0) {
                     offset += static_cast<std::size_t>(n);
@@ -682,26 +736,14 @@ struct McpStdioTransport::Impl {
                 if (n < 0 && errno == EINTR)
                     continue;
                 if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    if (WaitFd(m_out_fd, true) == CombinedWaitStatus::Cancelled) {
-
-                        /**
-                         * 封口放弃在途帧计入 abandoned（与写错误路径、封队清队
-                         * 同口径：封口时被放弃的未发输出帧都算，不只在队列内的残帧）。
-                         */
-                        std::lock_guard<std::mutex> lock(m_mtx);
-                        ++m_abandoned_frames;
+                    cancelled = WaitFd(m_out_fd, true) == CombinedWaitStatus::Cancelled;
+                    if (cancelled)
                         break;
-                    }
                     continue;
                 }
                 {
                     std::lock_guard<std::mutex> lock(m_mtx);
                     m_write_failed = true;
-
-                    /**
-                     * 当前帧无法完成
-                     */
-                    ++m_abandoned_frames;
                 }
                 std::fprintf(stderr, "bbt.mcp.stdio: stdout write error (errno=%d)\n", errno);
                 failed = true;
@@ -711,7 +753,13 @@ struct McpStdioTransport::Impl {
                 ::pthread_sigmask(SIG_SETMASK, &old, nullptr);
             {
                 std::lock_guard<std::mutex> lock(m_mtx);
+                if (offset < frame.size())
+                    ++m_abandoned_frames;
                 m_writing = false;
+            }
+            if (cancelled) {
+                CancelIo();
+                break;
             }
             WakeSettleWaiters();
             if (failed)
@@ -767,6 +815,7 @@ struct McpStdioTransport::Impl {
         WakeSpaceWaiters();
         WakeFdWaiters();
         WakeSettleWaiters();
+        TryFinishTeardown();
         return true;
     }
 
@@ -793,14 +842,21 @@ struct McpStdioTransport::Impl {
         WakeSettleWaiters();
     }
 
+    void CancelIo()
+    {
+        PublishReason(MakeError(ErrorCode::Cancelled, "mcp.stdio: I/O coroutine cancelled"), "mcp.stdio: cancelled");
+        ForceAbandon();
+        BeginSeal(std::nullopt);
+    }
+
     /**
-     * reader/writer 均退出后才卸 sink、还原 fd；超时不转移或抹除责任。
+     * 订阅终结且 reader/writer 均退出后才卸 sink、还原 fd；超时不转移或抹除责任。
      */
     void TryFinishTeardown()
     {
         {
             std::lock_guard<std::mutex> lock(m_mtx);
-            if (!(m_reader_exited && m_writer_exited))
+            if (!(m_input_sealed && m_reader_exited && m_writer_exited))
                 return;
         }
         {
@@ -896,6 +952,17 @@ std::shared_ptr<StdioTestPause> StdioTestAccess::Pause(McpStdioTransport& transp
     std::lock_guard<std::mutex> lock(transport.m_impl->m_mtx);
     (stage == Stage::Release ? transport.m_impl->m_test_release : transport.m_impl->m_test_recheck) = pause;
     return pause;
+}
+
+std::shared_ptr<const StdioTestAccess::WriterCancel> StdioTestAccess::CancelOnWriterWait(
+    McpStdioTransport& transport,
+    WriterWait wait,
+    std::function<void()> cancel_current)
+{
+    auto cancel = std::make_shared<WriterCancel>(wait, std::move(cancel_current));
+    std::lock_guard<std::mutex> lock(transport.m_impl->m_mtx);
+    transport.m_impl->m_test_writer_cancel = cancel;
+    return cancel;
 }
 
 bool StdioTestAccess::OnlyWritingFrame(const McpStdioTransport& transport)

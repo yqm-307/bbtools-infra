@@ -289,7 +289,7 @@ public:
     {
     }
 
-    ~McpEventBody() override { Detach(); }
+    ~McpEventBody() override { Cancel(); }
 
     /**
      * 挂载会话 sink（Start 前调用；weak_ptr 防 UAF：body 析构后晚到帧只落
@@ -307,74 +307,26 @@ public:
     bbt_co_async(result<StreamStart>) Start(const bbt::coroutine::WaitOptions& options) override
     {
         return bbt_co_bind([this, options]() -> result<StreamStart> {
-            const auto status = WaitEvent(options);
-            {
-                std::lock_guard<std::mutex> lock(m_mtx);
-                if (m_cancelled)
-                    return result<StreamStart>::err(MakeMcpHttpError(ErrorCode::Closed, "mcp.http.stream_closed"));
-                if (!m_queue.empty())
-                    return result<StreamStart>::ok(MakeSseStart(PopLocked()));
+            auto chunk = NextChunk(options);
+            if (!chunk) {
+                auto error = std::move(chunk).error();
+                CloseStream(error.code);
+                return result<StreamStart>::err(std::move(error));
             }
-            if (status == CombinedWaitStatus::InvalidContext)
-                return result<StreamStart>::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.stream_context"));
-            if (status == CombinedWaitStatus::TimedOut)
-                return result<StreamStart>::err(MakeMcpHttpError(ErrorCode::TimedOut, "mcp.http.stream_start"));
-
-            /**
-         * Completed（被 keepalive tick 到点唤醒且无帧）→ 注释块开头。
-         */
-            return result<StreamStart>::ok(MakeSseStart(std::string(kKeepaliveChunk)));
+            return result<StreamStart>::ok(MakeSseStart(std::move(chunk).value().value_or(std::string{})));
         });
     }
 
     bbt_co_async(result<std::optional<std::string>>) Next(const bbt::coroutine::WaitOptions& options) override
     {
-        return bbt_co_bind([this, options]() -> result<std::optional<std::string>> {
-            for (;;) {
-                {
-                    std::lock_guard<std::mutex> lock(m_mtx);
-                    if (!m_queue.empty())
-                        return result<std::optional<std::string>>::ok(std::optional<std::string>{PopLocked()});
-                    if (m_eof)
-                        return result<std::optional<std::string>>::ok(std::optional<std::string>{});
-                    if (m_cancelled)
-                        return result<std::optional<std::string>>::err(
-                            MakeMcpHttpError(ErrorCode::Closed, "mcp.http.stream_closed"));
-                }
-                const auto status = WaitEvent(options);
-                if (status == CombinedWaitStatus::InvalidContext)
-                    return result<std::optional<std::string>>::err(
-                        MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.stream_context"));
-
-                /**
-             * Completed / TimedOut(tick 到点) / Cancelled（防御）→ loop 复查；
-             * 空队时按 tick 语义产出 keepalive 注释块。
-             */
-                {
-                    std::lock_guard<std::mutex> lock(m_mtx);
-                    if (m_queue.empty() && !m_eof && !m_cancelled)
-                        return result<std::optional<std::string>>::ok(
-                            std::optional<std::string>{std::string(kKeepaliveChunk)});
-                }
-            }
-        });
+        return bbt_co_bind([this, options] { return NextChunk(options); });
     }
 
     /**
      * http 层 commit 后错误/写失败/Close 的唯一取消点（幂等）：封队、卸 sink、
      * 断连驱动订阅结束。Cancel 后不再交付任何帧。
      */
-    void Cancel() noexcept override
-    {
-        {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            if (m_cancelled)
-                return;
-            m_cancelled = true;
-        }
-        Detach();
-        WakeAll();
-    }
+    void Cancel() noexcept override { CloseStream(ErrorCode::Closed); }
 
     /**
      * sink 出口（任意线程，从不阻塞）：满即丢帧 + 计数 + 限量 stderr 诊断。
@@ -383,7 +335,7 @@ public:
     {
         {
             std::lock_guard<std::mutex> lock(m_mtx);
-            if (m_cancelled || m_eof)
+            if (m_close_code || m_eof)
                 return;
             if (m_queue.size() >= m_max_events) {
                 ++m_dropped;
@@ -446,46 +398,88 @@ private:
         return out;
     }
 
-    void Detach()
+    ErrorCode CloseStream(ErrorCode code) noexcept
     {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            if (m_close_code)
+                return *m_close_code;
+            m_close_code = code;
+            m_queue.clear();
+        }
         m_session->SetNotificationSink(McpSession::NotificationSink{});
-
-        /**
-         * 断连驱动订阅结束
-         */
         m_session->EndAllSubscriptions();
-        std::lock_guard<std::mutex> lock(m_mtx);
-        m_closed = true;
+        WakeAll();
+        return code;
     }
 
-    /**
-     * 空队挂起：min(options.deadline, now+keepalive_tick)；被 Push/WakeAll
-     * Notify 唤醒为 Completed。挂起期间被 Cancel → 唤醒后由 m_cancelled 分支收口。
-     */
-    CombinedWaitStatus WaitEvent(const bbt::coroutine::WaitOptions& options)
+    static Error StreamError(ErrorCode code)
     {
-        auto waiter = CoWaiter::Create();
-        {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            if (m_cancelled || m_closed)
-                return CombinedWaitStatus::Cancelled;
-            if (!m_queue.empty() || m_eof)
-                return CombinedWaitStatus::Completed;
-            m_waiters.push_back(waiter);
+        switch (code) {
+        case ErrorCode::Closed:
+            return MakeMcpHttpError(code, "mcp.http.stream_closed");
+        case ErrorCode::Cancelled:
+            return MakeMcpHttpError(code, "mcp.http.stream_cancelled");
+        case ErrorCode::TimedOut:
+            return MakeMcpHttpError(code, "mcp.http.stream_deadline");
+        case ErrorCode::InvalidContext:
+            return MakeMcpHttpError(code, "mcp.http.stream_context");
+        default:
+            return MakeMcpHttpError(code, "mcp.http.stream_wait_failed");
         }
-        CombinedWaitOptions wait;
+    }
+
+    result<std::optional<std::string>> NextChunk(const bbt::coroutine::WaitOptions& options)
+    {
+        using Chunk = result<std::optional<std::string>>;
         const auto tick = std::chrono::steady_clock::now() + m_keepalive;
-        wait.deadline = std::min(options.deadline, tick);
-        const auto status = waiter->Wait(wait);
-        {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            for (auto it = m_waiters.begin(); it != m_waiters.end(); ++it)
-                if (*it == waiter) {
-                    m_waiters.erase(it);
-                    break;
+        for (;;) {
+            CoWaiter::SPtr waiter;
+            {
+                std::unique_lock<std::mutex> lock(m_mtx);
+                if (m_close_code)
+                    return Chunk::err(StreamError(*m_close_code));
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= options.deadline) {
+                    lock.unlock();
+                    return Chunk::err(StreamError(ErrorCode::TimedOut));
                 }
+                if (!m_queue.empty())
+                    return Chunk::ok(std::optional<std::string>{PopLocked()});
+                if (m_eof)
+                    return Chunk::ok(std::nullopt);
+                if (now >= tick)
+                    return Chunk::ok(std::optional<std::string>{std::string(kKeepaliveChunk)});
+                waiter = CoWaiter::Create();
+                m_waiters.push_back(waiter);
+            }
+            CombinedWaitOptions wait;
+            wait.deadline = std::min(options.deadline, tick);
+            const auto status = waiter->Wait(wait, [&] {
+                bool woken;
+                {
+                    std::lock_guard<std::mutex> lock(m_mtx);
+                    woken = std::find(m_waiters.begin(), m_waiters.end(), waiter) == m_waiters.end();
+                }
+
+                /**
+                 * Notify 早于运行时登记时没有可唤醒的事件，登记后补发。
+                 */
+                if (woken)
+                    waiter->Notify();
+                return true;
+            });
+            {
+                std::lock_guard<std::mutex> lock(m_mtx);
+                m_waiters.erase(std::remove(m_waiters.begin(), m_waiters.end(), waiter), m_waiters.end());
+            }
+            if (status == CombinedWaitStatus::Cancelled)
+                return Chunk::err(StreamError(ErrorCode::Cancelled));
+            if (status == CombinedWaitStatus::InvalidContext)
+                return Chunk::err(StreamError(ErrorCode::InvalidContext));
+            if (status != CombinedWaitStatus::Completed && status != CombinedWaitStatus::TimedOut)
+                return Chunk::err(StreamError(ErrorCode::RuntimeUnavailable));
         }
-        return status;
     }
 
     void WakeAll()
@@ -498,14 +492,6 @@ private:
         for (auto& waiter : woken)
             waiter->Notify();
     }
-
-    /**
-     * Start 延迟体：等首帧（ack 先于一切事件）或 keepalive tick，交付 SSE 起始。
-     */
-
-    /**
-     * Next 延迟体：帧/EOF/取消/期限/keepalive tick 的循环复查与交付。
-     */
 
     std::shared_ptr<McpSession> m_session;
     std::size_t m_max_events;
@@ -523,14 +509,29 @@ private:
      * 结束帧已交付，下次 Next → EOF
      */
     bool m_eof = false;
-    bool m_closed = false;
-    bool m_cancelled = false;
+    std::optional<ErrorCode> m_close_code;
     std::vector<CoWaiter::SPtr> m_waiters;
 };
 
 // clang-format off
 }
 // clang-format on
+
+/**
+ * Internal assembly also used by the transport contract test.
+ */
+std::shared_ptr<http::ResponseBody> MakeMcpEventBody(
+    const std::shared_ptr<McpSession>& session,
+    std::deque<std::string> frames,
+    std::size_t max_events,
+    std::chrono::milliseconds keepalive)
+{
+    auto body = std::make_shared<McpEventBody>(session, max_events, keepalive);
+    for (const auto& frame : frames)
+        body->Push(frame);
+    body->Attach();
+    return body;
+}
 
 struct McpHttpTransport::Impl {
     Impl(std::shared_ptr<McpServer> server, std::shared_ptr<net::Engine> engine, McpHttpOptions options)
@@ -780,17 +781,13 @@ struct McpHttpTransport::Impl {
                  * 直接进 body 队列。ack_sent 已在 HandleFrame 内置位，之后
                  * PublishResourceChanged 的事件经 sink 路由，无窗口丢失。
                  */
-                auto body =
-                    std::make_shared<McpEventBody>(session, m_options.max_stream_events, m_options.keepalive_interval);
-                {
-                    std::lock_guard<std::mutex> lock(captured->mutex);
-                    while (!captured->frames.empty()) {
-                        body->Push(captured->frames.front());
-                        captured->frames.pop_front();
-                    }
-                }
-                body->Attach();
-                return result<ServerReply>::ok(ServerReply{std::shared_ptr<http::ResponseBody>(body)});
+                std::lock_guard<std::mutex> lock(captured->mutex);
+                return result<ServerReply>::ok(
+                    ServerReply{MakeMcpEventBody(
+                        session,
+                        std::move(captured->frames),
+                        m_options.max_stream_events,
+                        m_options.keepalive_interval)});
             }
             return result<ServerReply>::ok(ServerReply{Empty(202)});
         }

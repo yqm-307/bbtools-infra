@@ -1,5 +1,5 @@
 /**
- * RPC 检查点（SessionHooks）的实现：未注册直过、Pause 分片等待、ThrowOnce
+ * RPC 检查点（SessionHooks）的实现：未注册直过、Pause 等待终态、ThrowOnce
  * 固定标签抛出。挂起只在库自己的 CoWaiter 上，不执行用户代码。
  */
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
@@ -52,6 +52,8 @@ result<void> SessionHookAccess::Checkpoint(SessionHooks& hooks, HookPoint point,
     std::uint64_t generation = 0;
     HookAction action = HookAction::Pause;
     bbt::coroutine::Deadline expires = bbt::coroutine::Deadline::max();
+    std::optional<SessionHooks::PauseWaits::iterator> pause;
+    std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
     {
         std::lock_guard<std::mutex> lock(hooks.m_mu);
         if (hooks.m_closed) {
@@ -71,6 +73,10 @@ result<void> SessionHookAccess::Checkpoint(SessionHooks& hooks, HookPoint point,
         generation = state.generation;
         action = state.action;
         expires = state.expires_at;
+        if (action == HookAction::Pause) {
+            waiter = bbt::coroutine::sync::CoWaiter::Create();
+            pause = state.pauses.insert(state.pauses.end(), {generation, gate.server, gate.session, waiter});
+        }
         ++state.entered;
         ++state.in_flight;
     }
@@ -78,7 +84,7 @@ result<void> SessionHookAccess::Checkpoint(SessionHooks& hooks, HookPoint point,
     /**
      * 所有出口（正常、超时、取消、封口、抛出）都归还 in_flight。
      */
-    Flight flight{hooks, index};
+    Flight flight{hooks, index, pause};
     if (action == HookAction::ThrowOnce) {
         {
             std::lock_guard<std::mutex> lock(hooks.m_mu);
@@ -98,36 +104,62 @@ result<void> SessionHookAccess::Checkpoint(SessionHooks& hooks, HookPoint point,
         }
         throw HookInjectedFailure{};
     }
-    return PauseUntil(hooks, index, generation, expires, gate);
+    return PauseUntil(hooks, index, generation, expires, *waiter, gate);
 }
 
 void SessionHookAccess::Close(SessionHooks& hooks) noexcept
 {
-    std::lock_guard<std::mutex> lock(hooks.m_mu);
-    hooks.m_closed = true;
-    for (auto& state : hooks.m_points) {
-        state.armed = false;
+    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> waiters;
+    {
+        std::lock_guard<std::mutex> lock(hooks.m_mu);
+        hooks.m_closed = true;
+        for (auto& state : hooks.m_points) {
+            state.armed = false;
+            for (const auto& pause : state.pauses) {
+                waiters.push_back(pause.waiter);
+            }
+        }
     }
+    for (auto& waiter : waiters)
+        waiter->Notify();
 }
 
-void SessionHookAccess::Leave(SessionHooks& hooks, std::size_t index) noexcept
+void SessionHookAccess::NotifyClosing(
+    SessionHooks& hooks,
+    const ServerState* server,
+    const SessionCore* session) noexcept
+{
+    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> waiters;
+    {
+        std::lock_guard<std::mutex> lock(hooks.m_mu);
+        for (const auto& state : hooks.m_points) {
+            for (const auto& pause : state.pauses) {
+                if ((!server || pause.server == server) && (!session || pause.session == session)) {
+                    waiters.push_back(pause.waiter);
+                }
+            }
+        }
+    }
+    for (auto& waiter : waiters)
+        waiter->Notify();
+}
+
+SessionHookAccess::Flight::~Flight()
 {
     std::lock_guard<std::mutex> lock(hooks.m_mu);
     auto& state = hooks.m_points[index];
-    if (state.in_flight != 0) {
-        --state.in_flight;
+    if (pause) {
+        state.pauses.erase(*pause);
     }
+    --state.in_flight;
 }
 
-/**
- * Pause 的等待循环：每片重新取 min(操作期限, 注册到期, now + 10ms)，
- * 并在每片前后检查库对象终态。每片都不持 hook 锁。
- */
 result<void> SessionHookAccess::PauseUntil(
     SessionHooks& hooks,
     std::size_t index,
     std::uint64_t generation,
     bbt::coroutine::Deadline expires,
+    bbt::coroutine::sync::CoWaiter& waiter,
     const HookGate& gate)
 {
 
@@ -149,43 +181,38 @@ result<void> SessionHookAccess::PauseUntil(
         }
         return nullptr;
     };
-    auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+    const auto still_paused = [&] {
+        std::lock_guard<std::mutex> lock(hooks.m_mu);
+        auto& state = hooks.m_points[index];
+        if (state.armed && state.generation == generation && RpcClock::now() >= expires) {
+            state.armed = false;
+        }
+        return !hooks.m_closed && state.armed && state.generation == generation;
+    };
     for (;;) {
         if (const char* reason = closed_reason()) {
             return ErrV(ErrorCode::Closed, reason);
         }
-        bool paused = false;
-        {
-            std::lock_guard<std::mutex> lock(hooks.m_mu);
-            if (hooks.m_closed) {
-                return ErrV(ErrorCode::Closed, "hook owner closed");
-            }
-            auto& state = hooks.m_points[index];
-            if (state.armed && RpcClock::now() >= state.expires_at) {
-                state.armed = false;
-            }
-            paused = state.armed && state.generation == generation;
-        }
-
-        /**
-         * 注销/替换/到期：解除暂停。
-         */
-        if (!paused) {
+        if (!still_paused()) {
             break;
         }
         const auto now = RpcClock::now();
         if (now >= gate.deadline) {
             return ErrV(ErrorCode::TimedOut, "hook pause: operation deadline");
         }
-        const auto slice = std::min({gate.deadline, expires, now + SessionHooks::kPauseSlice});
-        const auto status = waiter->Wait({slice});
+        auto deadline = std::min(gate.deadline, expires);
+        if (gate.channel && !gate.session) {
+            deadline = std::min(deadline, now + SessionHooks::kHandshakeProgressSlice);
+        }
+        const auto status = waiter.WaitWithCallback({deadline}, [&] {
+            if (closed_reason() || !still_paused()) {
+                waiter.Notify();
+            }
+            return true;
+        });
         switch (status) {
         case bbt::coroutine::WaitStatus::Completed:
         case bbt::coroutine::WaitStatus::TimedOut:
-
-            /**
-             * 本片结束，下一片重新检查注册与终态
-             */
             break;
         case bbt::coroutine::WaitStatus::Cancelled:
             return ErrV(ErrorCode::Cancelled, "hook pause: cancelled");
@@ -202,6 +229,12 @@ result<void> SessionHookAccess::PauseUntil(
      */
     if (const char* reason = closed_reason()) {
         return ErrV(ErrorCode::Closed, reason);
+    }
+    {
+        std::lock_guard<std::mutex> lock(hooks.m_mu);
+        if (hooks.m_closed) {
+            return ErrV(ErrorCode::Closed, "hook owner closed");
+        }
     }
     if (RpcClock::now() >= gate.deadline) {
         return ErrV(ErrorCode::TimedOut, "hook pause: operation deadline");

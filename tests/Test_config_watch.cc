@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <sys/syscall.h>
 #include <thread>
@@ -1013,6 +1014,46 @@ BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
         bbt::infra::CloseOptions{
             bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}});
     BOOST_REQUIRE(stopped);
+}
+
+BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
+{
+    using namespace std::chrono_literals;
+    using bbt::infra::CloseOptions;
+    BOOST_REQUIRE(EnsureRuntime());
+
+    auto source = std::make_shared<MemorySource>("app", "server");
+    source->Set(Map({{"a", "1"}}));
+    auto cb = std::make_shared<BlockingCallback>();
+    auto created = Watcher::Create(
+        source,
+        [cb](const WatchEvent& event) {
+            (*cb)(event);
+            throw std::runtime_error("test callback failure");
+        },
+        WatchOptions{1h, true});
+    BOOST_REQUIRE(created);
+    auto watcher = std::move(created).value();
+    BOOST_REQUIRE(WaitUntil([&] { return cb->entered.load(); }, 3000));
+
+    auto co_result = std::make_shared<std::atomic_int>(0);
+    bool registered = false;
+    bbtco_noexcept(&registered) [watcher, co_result]() {
+        const auto closed = watcher->Close(CloseOptions::Graceful(std::chrono::steady_clock::now() + 3s));
+        co_result->store(closed ? 1 : -1);
+    };
+    const bool sealed = registered && WaitUntil([&] { return watcher->IsClosed(); }, 3000);
+    BOOST_CHECK_EQUAL(co_result->load(), 0);
+    cb->Release();
+    BOOST_REQUIRE(sealed);
+
+    auto options = CloseOptions::Graceful(std::chrono::steady_clock::now() + 3s);
+    options.wait_release = true;
+    const auto released = watcher->Close(options);
+    BOOST_CHECK_MESSAGE(released, (released ? "" : released.error().message));
+    BOOST_REQUIRE(WaitUntil([&] { return co_result->load() != 0; }, 3000));
+    BOOST_CHECK_EQUAL(co_result->load(), 1);
+    BOOST_CHECK_EQUAL(cb->calls.load(), 1);
 }
 
 /**

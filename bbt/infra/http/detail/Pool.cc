@@ -333,8 +333,7 @@ void ConnectionPool::State::RetireLocked(Entry& entry)
 {
 
     /**
-     * 已 Reserving 的拨号条目在拨号成功后才拿到连接：此处仍要请求
-     * 关闭一次（幂等），不能让封口后的新连接逃过退役。
+     * 拨号中可能还没有连接可关。先标记退役，DialReserved 交付迟到连接时再请求关闭。
      */
     entry.phase = Entry::Phase::Retiring;
     if (entry.connection.Valid()) {
@@ -428,8 +427,8 @@ void ConnectionPool::State::SweepLocked()
     const auto now = std::chrono::steady_clock::now();
     for (auto it = entries.begin(); it != entries.end();) {
         auto& entry = *it;
-        if (entry->phase == Entry::Phase::Retiring) {
-            const bool released = entry->connection.Valid() ? entry->connection.Released() : entry->reclaim.Released();
+        if (entry->phase == Entry::Phase::Retiring && entry->reclaim) {
+            const bool released = entry->connection.Valid() ? entry->connection.Released() : entry->reclaim->Released();
 
             /**
              * 只消费 net 真实物理回收凭据，逻辑 Closed 不释放名额；
@@ -494,9 +493,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             entry->address = address;
             state->entries.push_back(std::move(entry));
 
-            /**
-             * deque 引用稳定
-             */
+            /* 锁外拨号尚未交回 reclaim，SweepLocked 不会擦除此条目。 */
             Entry* dial_entry = state->entries.back().get();
             lock.unlock();
             return DialReserved(state, dial_entry, deadlines);
@@ -622,10 +619,13 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
         dialed =
             state->engine->CoDial(dial_entry->address, {StageDeadline(deadlines.connect_timeout, deadlines.total)});
         error = dialed.error;
+        if (!error && state->before_dial_handoff_for_test) {
+            state->before_dial_handoff_for_test();
+        }
     }
     std::lock_guard<std::mutex> lock(state->mutex);
+    dial_entry->reclaim = std::move(dialed.reclaim);
     if (error) {
-        dial_entry->reclaim = std::move(dialed.reclaim);
         state->RetireLocked(*dial_entry);
         if (error == std::errc::operation_canceled) {
             return result<Lease>::err(MakeError(ErrorCode::Cancelled, "http pool: connect cancelled"));
@@ -642,7 +642,6 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
         return result<Lease>::err(NetToError(error, "http pool: connect failed: " + error.message()));
     }
     dial_entry->connection = dialed.connection.Raw();
-    dial_entry->reclaim = std::move(dialed.reclaim);
     if (state->phase != Phase::Open) {
         state->RetireLocked(*dial_entry);
         return result<Lease>::err(state->ClosedErrorLocked());

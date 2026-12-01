@@ -900,7 +900,7 @@ void PoolClose()
 
 /**
  * CloseOptions：值校验、借出责任排空、超时保留、自等待拒绝、首因固定、
- * 升级与物理收口；单 worker 下分片等待让同 worker 任务推进。
+ * 升级与物理收口；单 worker 下关闭等待不阻塞其他任务。
  */
 void CloseOptionsCase()
 {
@@ -928,6 +928,9 @@ void CloseOptionsCase()
     bbt::infra::CloseOptions unbounded_wait = bbt::infra::CloseOptions::Immediate();
     unbounded_wait.wait_release = true;
     ExpectCode(host.Call([&] { return pool->Close(unbounded_wait); }), ErrorCode::InvalidArgument);
+    ExpectCode(
+        pool->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 1s)),
+        ErrorCode::InvalidContext);
     CHECK(!pool->IsClosed());
 
     /**
@@ -988,7 +991,7 @@ void CloseOptionsCase()
         Get(pulse);
 
         /**
-         * 单 worker 下 Co 分片没有阻塞 pulse
+         * 单 worker 下 Co 等待没有阻塞 pulse
          */
         CHECK(ticks.load() >= 5);
     }

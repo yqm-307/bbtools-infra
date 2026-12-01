@@ -30,22 +30,16 @@ void MongoIoEngine::Seal() noexcept
     m_stopped = true;
 }
 
-bool MongoIoEngine::Started() const noexcept
-{
-    std::lock_guard<std::mutex> lk(m_post_mtx);
-    return m_io.has_value();
-}
-
-bool CloseWaiters::Add(const bbt::coroutine::sync::CoWaiter::SPtr& waiter)
+bool OperationWaiterRegistry::Register(const bbt::coroutine::sync::CoWaiter::SPtr& waiter)
 {
     std::lock_guard<std::mutex> lk(m_mtx);
-    if (m_closed)
+    if (m_sealed)
         return false;
     m_waiters.push_back(waiter);
     return true;
 }
 
-void CloseWaiters::Remove(const bbt::coroutine::sync::CoWaiter* waiter) noexcept
+void OperationWaiterRegistry::Unregister(const bbt::coroutine::sync::CoWaiter* waiter) noexcept
 {
     std::lock_guard<std::mutex> lk(m_mtx);
     for (auto it = m_waiters.begin(); it != m_waiters.end(); ++it) {
@@ -56,22 +50,11 @@ void CloseWaiters::Remove(const bbt::coroutine::sync::CoWaiter* waiter) noexcept
     }
 }
 
-void CloseWaiters::CloseAndWakeAll() noexcept
-{
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> wake;
-    {
-        std::lock_guard<std::mutex> lk(m_mtx);
-        m_closed = true;
-        wake.swap(m_waiters);
-    }
-    for (auto& waiter : wake)
-        waiter->Notify();
-}
-
-bool CloseWaiters::Closed() const noexcept
+void OperationWaiterRegistry::Seal() noexcept
 {
     std::lock_guard<std::mutex> lk(m_mtx);
-    return m_closed;
+    m_sealed = true;
+    m_waiters.clear();
 }
 
 bool ManagedCloseState::BeginClose() noexcept
@@ -82,10 +65,7 @@ bool ManagedCloseState::BeginClose() noexcept
 
 void ManagedCloseState::MarkClosed() noexcept
 {
-    if (m_phase.exchange(kClosed) == kClosed)
-        return;
-    if (m_hook)
-        m_hook();
+    m_phase.store(kClosed);
 }
 
 Error WaitStatusToError(bbt::coroutine::WaitStatus status)

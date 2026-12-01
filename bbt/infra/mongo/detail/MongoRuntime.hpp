@@ -15,13 +15,13 @@
  * 与 payload 保活到物理收口。
  *
  * 请求完成（请求完成契约）：一次业务调用内部走 CoWaiter::WaitWithCallback
- * 范式——登记等待事件 → 在 on_registered 内登记 CloseWaiters 并做一次
+ * 范式——登记等待事件 → 在 on_registered 内登记 operation waiter 并做一次
  * 入队投递 → 挂起；响应/结果放 op state，每个 op 只向业务交付一次终态
  * （CAS 落定）。pending（未派发）op 遇 Close 直接从队列摘出、不发送；
  * 已派发 op 先交付逻辑终态，迟到 driver 结果只消费不交付。
  *
  * 物理清理（逻辑结果与物理清理分离）：
- * - op 在 finished 且后端不再访问（phase==kDone）才离开 m_ops；
+ * - op 在结果发布并 Notify 后，且后端不再访问（phase==kDone），才离开 m_ops；
  * - m_io_dead && m_ops 空 && worker 全退 ⇒ 只唤醒排空等待（DrainNotify）；
  * - 唯一配对 finalizer 在 Start 成功发布前前置创建：成功启动的 owner 从启动
  * 当刻起就有确定回收责任，关闭与最后引用都不再依赖临时创建线程。封口/引用
@@ -129,12 +129,11 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
     bbt::coroutine::sync::CoWaiter::SPtr sig;
     std::optional<result<MongoOpOutcome>> outcome;
 
-    /**
-     * 首次发布即逻辑终态：Finish 经 CAS 保证只落定一次（worker 完成
-     * 回投为主，调用方超时与 close 收口路径可能在其它线程触发）。
-     */
-    std::atomic_bool finished{false};
     std::atomic<Phase> phase{Phase::kQueued};
+
+    bool IsFinishing() const noexcept { return m_publication.load() != Publication::kPending; }
+
+    bool IsPublished() const noexcept { return m_publication.load() == Publication::kPublished; }
 
     MongoOp(
         std::shared_ptr<MongoRuntime> rt,
@@ -146,8 +145,7 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
     /**
      * 可在任意线程调用：首次落定者独占 outcome 写入并唤醒等待者；
      * 完成/deadline/owner close 竞争时先到者的逻辑终态不被覆盖。
-     * 早退分支也做 MaybeUnregister：phase=kDone 可能由另一收口路径在
-     * finished 置位之后才落定，两条路径都要汇到反登记检查。
+     * 发布路径与 phase=kDone 路径都检查反登记，不能假定谁先到达。
      */
     void Finish(result<MongoOpOutcome> r) noexcept;
 
@@ -155,6 +153,16 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
      * 定义在 MongoRuntime 完整类型之后（UnregisterOp 需要）。
      */
     void MaybeUnregister();
+
+private:
+    friend struct MongoOpPublicationTest;
+
+    enum class Publication { kPending, kPublishing, kPublished };
+    std::atomic<Publication> m_publication{Publication::kPending};
+
+    bool TryClaimPublication() noexcept;
+
+    void PublishOutcome(result<MongoOpOutcome> r) noexcept;
 };
 
 /**
@@ -396,7 +404,7 @@ private:
     bool AllOpsPublished() const noexcept;
 
     /**
-     * Graceful 等待：已提交 op 发布结果后唤醒（Teardown 末尾与 DrainNotify 两处）。
+     * 逻辑发布或物理回收推进后，唤醒等待者复查各自的谓词。
      */
     void WakePublishWaiters() noexcept;
 
@@ -440,6 +448,8 @@ private:
     static void Dispose(MongoRuntime* self) noexcept;
 
 private:
+    friend struct MongoOp;
+
     mongo::MongoRuntimeConfig m_config;
     bbt::coroutine::CoObjectInfo m_info;
     ManagedCloseState m_close;
@@ -475,20 +485,20 @@ private:
      */
     std::atomic<std::size_t> m_spawn_fail_at{kSpawnFailNone};
 
-    /**
-     * Close 有界排空等待（m_ops_mtx + 谓词「op 清空且 worker 全退」）。
+    /*
+     * Finalizer 原生排空等待（m_ops_mtx + 谓词「op 清空且 worker 全退」）。
      */
     std::condition_variable m_drain_cv;
 
-    /**
-     * 挂起业务等待者登记：Close 在此唤醒全部在册等待者（跨线程安全）。
+    /*
+     * 关闭只封口；每个业务等待者由自己的 op 发布结果时唤醒。
      */
-    CloseWaiters m_waiters;
+    OperationWaiterRegistry m_waiters;
 
-    /**
+    /*
      * 关闭进度等待（已提交 op 发布逻辑终态 / 物理回收完成）：Co 域分片等待位 +
      * 宿主线程条件变量。谓词读 m_ops（m_ops_mtx）与 m_close（原子），登记用
-     * m_publish_mtx；事件方（Publish、Teardown、finalizer）先落定状态再唤醒，
+     * m_publish_mtx；事件方（Finish、Teardown、finalizer）先落定状态再唤醒，
      * 故「登记后复查谓词」即可闭合丢唤醒窗口（锁序：publish → ops，反向不存在）。
      */
     mutable std::mutex m_publish_mtx;

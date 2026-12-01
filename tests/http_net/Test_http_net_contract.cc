@@ -11,6 +11,18 @@
 
 #include <cctype>
 
+namespace bbt::infra::http::detail {
+struct ConnectionPoolTestAccess {
+    static void SetBeforeDialHandoff(ConnectionPool& pool, std::function<void()> barrier)
+    {
+        pool.m_state->before_dial_handoff_for_test = std::move(barrier);
+    }
+};
+
+// clang-format off
+}
+// clang-format on
+
 using namespace http_net_test;
 namespace http = bbt::infra::http;
 
@@ -971,6 +983,51 @@ void CloseOptionsCo()
     std::cout << "http close(Graceful+wait_release) Co slices advanced pulse on single worker\n";
 }
 
+void ImmediateDuringDial()
+{
+    Watchdog watchdog;
+    HttpPeer peer;
+    Host host;
+    auto pool = std::make_shared<http::detail::ConnectionPool>(host.engine, http::PoolLimits{}, 1024, std::nullopt);
+    auto entered = std::make_shared<std::promise<void>>();
+    auto arrival = entered->get_future();
+    auto resume = std::make_shared<bbt::coroutine::sync::CoSignal>();
+    http::detail::ConnectionPoolTestAccess::SetBeforeDialHandoff(*pool, [entered, resume] {
+        entered->set_value();
+        CHECK(resume->Wait({Until(5s).deadline}) == bbt::coroutine::WaitStatus::Completed);
+    });
+
+    const http::detail::Origin origin{"http", "127.0.0.1", static_cast<std::uint16_t>(peer.port())};
+    auto acquire = host.Submit([pool, origin, address = peer.address()] {
+        return bbt_co_await pool->Acquire(
+            origin,
+            address,
+            http::detail::ResolveDeadlines(
+                http::PreparedRequest{}, Until().deadline, std::chrono::steady_clock::now()));
+    });
+    Get(arrival);
+    CHECK(pool->Stats().dialing == 1);
+    CHECK(pool->Close(bbt::infra::CloseOptions::Immediate()));
+
+    /*
+     * 扣住已经成功的 net 拨号，验证 Close 后的 sweep 不会把默认 receipt 当成回收证明。
+     * 用已到期限触发一次确定的检查，不靠延时撞窗口。
+     */
+    const auto stopped = pool->WaitStopped(std::chrono::steady_clock::now());
+    CHECK(!stopped && stopped.error().code == ErrorCode::TimedOut);
+    const auto retained = pool->Stats();
+    CHECK(retained.budget == 1 && retained.retiring == 1);
+
+    resume->Notify();
+    const auto acquired = Get(acquire);
+    CHECK(!acquired && acquired.error().code == ErrorCode::Closed);
+    CHECK(host.Call([&] { return pool->WaitStopped(Until().deadline); }));
+    CHECK(pool->Stats().budget == 0);
+    CHECK(host.engine->CountConnections() == 0);
+    peer.Stop();
+    host.Finish();
+}
+
 int Run(int argc, char** argv)
 {
     Watchdog watchdog;
@@ -1012,6 +1069,8 @@ int Run(int argc, char** argv)
             ClientShutdownInterruptedByClose();
         } else if (test_case == "close_options_co") {
             CloseOptionsCo();
+        } else if (test_case == "immediate_during_dial") {
+            ImmediateDuringDial();
         } else if (test_case == "bad_stream_retire") {
             BadStreamRetire();
         } else if (test_case == "keepalive_expiry") {

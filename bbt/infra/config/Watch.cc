@@ -1,7 +1,7 @@
 #include <bbt/infra/config/Watch.hpp>
 
 #include <algorithm>
-#include <atomic>
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -15,20 +15,8 @@
 
 #include "bbt/infra/config/detail/CloseSupport.hpp"
 
-/**
- * 按实际使用的符号引入 coroutine 头：执行域判定（本地协程 id / Processer）、
- * 协程注册与退出（g_scheduler / bbtco_noexcept）、睡眠与唤醒（CoWaiter / Hook_Sleep）、
- * 对象信息（CreateObjectInfo）。
- */
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/detail/Define.hpp>
-#include <bbt/coroutine/detail/Hook.hpp>
-#include <bbt/coroutine/detail/LocalThread.hpp>
-#include <bbt/coroutine/detail/Processer.hpp>
 #include <bbt/coroutine/detail/Scheduler.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
-#include <bbt/coroutine/sync/CoWaiter.hpp>
-#include <bbt/coroutine/syntax/SyntaxMacro.hpp>
 
 #include <bbt/infra/detail/CloseWait.hpp>
 
@@ -37,10 +25,8 @@ namespace bbt::infra::config {
 namespace {
 
 /**
- * 轮询协程退出记号：寿命独立于 Impl——协程帧与 Impl 各持一份 shared_ptr，
- * 协程退出时无条件 Signal（即使 weak 已失效、Impl 已销毁），不靠
- * weak_ptr 消失或提前 MarkClosed 伪造已退出。本不变量只有这一处完整说明，
- * 其余引用处用短句指向本类型。
+ * native 宿主的退出记号：由轮询任务的捕获对象析构时落定，不由逻辑封口或
+ * 协程内 RunWatchLoop 返回前落定。记号独立于 Impl 的生命周期。
  */
 class LoopExitSignal {
 public:
@@ -107,7 +93,7 @@ public:
     /* 在途回调（同一时刻最多一个，轮询协程内联执行）；Close(Graceful) 等它归零。 */
     bool callback_inflight{false};
 
-    /* 轮询协程 id，自等待判定用；协程启动时落定。 */
+    /* 由 gate 保护；用于拒绝回调自等待。 */
     std::uint64_t poll_co_id{0};
 
     /* 首个关闭原因，gate 保护。 */
@@ -120,15 +106,23 @@ public:
     std::condition_variable callback_done;
 
     /*
-     * 轮询协程的睡眠等待位（单等待者）+ 关闭期等待者登记。等待位与等待集合在
-     * park 期间由协程帧上的 lambda 捕获持强引用——恢复时协程会回到
-     * CoWaiter::WaitWithCallback 内部继续执行，等待位在 park 期间不得析构。
+     * 关闭是一次性事实，轮询任务持有信号，在 Impl 释放后仍能安全完成等待。
      */
-    bbt::coroutine::sync::CoWaiter::SPtr sleeper;
-    std::shared_ptr<config_detail::CloseWaiters> close_waiters;
+    std::shared_ptr<bbt::coroutine::sync::CoSignal> close_signal;
 
     /* 轮询协程退出记号，与协程帧共享、独立寿命，见 LoopExitSignal。 */
     std::shared_ptr<LoopExitSignal> exit_signal;
+
+    void BeginClose(Error close_reason) noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lk(gate);
+            if (!reason)
+                reason = std::move(close_reason);
+            close.BeginClose();
+        }
+        close_signal->Notify();
+    }
 
     void PollTick()
     {
@@ -205,7 +199,17 @@ private:
                 return;
             callback_inflight = true;
         }
-        callback(event);
+        try {
+            callback(event);
+        } catch (...) {
+            FinishCallback();
+            throw;
+        }
+        FinishCallback();
+    }
+
+    void FinishCallback() noexcept
+    {
         std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
         {
             std::lock_guard<std::mutex> lk(gate);
@@ -226,27 +230,32 @@ private:
 
 namespace {
 
-/**
- * 轮询循环。
- * sleeper/exit_signal 由协程帧强持有（bbtco_noexcept 的 lambda 捕获）；捕获不
- * 涉及 Impl，因此挂起期间不钉住 source/callback。退出记号的落定不变量见
- * LoopExitSignal。
- */
-void RunWatchLoop(
-    std::weak_ptr<Watcher::Impl> weak,
-    const bbt::coroutine::sync::CoWaiter::SPtr& sleeper,
-    const std::shared_ptr<LoopExitSignal>& exit_signal)
+class PollTaskExit {
+public:
+    explicit PollTaskExit(std::shared_ptr<LoopExitSignal> signal)
+        : m_signal(std::move(signal))
+    {
+    }
+
+    ~PollTaskExit() { m_signal->Signal(); }
+
+private:
+    std::shared_ptr<LoopExitSignal> m_signal;
+};
+
+void RunWatchLoop(const std::weak_ptr<Watcher::Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal)
 {
 
     /**
      * 自等待判定依据：Close(Graceful) 在本协程内（即回调内）调用时等的是自己。
      */
-    if (auto self = weak.lock())
+    if (auto self = weak.lock()) {
+        std::lock_guard<std::mutex> lk(self->gate);
         self->poll_co_id = bbt::coroutine::GetLocalCoroutineId();
+    }
 
     for (;;) {
         std::chrono::milliseconds interval{0};
-        std::shared_ptr<config_detail::CloseWaiters> waiters;
         {
             auto self = weak.lock();
 
@@ -263,56 +272,25 @@ void RunWatchLoop(
                 break;
             self->PollTick();
             interval = self->poll_interval;
-            waiters = self->close_waiters;
 
             /**
              * 强引用在此释放：挂起期间不持有 Impl。
              */
         }
 
-        /**
-         * 有界睡眠：poll_interval 到点、或 Close 封口时唤醒。
-         * on_registered 在等待事件登记成功后、真正 park 前执行——在此登记进
-         * 关闭等待集合；Close 已开始时（Add 返回 false）自行 Notify 一次，
-         * 走 PENDING 早到路径，不丢唤醒。
-         */
-        const auto status = sleeper->WaitWithCallback(
-            bbt::coroutine::WaitOptions{std::chrono::steady_clock::now() + interval}, [waiters, sleeper]() {
-                if (!waiters->Add(sleeper))
-                    sleeper->Notify();
-
-                /**
-                 * 登记成功后照常 park；唤醒由 Add/Notify 两步决定。
-                 */
-                return true;
-            });
-        waiters->Remove(sleeper.get());
-
-        if (status == bbt::coroutine::WaitStatus::Cancelled) {
-
-            /**
-             * 轮询协程被运行时取消（本模块从不发起）：停止轮询，不空转重试。
-             */
-            break;
+        using bbt::coroutine::WaitStatus;
+        const auto status = close_signal.Wait({std::chrono::steady_clock::now() + interval});
+        if (status == WaitStatus::TimedOut)
+            continue;
+        if (status != WaitStatus::Completed) {
+            if (auto self = weak.lock()) {
+                self->BeginClose(MakeError(
+                    status == WaitStatus::Cancelled ? ErrorCode::Cancelled : ErrorCode::RuntimeUnavailable,
+                    "config watcher: poll wait ended without close notification"));
+            }
         }
-        if (status == bbt::coroutine::WaitStatus::InvalidContext || status == bbt::coroutine::WaitStatus::AlreadyWaiting
-            || status == bbt::coroutine::WaitStatus::RuntimeUnavailable) {
-
-            /**
-             * 未真正挂起（事件登记失败/等待位残留/上下文异常）：退化为一次
-             * Hook_Sleep，避免立即重试空转；下一拍照常重查封口态。
-             */
-            bbtco_sleep(static_cast<int>(interval.count()));
-        }
+        break;
     }
-
-    /**
-     * 退出落定：物理退出只在此处发生——置 Closed（幂等）并无条件落定退出记号，
-     * 见 LoopExitSignal。Close 自身不代劳任何一步。
-     */
-    if (auto self = weak.lock())
-        self->close.MarkClosed();
-    exit_signal->Signal();
 }
 
 // clang-format off
@@ -373,20 +351,34 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
         return result<SPtr>::err(
             MakeError(ErrorCode::RuntimeUnavailable, "config watcher: coroutine runtime unavailable"));
     }
-    impl->sleeper = bbt::coroutine::sync::CoWaiter::Create();
-    impl->close_waiters = std::make_shared<config_detail::CloseWaiters>();
+    impl->close_signal = std::make_shared<bbt::coroutine::sync::CoSignal>();
     impl->exit_signal = std::make_shared<LoopExitSignal>();
     impl->source = std::move(source);
     impl->callback = std::move(callback);
-    impl->poll_interval = options.poll_interval;
+
+    /**
+     * CoSignal 将达到 int 毫秒上限的等待视为无限；最大合法间隔最多提前 1ms。
+     */
+    impl->poll_interval =
+        std::min(options.poll_interval, std::chrono::milliseconds{std::numeric_limits<int>::max() - 1});
     impl->deliver_initial = options.deliver_initial;
 
     const std::weak_ptr<Impl> weak = impl;
-    const auto sleeper = impl->sleeper;
-    const auto exit_signal = impl->exit_signal;
+    const auto close_signal = impl->close_signal;
+
+    /* Context 在终态让出后析构任务闭包；闭包只弱持有 Impl，不钉住 source/callback。 */
+    const auto exit = std::make_shared<PollTaskExit>(impl->exit_signal);
     bool registered = false;
-    bbtco_noexcept(&registered) [weak, sleeper, exit_signal]() {
-        RunWatchLoop(weak, sleeper, exit_signal);
+    bbtco_noexcept(&registered) [exit, weak, close_signal]() {
+        (void)exit;
+        try {
+            RunWatchLoop(weak, *close_signal);
+        } catch (...) {
+            if (auto self = weak.lock())
+                self->BeginClose(MakeError(ErrorCode::InternalError, "config watcher: poll loop threw"));
+        }
+        if (auto self = weak.lock())
+            self->close.MarkClosed();
     };
     if (!registered)
         return result<SPtr>::err(
@@ -397,24 +389,7 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
 
 void Watcher::_BeginClose(Error reason) noexcept
 {
-    auto* impl = m_impl.get();
-    if (impl == nullptr)
-        return;
-
-    /* 首因发布与 BeginClose 构成「回调起点线性化点」，见 gate 不变量。 */
-    bool first = false;
-    {
-        std::lock_guard<std::mutex> lk(impl->gate);
-        if (!impl->reason)
-            impl->reason = std::move(reason);
-        first = impl->close.BeginClose();
-    }
-
-    /**
-     * 原子封口并唤醒在册等待者。
-     */
-    if (first)
-        impl->close_waiters->CloseAndWakeAll();
+    m_impl->BeginClose(std::move(reason));
 }
 
 std::optional<Error> Watcher::CloseReason() const noexcept

@@ -19,11 +19,9 @@ namespace bbt::infra::rpc {
 
 using namespace std::chrono_literals;
 using bbt::coroutine::WaitStatus;
-using bbt::coroutine::sync::CoWaiter;
 
 namespace {
 
-constexpr auto kAdmissionIdlePoll = 25ms;
 constexpr auto kReplyWriteBudget = 30s;
 constexpr std::size_t kAdmissionWorkerStackBytes = 128 * 1024;
 
@@ -84,7 +82,7 @@ void detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueueImpl> impl)
                     return;
                 }
             }
-            const auto status = impl->signal->WaitWithCallback({RpcClock::now() + kAdmissionIdlePoll}, [impl] {
+            const auto status = impl->signal->WaitWithCallback({}, [impl] {
                 bool ready;
                 {
                     std::lock_guard<std::mutex> lock(impl->mu);
@@ -95,7 +93,7 @@ void detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueueImpl> impl)
                 }
                 return true;
             });
-            if (status != WaitStatus::Completed && status != WaitStatus::TimedOut) {
+            if (status != WaitStatus::Completed) {
                 // 无法继续等待时拒新，但已进 FIFO 的项仍由本 worker 归还。
                 std::lock_guard<std::mutex> lock(impl->mu);
                 impl->closed = true;

@@ -106,7 +106,8 @@ struct CoRedisPool::State {
      * 首个关闭原因固定
      */
     std::optional<Error> close_reason;
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
+    bbt::coroutine::sync::CoSignal graceful_ready;
+    bbt::coroutine::sync::CoWaiter::SPtr release_progress = bbt::coroutine::sync::CoWaiter::Create();
     std::function<void(int)> wait_hook;
     std::vector<Slot> slots;
 
@@ -190,6 +191,33 @@ struct CoRedisPool::State {
      * Handed 表示责任移交给下一等待者，计数不变。
      */
     enum class RequeueResult { Idle, Handed, Discarded };
+
+    void NotifyGracefulReadyLocked() noexcept
+    {
+
+        /**
+         * 封口后不能新增借用。Immediate 也结束 Graceful 等待，但不等于归零。
+         */
+        if (closed && (borrowed == 0 || immediate)) {
+            graceful_ready.Notify();
+        }
+    }
+
+    void NotifyReleaseProgressLocked() noexcept
+    {
+        if (release_progress) {
+            release_progress->Notify();
+        }
+    }
+
+    void SettleBorrowLocked() noexcept
+    {
+        --borrowed;
+        if (closed && borrowed == 0) {
+            NotifyGracefulReadyLocked();
+            NotifyReleaseProgressLocked();
+        }
+    }
 
     RequeueResult RequeueLocked(std::shared_ptr<CoRedisCli> client, std::size_t index)
     {
@@ -286,8 +314,8 @@ void CoRedisPool::Borrow::GiveBack()
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         result = state_->RequeueLocked(client, index_);
-        if (result != State::RequeueResult::Handed && state_->borrowed != 0) {
-            --state_->borrowed;
+        if (result != State::RequeueResult::Handed) {
+            state_->SettleBorrowLocked();
         }
         if (borrower_ != 0) {
             if (const auto it = state_->borrowers.find(borrower_); it != state_->borrowers.end()) {
@@ -296,7 +324,6 @@ void CoRedisPool::Borrow::GiveBack()
                 }
             }
         }
-        state_->close_signal->Notify();
     }
     if (result == State::RequeueResult::Discarded) {
         (void)client->Close();
@@ -323,10 +350,7 @@ void CoRedisPool::Borrow::Retire()
             }
         }
     }
-    if (state_->borrowed != 0) {
-        --state_->borrowed;
-    }
-    state_->close_signal->Notify();
+    state_->SettleBorrowLocked();
 }
 
 CoRedisPool::CoRedisPool(std::shared_ptr<State> state) noexcept
@@ -419,6 +443,9 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
                 }
                 std::lock_guard<std::mutex> lock(state->mutex);
                 state->connecting = false;
+                if (state->closed) {
+                    state->NotifyReleaseProgressLocked();
+                }
             }
         } cleanup{state, established};
 
@@ -448,6 +475,9 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
             auto client = std::move(created).value();
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->closed) {
+                    return result<void>::err(ClosedError());
+                }
                 auto& owned = state->owned_clients;
                 owned.erase(
                     std::remove_if(owned.begin(), owned.end(), [](const auto& old) { return old->Released(); }),
@@ -477,7 +507,13 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
             for (const auto target : targets) {
                 state->slots[target].client = std::move(established[cursor++]);
                 state->slots[target].alive = true;
-                state->RequeueLocked(state->slots[target].client, target);
+                if (state->RequeueLocked(state->slots[target].client, target) == State::RequeueResult::Handed) {
+
+                    /**
+                     * 修复发布的是新借用责任，不是旧借用的转交。
+                     */
+                    ++state->borrowed;
+                }
             }
             state->ready = true;
         }
@@ -509,7 +545,7 @@ void CoRedisPool::_BeginClose(Error reason) noexcept
             for (auto& waiter : pending) {
                 waiter->in_queue = false;
             }
-            state->close_signal->Notify();
+            state->NotifyGracefulReadyLocked();
         }
     } catch (...) {
         return;
@@ -545,7 +581,8 @@ void CoRedisPool::_CloseConnections() noexcept
              * 含在借连接：本函数是物理关闭面
              */
             slots.swap(state->slots);
-            state->close_signal->Notify();
+            state->NotifyGracefulReadyLocked();
+            state->NotifyReleaseProgressLocked();
         }
     } catch (...) {
 
@@ -597,51 +634,34 @@ result<void> CoRedisPool::Close(const CloseOptions& options)
         return bbt::infra::detail::FinishCloseWithRelease(
             options, [state](bbt::coroutine::Deadline deadline) { return WaitStoppedOn(state, deadline); });
     }
-    bool need_seal = false;
+    _BeginClose(reason);
+    using bbt::coroutine::WaitStatus;
     {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->immediate) {
-
-            /**
-             * 已被立即关闭：仍有借出责任时如实返回首个原因；已归零则继续
-             * 完成物理关闭（下方与优雅排空共用同一收口段）。
-             */
-            if (state->borrowed != 0) {
-                return result<void>::err(
-                    state->close_reason ? *state->close_reason : MakeError(ErrorCode::Closed, "redis pool: closed"));
-            }
-        } else {
-            need_seal = true;
-        }
-    }
-    if (need_seal) {
-
-        /**
-         * 封口自身另取同一把锁，不能在持锁时调用
-         */
-        _BeginClose(reason);
-    }
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->borrowed == 0) {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        if (state->borrowed != 0 && !state->immediate) {
+            lock.unlock();
+            switch (state->graceful_ready.Wait({options.deadline})) {
+            case WaitStatus::Completed:
+            case WaitStatus::TimedOut:
                 break;
+            case WaitStatus::Cancelled:
+                return result<void>::err(MakeError(ErrorCode::Cancelled, "redis pool: close wait cancelled"));
+            case WaitStatus::InvalidContext:
+                return result<void>::err(ContextError());
+            default:
+                return result<void>::err(
+                    MakeError(ErrorCode::RuntimeUnavailable, "redis pool: close wait unavailable"));
             }
+            lock.lock();
+        }
+        if (state->borrowed != 0) {
             if (state->immediate) {
                 return result<void>::err(*state->close_reason);
             }
-        }
-        if (std::chrono::steady_clock::now() >= options.deadline) {
             return result<void>::err(
                 MakeError(ErrorCode::TimedOut, "redis pool: graceful close deadline expired; borrow retained"));
         }
-        auto waited = bbt::infra::detail::WaitCloseSlice(
-            state->close_signal, bbt::infra::detail::NextCloseSlice(options.deadline));
-        if (!waited) {
-            return result<void>::err(waited.error());
-        }
     }
-
     /**
      * 已借出责任归零：关闭池内剩余连接。
      */
@@ -649,6 +669,7 @@ result<void> CoRedisPool::Close(const CloseOptions& options)
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         slots.swap(state->slots);
+        state->NotifyReleaseProgressLocked();
     }
     for (auto& slot : slots) {
         if (slot.client) {
@@ -675,6 +696,9 @@ result<void> CoRedisPool::WaitStoppedOn(const std::shared_ptr<State>& state, bbt
         if (!state->closed) {
             return result<void>::err(MakeError(ErrorCode::InvalidArgument, "redis pool: close before WaitStopped"));
         }
+        if (state->borrowers.count(bbt::coroutine::GetLocalCoroutineId()) != 0) {
+            return result<void>::err(MakeError(ErrorCode::InvalidContext, "redis pool: cannot wait for own borrow"));
+        }
     }
     for (;;) {
         {
@@ -689,8 +713,12 @@ result<void> CoRedisPool::WaitStoppedOn(const std::shared_ptr<State>& state, bbt
         if (std::chrono::steady_clock::now() >= deadline) {
             return result<void>::err(MakeError(ErrorCode::TimedOut, "redis pool: physical stop deadline expired"));
         }
+
+        /**
+         * Engine 不向池发布 fd 退役回执；局部进展通知不能替代分片复查。
+         */
         auto waited =
-            bbt::infra::detail::WaitCloseSlice(state->close_signal, bbt::infra::detail::NextCloseSlice(deadline));
+            bbt::infra::detail::WaitCloseSlice(state->release_progress, bbt::infra::detail::NextCloseSlice(deadline));
         if (!waited) {
             return result<void>::err(waited.error());
         }
@@ -765,9 +793,7 @@ bbt_co_async(result<CoRedisPool::Borrow>)
                         if (result == State::RequeueResult::Handed) {
                             discard.reset();
                         } else {
-                            if (state->borrowed != 0) {
-                                --state->borrowed;
-                            }
+                            state->SettleBorrowLocked();
                             if (result == State::RequeueResult::Idle) {
 
                                 /**
@@ -777,7 +803,6 @@ bbt_co_async(result<CoRedisPool::Borrow>)
                             }
                         }
                     }
-                    state->close_signal->Notify();
                 }
                 if (discard) {
                     (void)discard->Close();
@@ -857,9 +882,7 @@ bbt_co_async(result<CoRedisPool::Borrow>)
                 if (result == State::RequeueResult::Handed) {
                     discard.reset();
                 } else {
-                    if (state->borrowed != 0) {
-                        --state->borrowed;
-                    }
+                    state->SettleBorrowLocked();
                     if (result == State::RequeueResult::Idle) {
 
                         /**

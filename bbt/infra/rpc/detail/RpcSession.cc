@@ -110,23 +110,12 @@ void SessionCore::OutItem::Settle::Publish(result<void> outcome)
         }
         m_outcome.emplace(std::move(outcome));
     }
-    m_waiter->Notify();
+    m_ready.Notify();
 }
 
 result<void> SessionCore::OutItem::Settle::Wait(bbt::coroutine::Deadline deadline)
 {
-    // 先由 waiter 裁定预取消和期限，登记后再取已发布的写结果。
-    const auto status = m_waiter->WaitWithCallback({deadline}, [this] {
-        bool ready;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            ready = m_outcome.has_value();
-        }
-        if (ready) {
-            m_waiter->Notify();
-        }
-        return true;
-    });
+    const auto status = m_ready.Wait({deadline});
     switch (status) {
     case WaitStatus::Completed: {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -241,7 +230,7 @@ void SessionCore::WriterLoop()
             if (dead.load()) {
                 return;
             }
-            const auto status = out_signal->WaitWithCallback({RpcClock::now() + 25ms}, [this] {
+            const auto status = out_signal->WaitWithCallback({}, [this] {
                 bool ready;
                 {
                     std::lock_guard<std::mutex> lock(out_mu);
@@ -257,7 +246,7 @@ void SessionCore::WriterLoop()
             if (dead.load()) {
                 return;
             }
-            if (status != WaitStatus::Completed && status != WaitStatus::TimedOut) {
+            if (status != WaitStatus::Completed) {
                 // 唯一 writer 无法继续等候，沿 link 终态路径归还队列和 pending。
                 Kill({});
                 return;
@@ -278,7 +267,7 @@ void SessionCore::WriterLoop()
         try {
 
             /**
-             * 固定动作检查点：未注册直接通过；Pause 在库内分片等待，不执行
+             * 固定动作检查点：未注册直接通过；Pause 在库内等待，不执行
              * 任何用户代码。失败（期限/取消/封口/注入）都是提交前确定失败。
              */
             const auto gate = detail::RunHookCheckpoint(
@@ -392,6 +381,11 @@ void SessionCore::Kill(std::error_code reason)
     if (channel->Raw().Valid()) {
         channel->RequestClose(reason == std::error_code{} ? std::make_error_code(std::errc::io_error) : reason);
     }
+
+    /**
+     * reader 观察到底层关闭也会走 Kill；先发布 dead 和连接封口，再唤醒写前 Pause。
+     */
+    detail::SessionHookAccess::NotifyClosing(*owner->hooks, nullptr, this);
 
     /**
      * committed 但无可信终态 → OutcomeUnknown；未提交 → Closed。

@@ -8,7 +8,6 @@
 #include <mutex>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/CloseOptions.hpp>
@@ -31,24 +30,12 @@ std::chrono::milliseconds Client::State::ReadBudgetForQuery(bool blocking) const
     return std::min(options.request_timeout, budget);
 }
 
-bool Client::State::MarkTerminalLocked(std::vector<bbt::coroutine::sync::CoWaiter::SPtr>* woken)
+bool Client::State::MarkTerminalLocked()
 {
-    if (terminal || inflight != 0 || !closed.load() || !http_closed) {
+    if (terminal || !SettledLocked() || !http_closed) {
         return false;
     }
     terminal = true;
-    woken->insert(woken->end(), co_waiters.begin(), co_waiters.end());
-    co_waiters.clear();
-    return true;
-}
-
-bool Client::State::MarkSettledLocked(std::vector<bbt::coroutine::sync::CoWaiter::SPtr>* woken)
-{
-    if (!closed.load() || inflight != 0) {
-        return false;
-    }
-    woken->insert(woken->end(), co_waiters.begin(), co_waiters.end());
-    co_waiters.clear();
     return true;
 }
 
@@ -106,23 +93,25 @@ std::shared_ptr<HealthDeliveryPause> ClientTestAccess::PauseHealthDelivery(const
 void Client::State::CompleteHttpClose() noexcept
 {
     (void)http->Close(CloseOptions::Immediate(MakeError(ErrorCode::Closed, "consul: owned http client closed")));
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
     bool published = false;
     {
         std::lock_guard<std::mutex> lock(mutex);
         http_closed = true;
-        published = MarkTerminalLocked(&woken);
+        published = MarkTerminalLocked();
     }
-    if (published) {
-        WakeAll(woken);
-    }
+    NotifyClose(false, published);
 }
 
-void Client::State::WakeAll(const std::vector<bbt::coroutine::sync::CoWaiter::SPtr>& woken) noexcept
+void Client::State::NotifyClose(bool settled, bool finished) noexcept
 {
-    idle.notify_all();
-    for (const auto& waiter : woken) {
-        waiter->Notify();
+    if (settled) {
+        settled_signal.Notify();
+    }
+    if (finished) {
+        terminal_signal.Notify();
+    }
+    if (settled || finished) {
+        idle.notify_all();
     }
 }
 

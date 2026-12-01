@@ -5,8 +5,8 @@
  * 契约要点：
  *   - origin（scheme/host/port）匹配；HTTP/1.1 一条连接一次一个活动请求。
  *   - 全池物理预算 entries.size()：Dialing/Active/Idle/Retiring 同列表；
- *     逻辑摘除不释放名额；成功连接只按 Released() 出账，失败拨号只按
- *     ReclaimReceipt::Released() 出账，二者都由 net 在真实物理回收后发布。
+ *     逻辑摘除不释放名额；拨号须先交回责任，之后才按连接或 receipt 的
+ *     Released() 出账（未提交的拨号无需物理回收）。
  *   - Idle stale 检查只用公开观察：Closed/ReadEof/ReadError/ReadableBytes>0；
  *     keepalive 过期惰性判定（sweep 内执行，无后台 reaper）。
  *   - 排队：有界 max_queue（满即 Overloaded）；CoWaiter 登记→锁内复查→Notify，
@@ -14,8 +14,8 @@
  *     分配行为：快路径先扫同 origin 空闲；归还把名额交给队首同 origin 等待者；
  *     不承诺严格 FIFO 公平。
  *   - 排队者唤醒源：同 origin 完整归还 handoff、封口、池超时，以及有界重试
- *     切片（默认 20ms）——预算释放（退役连接观察到 Closed 出账）没有事件源，
- *     用切片重查保证活性；只影响排队者，不在快路径引入轮询。
+ *     切片（20ms）。net 公开的 Released() 仅供查询，无可订阅的物理回收事件；
+ *     排队与 WaitStopped 各保留有界切片重查，不在快路径引入轮询。
  *   - 生命周期单向前：Open → Draining → Closed。Acquire 在同一把锁内检查
  *     状态并 inflight++；非 Open 即拒绝（Close 原因或通用 Closed）。排空只
  *     看 inflight（在途 Acquire + 未归还租借 + 排队等待者），不读条目
@@ -30,6 +30,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -174,13 +175,19 @@ public:
     PoolStats Stats() const noexcept;
 
 private:
+    friend struct ConnectionPoolTestAccess;
+
     struct Entry {
         enum class Phase { Dialing, Active, Idle, Retiring };
         Phase phase{Phase::Dialing};
+
         Origin origin;
         net::Address address;
         net::Connection connection;
-        net::ReclaimReceipt reclaim;
+
+        /* 未交回责任时为空；已确认未提交则持有无效 receipt，两者不能混用。 */
+        std::optional<net::ReclaimReceipt> reclaim;
+
         std::shared_ptr<Http11Connection> http;
         std::chrono::steady_clock::time_point expire_at{std::chrono::steady_clock::time_point::max()};
     };
@@ -221,6 +228,9 @@ private:
         std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
         Phase phase{Phase::Open};
 
+        /* 测试在启动 Acquire 前设置：成功拨号已返回、尚未交回责任的锁外屏障。 */
+        std::function<void()> before_dial_handoff_for_test;
+
         /**
          * 首个关闭原因固定，后续 Close 只补不覆盖。
          */
@@ -238,9 +248,7 @@ private:
          */
         std::unordered_map<std::uint64_t, std::size_t> operation_tasks;
 
-        /**
-         * 稳定地址：Entry 只在这条表里分配且不移动，锁内可安全持有 Entry*。
-         */
+        /* Entry 地址不随表移动；拨号交回 reclaim 前不得摘除条目。 */
         std::deque<std::unique_ptr<Entry>> entries;
 
         /**
@@ -286,7 +294,7 @@ private:
         void RetireOtherIdleLocked(const Origin& origin);
 
         /**
-         * 惰性维护：退役出账（观察到 Closed）、空闲 stale/过期退役、keepalive
+         * 惰性维护：退役出账（观察到 Released）、空闲 stale/过期退役、keepalive
          * 名额控制（保留到期时间最晚者）。只做公开观察，无副作用探测。
          */
         void SweepLocked();
@@ -303,7 +311,7 @@ private:
         const PhaseDeadlines& deadlines);
 
     /**
-     * 完成预留的 Dialing entry：锁外 Engine::CoDial，失败/封口在锁内出账。
+     * 完成预留的 Dialing entry：锁外 Engine::CoDial，锁内交回连接/receipt 或确认未提交。
      */
     static result<Lease> DialReserved(
         const std::shared_ptr<State>& state,

@@ -376,39 +376,24 @@ result<MongoOpOutcome> MongoRuntime::Submit(
     op->find_projection = std::move(find_projection);
     op->sig = sig;
 
-    /**
-     * 登记先于等待：与 Close 的 teardown 竞态的提交能被明确拒绝，且
-     * 「已登记必被终态收口」——等待者不会因 close 竞态挂住。
-     */
-    if (!RegisterOp(op))
-        return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo runtime closed"));
-
     bbt::coroutine::WaitOptions wait;
     wait.deadline = options.deadline;
 
-    /**
-     * 范式（请求完成契约）：先登记等待事件 → 在 on_registered 内登记
-     * CloseWaiters 并做唯一一次入队投递 → 随后挂起。on_registered 只在
-     * 事件登记成功后执行，其内自唤醒走 CoPollEvent PENDING 不丢唤醒；
-     * 登记失败（deadline 已过/取消/上下文非法）则不执行投递，op 也就
-     * 从未进入队列。
+    /*
+     * 事件先登记，再把 op 暴露给 Teardown：CoWaiter 不锁存登记前的通知。
+     * 已登记事件承接 Finish 对尚未 park 的协程的唤醒。事件登记失败（过期、
+     * 取消、上下文非法）时既不登记 op，也不入队。
      */
     bool dispatched = false;
     const auto status = sig->WaitWithCallback(wait, [&]() -> bool {
-        // clang-format off
-
-        /**
-         * 1) 关闭期等待者登记：Close 已开始时自行唤醒一次并立即收口。
-         */
-        // clang-format on
-        if (!m_waiters.Add(sig)) {
+        if (!m_waiters.Register(sig) || !RegisterOp(op)) {
             op->phase.store(MongoOp::Phase::kDone);
             op->Finish(result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo runtime closed")));
             return true;
         }
 
-        /**
-         * 2) 唯一一次发起型投递。接纳判定与入队同临界区：满则确定性
+        /*
+         * 唯一一次发起型投递。接纳判定与入队同临界区：满则确定性
          * Overloaded，stopping 则 Closed；接纳失败路径置 kDone 后
          * Finish，保证已登记 op 反登记。
          */
@@ -438,9 +423,9 @@ result<MongoOpOutcome> MongoRuntime::Submit(
     });
 
     /**
-     * 恢复即出账：等待位不再需要 Close 侧唤醒。
+     * 等待位已退出；若仍在 driver 中，m_ops 继续保活该 op 到物理收口。
      */
-    m_waiters.Remove(sig.get());
+    m_waiters.Unregister(sig.get());
 
     if (status == bbt::coroutine::WaitStatus::Completed) {
         if (op->outcome)
@@ -495,16 +480,16 @@ void MongoRuntime::WorkerLoop() noexcept
         }
 
         /**
-         * 已落定（deadline/取消/close）仅清除占位：phase 置 kDone 后反
-         * 登记。二次检查覆盖「取出后恰被 close 落定」的竞态，不白跑 driver。
+         * 已被 deadline/取消/close 认领时不再调用 driver；反登记仍要等发布完成。
+         * 二次检查覆盖取出后到标记 kRunning 之间的竞争。
          */
-        if (op->finished.load()) {
+        if (op->IsFinishing()) {
             op->phase.store(MongoOp::Phase::kDone);
             op->MaybeUnregister();
             continue;
         }
         op->phase.store(MongoOp::Phase::kRunning);
-        if (op->finished.load()) {
+        if (op->IsFinishing()) {
             op->phase.store(MongoOp::Phase::kDone);
             op->MaybeUnregister();
             continue;
@@ -770,11 +755,6 @@ void MongoRuntime::Publish(const std::shared_ptr<MongoOp>& op, result<MongoOpOut
          */
         op->Finish(std::move(r));
     }
-
-    /**
-     * 已提交 op 的发布可能让 Graceful 判据成立：先落定再唤醒（不丢唤醒）。
-     */
-    WakePublishWaiters();
 }
 
 /**
@@ -818,16 +798,8 @@ void MongoRuntime::RequestClose(Error reason) noexcept
         if (first)
             m_state.store(kClosingOrClosed);
     }
-    if (first) {
+    if (first)
         Teardown();
-
-        /**
-         * 兜底唤醒全部挂起业务等待者：teardown 已让每个在册 op 落定
-         * （结果先落地、再唤醒），此处覆盖在册但已不在 m_ops 的等待者。
-         */
-        m_waiters.CloseAndWakeAll();
-        WakePublishWaiters();
-    }
 
     /**
      * 前置 finalizer 由 Start 成功时创建：这里只投递收口请求，绝不在调用线程
@@ -863,8 +835,8 @@ result<void> MongoRuntime::Close(const CloseOptions& options)
     if (options.mode == CloseMode::Graceful) {
 
         /**
-         * 已提交 op 全部拿到逻辑终态：封口路径（Teardown）已同步落定在册/排队 op，
-         * 这里只覆盖可能的晚登记。已进入 driver 的调用属物理责任，不计入本等待。
+         * 等封口及所有在册 op 真正发布，包括被其他线程抢先认领的结果。
+         * 已进入 driver 的调用属物理责任，不计入本等待。
          */
         auto published = WaitCloseProgress(
             m_publish_mtx,
@@ -1046,8 +1018,10 @@ void MongoRuntime::WakePublishWaiters() noexcept
 bool MongoRuntime::AllOpsPublished() const noexcept
 {
     std::lock_guard<std::mutex> lk(m_ops_mtx);
+    if (!m_io_dead)
+        return false;
     for (const auto& op : m_ops) {
-        if (!op->finished.load(std::memory_order_acquire))
+        if (!op->IsPublished())
             return false;
     }
     return true;
@@ -1092,6 +1066,7 @@ void MongoRuntime::Teardown() noexcept
         m_io_dead = true;
         snapshot.assign(m_ops.begin(), m_ops.end());
     }
+    m_waiters.Seal();
     {
         std::lock_guard<std::mutex> lk(m_queue_mtx);
         m_queue_stopping = true;
@@ -1112,6 +1087,7 @@ void MongoRuntime::Teardown() noexcept
     for (auto& op : snapshot)
         op->Finish(result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo runtime closed")));
     DrainNotify();
+    WakePublishWaiters();
 }
 
 void MongoRuntime::DrainNotify() noexcept
@@ -1173,7 +1149,7 @@ void MongoRuntime::FinalizeOnce() noexcept
     }
 
     /**
-     * 终态发布：join 与 lease 归还之后才 Closed（一次性 closed hook）。
+     * 终态发布：join 与 lease 归还之后才 Closed。
      */
     m_close.MarkClosed();
     m_finalized.store(true, std::memory_order_release);
@@ -1206,18 +1182,32 @@ MongoOp::MongoOp(
 
 void MongoOp::Finish(result<MongoOpOutcome> r) noexcept
 {
-    if (finished.exchange(true)) {
-        MaybeUnregister();
+    if (TryClaimPublication()) {
+        PublishOutcome(std::move(r));
         return;
     }
-    outcome = std::move(r);
     MaybeUnregister();
+}
+
+bool MongoOp::TryClaimPublication() noexcept
+{
+    auto expected = Publication::kPending;
+    return m_publication.compare_exchange_strong(expected, Publication::kPublishing);
+}
+
+void MongoOp::PublishOutcome(result<MongoOpOutcome> r) noexcept
+{
+    outcome = std::move(r);
 
     /**
      * 结果先落地、再唤醒：等待者恢复后直接读 outcome，不依赖载荷。
      * Notify 跨线程安全；等待者尚未 park 时走 CoPollEvent PENDING 兑现。
      */
     sig->Notify();
+    m_publication.store(Publication::kPublished);
+    MaybeUnregister();
+    if (!runtime->m_close.IsOpen())
+        runtime->WakePublishWaiters();
 }
 
 MongoRuntime::MongoRuntime(mongo::MongoRuntimeConfig config, bbt::coroutine::CoObjectInfo info)
