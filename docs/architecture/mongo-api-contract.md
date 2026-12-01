@@ -1,0 +1,501 @@
+# MongoDB 公共接口重构设计
+
+## 状态
+
+本文是 MongoDB 模块重构的目标设计，等待实现前评审。它对应仓库 Issue #162，#160 的单次操作等待收口属于独立变更，本文只约定新公共接口如何使用它提供的单次操作能力。
+
+本文中的“当前”来自以下代码和文档。实现尚未按本文迁移完成。
+
+- `bbt/infra/mongo/Bson.hpp` 当前提供 `MongoDocument`，以 owning BSON 文档字节承载 JSON 构造、JSON 序列化和四种顶层标量读取。
+- `bbt/infra/mongo/CoMongoDb.hpp` 当前提供 owner，`Collection()` 返回携带 database 和 collection 的 `CoMongoColl` 句柄。
+- `bbt/infra/CoMongoCli.hpp` 和 `bbt/infra/MongoClientConfig.hpp` 当前保留单集合客户端入口，形成第二套资源装配和 CRUD 公共面。
+- `bbt/infra/mongo/detail/MongoRuntime.hpp` 当前集中 worker、队列、pool lease、operation 注册和关闭排空。
+- `bbt/infra/mongo/detail/MongoDetail.hpp` 当前把 driver 结果压缩为 `MongoOpOutcome`，只保留文档、计数和物化文档列表。
+- `tests/Test_mongo_unit.cc`、`tests/Test_mongo_live.cc` 和 `examples/mongo_client/main.cc` 是当前主要消费与验证面。
+- `docs/decisions/0004-mongo-client-mongocxx-dependency.md` 固定 mongo-cxx-driver `r4.6.0`、mongo-c-driver `2.5.4` 与私有前缀接入方式。
+- `docs/decisions/0007-mongo-owner-handles.md` 固定 owner 集中资源、集合句柄轻量、同步 driver 加有界 worker bridge 的资源边界。
+
+## 目标
+
+让熟悉 PyMongo 的调用者可以通过一套稳定的 C++ 公共接口完成 MongoDB 日常服务开发。调用者能够表达数据库和集合层级、CRUD、查询游标、批量写入、聚合、索引、命令、Session 和事务。每次操作都保留 MongoDB 的结构化成功回执或原始服务端错误，infra 只负责 driver 适配、协程等待、资源生命周期和错误边界。
+
+目标是一次接口切换。迁移完成后删除旧的 `CoMongoCli`、`MongoClientConfig`、`MongoDocument`、`MongoUpdateResult` 和 `Co` 前缀公共别名，不在公共面同时维护两套语义。
+
+## 非目标
+
+- 不改用异步 Mongo driver，不取消有界 worker bridge。
+- 不把业务 schema、版本 CAS、冲突判断、业务重试、幂等或回滚策略下沉到 infra。
+- 不实现 GridFS、CSFLE、Queryable Encryption、Atlas Search 或 Atlas 专属扩展。
+- 不为所有 Mongo 命令制造脱离 Mongo 语义的通用抽象。
+- 不把 PyMongo 的 Python 类型系统直接翻译成 C++ 类型系统。
+- 不把 #160 的单次操作等待实现混入本次接口重构。新接口必须消费统一的单次操作结果，不另建等待器注册表。
+
+## 设计决策
+
+### 一套对象层级
+
+公开对象按调用者角色命名。
+
+```text
+MongoClient
+  └── Database
+        └── Collection
+              ├── Cursor
+              ├── Session
+              └── ChangeStream
+```
+
+- `MongoClient` 是资源 owner，拥有一个 MongoRuntime。
+- `Database` 是轻量句柄，只携带 database 名称和 client 的共享引用。
+- `Collection` 是轻量句柄，只携带 namespace 和 client 的共享引用。
+- `Cursor`、`Session` 和 `ChangeStream` 是操作级资源句柄，持有 client 的共享引用，不能独立创建 worker 或连接池。
+- Database 和 Collection 的创建只校验名称和 owner 状态，不触碰 driver。
+- 所有阻塞 driver 调用经过 client owner 的有界 worker bridge。
+
+`CoMongoDb` 的当前 owner 语义迁移为 `MongoClient`。当前 `Collection({database, collection})` 的双字段目标迁移为 `client->GetDatabase(name).GetCollection(name)`，调用者不再在每个集合操作中重复传递数据库名。
+
+### 公共头的边界
+
+公共头只出现 infra 类型、标准库类型和 coroutine 的公共 async 标记。以下类型继续只存在于 `bbt/infra/mongo/detail/`。
+
+- `mongocxx` 和 `bsoncxx` 类型、异常与 option 类型。
+- worker、队列、pool lease、driver cursor 和 driver session。
+- 线程 ID、线程同步原语和 driver 回调。
+- 只服务测试的观测钩子。
+
+公开句柄的析构只触发逻辑封口。需要物理回收时由 `Close(CloseOptions)` 表达，遵守本仓统一 Close 契约。句柄析构不在调用线程 join worker，也不等待 driver 阻塞调用。
+
+## 公共值类型
+
+### `Document`
+
+`Document` 是一份 owning BSON 文档。它保留完整 BSON 字节，支持以下操作。
+
+- 从 JSON 和 Extended JSON 构造。
+- 输出 canonical 或 relaxed Extended JSON。
+- 读取顶层字段和嵌套字段。
+- 作为 filter、update、replacement、projection、sort、hint、pipeline、command、raw result 和 raw error details 的值。
+- 对非法 BSON 在进入 driver 前返回 `InvalidArgument`。
+
+`Document` 的内部字节布局不作为跨模块 wire 契约。所有跨异步边界的数据均复制到 owning 存储，driver view 只能在 worker 的一次调用内借用。
+
+### `Bson`
+
+`Bson` 是任意 BSON 值的 owning 表示，用于 `_id`、`upserted_id`、Distinct 返回值和数组元素。它至少覆盖 MongoDB 当前 driver 支持的以下类别。
+
+- null、bool、int32、int64、double、decimal128。
+- UTF-8 string、binary、ObjectId、UTC datetime、regular expression。
+- Document 和 array。
+- 未被高层结构化包装的合法 BSON 类型通过原始 owning 表示保留。
+
+`Bson` 提供 Extended JSON 构造和序列化，也提供类型检查与显式 getter。隐式数值转换不进入公共 API。`Document` 和 `Bson` 都不暴露 `bsoncxx` view、value 或 allocator。
+
+### 配置与调用选项
+
+`MongoClientOptions` 取代 `MongoRuntimeConfig` 和 `MongoClientConfig`，只包含 client 级配置。
+
+- URI。
+- worker 数量和有界接纳队列容量。
+- server selection、connect、socket 和 wait queue 的物理超时。
+- client 默认的 read concern、write concern 和 read preference。
+
+数据库名、集合名、单次调用选项和 Session 不放入 client 配置。单次调用继续使用单调时钟绝对 deadline。Mongo driver 的阻塞上限仍由生效 URI 与单次 command option 共同约束，URI 已显式给出的值不被静默覆盖。
+
+## 公共对象与接口形态
+
+下面的签名表达职责和返回语义。具体 include、默认值和 option 字段在实现切片中冻结。
+
+```cpp
+class MongoClient {
+public:
+    static result<std::shared_ptr<MongoClient>> Create(MongoClientOptions options);
+
+    result<void> Start();
+    result<std::shared_ptr<Database>> GetDatabase(std::string name);
+    result<void> Close(const CloseOptions& options = {});
+    bool IsClosed() const noexcept;
+    std::optional<Error> CloseReason() const noexcept;
+};
+
+class Database {
+public:
+    result<std::shared_ptr<Collection>> GetCollection(std::string name);
+    bbt_co_async(result<CommandResult>) RunCommand(
+        const Document& command,
+        const CommandOptions& options,
+        const CallOptions& call);
+};
+
+class Collection {
+public:
+    bbt_co_async(result<InsertOneResult>) InsertOne(
+        const Document& document,
+        const InsertOneOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<InsertManyResult>) InsertMany(
+        const std::vector<Document>& documents,
+        const InsertManyOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<FindOneResult>) FindOne(
+        const Document& filter,
+        const FindOneOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<std::shared_ptr<Cursor>>) Find(
+        const Document& filter,
+        const FindOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<std::vector<Document>>) FindAll(
+        const Document& filter,
+        const FindAllOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<UpdateResult>) UpdateOne(
+        const Document& filter,
+        const Document& update,
+        const UpdateOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<UpdateResult>) UpdateMany(
+        const Document& filter,
+        const Document& update,
+        const UpdateOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<UpdateResult>) ReplaceOne(
+        const Document& filter,
+        const Document& replacement,
+        const ReplaceOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<DeleteResult>) DeleteOne(
+        const Document& filter,
+        const DeleteOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<DeleteResult>) DeleteMany(
+        const Document& filter,
+        const DeleteOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<CountResult>) CountDocuments(
+        const Document& filter,
+        const CountOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<DistinctResult>) Distinct(
+        std::string field,
+        const Document& filter,
+        const DistinctOptions& options,
+        const CallOptions& call);
+};
+```
+
+`FindAll` 是有界便捷方法。它必须显式带有限 limit 或使用 client 的已验证上限，不能成为无界 cursor 的替代品。`Find`、`Aggregate` 和 Change Stream 永远通过流式句柄表达结果，不在初始调用中无界物化。
+
+## Result 与错误语义
+
+### 写入结果
+
+所有写操作结果都保留 `acknowledged` 和完整的 `raw_result`。结构化字段是便捷访问层，不替代原始回执。
+
+```cpp
+struct InsertOneResult {
+    bool acknowledged;
+    Bson inserted_id;
+    Document raw_result;
+};
+
+struct InsertManyResult {
+    bool acknowledged;
+    std::vector<Bson> inserted_ids;
+    bool ordered;
+    Document raw_result;
+};
+
+struct UpdateResult {
+    bool acknowledged;
+    std::uint64_t matched_count;
+    std::uint64_t modified_count;
+    std::optional<Bson> upserted_id;
+    Document raw_result;
+};
+
+struct DeleteResult {
+    bool acknowledged;
+    std::uint64_t deleted_count;
+    Document raw_result;
+};
+
+struct BulkWriteResult {
+    bool acknowledged;
+    std::uint64_t inserted_count;
+    std::uint64_t matched_count;
+    std::uint64_t modified_count;
+    std::uint64_t deleted_count;
+    std::vector<Bson> inserted_ids;
+    std::vector<Bson> upserted_ids;
+    Document raw_result;
+};
+
+struct FindOneResult {
+    std::optional<Document> document;
+    Document raw_result;
+};
+
+struct CursorBatch {
+    std::vector<Document> documents;
+    bool exhausted;
+    Document raw_result;
+};
+```
+
+`matched_count == 0`、`modified_count == 0` 和 `deleted_count == 0` 都是成功结果。它们不转换成 `NotFound` 或 infra 异常。
+
+`InsertMany` 和 `BulkWrite` 明确携带 ordered/unordered 选项。部分成功时错误结果保留请求数量、已完成数量、首个失败下标、服务端 `writeErrors` 和 `writeConcernError` 的 raw BSON。调用方必须以错误结果观察部分成功，不能根据返回错误推断“一个文档都没有写入”。
+
+### 查询结果
+
+`FindOne` 未命中返回成功的 `FindOneResult`，其中 `document` 为 `std::nullopt`。`raw_result` 保存对应命令的完整服务端回执。Cursor 的每次 `NextBatch` 返回 `CursorBatch`，同时给出当前 batch、是否耗尽和本次 find/getMore 的 raw reply。
+
+查询操作使用 command 级回执而不是只依赖 driver 的高层 iterator。这样写操作、查询操作和 `RunCommand` 都能遵守“成功结果保留 raw BSON”的统一规则，同时仍提供 PyMongo 使用者熟悉的文档与批次结构。
+
+- 写操作公开结构化结果和 `raw_result`。
+- `FindOne` 公开可选文档、`raw_result` 和未命中语义。
+- Cursor batch 公开文档序列、`exhausted` 和当前 raw reply。
+- `RunCommand` 直接返回完整 `Document`，作为未包装 Mongo 能力的入口。
+
+### 错误结果
+
+Mongo 服务端错误必须保留以下事实。
+
+- 完整服务端错误文档，使用 immutable owning BSON payload。
+- `codeName`、`code`、`writeErrors`、`writeConcernError` 和 `errorLabels`。
+- 是否收到服务端回复，以及请求是否已经进入不可逆的 driver 执行阶段。
+
+现有公共 `Error` 继续负责统一错误分类。为避免把 Mongo 类型耦合进 `Result.hpp`，在 `Error` 中增加通用 immutable raw payload，包含 media type 和 owning bytes。Mongo 错误将 media type 固定为 `application/bson`，并在 Mongo 公共辅助函数中恢复为 `Document`。`message` 仍只供人读，业务分支只能使用 `ErrorCode`、结构化字段和 raw payload。
+
+错误分类遵循当前已落地语义。
+
+| 场景 | `ErrorCode` | 服务端事实 |
+|---|---|---|
+| 参数、名称或 BSON 非法 | `InvalidArgument` | 没有 driver 服务端回执 |
+| 队列或 pool 等待额度耗尽 | `Overloaded` | 没有服务端回执 |
+| driver 侧选择、socket 或 stream 失败 | `Unavailable` | 无服务端回执，或回复未知 |
+| 服务端明确拒绝 | `RemoteError` | 保留完整 raw error |
+| 已写出请求但回复未知 | `OutcomeUnknown` | 保留 request phase 和 driver 原因 |
+| 组件关闭 | `Closed` | 由 owner 逻辑收口发布 |
+| deadline 或协程取消抢先 | `TimedOut` 或 `Cancelled` | 已进入 driver 的调用继续物理收口 |
+
+## Cursor 设计
+
+### 状态与所有权
+
+`Cursor` 由 `Find` 或 `Aggregate` 创建。它包含逻辑状态、批次缓冲和一个 detail 层 cursor state。driver cursor 创建后固定在一个 worker 上使用，原因是当前选定 driver 的 cursor 和 client lease 不能跨 worker 任意迁移。
+
+```text
+Find
+  └─ worker W 创建 driver cursor
+       └─ CursorState 固定 worker W、lease 和 cursor
+            ├─ NextBatch → 投递到 W
+            ├─ Close → 投递到 W 释放 cursor
+            └─ owner Close → 取消接纳并等待 W 物理收口
+```
+
+Cursor 的公开方法只表达批次和关闭，不暴露 batch cursor、iterator 或 driver view。
+
+```cpp
+class Cursor {
+public:
+    bbt_co_async(result<CursorBatch>) NextBatch(
+        const CursorOptions& options,
+        const CallOptions& call);
+
+    bbt_co_async(result<bool>) HasNext(const CallOptions& call);
+    result<void> Close(const CloseOptions& options = {});
+    bool IsClosed() const noexcept;
+};
+```
+
+- `NextBatch` 返回空 batch 表示当前 cursor 已耗尽，并提供明确的 exhausted 状态，避免以空文档区分。
+- batch size、limit、skip、sort、projection、hint、collation 和 max await time 都在 `FindOptions` 或 `AggregateOptions` 中表达。
+- 取消、deadline 和 owner Close 只发布一次逻辑结果。driver getMore 不能被强杀，cursor state、lease 和 payload 保活到物理回收。
+- Cursor Close 是幂等的。已关闭 cursor 的新读取返回 `Closed`。
+- Cursor 析构只请求释放，不在析构线程等待 worker。
+
+### `FindAll`
+
+`FindAll` 复用同一个 Cursor 管线，在一个有界调用内循环拉取 batch。它必须有明确的文档数量和字节上限。达到上限后返回结果，不以“driver 没有更多数据”作为无界内存预算。
+
+## Database、命令与索引
+
+### Database
+
+Database 负责数据库级命令和集合句柄取得。
+
+- `GetCollection`。
+- `ListCollectionNames`。
+- `CreateCollection`。
+- `DropCollection`。
+- `RunCommand`。
+
+数据库级操作返回结构化结果时保留 raw command reply。没有高层包装的 Mongo 能力通过 `RunCommand` 使用，infra 不为每个命令复制一个业务类型。
+
+### Index
+
+Index 属于 Collection 的管理入口。
+
+- 创建单索引和复合索引。
+- 唯一、稀疏、TTL、部分和文本索引选项。
+- 列出索引并返回名称与 raw reply。
+- 按名称删除索引。
+- 删除全部非 `_id` 索引。
+
+索引描述使用 infra 自有 `IndexModel` 和 `IndexOptions`。内部转换为 driver model，driver 类型不越过 detail 边界。
+
+## Session、事务与 Concern
+
+### Session
+
+`MongoClient::StartSession` 创建 client 级 Session。Session 是拥有逻辑会话 ID 和 server session lease 的句柄，关闭时释放 lease。Session 的 operation 必须携带 session 引用，不能从业务线程直接访问 driver session。
+
+### Transaction
+
+第一版提供显式事务控制面。
+
+```cpp
+class Session {
+public:
+    bbt_co_async(result<void>) StartTransaction(
+        const TransactionOptions& options,
+        const CallOptions& call);
+    bbt_co_async(result<CommitResult>) CommitTransaction(const CallOptions& call);
+    bbt_co_async(result<void>) AbortTransaction(const CallOptions& call);
+    result<void> Close(const CloseOptions& options = {});
+};
+```
+
+- Session、transaction 和其操作绑定同一个 client owner。
+- begin、commit、abort 都使用同一个 operation 管线。
+- commit 的 `UnknownTransactionCommitResult` 和 `TransientTransactionError` 标签原样暴露。
+- infra 不根据标签自动重试。`WithTransaction` 辅助方法如果实现，必须由调用者传入重试策略和总 deadline，不能隐藏重试预算。
+- transaction 期间的连接或 worker 亲和由 detail state 管理，业务不接触 lease。
+
+### Concern 与 Read Preference
+
+Read concern、write concern 和 read preference 在 client、database、collection、session 和单次调用层级提供。覆盖规则固定为“单次调用 > session/transaction > collection > database > client 默认值”，每一层只覆盖自己显式给出的字段。空配置表示继承，不表示重置成 driver 默认以外的值。
+
+## Change Stream
+
+Change Stream 使用与 Cursor 相同的 batch/关闭/worker 亲和模型，区别是读取可能长时间等待。
+
+- client、database、collection 三个入口分别创建 stream。
+- pipeline、full document、resume token、start position、batch size 和 max await time 由 `ChangeStreamOptions` 表达。
+- `Next` 返回 change event 的 owning `Document` 和 resume token `Bson`。
+- 断线、取消、owner Close 和未知结果保留 request phase 与 raw driver error。
+- infra 不实现事件分发、重放、持久化 resume token 或业务重试。
+
+## 运行时结构
+
+实现层保留现有执行边界，但去掉重复 owner 和重复转换。
+
+```text
+public MongoClient / Database / Collection
+              │
+              ▼
+       MongoClientImpl
+              │
+              ▼
+       MongoRuntime owner
+       ├─ pool lease
+       ├─ worker group
+       ├─ bounded queue
+       ├─ operation registry
+       └─ finalizer
+              │
+              ▼
+       MongoOperation
+       ├─ one logical result
+       ├─ one wait state
+       ├─ owning request payload
+       └─ optional cursor/session state
+              │
+              ▼
+       MongoDriverAdapter
+       ├─ BSON validation and conversion
+       ├─ driver call
+       ├─ raw result copy
+       └─ error classification
+```
+
+`MongoOperation` 是单次调用唯一的结果和等待 owner。worker 完成、deadline、取消和 owner Close 竞争同一个发布权。迟到 driver 结果只能完成物理收口，不能覆盖已交付的逻辑结果。
+
+`MongoDriverAdapter` 是唯一允许出现 mongocxx/bsoncxx 的调用边界。成功回执在 worker 线程复制为 `Document`/`Bson` 后才离开 adapter。错误 raw BSON 也在 worker 线程完成 owning 拷贝。
+
+## 迁移策略
+
+这是一次源码级 breaking change，按垂直切片迁移。迁移期间不在公共头保留旧名别名。
+
+1. 先冻结 `Document`、`Bson`、配置、option、Result 和 Error raw payload 的公共契约。
+2. 将当前 `MongoRuntime` 的 owner 对外改名为 `MongoClient`，将 `CoMongoDbImpl` 改为 client 实现。
+3. 把 `MongoTarget` 拆为 Database 和 Collection 句柄，所有句柄共享一个 client runtime。
+4. 将 `MongoOpOutcome` 替换为按 operation kind 分层的结果载荷，保留 raw reply 和 raw error。
+5. 把 `InsertOne`、`InsertMany`、`UpdateOne`、`UpdateMany`、`ReplaceOne`、`DeleteOne`、`DeleteMany` 和 `CountDocuments` 迁移到新 Result。
+6. 实现 Cursor 管线，先接入 Find 和 Aggregate，再提供有界 FindAll。
+7. 实现 Database 命令、Index 和 Distinct/BulkWrite。
+8. 实现 Session、Transaction、Concern、Read Preference 和 Change Stream。
+9. 迁移 examples、unit、live、async compile 和 framework consumer。
+10. 删除 `CoMongoCli`、`CoMongoCliImpl`、`MongoClientConfig` 及旧名公共类型，删除源码、CMake、测试和文档中的残留引用。
+
+## 可检查的实现任务
+
+| 任务 | 依赖 | 允许修改 | 完成检查 |
+|---|---|---|---|
+| T1 公共值与错误载荷 | 无 | `bbt/infra/Result.hpp`、`bbt/infra/mongo/Bson.*`、`bbt/infra/mongo/MongoTypes.*`、对应 unit | 编译 public header consumer，验证 BSON owning 往返、非法输入和 raw payload 生命周期 |
+| T2 Client/Database/Collection 层级 | T1 | `bbt/infra/mongo/CoMongoDb.*`、`CoMongoColl.*`、新公共头、detail owner 文件、CMake | 编译并运行 owner/多句柄 unit，证明同一 client 共享 worker、不同 client 隔离、关闭后拒绝新句柄 |
+| T3 基础 CRUD Result | T1、T2 | `MongoRuntime.*`、`MongoDetail.*`、Collection 实现、CRUD unit/live、example | 真实 Mongo 验证 inserted id、matched zero、upserted id、deleted count、raw result 和 DuplicateKey raw error |
+| T4 Cursor、FindAll、Aggregate | T3 | Cursor 公共头与 detail、runtime operation、unit/live、async compile | 真实 Mongo 验证批次、limit、skip、projection、排序、耗尽、取消、关闭和资源回收 |
+| T5 BulkWrite、Distinct、Database、Index、RunCommand | T3 | Database/Collection 公共头与 detail、unit/live、example | 真实 Mongo 验证部分成功、有序/无序、索引名称、命令 raw reply 和 distinct 值 |
+| T6 Session、Transaction、Concern、Read Preference | T2、T3 | Session/option 公共头与 detail、unit/live、async compile | 真实 Mongo 验证事务成功、abort、commit 标签传递、层级覆盖和 session 关闭 |
+| T7 Change Stream | T4、T6 | ChangeStream 公共头与 detail、live、async compile | 真实 Mongo 验证事件读取、resume token、max await time、断线、取消和 owner Close |
+| T8 清理与迁移门 | T1-T7 | 旧公共头、旧 detail、CMake、examples、tests、现有 Mongo 文档 | `rg` 不再命中旧公共符号，public surface 不出现 driver 类型，指定 unit/live/async compile 全部通过 |
+| T9 独立验证与审查 | T1-T8 | 不写产品代码，必要时只写验证记录 | 由未参与实现者执行构建、focused unit、async compile、live，复核本文每条公共承诺 |
+
+T1 到 T3 是第一可交付垂直切片。T4 到 T7 依次扩展能力。T8 必须在所有消费者迁移后执行，不能提前留下兼容副本。T9 是关闭门，发现问题时增加带独立完成检查的修复任务，最多两轮后报告仍未关闭的发现。
+
+## 验收标准
+
+- 公共入口只包含 `MongoClient`、`Database`、`Collection`、`Document`、`Bson`、option、Result、Cursor、Session 和 Change Stream 等当前契约类型。
+- 公共头不出现 mongocxx、bsoncxx、pool、worker、thread 或 driver exception。
+- 同一 MongoClient 的多个 Database/Collection 共享 owner 资源，不随句柄数量创建 worker 或 pool。
+- 所有写 Result 保留 `acknowledged`、结构化字段和完整 `raw_result`。
+- 服务端错误保留 raw BSON、code、codeName、error labels 和批量错误数组。
+- `matched_count == 0` 是正常结果，DuplicateKey、write concern、部分批量成功、网络失败、超时、取消、关闭和回复未知都有稳定分类。
+- Find、Aggregate 和 Change Stream 使用 Cursor/stream 语义，不强制无界物化。
+- Cursor、Session、transaction 和 stream 的 driver state 不跨 worker 任意访问，物理释放由 owner 负责。
+- 旧单集合入口及其残留文档、CMake 源文件和测试引用全部删除。
+- unit、真实 Mongo live、async compile、公开消费示例和直接 consumer 验证覆盖迁移后的公共入口。
+
+## Review Focus
+
+实现评审需要额外核对以下五个容易被主流程掩盖的输入或失败模式。
+
+- 查询 command 的 cursor id、firstBatch、getMore 和 exhausted 组合必须由 T4 覆盖，避免只验证普通文档读取。
+- 未确认服务端回复时的 write concern 和网络断开必须由 T3 覆盖，不能把错误结果当成未写入。
+- unordered bulk write 的多项错误和部分成功必须由 T5 覆盖，不能只测试 ordered duplicate key。
+- Session 与 transaction 共享 owner 关闭时的 lease 归还必须由 T6 覆盖，不能只验证 commit 成功。
+- Change Stream 在 resume token 已发布但连接断开时的结果未知必须由 T7 覆盖，不能以普通 Cursor 的 exhausted 语义替代。
+
+## 参考
+
+- Issue #162，MongoDB 公共接口与 PyMongo 语义对齐。
+- Issue #160，单次 `MongoOp` 等待、取消、关闭和结果收口。
+- `bbt/infra/mongo/detail/MongoRuntime.hpp`，当前 owner、worker、queue、operation 和 finalizer 边界。
+- `bbt/infra/mongo/detail/MongoRuntime.cc`，当前提交、worker 执行、driver 调用和结果转换路径。
+- `bbt/infra/mongo/detail/MongoDetail.hpp`，当前 BSON 转换与错误分类边界。
+- `docs/architecture/close-options-contract.md`，统一关闭控制面。
+- `docs/decisions/0004-mongo-client-mongocxx-dependency.md`，driver 版本和私有前缀接入。
+- `docs/decisions/0007-mongo-owner-handles.md`，owner 与轻量集合句柄的资源归属。
