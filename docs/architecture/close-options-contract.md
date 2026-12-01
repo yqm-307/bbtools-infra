@@ -38,13 +38,13 @@ result<void> Close(const CloseOptions& options = {});
 | consul::Client | Graceful 等在途请求发布结果；Immediate 中断专属 HTTP，迟到成功不交付 | 专属 HTTP Client 连接退役；Co/native |
 | MCP HTTP transport | 委托 http::Server | 同 HTTP Server，不关闭共享 Engine |
 | MCP stdio transport | 已接纳请求写终态、输出队列及 writer 当前帧均结算 | reader/writer 退出、sink 卸载、O_NONBLOCK 还原；Co/native |
-| mongo::CoMongoDb | 已提交 op 发布逻辑终态 | infra 原有 native finalizer 完成 worker 退出、join、lease 归还；Co/native 等信号，不在 Co worker join |
+| mongo::MongoClient | 已提交 op 发布逻辑终态 | infra 原有 native finalizer 完成 worker 退出、join、lease 归还；Co/native 等信号，不在 Co worker join |
 | net::Connection / ICoConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 wait_release，等待限 Co；非等待任意线程 |
 | net::Engine | 无业务 drain，不支持 Graceful | Close 只支持 Immediate、不等待。Run 返回后以 Stopped 确认回收，仍为 Closing 则按[宿主契约](native-lifecycle-seam-contract.md#4-关闭与回收)重试 |
 
 net 返回 `std::error_code`，协议 adapter 返回 `result<void>`；不强行合并错误层。连接 `Close(options, native_reason)` 保留原生首因；连接和 Engine 在副作用前拒绝任何显式 `options.reason`（即使消息为空），返回 `invalid_argument`。Engine 无业务排空或独立 runner；`wait_release` 与现有「主任务完成才关闭宿主」存在自依赖，因此在副作用前明确拒绝该参数，不创建 reaper/runner 或隐式等待 HostGate。此能力限制须由集成方独立确认，不能把 Engine 非等待成功当作物理回收。
 
-旧 `CoMongoCli` 与 `mongo::CoMongoColl` 保留各自的 `Close()` / `IsClosed()`，不是 owner 的第二条控制面。旧客户端仅在原生宿主等待已发布资源的物理回收，集合句柄只封自己的接纳；以各自头文件的执行域和状态承诺为准。socket `Shutdown` 是读写半关闭，不释放 fd，不替换为 Close。
+旧 `legacy client` 与 `mongo::Collection` 保留各自的 `Close()` / `IsClosed()`，不是 owner 的第二条控制面。旧客户端仅在原生宿主等待已发布资源的物理回收，集合句柄只封自己的接纳；以各自头文件的执行域和状态承诺为准。socket `Shutdown` 是读写半关闭，不释放 fd，不替换为 Close。
 
 移除公共基类 `ICoCloseable`：同一签名不能保证不同资源在相同执行域、相同时机完成回收。直接调用具体类型的方法不变；原来接收该基类的代码改用具体类型，框架组件通过自身生命周期钩子收口。依赖旧公共头或继承关系的代码须迁移，并重新编译受影响的使用方。
 

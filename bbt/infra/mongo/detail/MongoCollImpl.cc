@@ -349,7 +349,9 @@ bbt_co_async(result<std::vector<mongo::Document>>) MongoCollImpl::FindAll(
         std::vector<mongo::Document> documents;
         std::size_t bytes = 0;
         for (;;) {
-            auto batch = bbt_co_await cursor.value()->NextBatch({}, call);
+            mongo::CursorOptions cursor_options;
+            cursor_options.batch_size = find_options.limit - documents.size();
+            auto batch = bbt_co_await cursor.value()->NextBatch(cursor_options, call);
             if (!batch)
                 return result<std::vector<mongo::Document>>::err(std::move(batch).error());
             for (auto& document : batch.value().documents) {

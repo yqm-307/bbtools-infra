@@ -2,13 +2,13 @@
 
 ## 状态
 
-本文是 MongoDB 模块重构的目标设计，等待实现前评审。它对应仓库 Issue #162，#160 的单次操作等待收口属于独立变更，本文只约定新公共接口如何使用它提供的单次操作能力。
+本文记录 MongoDB 模块当前公共接口与资源边界。它对应仓库 Issue #162，#160 的单次操作等待收口属于独立变更，本文只约定公共接口如何使用它提供的单次操作能力。
 
-本文中的“当前”来自以下代码和文档。实现尚未按本文迁移完成。
+本文中的“当前”以当前源码和测试为准。历史迁移背景保留在决策记录中。
 
-- `bbt/infra/mongo/Bson.hpp` 当前提供 `MongoDocument`，以 owning BSON 文档字节承载 JSON 构造、JSON 序列化和四种顶层标量读取。
-- `bbt/infra/mongo/CoMongoDb.hpp` 当前提供 owner，`Collection()` 返回携带 database 和 collection 的 `CoMongoColl` 句柄。
-- `bbt/infra/CoMongoCli.hpp` 和 `bbt/infra/MongoClientConfig.hpp` 当前保留单集合客户端入口，形成第二套资源装配和 CRUD 公共面。
+- `bbt/infra/mongo/Bson.hpp` 当前提供 `Document`，以 owning BSON 文档字节承载 JSON 构造、JSON 序列化和四种顶层标量读取。
+- `bbt/infra/mongo/MongoClient.hpp` 当前提供 owner，`Collection()` 返回携带 database 和 collection 的 `Collection` 句柄。
+- `bbt/infra/legacy client.hpp` 和 `bbt/infra/MongoClientOptions.hpp` 当前保留单集合客户端入口，形成第二套资源装配和 CRUD 公共面。
 - `bbt/infra/mongo/detail/MongoRuntime.hpp` 当前集中 worker、队列、pool lease、operation 注册和关闭排空。
 - `bbt/infra/mongo/detail/MongoDetail.hpp` 当前把 driver 结果压缩为 `MongoOpOutcome`，只保留文档、计数和物化文档列表。
 - `tests/Test_mongo_unit.cc`、`tests/Test_mongo_live.cc` 和 `examples/mongo_client/main.cc` 是当前主要消费与验证面。
@@ -19,7 +19,7 @@
 
 让熟悉 PyMongo 的调用者可以通过一套稳定的 C++ 公共接口完成 MongoDB 日常服务开发。调用者能够表达数据库和集合层级、CRUD、查询游标、批量写入、聚合、索引、命令、Session 和事务。每次操作都保留 MongoDB 的结构化成功回执或原始服务端错误，infra 只负责 driver 适配、协程等待、资源生命周期和错误边界。
 
-目标是一次接口切换。迁移完成后删除旧的 `CoMongoCli`、`MongoClientConfig`、`MongoDocument`、`MongoUpdateResult` 和 `Co` 前缀公共别名，不在公共面同时维护两套语义。
+目标是一次接口切换。迁移完成后删除旧的 `legacy client`、`MongoClientOptions`、`Document`、`WriteResult` 和 `Co` 前缀公共别名，不在公共面同时维护两套语义。
 
 ## 非目标
 
@@ -52,7 +52,7 @@ MongoClient
 - Database 和 Collection 的创建只校验名称和 owner 状态，不触碰 driver。
 - 所有阻塞 driver 调用经过 client owner 的有界 worker bridge。
 
-`CoMongoDb` 的当前 owner 语义迁移为 `MongoClient`。当前 `Collection({database, collection})` 的双字段目标迁移为 `client->GetDatabase(name).GetCollection(name)`，调用者不再在每个集合操作中重复传递数据库名。
+`MongoClient` 的当前 owner 语义迁移为 `MongoClient`。当前 `Collection({database, collection})` 的双字段目标迁移为 `client->GetDatabase(name).GetCollection(name)`，调用者不再在每个集合操作中重复传递数据库名。
 
 ### 公共头的边界
 
@@ -92,7 +92,7 @@ MongoClient
 
 ### 配置与调用选项
 
-`MongoClientOptions` 取代 `MongoRuntimeConfig` 和 `MongoClientConfig`，只包含 client 级配置。
+`MongoClientOptions` 取代 `MongoClientOptions` 和 `MongoClientOptions`，只包含 client 级配置。
 
 - URI。
 - worker 数量和有界接纳队列容量。
@@ -515,7 +515,7 @@ public MongoClient / Database / Collection
 这是一次源码级 breaking change，按垂直切片迁移。迁移期间不在公共头保留旧名别名。
 
 1. 先冻结 `Document`、`Bson`、配置、option、Result 和 Error raw payload 的公共契约。
-2. 将当前 `MongoRuntime` 的 owner 对外改名为 `MongoClient`，将 `CoMongoDbImpl` 改为 client 实现。
+2. 将当前 `MongoRuntime` 的 owner 对外改名为 `MongoClient`，将 `MongoClientImpl` 改为 client 实现。
 3. 把 `MongoTarget` 拆为 Database 和 Collection 句柄，所有句柄共享一个 client runtime。
 4. 将 `MongoOpOutcome` 替换为按 operation kind 分层的结果载荷，保留 raw reply 和 raw error。
 5. 把 `InsertOne`、`InsertMany`、`UpdateOne`、`UpdateMany`、`ReplaceOne`、`DeleteOne`、`DeleteMany` 和 `CountDocuments` 迁移到新 Result。
@@ -523,14 +523,14 @@ public MongoClient / Database / Collection
 7. 实现 Database 命令、Index 和 Distinct/BulkWrite。
 8. 实现 Session、Transaction、Concern、Read Preference 和 Change Stream。
 9. 迁移 examples、unit、live、async compile 和 framework consumer。
-10. 删除 `CoMongoCli`、`CoMongoCliImpl`、`MongoClientConfig` 及旧名公共类型，删除源码、CMake、测试和文档中的残留引用。
+10. 删除 `legacy client`、`legacy clientImpl`、`MongoClientOptions` 及旧名公共类型，删除源码、CMake、测试和文档中的残留引用。
 
 ## 可检查的实现任务
 
 | 任务 | 依赖 | 允许修改 | 完成检查 |
 |---|---|---|---|
 | T1 公共值与错误载荷 | 无 | `bbt/infra/Result.hpp`、`bbt/infra/mongo/Bson.*`、`bbt/infra/mongo/MongoTypes.*`、对应 unit | 编译 public header consumer，验证 BSON owning 往返、非法输入和 raw payload 生命周期 |
-| T2 Client/Database/Collection 层级 | T1 | `bbt/infra/mongo/CoMongoDb.*`、`CoMongoColl.*`、新公共头、detail owner 文件、CMake | 编译并运行 owner/多句柄 unit，证明同一 client 共享 worker、不同 client 隔离、关闭后拒绝新句柄 |
+| T2 Client/Database/Collection 层级 | T1 | `bbt/infra/mongo/MongoClient.*`、`Collection.*`、新公共头、detail owner 文件、CMake | 编译并运行 owner/多句柄 unit，证明同一 client 共享 worker、不同 client 隔离、关闭后拒绝新句柄 |
 | T3 基础 CRUD Result | T1、T2 | `MongoRuntime.*`、`MongoDetail.*`、Collection 实现、CRUD unit/live、example | 真实 Mongo 验证 inserted id、matched zero、upserted id、deleted count、raw result 和 DuplicateKey raw error |
 | T4 Cursor、FindAll、Aggregate | T3 | Cursor 公共头与 detail、runtime operation、unit/live、async compile | 真实 Mongo 验证批次 range-for、单项 `Next`、getMore、limit、skip、projection、排序、耗尽、取消、关闭和资源回收 |
 | T5 BulkWrite、Distinct、Database、Index、RunCommand | T3 | Database/Collection 公共头与 detail、unit/live、example | 真实 Mongo 验证部分成功、有序/无序、索引名称、命令 raw reply 和 distinct 值 |

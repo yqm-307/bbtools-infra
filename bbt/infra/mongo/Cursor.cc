@@ -41,9 +41,9 @@ bbt_co_async(result<CursorBatch>) Cursor::NextBatch(const CursorOptions& options
     });
 }
 
-bbt_co_async(result<std::optional<Document>>) Cursor::Next(const CursorOptions&, const CallOptions& call)
+bbt_co_async(result<std::optional<Document>>) Cursor::Next(const CursorOptions& options, const CallOptions& call)
 {
-    return bbt_co_bind([pending = NextBatch({1}, call)]() mutable -> result<std::optional<Document>> {
+    return bbt_co_bind([pending = NextBatch(options, call)]() mutable -> result<std::optional<Document>> {
         auto batch = bbt_co_await std::move(pending);
         if (!batch)
             return result<std::optional<Document>>::err(std::move(batch).error());

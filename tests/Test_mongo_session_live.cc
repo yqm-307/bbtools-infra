@@ -1,6 +1,6 @@
 /**
  * Session / 事务 / Change Stream 的真实 MongoDB 验收（新公共入口，独立于
- * 尚未迁移的 Test_mongo_live 旧面）：
+ * Mongo CRUD live suite）：
  *
  * 环境要求：BBT_TEST_MONGO_URI 指向 replica set 部署（事务与 Change Stream
  * 在 standalone 上不可用；hello 无 setName 时整件打印 "skip:" 退出）。driver

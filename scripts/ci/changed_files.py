@@ -91,7 +91,7 @@ def classify_path(path: str) -> str:
 FOCUS_MAP = (
     ('bbt/infra/config/', '^config\\.'),
     ('bbt/infra/mongo/', '^mongo\\.'),
-    ('bbt/infra/CoMongoCli.hpp', '^mongo\\.'),
+    ('bbt/infra/mongo/MongoClient.hpp', '^mongo\\.'),
     ('bbt/infra/debug/', '^mongo\\.'),
     ('bbt/infra/net/', '^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.net\\.'),
     ('bbt/infra/http/', '^http\\.net\\.|^rpc\\.net\\.|^mcp\\.http'),

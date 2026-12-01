@@ -104,9 +104,9 @@ void Crud(const std::shared_ptr<mongo::Collection>& coll, const std::string& id)
      * 构造：JSON → BSON，不再手写字节数组。
      */
     auto doc =
-        mongo::MongoDocument::FromJson("{\"_id\":\"" + id + "\",\"n\":7,\"ratio\":1.5,\"ok\":true,\"tag\":\"hello\"}");
+        mongo::Document::FromJson("{\"_id\":\"" + id + "\",\"n\":7,\"ratio\":1.5,\"ok\":true,\"tag\":\"hello\"}");
     Require(static_cast<bool>(doc), "FromJson(document) failed");
-    auto filter = mongo::MongoDocument::FromJson(where);
+    auto filter = mongo::Document::FromJson(where);
     Require(static_cast<bool>(filter), "FromJson(filter) failed");
 
     /**
@@ -207,7 +207,7 @@ void SessionAndStream(
     std::optional<result<mongo::Document>> probe;
     auto admin = client->GetDatabase("admin");
     RequireOk(admin, "GetDatabase(admin)");
-    probe.emplace(bbt_co_await admin.value()->RunCommand(mongo::MongoDocument::FromJson(R"({"hello": 1})").value(), Budget(5000)));
+    probe.emplace(bbt_co_await admin.value()->RunCommand(mongo::Document::FromJson(R"({"hello": 1})").value(), Budget(5000)));
     RequireOk(*probe, "hello");
     if (!probe->value().Has("setName")) {
         std::cout << "mongo_client_example: standalone 后端，跳过 Session/Change Stream 段\n";
@@ -226,7 +226,7 @@ void SessionAndStream(
         auto session = created.value();
         try {
             RequireOk(bbt_co_await session->StartTransaction({}, Budget(10000)), "StartTransaction");
-            const auto insert_cmd = mongo::MongoDocument::FromJson(
+            const auto insert_cmd = mongo::Document::FromJson(
                 "{\"insert\": \"items\", \"documents\": [{\"_id\":\"" + id + ":txn\", \"n\": 1}]}");
             RequireOk(insert_cmd, "FromJson(txn insert)");
             auto inserted = bbt_co_await session->RunCommand("bbt_example", insert_cmd.value(), Budget(10000));
@@ -258,7 +258,7 @@ void SessionAndStream(
     RequireOk(stream_created, "Watch");
     auto stream = stream_created.value();
     try {
-        RequireOk(bbt_co_await coll->InsertOne(mongo::MongoDocument::FromJson(
+        RequireOk(bbt_co_await coll->InsertOne(mongo::Document::FromJson(
             "{\"_id\":\"" + id + ":cs\", \"n\": 2}").value(), Budget(5000)), "InsertOne(cs)");
         auto change = bbt_co_await stream->Next(Budget(10000));
         RequireOk(change, "ChangeStream::Next");

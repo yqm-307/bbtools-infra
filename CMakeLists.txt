@@ -200,6 +200,9 @@ set(BBT_INFRA_PUBLIC_HEADERS
     mongo/Index.hpp
     mongo/Aggregate.hpp
     mongo/Cursor.hpp
+    mongo/Concern.hpp
+    mongo/Session.hpp
+    mongo/ChangeStream.hpp
     mongo/MongoTypes.hpp
     config/Value.hpp
     config/Snapshot.hpp

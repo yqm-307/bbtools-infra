@@ -206,11 +206,6 @@ private:
     BsonType m_type;
 };
 
-/**
- * @brief 迁移期间保留旧入口的拥有型文档别名。
- */
-using MongoDocument = Document;
-
 // clang-format off
 }
 // clang-format on
