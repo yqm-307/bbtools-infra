@@ -197,6 +197,7 @@ set(BBT_INFRA_PUBLIC_HEADERS
     mongo/MongoClient.hpp
     mongo/Database.hpp
     mongo/Collection.hpp
+    mongo/Index.hpp
     mongo/Aggregate.hpp
     mongo/Cursor.hpp
     mongo/MongoTypes.hpp

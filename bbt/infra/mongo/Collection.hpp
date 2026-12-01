@@ -7,9 +7,35 @@
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/mongo/Aggregate.hpp>
 #include <bbt/infra/mongo/Cursor.hpp>
+#include <bbt/infra/mongo/Index.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 
 namespace bbt::infra::mongo {
+
+struct DistinctOptions {
+    Document collation;
+};
+
+struct DistinctResult {
+    std::vector<Bson> values;
+    Document raw_reply;
+};
+
+/**
+ * @brief 批量写入项。插入仅使用 document；删除仅使用 filter；更新/替换同时使用两者。
+ */
+struct WriteModel {
+    enum class Kind { InsertOne, UpdateOne, UpdateMany, ReplaceOne, DeleteOne, DeleteMany };
+    Kind kind;
+    Document filter{};
+    Document document{};
+    bool upsert = false;
+};
+
+struct BulkWriteOptions {
+    bool ordered = true;
+    std::optional<bool> bypass_document_validation{};
+};
 
 /**
  * @brief 集合句柄（轻量目标值 + owner 引用）：句柄不拥有 worker/队列/pool。
@@ -115,6 +141,43 @@ public:
      * @brief 精确计数：filter 可为空（统计全集合）；filter BSON 超上限为 InvalidArgument。
      */
     virtual bbt_co_async(result<std::uint64_t>) CountDocuments(const Document& filter, const CallOptions& options) = 0;
+
+    /**
+     * @brief 空 filter 匹配全部；值及命令回执均独立拥有。
+     */
+    virtual bbt_co_async(result<DistinctResult>) Distinct(
+        std::string field,
+        const Document& filter,
+        const DistinctOptions& options,
+        const CallOptions& call) = 0;
+
+    /**
+     * @brief 有序模式遇首个写错误停止；无序模式可继续执行其他项。
+     * 部分成功从 Error.details 和 raw payload 读取。批量成功结果的 driver 接口只暴露计数和 ID，
+     * 因此该路径不合成 raw_reply。每次最多 500 项、8 MiB 输入 BSON，多文档更新和删除须显式写谓词。
+     */
+    virtual bbt_co_async(result<WriteResult>)
+        BulkWrite(const std::vector<WriteModel>& models, const BulkWriteOptions& options, const CallOptions& call) = 0;
+
+    /**
+     * @brief 创建索引，返回实际提交的名称和完整命令回复。
+     */
+    virtual bbt_co_async(result<CreateIndexResult>) CreateIndex(const IndexModel& model, const CallOptions& call) = 0;
+
+    /**
+     * @brief 列出索引，返回独立拥有的索引规格 BSON；不包含命令的批次信封。
+     */
+    virtual bbt_co_async(result<std::vector<IndexInfo>>) ListIndexes(const CallOptions& call) = 0;
+
+    /**
+     * @brief 按名称删除单个索引；不接受通配符 `*`。
+     */
+    virtual bbt_co_async(result<Document>) DropIndex(std::string name, const CallOptions& call) = 0;
+
+    /**
+     * @brief 删除所有非 `_id` 索引并返回命令回复。
+     */
+    virtual bbt_co_async(result<Document>) DropIndexes(const CallOptions& call) = 0;
 };
 
 // clang-format off

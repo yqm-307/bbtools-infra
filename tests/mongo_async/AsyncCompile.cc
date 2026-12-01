@@ -8,10 +8,11 @@
  */
 #include <bbt/infra/mongo/Bson.hpp>
 #include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/Database.hpp>
 
 using namespace bbt::infra;
 
-void Consume(mongo::Collection& coll, const mongo::Document& doc, const CallOptions& options)
+void Consume(mongo::Database& db, mongo::Collection& coll, const mongo::Document& doc, const CallOptions& options)
 {
 #ifdef BBT_NEGATIVE_ASYNC
 
@@ -60,6 +61,17 @@ void Consume(mongo::Collection& coll, const mongo::Document& doc, const CallOpti
     (void)updated_many;
     (void)removed_many;
     (void)counted;
+
+    (void)(bbt_co_await db.RunCommand(doc, options));
+    (void)(bbt_co_await db.ListCollectionNames(options));
+    (void)(bbt_co_await db.CreateCollection("items", options));
+    (void)(bbt_co_await db.DropCollection("items", options));
+    (void)(bbt_co_await coll.CreateIndex({doc, {}}, options));
+    (void)(bbt_co_await coll.ListIndexes(options));
+    (void)(bbt_co_await coll.DropIndex("item_1", options));
+    (void)(bbt_co_await coll.DropIndexes(options));
+    (void)(bbt_co_await coll.Distinct("item", doc, {}, options));
+    (void)(bbt_co_await coll.BulkWrite({{mongo::WriteModel::Kind::InsertOne, {}, doc}}, {}, options));
 
     /**
      * BSON 入口是同步值操作，不需要 await。

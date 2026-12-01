@@ -45,6 +45,21 @@ public:
     bbt_co_async(result<std::uint64_t>)
         CountDocuments(const mongo::Document& filter, const CallOptions& options) override;
 
+    bbt_co_async(result<mongo::DistinctResult>) Distinct(
+        std::string field,
+        const mongo::Document& filter,
+        const mongo::DistinctOptions& options,
+        const CallOptions& call) override;
+    bbt_co_async(result<mongo::WriteResult>) BulkWrite(
+        const std::vector<mongo::WriteModel>& models,
+        const mongo::BulkWriteOptions& options,
+        const CallOptions& call) override;
+    bbt_co_async(result<mongo::CreateIndexResult>)
+        CreateIndex(const mongo::IndexModel& model, const CallOptions& call) override;
+    bbt_co_async(result<std::vector<mongo::IndexInfo>>) ListIndexes(const CallOptions& call) override;
+    bbt_co_async(result<mongo::Document>) DropIndex(std::string name, const CallOptions& call) override;
+    bbt_co_async(result<mongo::Document>) DropIndexes(const CallOptions& call) override;
+
     bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
         Aggregate(const mongo::AggregateOptions& options, const CallOptions& call) override;
     bbt_co_async(result<std::vector<mongo::Document>>)
@@ -65,6 +80,8 @@ public:
     std::shared_ptr<MongoRuntime> Runtime() const { return m_client->m_runtime; }
 
 private:
+    result<MongoOpOutcome> SubmitCommand(MongoOp::Kind kind, mongo::Document command, const CallOptions& call);
+    result<mongo::Document> DropIndexByName(const std::string& name, const CallOptions& call);
     result<std::shared_ptr<mongo::Cursor>> OpenCursor(std::shared_ptr<MongoCursorState> state, const CallOptions& call);
     const std::shared_ptr<mongo::MongoClient> m_client;
     const MongoTarget m_target;

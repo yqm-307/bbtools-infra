@@ -52,6 +52,7 @@
 
 #include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
 
 #include "bbt/infra/debug/InfraDebug.hpp"
 #include "bbt/infra/mongo/detail/MongoDetail.hpp"
@@ -85,6 +86,10 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
         UpdateMany,
         DeleteMany,
         CountDocuments,
+        RunCommand,
+        ListCollections,
+        ListIndexes,
+        BulkWrite,
         CursorCreate,
         CursorNext,
     };
@@ -113,6 +118,8 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
      * 仅 InsertMany
      */
     std::vector<mongo::Document> docs;
+    std::vector<mongo::WriteModel> write_models;
+    mongo::BulkWriteOptions bulk_options;
 
     std::shared_ptr<MongoCursorState> cursor;
     std::size_t cursor_batch_size = 0;
@@ -179,9 +186,7 @@ public:
     /**
      * 命令提交（调用协程）：校验→登记→（on_registered 内）入队→挂起；
      * 返回结果载荷或提前失败错误（未接触 worker/driver 也可产生的失败）。
-     * target 是集合句柄准入后复制的命名空间。
-     * docs/find_limit/find_skip/find_sort/find_projection 为可选扩展载荷：
-     * docs 仅 InsertMany 携带，find_* 仅 Find 携带；其余 kind 保持默认。
+     * target 是句柄准入后复制的命名空间；数据库级操作不需要集合名。
      */
     result<MongoOpOutcome> Submit(
         MongoTarget target,
@@ -190,6 +195,12 @@ public:
         mongo::Document update,
         const CallOptions& options,
         std::vector<mongo::Document> docs = {});
+
+    result<MongoOpOutcome> SubmitBulkWrite(
+        MongoTarget target,
+        std::vector<mongo::WriteModel> models,
+        mongo::BulkWriteOptions options,
+        const CallOptions& call);
 
     result<mongo::CursorBatch> SubmitCursor(
         const std::shared_ptr<MongoCursorState>& cursor,

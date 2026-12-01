@@ -34,6 +34,10 @@
 #include <mongocxx/v1/delete_many_result.hpp>
 #include <mongocxx/v1/delete_one_result.hpp>
 #include <mongocxx/v1/find_options.hpp>
+#include <mongocxx/v1/hint.hpp>
+#include <mongocxx/v1/indexes.hpp>
+#include <bsoncxx/v1/types/value.hpp>
+#include "bbt/infra/mongo/detail/MongoBulkWrite.hpp"
 #include <mongocxx/v1/insert_many_result.hpp>
 #include <mongocxx/v1/insert_one_result.hpp>
 #include <mongocxx/v1/server_error.hpp>
@@ -332,6 +336,19 @@ result<MongoOpOutcome> MongoRuntime::Submit(
     return Submit(op, options);
 }
 
+result<MongoOpOutcome> MongoRuntime::SubmitBulkWrite(
+    MongoTarget target,
+    std::vector<mongo::WriteModel> models,
+    mongo::BulkWriteOptions options,
+    const CallOptions& call)
+{
+    auto op = std::make_shared<MongoOp>(
+        shared_from_this(), std::move(target), MongoOp::Kind::BulkWrite, mongo::Document{}, mongo::Document{});
+    op->write_models = std::move(models);
+    op->bulk_options = options;
+    return Submit(op, call);
+}
+
 result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
     const std::shared_ptr<MongoCursorState>& cursor,
     MongoOp::Kind kind,
@@ -587,9 +604,36 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
                 pipeline.append_stage(view.value());
             }
             mongocxx::v1::aggregate_options options;
-            options.max_time(m_config.socket_timeout);
-            const auto size = state.aggregate->batch_size;
+            const auto& aggregate = *state.aggregate;
+            options.max_time(aggregate.max_time.value_or(m_config.socket_timeout));
+            const auto size = aggregate.batch_size;
             options.batch_size(static_cast<std::int32_t>(size ? size : default_batch_size));
+            if (aggregate.allow_disk_use)
+                options.allow_disk_use(*aggregate.allow_disk_use);
+            if (aggregate.bypass_document_validation)
+                options.bypass_document_validation(*aggregate.bypass_document_validation);
+            if (aggregate.comment)
+                options.comment(bsoncxx::v1::types::value{bsoncxx::v1::types::b_string{*aggregate.comment}});
+            if (!aggregate.collation.bytes.empty()) {
+                auto view = ViewOf(aggregate.collation, "aggregation collation");
+                if (!view)
+                    return result<MongoOpOutcome>::err(std::move(view).error());
+                options.collation(bsoncxx::v1::document::value{view.value()});
+            }
+            if (!aggregate.let.bytes.empty()) {
+                auto view = ViewOf(aggregate.let, "aggregation let");
+                if (!view)
+                    return result<MongoOpOutcome>::err(std::move(view).error());
+                options.let(bsoncxx::v1::document::value{view.value()});
+            }
+            if (const auto* name = std::get_if<std::string>(&aggregate.hint))
+                options.hint(mongocxx::v1::hint{*name});
+            if (const auto* keys = std::get_if<mongo::Document>(&aggregate.hint)) {
+                auto view = ViewOf(*keys, "aggregation hint");
+                if (!view)
+                    return result<MongoOpOutcome>::err(std::move(view).error());
+                options.hint(mongocxx::v1::hint{bsoncxx::v1::document::value{view.value()}});
+            }
             state.lease.emplace(m_pool->pool.acquire());
             auto coll = (**state.lease)[op.target.database].collection(op.target.collection);
             state.cursor = std::make_unique<mongocxx::v1::cursor>(coll.aggregate(pipeline, options));
@@ -673,7 +717,8 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& c
          */
         bsoncxx::v1::document::view empty_doc_v{};
         bsoncxx::v1::document::view doc_v{};
-        if (op.kind != MongoOp::Kind::InsertMany && !op.cursor) {
+        if (op.kind != MongoOp::Kind::InsertMany && op.kind != MongoOp::Kind::BulkWrite
+            && op.kind != MongoOp::Kind::ListCollections && op.kind != MongoOp::Kind::ListIndexes && !op.cursor) {
             const bool empty_ok = op.kind == MongoOp::Kind::CountDocuments;
             if (empty_ok && op.doc.bytes.empty()) {
                 doc_v = empty_doc_v;
@@ -752,11 +797,31 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& c
         evidence.database = target.database;
         evidence.collection = target.collection;
 #endif
-        auto coll = (*entry)[target.database].collection(target.collection);
+        auto db = (*entry)[target.database];
 #ifdef BBT_INFRA_STRINGENT_DEBUG
         evidence.use_thread = std::this_thread::get_id();
 #endif
+        if (op.kind == MongoOp::Kind::RunCommand) {
+            out.raw_reply = DocOf(db.run_command(doc_v).view());
+            return result<MongoOpOutcome>::ok(std::move(out));
+        }
+        if (op.kind == MongoOp::Kind::ListCollections || op.kind == MongoOp::Kind::ListIndexes) {
+            auto cursor = op.kind == MongoOp::Kind::ListCollections ? db.list_collections()
+                                                                    : db.collection(target.collection).indexes().list();
+            std::size_t bytes = 0;
+            for (const auto& item : cursor) {
+                if (item.length() > mongo::kMongoLimitsMaxFindResultBytes - bytes)
+                    return result<MongoOpOutcome>::err(
+                        MakeError(ErrorCode::RemoteError, "mongo: listing exceeds BSON budget"));
+                bytes += item.length();
+                out.docs.push_back(DocOf(item));
+            }
+            return result<MongoOpOutcome>::ok(std::move(out));
+        }
+        auto coll = db.collection(target.collection);
         switch (op.kind) {
+        case MongoOp::Kind::BulkWrite:
+            return RunBulkWrite(coll, op);
         case MongoOp::Kind::InsertOne: {
             const auto r = coll.insert_one(doc_v);
             if (!r)
@@ -845,7 +910,10 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& c
         }
         case MongoOp::Kind::CursorCreate:
         case MongoOp::Kind::CursorNext:
-            return result<MongoOpOutcome>::err(MakeError(ErrorCode::InternalError, "mongo: cursor dispatch error"));
+        case MongoOp::Kind::RunCommand:
+        case MongoOp::Kind::ListCollections:
+        case MongoOp::Kind::ListIndexes:
+            return result<MongoOpOutcome>::err(MakeError(ErrorCode::InternalError, "mongo: operation dispatch error"));
         }
     } catch (const mongocxx::v_noabi::operation_exception& e) {
 
@@ -855,10 +923,18 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& c
         Error error = ClassifyOperationError(e, "mongo: driver call failed");
         if (e.raw_server_error()) {
             const auto raw = e.raw_server_error()->view();
-            auto payload = DocOf(bsoncxx::v1::document::view{raw.data(), raw.length()}).ToRawErrorPayload();
+            const bsoncxx::v1::document::view view{raw.data(), raw.length()};
+            auto payload = DocOf(view).ToRawErrorPayload();
             if (payload)
                 error.raw_payload = std::move(payload).value();
+            if (op.kind == MongoOp::Kind::BulkWrite)
+                AddBulkErrorDetails(error, view, op);
         }
+        return result<MongoOpOutcome>::err(std::move(error));
+    } catch (const mongocxx::v1::server_error& e) {
+        auto error = ClassifyDriverError(e, "mongo: driver call failed");
+        if (op.kind == MongoOp::Kind::BulkWrite)
+            AddBulkErrorDetails(error, e.raw(), op);
         return result<MongoOpOutcome>::err(std::move(error));
     } catch (const mongocxx::v1::exception& e) {
         return result<MongoOpOutcome>::err(ClassifyDriverError(e, "mongo: driver call failed"));

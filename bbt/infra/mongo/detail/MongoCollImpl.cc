@@ -265,6 +265,26 @@ bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
             if (aggregate_options.batch_size > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
                 return result<std::shared_ptr<mongo::Cursor>>::err(
                     MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: batch size exceeds int32 range"));
+            if (aggregate_options.max_time
+                && (aggregate_options.max_time->count() < 0
+                    || *aggregate_options.max_time > mongo::kMongoLimitsMaxTimeout))
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: invalid max_time"));
+            const auto* hint_keys = std::get_if<mongo::Document>(&aggregate_options.hint);
+            const auto* hint_name = std::get_if<std::string>(&aggregate_options.hint);
+            if ((hint_keys && IsEmptyBson(*hint_keys))
+                || (hint_name && (hint_name->empty() || hint_name->find('\0') != std::string::npos)))
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: invalid hint"));
+            for (const auto* option : {&aggregate_options.collation, &aggregate_options.let, hint_keys}) {
+                if (option && option->bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
+                    return result<std::shared_ptr<mongo::Cursor>>::err(
+                        MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: option BSON exceeds limit"));
+            }
+            if ((aggregate_options.comment && aggregate_options.comment->size() > mongo::kMongoLimitsMaxInputDocBytes)
+                || (hint_name && hint_name->size() > mongo::kMongoLimitsMaxInputDocBytes))
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: option string exceeds limit"));
             for (const auto& stage : aggregate_options.pipeline) {
                 if (stage.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
                     return result<std::shared_ptr<mongo::Cursor>>::err(

@@ -22,6 +22,26 @@ public:
      */
     result<std::shared_ptr<Collection>> GetCollection(std::string name);
 
+    /**
+     * @brief 执行原始命令，返回完整、独立拥有的服务端回复。
+     */
+    bbt_co_async(result<Document>) RunCommand(const Document& command, const CallOptions& call);
+
+    /**
+     * @brief 跨批次收集集合与视图名称；不包含原始批次信封。
+     */
+    bbt_co_async(result<std::vector<std::string>>) ListCollectionNames(const CallOptions& call);
+
+    /**
+     * @brief 在当前数据库显式创建集合，返回完整命令回复。
+     */
+    bbt_co_async(result<Document>) CreateCollection(std::string name, const CallOptions& call);
+
+    /**
+     * @brief 删除当前数据库中的命名集合，返回完整命令回复。
+     */
+    bbt_co_async(result<Document>) DropCollection(std::string name, const CallOptions& call);
+
 private:
     friend class MongoClient;
     Database(std::shared_ptr<MongoClient> client, std::string name);
