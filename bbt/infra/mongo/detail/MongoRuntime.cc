@@ -20,11 +20,14 @@
 #include <bsoncxx/v1/document/value.hpp>
 #include <bsoncxx/v1/document/view.hpp>
 #include <bsoncxx/v1/exception.hpp>
+#include <bsoncxx/builder/basic/document.hpp>
+#include <bsoncxx/builder/basic/kvp.hpp>
 #include <mongocxx/exception/exception.hpp>
 #include <mongocxx/exception/operation_exception.hpp>
 #include <mongocxx/v1/collection.hpp>
 #include <mongocxx/v1/cursor.hpp>
 #include <mongocxx/v1/database.hpp>
+#include <mongocxx/v1/bulk_write.hpp>
 #include <mongocxx/v1/delete_many_result.hpp>
 #include <mongocxx/v1/delete_one_result.hpp>
 #include <mongocxx/v1/find_options.hpp>
@@ -40,6 +43,17 @@ namespace {
 
 thread_local MongoRuntime* g_worker_runtime = nullptr;
 thread_local std::thread::id g_worker_thread;
+
+mongo::Document RawWriteReply(const mongocxx::v1::bulk_write::result& result)
+{
+    auto raw = bsoncxx::builder::basic::make_document(
+        bsoncxx::builder::basic::kvp("nInserted", result.inserted_count()),
+        bsoncxx::builder::basic::kvp("nMatched", result.matched_count()),
+        bsoncxx::builder::basic::kvp("nModified", result.modified_count()),
+        bsoncxx::builder::basic::kvp("nDeleted", result.deleted_count()),
+        bsoncxx::builder::basic::kvp("nUpserted", result.upserted_count()));
+    return DocOf(bsoncxx::v1::document::view{raw.view().data(), raw.view().length()});
+}
 
 /**
  * 测试接缝（detail-only，进程内唯一）：finalizer 交接阶段的停靠门 + 回收观察。
@@ -565,8 +579,11 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
         case MongoOp::Kind::InsertOne: {
             const auto r = coll.insert_one(doc_v);
             if (!r)
-                return result<MongoOpOutcome>::err(
-                    MakeError(ErrorCode::InternalError, "mongo: insert_one returned empty result"));
+                return result<MongoOpOutcome>::ok(std::move(out));
+            out.acknowledged = true;
+            out.inserted = 1;
+            out.inserted_ids.emplace(0, BsonOf(r->inserted_id()));
+            out.raw_reply = RawWriteReply(r->result());
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         case MongoOp::Kind::InsertMany: {
@@ -578,9 +595,12 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
              */
             const auto r = coll.insert_many(insert_docs);
             if (!r)
-                return result<MongoOpOutcome>::err(
-                    MakeError(ErrorCode::InternalError, "mongo: insert_many returned empty result"));
-            out.inserted = static_cast<std::int64_t>(r->inserted_count());
+                return result<MongoOpOutcome>::ok(std::move(out));
+            out.acknowledged = true;
+            out.inserted = static_cast<std::uint64_t>(r->inserted_count());
+            for (const auto& entry : r->inserted_ids())
+                out.inserted_ids.emplace(static_cast<std::size_t>(entry.first), BsonOf(entry.second));
+            out.raw_reply = RawWriteReply(r->result());
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         case MongoOp::Kind::FindOne: {
@@ -634,37 +654,45 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
         case MongoOp::Kind::UpdateOne: {
             const auto r = coll.update_one(doc_v, upd_v);
             if (!r)
-                return result<MongoOpOutcome>::err(
-                    MakeError(ErrorCode::InternalError, "mongo: update_one returned empty result"));
-            out.matched = r->matched_count();
-            out.modified = r->modified_count();
-            out.upserted = r->upserted_count();
+                return result<MongoOpOutcome>::ok(std::move(out));
+            out.acknowledged = true;
+            out.matched = static_cast<std::uint64_t>(r->matched_count());
+            out.modified = static_cast<std::uint64_t>(r->modified_count());
+            out.upserted = static_cast<std::uint64_t>(r->upserted_count());
+            for (const auto& entry : r->result().upserted_ids())
+                out.upserted_ids.emplace(static_cast<std::size_t>(entry.first), BsonOf(entry.second));
+            out.raw_reply = RawWriteReply(r->result());
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         case MongoOp::Kind::UpdateMany: {
             const auto r = coll.update_many(doc_v, upd_v);
             if (!r)
-                return result<MongoOpOutcome>::err(
-                    MakeError(ErrorCode::InternalError, "mongo: update_many returned empty result"));
-            out.matched = r->matched_count();
-            out.modified = r->modified_count();
-            out.upserted = r->upserted_count();
+                return result<MongoOpOutcome>::ok(std::move(out));
+            out.acknowledged = true;
+            out.matched = static_cast<std::uint64_t>(r->matched_count());
+            out.modified = static_cast<std::uint64_t>(r->modified_count());
+            out.upserted = static_cast<std::uint64_t>(r->upserted_count());
+            for (const auto& entry : r->result().upserted_ids())
+                out.upserted_ids.emplace(static_cast<std::size_t>(entry.first), BsonOf(entry.second));
+            out.raw_reply = RawWriteReply(r->result());
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         case MongoOp::Kind::DeleteOne: {
             const auto r = coll.delete_one(doc_v);
             if (!r)
-                return result<MongoOpOutcome>::err(
-                    MakeError(ErrorCode::InternalError, "mongo: delete_one returned empty result"));
-            out.deleted = r->deleted_count();
+                return result<MongoOpOutcome>::ok(std::move(out));
+            out.acknowledged = true;
+            out.deleted = static_cast<std::uint64_t>(r->deleted_count());
+            out.raw_reply = RawWriteReply(r->result());
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         case MongoOp::Kind::DeleteMany: {
             const auto r = coll.delete_many(doc_v);
             if (!r)
-                return result<MongoOpOutcome>::err(
-                    MakeError(ErrorCode::InternalError, "mongo: delete_many returned empty result"));
-            out.deleted = r->deleted_count();
+                return result<MongoOpOutcome>::ok(std::move(out));
+            out.acknowledged = true;
+            out.deleted = static_cast<std::uint64_t>(r->deleted_count());
+            out.raw_reply = RawWriteReply(r->result());
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         case MongoOp::Kind::CountDocuments: {
@@ -677,7 +705,14 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
         /**
          * CRUD 服务端失败实际抛 v_noabi::operation_exception，不是 v1::exception 子类。
          */
-        return result<MongoOpOutcome>::err(ClassifyOperationError(e, "mongo: driver call failed"));
+        Error error = ClassifyOperationError(e, "mongo: driver call failed");
+        if (e.raw_server_error()) {
+            const auto raw = e.raw_server_error()->view();
+            auto payload = DocOf(bsoncxx::v1::document::view{raw.data(), raw.length()}).ToRawErrorPayload();
+            if (payload)
+                error.raw_payload = std::move(payload).value();
+        }
+        return result<MongoOpOutcome>::err(std::move(error));
     } catch (const mongocxx::v1::exception& e) {
         return result<MongoOpOutcome>::err(ClassifyDriverError(e, "mongo: driver call failed"));
     } catch (const mongocxx::v_noabi::exception& e) {

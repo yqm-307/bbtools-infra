@@ -211,27 +211,6 @@ private:
  */
 using MongoDocument = Document;
 
-/**
- * @brief UpdateOne 的写回执（acknowledged write concern 下由驱动给出）。
- */
-struct MongoUpdateResult {
-
-    /**
-     * @brief 命中 filter 的文档数。
-     */
-    std::int64_t matched = 0;
-
-    /**
-     * @brief 实际被改动的文档数。
-     */
-    std::int64_t modified = 0;
-
-    /**
-     * @brief 由 upsert 新建的文档数。
-     */
-    std::int64_t upserted = 0;
-};
-
 // clang-format off
 }
 // clang-format on

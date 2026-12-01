@@ -43,7 +43,7 @@ public:
     /**
      * @brief 插入一份 owning BSON 文档。
      */
-    virtual bbt_co_async(result<void>) InsertOne(const Document& doc, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<WriteResult>) InsertOne(const Document& doc, const CallOptions& options) = 0;
 
     /**
      * @brief 查询首个命中 filter 的文档；仅拒绝 bytes 为空的 filter，合法空 BSON `{}` 可匹配首条文档。
@@ -54,13 +54,13 @@ public:
     /**
      * @brief 更新首个命中 filter 的文档，返回 matched/modified/upserted；仅拒绝 bytes 为空的 filter，合法 `{}` 可匹配首条文档。
      */
-    virtual bbt_co_async(result<MongoUpdateResult>)
+    virtual bbt_co_async(result<WriteResult>)
         UpdateOne(const Document& filter, const Document& update, const CallOptions& options) = 0;
 
     /**
      * @brief 删除首个命中 filter 的文档，返回 0 或 1；仅拒绝 bytes 为空的 filter，合法 `{}` 可匹配首条文档。
      */
-    virtual bbt_co_async(result<std::uint64_t>) DeleteOne(const Document& filter, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<WriteResult>) DeleteOne(const Document& filter, const CallOptions& options) = 0;
 
     /**
      * @brief 有序批量插入。
@@ -68,11 +68,11 @@ public:
      * 空列表、文档数 > kMongoLimitsMaxInsertDocs、总 BSON 字节 >
      * kMongoLimitsMaxInsertTotalBytes、列表内含空/非法文档 → InvalidArgument（零接纳）。
      * 全部成功 → inserted == docs.size()；中途失败 → RemoteError + details 计数
-     * （见 MongoInsertManyResult 注释）。
+     * （见 WriteResult 注释）。
      * @param docs 待插入文档列表。
      * @param options 绝对期限选项。
      */
-    virtual bbt_co_async(result<MongoInsertManyResult>)
+    virtual bbt_co_async(result<WriteResult>)
         InsertMany(const std::vector<Document>& docs, const CallOptions& options) = 0;
 
     /**
@@ -96,14 +96,14 @@ public:
      * 空 filter 一律 InvalidArgument（语义边界见类注释）；filter/update 任一 BSON 超
      * kMongoLimitsMaxInputDocBytes 同样 InvalidArgument（零接纳）。返回 matched/modified/upserted。
      */
-    virtual bbt_co_async(result<MongoUpdateResult>)
+    virtual bbt_co_async(result<WriteResult>)
         UpdateMany(const Document& filter, const Document& update, const CallOptions& options) = 0;
 
     /**
      * @brief 批量删除：空 filter 一律 InvalidArgument；filter BSON 超
      * kMongoLimitsMaxInputDocBytes 同样 InvalidArgument。返回删除数量。
      */
-    virtual bbt_co_async(result<std::uint64_t>) DeleteMany(const Document& filter, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<WriteResult>) DeleteMany(const Document& filter, const CallOptions& options) = 0;
 
     /**
      * @brief 精确计数：filter 可为空（统计全集合）；filter BSON 超上限为 InvalidArgument。

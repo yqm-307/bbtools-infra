@@ -22,23 +22,25 @@ public:
      */
     ~MongoCollImpl() override;
 
-    bbt_co_async(result<void>) InsertOne(const mongo::Document& doc, const CallOptions& options) override;
+    bbt_co_async(result<mongo::WriteResult>) InsertOne(const mongo::Document& doc, const CallOptions& options) override;
     bbt_co_async(result<std::optional<mongo::Document>>)
         FindOne(const mongo::Document& filter, const CallOptions& options) override;
-    bbt_co_async(result<mongo::MongoUpdateResult>)
+    bbt_co_async(result<mongo::WriteResult>)
         UpdateOne(const mongo::Document& filter, const mongo::Document& update, const CallOptions& options) override;
-    bbt_co_async(result<std::uint64_t>) DeleteOne(const mongo::Document& filter, const CallOptions& options) override;
+    bbt_co_async(result<mongo::WriteResult>)
+        DeleteOne(const mongo::Document& filter, const CallOptions& options) override;
 
-    bbt_co_async(result<mongo::MongoInsertManyResult>)
+    bbt_co_async(result<mongo::WriteResult>)
         InsertMany(const std::vector<mongo::Document>& docs, const CallOptions& options) override;
     bbt_co_async(result<std::vector<mongo::Document>>)
         Find(
             const mongo::Document& filter,
             const mongo::FindOptions& find_options,
             const CallOptions& options) override;
-    bbt_co_async(result<mongo::MongoUpdateResult>)
+    bbt_co_async(result<mongo::WriteResult>)
         UpdateMany(const mongo::Document& filter, const mongo::Document& update, const CallOptions& options) override;
-    bbt_co_async(result<std::uint64_t>) DeleteMany(const mongo::Document& filter, const CallOptions& options) override;
+    bbt_co_async(result<mongo::WriteResult>)
+        DeleteMany(const mongo::Document& filter, const CallOptions& options) override;
     bbt_co_async(result<std::uint64_t>)
         CountDocuments(const mongo::Document& filter, const CallOptions& options) override;
 

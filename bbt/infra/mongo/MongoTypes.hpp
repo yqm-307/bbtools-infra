@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -161,24 +162,21 @@ struct FindOptions {
 };
 
 /**
- * @brief InsertMany 的回执：有序批量插入的服务端结果。
+ * @brief 所有 Mongo 写操作共用的服务端回执。
  *
- * 部分成功契约（调用方据此观察）：
- *   - 全部成功 → ok(result)，inserted == docs.size()；
- *   - 有序插入中途失败（如重复 _id）→ err(RemoteError)，此前已成功的文档
- *     **已保留**在服务端；调用方通过错误通道观察部分成功：
- *     Error.details["inserted_count"] 携带服务端回执的已写入数（来自 raw reply 的
- *     nInserted/n，或 ordered 写入时首个 writeErrors.index，三键任一可用时给出；服务端
- *     均未给出时该键缺省），Error.details["requested_count"] 携带请求总数，
- *     Error.details["failed_index"] 携带首个失败下标（服务端给出时）；
- *     domain_code/backend_code 仍承载服务端 codeName/code。
+ * optional 计数区分未确认写入与确认后服务端返回的零值。索引映射保留批量
+ * 插入和 upsert 的请求位置，raw_reply 独立拥有服务端回复。
  */
-struct MongoInsertManyResult {
-
-    /**
-     * @brief 服务端回执的已写入文档数。
-     */
-    std::uint64_t inserted = 0;
+struct WriteResult {
+    bool acknowledged = false;
+    std::optional<std::uint64_t> inserted_count;
+    std::optional<std::uint64_t> matched_count;
+    std::optional<std::uint64_t> modified_count;
+    std::optional<std::uint64_t> deleted_count;
+    std::optional<std::uint64_t> upserted_count;
+    std::map<std::size_t, Bson> inserted_ids;
+    std::map<std::size_t, Bson> upserted_ids;
+    std::optional<Document> raw_reply;
 };
 
 // clang-format off

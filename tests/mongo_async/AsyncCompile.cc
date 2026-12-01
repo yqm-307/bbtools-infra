@@ -7,11 +7,11 @@
  * coroutine 依赖是消费方本来就需要的（Async.hpp）。
  */
 #include <bbt/infra/mongo/Bson.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
 
 using namespace bbt::infra;
 
-void Consume(mongo::CoMongoColl& coll, const mongo::MongoDocument& doc, const CallOptions& options)
+void Consume(mongo::Collection& coll, const mongo::Document& doc, const CallOptions& options)
 {
 #ifdef BBT_NEGATIVE_ASYNC
 
@@ -35,7 +35,7 @@ void Consume(mongo::CoMongoColl& coll, const mongo::MongoDocument& doc, const Ca
      */
     mongo::FindOptions fo;
     fo.limit = 10;
-    const std::vector<mongo::MongoDocument> batch{doc};
+    const std::vector<mongo::Document> batch{doc};
     auto inserted_many = bbt_co_await coll.InsertMany(batch, options);
     auto page = bbt_co_await coll.Find(doc, fo, options);
     auto updated_many = bbt_co_await coll.UpdateMany(doc, doc, options);
@@ -50,7 +50,7 @@ void Consume(mongo::CoMongoColl& coll, const mongo::MongoDocument& doc, const Ca
     /**
      * BSON 入口是同步值操作，不需要 await。
      */
-    auto built = mongo::MongoDocument::FromJson(R"({"a":1})");
+    auto built = mongo::Document::FromJson(R"({"a":1})");
     (void)built;
 #endif
 }

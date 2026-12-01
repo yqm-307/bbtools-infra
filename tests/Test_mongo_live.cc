@@ -656,7 +656,7 @@ BOOST_AUTO_TEST_CASE(t_crud_cycle)
     const MongoDocument doc = JsonDoc(R"({"_id":"bbt:t:crud","v":"hello","n":7})");
     const MongoDocument filter = JsonDoc(R"({"_id":"bbt:t:crud"})");
 
-    std::optional<result<void>> ins;
+    std::optional<result<WriteResult>> ins;
     BOOST_REQUIRE(RunInCoroutine([&] { ins.emplace(cli->InsertOne(doc, Opt())); }));
     BOOST_REQUIRE(ins && *ins);
 
@@ -667,12 +667,12 @@ BOOST_AUTO_TEST_CASE(t_crud_cycle)
     BOOST_REQUIRE(fv.has_value());
     BOOST_CHECK_EQUAL(*fv, "hello");
 
-    std::optional<result<MongoUpdateResult>> u;
+    std::optional<result<WriteResult>> u;
     BOOST_REQUIRE(
         RunInCoroutine([&] { u.emplace(cli->UpdateOne(filter, JsonDoc(R"({"$set":{"v":"world"}})"), Opt())); }));
     BOOST_REQUIRE(u && *u);
-    BOOST_CHECK_EQUAL(u->value().matched, 1);
-    BOOST_CHECK_EQUAL(u->value().modified, 1);
+    BOOST_CHECK_EQUAL(u->value().matched_count, 1);
+    BOOST_CHECK_EQUAL(u->value().modified_count, 1);
 
     std::optional<result<std::optional<MongoDocument>>> f2;
     BOOST_REQUIRE(RunInCoroutine([&] { f2.emplace(cli->FindOne(filter, Opt())); }));
@@ -681,10 +681,10 @@ BOOST_AUTO_TEST_CASE(t_crud_cycle)
     BOOST_REQUIRE(fv2.has_value());
     BOOST_CHECK_EQUAL(*fv2, "world");
 
-    std::optional<result<std::uint64_t>> del;
+    std::optional<result<WriteResult>> del;
     BOOST_REQUIRE(RunInCoroutine([&] { del.emplace(cli->DeleteOne(filter, Opt())); }));
     BOOST_REQUIRE(del && *del);
-    BOOST_CHECK_EQUAL(del->value(), 1u);
+    BOOST_CHECK_EQUAL(*del->value().deleted_count, 1u);
 
     /**
      * not-found：ok(nullopt) 而非错误。
@@ -706,11 +706,11 @@ BOOST_AUTO_TEST_CASE(t_duplicate_key)
     auto cli = NewLiveClient();
 
     const MongoDocument doc = JsonDoc(R"({"_id":"bbt:t:dup","v":1})");
-    std::optional<result<void>> first;
+    std::optional<result<WriteResult>> first;
     BOOST_REQUIRE(RunInCoroutine([&] { first.emplace(cli->InsertOne(doc, Opt())); }));
     BOOST_REQUIRE(first && *first);
 
-    std::optional<result<void>> dup;
+    std::optional<result<WriteResult>> dup;
     BOOST_REQUIRE(RunInCoroutine([&] { dup.emplace(cli->InsertOne(doc, Opt())); }));
     BOOST_REQUIRE(dup && !*dup);
     BOOST_CHECK(dup->error().code == ErrorCode::RemoteError);
@@ -718,9 +718,9 @@ BOOST_AUTO_TEST_CASE(t_duplicate_key)
     BOOST_CHECK_EQUAL(dup->error().backend_code, 11000);
 
     const MongoDocument filter = JsonDoc(R"({"_id":"bbt:t:dup"})");
-    std::optional<result<std::uint64_t>> del;
+    std::optional<result<WriteResult>> del;
     BOOST_REQUIRE(RunInCoroutine([&] { del.emplace(cli->DeleteOne(filter, Opt())); }));
-    BOOST_REQUIRE(del && *del && del->value() == 1u);
+    BOOST_REQUIRE(del && *del && del->value().deleted_count && *del->value().deleted_count == 1u);
 
     CloseAndCheck(cli);
 }
@@ -790,7 +790,7 @@ BOOST_AUTO_TEST_CASE(t_concurrent_smoke_16)
                         mismatches.fetch_add(1);
                     } else {
                         auto d = cli->DeleteOne(filter, Opt(3000));
-                        if (!d || d.value() != 1u)
+                        if (!d || !d.value().deleted_count || *d.value().deleted_count != 1u)
                             errors.fetch_add(1);
                     }
                 }
@@ -870,7 +870,7 @@ BOOST_AUTO_TEST_CASE(t_fresh_client_after_restart)
     const MongoDocument doc = JsonDoc(R"({"_id":"bbt:t:phasec","v":"ok"})");
     const MongoDocument filter = JsonDoc(R"({"_id":"bbt:t:phasec"})");
 
-    std::optional<result<void>> ins;
+    std::optional<result<WriteResult>> ins;
     BOOST_REQUIRE(RunInCoroutine([&] { ins.emplace(cli->InsertOne(doc, Opt())); }));
     BOOST_REQUIRE(ins && *ins);
     std::optional<result<std::optional<MongoDocument>>> f;
@@ -879,9 +879,9 @@ BOOST_AUTO_TEST_CASE(t_fresh_client_after_restart)
     auto fv = FieldString(*f->value(), "v");
     BOOST_REQUIRE(fv.has_value());
     BOOST_CHECK_EQUAL(*fv, "ok");
-    std::optional<result<std::uint64_t>> del;
+    std::optional<result<WriteResult>> del;
     BOOST_REQUIRE(RunInCoroutine([&] { del.emplace(cli->DeleteOne(filter, Opt())); }));
-    BOOST_REQUIRE(del && *del && del->value() == 1u);
+    BOOST_REQUIRE(del && *del && del->value().deleted_count && *del->value().deleted_count == 1u);
 
     CloseAndCheck(cli);
 }
@@ -930,7 +930,7 @@ BOOST_AUTO_TEST_CASE(t_owner_multi_collection_live)
             } else
                 errs.fetch_add(1);
             auto d = bbt_co_await ca->DeleteOne(fa, Opt(3000));
-            if (!d || d.value() != 1u)
+            if (!d || !d.value().deleted_count || *d.value().deleted_count != 1u)
                 errs.fetch_add(1);
         } else
             errs.fetch_add(1);
@@ -947,7 +947,7 @@ BOOST_AUTO_TEST_CASE(t_owner_multi_collection_live)
             } else
                 errs.fetch_add(1);
             auto d = bbt_co_await cb->DeleteOne(fb, Opt(3000));
-            if (!d || d.value() != 1u)
+            if (!d || !d.value().deleted_count || *d.value().deleted_count != 1u)
                 errs.fetch_add(1);
         } else
             errs.fetch_add(1);
@@ -985,9 +985,9 @@ BOOST_AUTO_TEST_CASE(t_public_bson_api_live)
     auto coll = h.value();
 
     struct BsonApiState {
-        std::optional<result<void>> inserted;
+        std::optional<result<WriteResult>> inserted;
         std::optional<result<std::optional<MongoDocument>>> found;
-        std::optional<result<std::uint64_t>> deleted;
+        std::optional<result<WriteResult>> deleted;
         std::optional<result<std::optional<MongoDocument>>> miss;
         std::string json;
         std::string tag;
@@ -1054,7 +1054,7 @@ BOOST_AUTO_TEST_CASE(t_public_bson_api_live)
     BOOST_REQUIRE(state->deleted);
     if (!static_cast<bool>(*state->deleted))
         BOOST_FAIL("DeleteOne 失败: " << state->deleted->error().message);
-    BOOST_CHECK_EQUAL(state->deleted->value(), 1u);
+    BOOST_CHECK_EQUAL(*state->deleted->value().deleted_count, 1u);
     BOOST_REQUIRE(state->miss);
     if (!static_cast<bool>(*state->miss))
         BOOST_FAIL("删除后 FindOne 失败: " << state->miss->error().message);
@@ -1114,8 +1114,8 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_deadline_timedout)
     {
         struct BaseState {
             std::atomic_bool done{false};
-            std::optional<result<void>> ins;
-            std::optional<result<std::uint64_t>> del;
+            std::optional<result<WriteResult>> ins;
+            std::optional<result<WriteResult>> del;
         };
 
         const MongoDocument base = JsonDoc(R"({"_id":"bbt:t:blkbase","v":"base"})");
@@ -1126,7 +1126,8 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_deadline_timedout)
             s.del.emplace(bbt_co_await h->DeleteOne(basef, Opt()));
         }));
         BOOST_REQUIRE(bst->ins && *bst->ins);
-        BOOST_REQUIRE(bst->del && *bst->del && bst->del->value() == 1u);
+        BOOST_REQUIRE(
+            bst->del && *bst->del && bst->del->value().deleted_count && *bst->del->value().deleted_count == 1u);
     }
 
     /**
@@ -1149,7 +1150,7 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_deadline_timedout)
     struct TimeoutState {
         std::atomic_bool done{false};
         std::atomic_bool inflight_at_return{false};
-        std::optional<result<void>> out;
+        std::optional<result<WriteResult>> out;
     };
 
     auto st = std::make_shared<TimeoutState>();
@@ -1199,7 +1200,7 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_deadline_timedout)
         struct LandState {
             std::atomic_bool done{false};
             std::optional<result<std::optional<MongoDocument>>> landed;
-            std::optional<result<std::uint64_t>> sweep;
+            std::optional<result<WriteResult>> sweep;
         };
 
         auto lst = std::make_shared<LandState>();
@@ -1209,7 +1210,8 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_deadline_timedout)
         }));
         BOOST_REQUIRE(lst->landed && *lst->landed);
         BOOST_CHECK_MESSAGE(lst->landed->value().has_value(), "迟到 insert 应在后端生效（failCommand 只延迟不失败）");
-        BOOST_REQUIRE(lst->sweep && *lst->sweep && lst->sweep->value() == 1u);
+        BOOST_REQUIRE(
+            lst->sweep && *lst->sweep && lst->sweep->value().deleted_count && *lst->sweep->value().deleted_count == 1u);
     }
 
     /**
@@ -1227,9 +1229,9 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_deadline_timedout)
     {
         struct RecState {
             std::atomic_bool done{false};
-            std::optional<result<void>> ins;
+            std::optional<result<WriteResult>> ins;
             std::optional<result<std::optional<MongoDocument>>> g;
-            std::optional<result<std::uint64_t>> del;
+            std::optional<result<WriteResult>> del;
         };
 
         const MongoDocument rec = JsonDoc(R"({"_id":"bbt:t:blkrec","v":"rec"})");
@@ -1242,7 +1244,8 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_deadline_timedout)
         }));
         BOOST_REQUIRE(rst->ins && *rst->ins);
         BOOST_REQUIRE(rst->g && *rst->g && rst->g->value().has_value());
-        BOOST_REQUIRE(rst->del && *rst->del && rst->del->value() == 1u);
+        BOOST_REQUIRE(
+            rst->del && *rst->del && rst->del->value().deleted_count && *rst->del->value().deleted_count == 1u);
     }
     BOOST_CHECK(!db->IsClosed());
 
@@ -1292,8 +1295,8 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_owner_close_closed)
     {
         struct BaseState {
             std::atomic_bool done{false};
-            std::optional<result<void>> ins;
-            std::optional<result<std::uint64_t>> del;
+            std::optional<result<WriteResult>> ins;
+            std::optional<result<WriteResult>> del;
         };
 
         const MongoDocument base = JsonDoc(R"({"_id":"bbt:t:closebase","v":"base"})");
@@ -1304,7 +1307,8 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_owner_close_closed)
             s.del.emplace(bbt_co_await h->DeleteOne(basef, Opt()));
         }));
         BOOST_REQUIRE(bst->ins && *bst->ins);
-        BOOST_REQUIRE(bst->del && *bst->del && bst->del->value() == 1u);
+        BOOST_REQUIRE(
+            bst->del && *bst->del && bst->del->value().deleted_count && *bst->del->value().deleted_count == 1u);
     }
 
     /**
@@ -1451,9 +1455,9 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_owner_close_closed)
     {
         struct RecState2 {
             std::atomic_bool done{false};
-            std::optional<result<void>> ins;
+            std::optional<result<WriteResult>> ins;
             std::optional<result<std::optional<MongoDocument>>> g;
-            std::optional<result<std::uint64_t>> del;
+            std::optional<result<WriteResult>> del;
         };
 
         const MongoDocument rec2 = JsonDoc(R"({"_id":"bbt:t:closefresh","v":"ok"})");
@@ -1469,7 +1473,8 @@ BOOST_AUTO_TEST_CASE(t_backend_blocked_owner_close_closed)
         auto fv2 = FieldString(*rst2->g->value(), "v");
         BOOST_REQUIRE(fv2.has_value());
         BOOST_CHECK_EQUAL(*fv2, "ok");
-        BOOST_REQUIRE(rst2->del && *rst2->del && rst2->del->value() == 1u);
+        BOOST_REQUIRE(
+            rst2->del && *rst2->del && rst2->del->value().deleted_count && *rst2->del->value().deleted_count == 1u);
     }
 
     (void)h2->Close();
@@ -1551,7 +1556,7 @@ BOOST_AUTO_TEST_CASE(t_dp_insert_many)
      */
     const MongoDocument seed = JsonDoc("{\"_id\":\"" + tag + ":seed\",\"k\":0}");
     {
-        std::optional<result<void>> ins;
+        std::optional<result<WriteResult>> ins;
         BOOST_REQUIRE(RunInCoroutine([&] { ins.emplace(bbt_co_await coll->InsertOne(seed, Opt())); }));
         BOOST_REQUIRE(ins && *ins);
     }
@@ -1564,10 +1569,10 @@ BOOST_AUTO_TEST_CASE(t_dp_insert_many)
         for (int i = 0; i < 3; ++i)
             docs.push_back(
                 JsonDoc("{\"_id\":\"" + tag + ":ok:" + std::to_string(i) + "\",\"k\":" + std::to_string(i) + "}"));
-        std::optional<result<mongo::MongoInsertManyResult>> r;
+        std::optional<result<mongo::WriteResult>> r;
         BOOST_REQUIRE(RunInCoroutine([&] { r.emplace(bbt_co_await coll->InsertMany(docs, Opt())); }));
         BOOST_REQUIRE(r && *r);
-        BOOST_CHECK_EQUAL(r->value().inserted, 3u);
+        BOOST_CHECK_EQUAL(r->value().inserted_count, 3u);
     }
 
     /**
@@ -1589,7 +1594,7 @@ BOOST_AUTO_TEST_CASE(t_dp_insert_many)
      */
     const std::string id_first = tag + ":first";
     const std::string id_third = tag + ":third";
-    std::optional<result<mongo::MongoInsertManyResult>> r;
+    std::optional<result<mongo::WriteResult>> r;
     {
         std::vector<MongoDocument> docs{
             JsonDoc("{\"_id\":\"" + id_first + "\",\"k\":1}"),
@@ -1681,7 +1686,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_semantics)
             docs.push_back(JsonDoc(
                 "{\"_id\":\"" + tag + ":" + std::to_string(i) + "\",\"k\":" + std::to_string(i) + ",\"v\":\"x"
                 + std::to_string(i) + "\"}"));
-        std::optional<result<mongo::MongoInsertManyResult>> r;
+        std::optional<result<mongo::WriteResult>> r;
         BOOST_REQUIRE(RunInCoroutine([&] { r.emplace(bbt_co_await coll->InsertMany(docs, Opt())); }));
         BOOST_REQUIRE(r && *r);
     }
@@ -1819,7 +1824,7 @@ BOOST_AUTO_TEST_CASE(t_dp_find_result_bytes)
         for (int i = 0; i < 8; ++i)
             docs.push_back(
                 JsonDoc("{\"_id\":\"" + tag + ":" + std::to_string(batch * 8 + i) + "\",\"pad\":\"" + big + "\"}"));
-        std::optional<result<mongo::MongoInsertManyResult>> r;
+        std::optional<result<mongo::WriteResult>> r;
         BOOST_REQUIRE(RunInCoroutine([&] { r.emplace(bbt_co_await coll->InsertMany(docs, Opt(30000))); }));
         BOOST_REQUIRE(r && *r);
     }
@@ -1866,7 +1871,7 @@ BOOST_AUTO_TEST_CASE(t_dp_update_many)
         std::vector<MongoDocument> docs;
         for (int i = 0; i < 4; ++i)
             docs.push_back(JsonDoc("{\"_id\":\"" + tag + ":" + std::to_string(i) + "\",\"v\":0}"));
-        std::optional<result<mongo::MongoInsertManyResult>> r;
+        std::optional<result<mongo::WriteResult>> r;
         BOOST_REQUIRE(RunInCoroutine([&] { r.emplace(bbt_co_await coll->InsertMany(docs, Opt())); }));
         BOOST_REQUIRE(r && *r);
     }
@@ -1876,12 +1881,12 @@ BOOST_AUTO_TEST_CASE(t_dp_update_many)
      * matched==4、modified==4：全部命中并被修改。
      */
     {
-        std::optional<result<MongoUpdateResult>> u;
+        std::optional<result<WriteResult>> u;
         BOOST_REQUIRE(RunInCoroutine(
             [&] { u.emplace(bbt_co_await coll->UpdateMany(all, JsonDoc("{\"$set\":{\"v\":9}}"), Opt())); }));
         BOOST_REQUIRE(u && *u);
-        BOOST_CHECK_EQUAL(u->value().matched, 4);
-        BOOST_CHECK_EQUAL(u->value().modified, 4);
+        BOOST_CHECK_EQUAL(u->value().matched_count, 4);
+        BOOST_CHECK_EQUAL(u->value().modified_count, 4);
     }
 
     /**
@@ -1906,7 +1911,7 @@ BOOST_AUTO_TEST_CASE(t_dp_update_many)
      * 用显式 filter 证明多文档谓词收窄。
      */
     {
-        std::optional<result<MongoUpdateResult>> u;
+        std::optional<result<WriteResult>> u;
         BOOST_REQUIRE(RunInCoroutine([&] {
             u.emplace(
                 bbt_co_await coll->UpdateMany(
@@ -1915,15 +1920,15 @@ BOOST_AUTO_TEST_CASE(t_dp_update_many)
                     Opt()));
         }));
         BOOST_REQUIRE(u && *u);
-        BOOST_CHECK_EQUAL(u->value().matched, 2);
-        BOOST_CHECK_EQUAL(u->value().modified, 2);
+        BOOST_CHECK_EQUAL(u->value().matched_count, 2);
+        BOOST_CHECK_EQUAL(u->value().modified_count, 2);
     }
 
     /**
      * 空 filter → InvalidArgument，不接触服务端（集合仍 4 条）。
      */
     {
-        std::optional<result<MongoUpdateResult>> u;
+        std::optional<result<WriteResult>> u;
         BOOST_REQUIRE(RunInCoroutine([&] {
             u.emplace(bbt_co_await coll->UpdateMany(MongoDocument{}, JsonDoc("{\"$set\":{\"v\":0}}"), Opt()));
         }));
@@ -1962,7 +1967,7 @@ BOOST_AUTO_TEST_CASE(t_dp_delete_many)
         std::vector<MongoDocument> docs;
         for (int i = 0; i < 3; ++i)
             docs.push_back(JsonDoc("{\"_id\":\"" + tag + ":" + std::to_string(i) + "\"}"));
-        std::optional<result<mongo::MongoInsertManyResult>> r;
+        std::optional<result<mongo::WriteResult>> r;
         BOOST_REQUIRE(RunInCoroutine([&] { r.emplace(bbt_co_await coll->InsertMany(docs, Opt())); }));
         BOOST_REQUIRE(r && *r);
     }
@@ -2030,7 +2035,7 @@ BOOST_AUTO_TEST_CASE(t_dp_count_documents)
         for (int i = 0; i < 3; ++i)
             docs.push_back(JsonDoc("{\"_id\":\"" + tag + ":" + std::to_string(i) + "\",\"t\":\"s\"}"));
         docs.push_back(JsonDoc("{\"_id\":\"" + tag + ":o\",\"t\":\"x\"}"));
-        std::optional<result<mongo::MongoInsertManyResult>> r;
+        std::optional<result<mongo::WriteResult>> r;
         BOOST_REQUIRE(RunInCoroutine([&] { r.emplace(bbt_co_await coll->InsertMany(docs, Opt())); }));
         BOOST_REQUIRE(r && *r);
     }
@@ -2111,8 +2116,8 @@ BOOST_AUTO_TEST_CASE(t_dp_find_blocked_owner_close)
     {
         struct BaseState {
             std::atomic_bool done{false};
-            std::optional<result<void>> ins;
-            std::optional<result<std::uint64_t>> del;
+            std::optional<result<WriteResult>> ins;
+            std::optional<result<WriteResult>> del;
         };
 
         const MongoDocument base = JsonDoc(R"({"_id":"bbt:dp:fb:base","v":"base"})");
@@ -2123,7 +2128,8 @@ BOOST_AUTO_TEST_CASE(t_dp_find_blocked_owner_close)
             s.del.emplace(bbt_co_await coll->DeleteOne(basef, Opt()));
         }));
         BOOST_REQUIRE(bst->ins && *bst->ins);
-        BOOST_REQUIRE(bst->del && *bst->del && bst->del->value() == 1u);
+        BOOST_REQUIRE(
+            bst->del && *bst->del && bst->del->value().deleted_count && *bst->del->value().deleted_count == 1u);
     }
 
     struct FindOpState {

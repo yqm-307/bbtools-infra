@@ -2,7 +2,7 @@
  * Mongo 公开入口的最小真实消费示例。
  *
  * 消费面：只 include 公开头 <bbt/infra/mongo/Bson.hpp> /
- * <bbt/infra/mongo/CoMongoDb.hpp> / <bbt/infra/Result.hpp>，只链接公开 target
+ * <bbt/infra/mongo/MongoClient.hpp> / <bbt/infra/Result.hpp>，只链接公开 target
  * bbt::infra_mongo。不引用 bbt/infra/mongo/detail 内部头，不出现 mongocxx/bsoncxx 类型。
  *
  * 真实后端：读取 BBT_TEST_MONGO_URI（例如 tests/mongo-live/run.sh 注入的
@@ -21,7 +21,7 @@
 
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mongo/Bson.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/mongo/MongoClient.hpp>
 
 #include <chrono>
 #include <cstdlib>
@@ -69,7 +69,7 @@ template <class T> void RequireOk(const result<T>& value, const char* stage)
  * 不算问题（重复清理或已被删都正常），但删除本身报错要带给调用方。只在协程内
  * 调用：不进析构、不在 owner 关闭之后 await，也不宽范围删集合。
  */
-static std::string CleanupInsertedBody(std::shared_ptr<mongo::CoMongoColl> coll, mongo::MongoDocument filter)
+static std::string CleanupInsertedBody(std::shared_ptr<mongo::Collection> coll, mongo::Document filter)
 {
     std::string problems;
     const auto removed = bbt_co_await coll->DeleteOne(filter, Budget(5000));
@@ -87,7 +87,7 @@ static std::string CleanupInsertedBody(std::shared_ptr<mongo::CoMongoColl> coll,
     return problems;
 }
 
-bbt_co_async(std::string) CleanupInserted(std::shared_ptr<mongo::CoMongoColl> coll, mongo::MongoDocument filter)
+bbt_co_async(std::string) CleanupInserted(std::shared_ptr<mongo::Collection> coll, mongo::Document filter)
 {
     return bbt_co_bind(CleanupInsertedBody, std::move(coll), std::move(filter));
 }
@@ -96,7 +96,7 @@ bbt_co_async(std::string) CleanupInserted(std::shared_ptr<mongo::CoMongoColl> co
  * 一次完整 CRUD 闭环：构造 → 插入 → 读回（类型化 getter + canonical JSON）
  * → 删除 → 读回未命中。
  */
-void Crud(const std::shared_ptr<mongo::CoMongoColl>& coll, const std::string& id)
+void Crud(const std::shared_ptr<mongo::Collection>& coll, const std::string& id)
 {
     const std::string where = "{\"_id\":\"" + id + "\"}";
 
@@ -124,7 +124,7 @@ void Crud(const std::shared_ptr<mongo::CoMongoColl>& coll, const std::string& id
         auto found = bbt_co_await coll->FindOne(filter.value(), Budget(5000));
         RequireOk(found, "FindOne");
         Require(found.value().has_value(), "FindOne: 插入的文档未命中");
-        const mongo::MongoDocument& got = *found.value();
+        const mongo::Document& got = *found.value();
 
         /**
          * 读取只经公开面：类型化 getter + Extended JSON（无 bsoncxx 类型）。
@@ -156,7 +156,7 @@ void Crud(const std::shared_ptr<mongo::CoMongoColl>& coll, const std::string& id
         Require(ratio.value() == 1.5, "ratio != 1.5");
         Require(ok.value(), "ok != true");
         Require(tag.value() == "hello", "tag != hello");
-        Require(removed.value() == 1u, "DeleteOne 删除数量 != 1");
+        Require(removed.value().deleted_count && *removed.value().deleted_count == 1u, "DeleteOne 删除数量 != 1");
         Require(!miss.value().has_value(), "删除后仍能读到文档");
 
         /**
@@ -166,7 +166,7 @@ void Crud(const std::shared_ptr<mongo::CoMongoColl>& coll, const std::string& id
         Require(json.value().find("$numberDouble") != std::string::npos, "canonical JSON 缺少 $numberDouble");
 
         std::cout << "mongo_client_example: n=" << n.value() << " ratio=" << ratio.value() << " tag=" << tag.value()
-                  << " deleted=" << removed.value() << " miss_after_delete=1\n"
+                  << " deleted=" << removed.value().deleted_count.value_or(0) << " miss_after_delete=1\n"
                   << "canonical=" << json.value() << "\n";
     } catch (const std::exception& e) {
 
@@ -187,7 +187,7 @@ int Run()
         return 77;
     }
 
-    mongo::MongoRuntimeConfig cfg;
+    mongo::MongoClientOptions cfg;
     cfg.uri = uri;
     cfg.worker_threads = 1;
     cfg.max_queue = 16;
@@ -196,17 +196,15 @@ int Run()
     cfg.socket_timeout = std::chrono::milliseconds{3000};
     cfg.wait_queue_timeout = std::chrono::milliseconds{3000};
 
-    auto valid = mongo::ValidateMongoRuntimeConfig(cfg);
-    RequireOk(valid, "ValidateMongoRuntimeConfig");
-
-    auto created = mongo::CoMongoDb::Create(cfg);
-    RequireOk(created, "CoMongoDb::Create");
-    auto db = std::move(created).value();
-    RequireOk(db->Start(), "CoMongoDb::Start");
-
-    auto handle = db->Collection({"bbt_example", "items"});
+    auto created = mongo::MongoClient::Create(cfg);
+    RequireOk(created, "MongoClient::Create");
+    auto client = std::move(created).value();
+    RequireOk(client->Start(), "MongoClient::Start");
+    auto database = client->GetDatabase("bbt_example");
+    RequireOk(database, "MongoClient::GetDatabase");
+    auto handle = database.value()->GetCollection("items");
     if (!handle) {
-        (void)db->Close();
+        (void)client->Close();
         throw std::runtime_error("Collection: " + handle.error().message);
     }
     auto coll = std::move(handle).value();
@@ -247,7 +245,7 @@ int Run()
      * 句柄门禁只封本句柄；owner Close 同步收口（返回即 ops 清空 + worker 全退）。
      */
     (void)coll->Close();
-    (void)db->Close();
+    (void)client->Close();
     return code;
 }
 

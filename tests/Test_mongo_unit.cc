@@ -94,7 +94,7 @@ using namespace bbt::infra;
 using bbt::coroutine::Deadline;
 using bbt::coroutine::SCHE_START_OPT_SCHE_THREAD;
 using mongo::Document;
-using mongo::MongoUpdateResult;
+using mongo::WriteResult;
 
 namespace bbt::infra::mongo_detail {
 struct MongoOpPublicationTest {
@@ -602,7 +602,7 @@ BOOST_AUTO_TEST_CASE(t_command_prechecks)
     auto selected = GetCollection(cli, "bbt_ut", "c");
     BOOST_REQUIRE(selected);
     auto coll = selected.value();
-    std::optional<result<void>> ins;
+    std::optional<result<WriteResult>> ins;
     BOOST_REQUIRE(RunInCoroutine([&] { ins.emplace(bbt_co_await coll->InsertOne(Document{}, Opt())); }));
     BOOST_REQUIRE(!*ins);
     BOOST_CHECK(ins->error().code == ErrorCode::InvalidArgument);
@@ -610,11 +610,11 @@ BOOST_AUTO_TEST_CASE(t_command_prechecks)
     BOOST_REQUIRE(RunInCoroutine([&] { f.emplace(bbt_co_await coll->FindOne(Document{}, Opt())); }));
     BOOST_REQUIRE(!*f);
     BOOST_CHECK(f->error().code == ErrorCode::InvalidArgument);
-    std::optional<result<MongoUpdateResult>> u;
+    std::optional<result<WriteResult>> u;
     BOOST_REQUIRE(RunInCoroutine([&] { u.emplace(bbt_co_await coll->UpdateOne(EmptyDoc(), Document{}, Opt())); }));
     BOOST_REQUIRE(!*u);
     BOOST_CHECK(u->error().code == ErrorCode::InvalidArgument);
-    std::optional<result<std::uint64_t>> d;
+    std::optional<result<WriteResult>> d;
     BOOST_REQUIRE(RunInCoroutine([&] { d.emplace(bbt_co_await coll->DeleteOne(Document{}, Opt())); }));
     BOOST_REQUIRE(!*d);
     BOOST_CHECK(d->error().code == ErrorCode::InvalidArgument);
@@ -651,7 +651,7 @@ BOOST_AUTO_TEST_CASE(t_invalid_bson)
      * 不良构 BSON：校验在 driver 调用之前 → InvalidArgument（即便
      * 服务端不可达也不会走到 server selection）。
      */
-    std::optional<result<void>> ins;
+    std::optional<result<WriteResult>> ins;
     BOOST_REQUIRE(RunInCoroutine([&] { ins.emplace(bbt_co_await coll->InsertOne(BadDoc(), Opt(5000))); }));
     BOOST_REQUIRE(!*ins);
     BOOST_CHECK(ins->error().code == ErrorCode::InvalidArgument);
@@ -1190,7 +1190,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
     /**
      * InsertMany：空列表。
      */
-    std::optional<result<mongo::MongoInsertManyResult>> im_empty;
+    std::optional<result<mongo::WriteResult>> im_empty;
     BOOST_REQUIRE(RunInCoroutine([&] { im_empty.emplace(bbt_co_await coll->InsertMany({}, Opt())); }));
     BOOST_REQUIRE(!*im_empty);
     BOOST_CHECK(im_empty->error().code == ErrorCode::InvalidArgument);
@@ -1199,7 +1199,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
      * InsertMany：文档数 > kMongoLimitsMaxInsertDocs（500）。
      */
     std::vector<Document> too_many(mongo::kMongoLimitsMaxInsertDocs + 1, EmptyDoc());
-    std::optional<result<mongo::MongoInsertManyResult>> im_over;
+    std::optional<result<mongo::WriteResult>> im_over;
     BOOST_REQUIRE(RunInCoroutine([&] { im_over.emplace(bbt_co_await coll->InsertMany(too_many, Opt())); }));
     BOOST_REQUIRE(!*im_over);
     BOOST_CHECK(im_over->error().code == ErrorCode::InvalidArgument);
@@ -1208,7 +1208,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
      * InsertMany：列表内含空文档（列表非空、未超数 → 单文档空值分支）。
      */
     std::vector<Document> with_empty{EmptyDoc(), Document{}};
-    std::optional<result<mongo::MongoInsertManyResult>> im_bad;
+    std::optional<result<mongo::WriteResult>> im_bad;
     BOOST_REQUIRE(RunInCoroutine([&] { im_bad.emplace(bbt_co_await coll->InsertMany(with_empty, Opt())); }));
     BOOST_REQUIRE(!*im_bad);
     BOOST_CHECK(im_bad->error().code == ErrorCode::InvalidArgument);
@@ -1278,7 +1278,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
         const std::size_t n = mongo::kMongoLimitsMaxInsertTotalBytes / kDocLen + 1;
         for (std::size_t i = 0; i < n; ++i)
             over_bytes.push_back(pad_doc(kPadPer));
-        std::optional<result<mongo::MongoInsertManyResult>> im_bytes;
+        std::optional<result<mongo::WriteResult>> im_bytes;
         BOOST_REQUIRE(RunInCoroutine([&] { im_bytes.emplace(bbt_co_await coll->InsertMany(over_bytes, Opt())); }));
         BOOST_REQUIRE(!*im_bytes);
         BOOST_CHECK(im_bytes->error().code == ErrorCode::InvalidArgument);
@@ -1294,7 +1294,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
         const std::size_t n = mongo::kMongoLimitsMaxInsertTotalBytes / kDocLen;
         for (std::size_t i = 0; i < n; ++i)
             under_bytes.push_back(pad_doc(kPadPer));
-        std::optional<result<mongo::MongoInsertManyResult>> im_ok;
+        std::optional<result<mongo::WriteResult>> im_ok;
         BOOST_REQUIRE(RunInCoroutine([&] { im_ok.emplace(bbt_co_await coll->InsertMany(under_bytes, Opt(30000))); }));
         BOOST_REQUIRE(!*im_ok);
         BOOST_CHECK(im_ok->error().code == ErrorCode::Unavailable);
@@ -1322,7 +1322,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
      * UpdateMany：空 filter 一律拒绝（bytes 空 与 良构 `{}` 两种形态）。
      */
     for (const Document& empty_f : {Document{}, EmptyDoc()}) {
-        std::optional<result<MongoUpdateResult>> u;
+        std::optional<result<WriteResult>> u;
         BOOST_REQUIRE(RunInCoroutine([&] { u.emplace(bbt_co_await coll->UpdateMany(empty_f, UpdateDoc(), Opt())); }));
         BOOST_REQUIRE(!*u);
         BOOST_CHECK(u->error().code == ErrorCode::InvalidArgument);
@@ -1332,7 +1332,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
      * DeleteMany：空 filter 同上（两种空形态各一次）。
      */
     for (const Document& empty_f : {Document{}, EmptyDoc()}) {
-        std::optional<result<std::uint64_t>> d;
+        std::optional<result<WriteResult>> d;
         BOOST_REQUIRE(RunInCoroutine([&] { d.emplace(bbt_co_await coll->DeleteMany(empty_f, Opt())); }));
         BOOST_REQUIRE(!*d);
         BOOST_CHECK(d->error().code == ErrorCode::InvalidArgument);
@@ -1368,7 +1368,7 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
         BOOST_REQUIRE(!*f_big);
         BOOST_CHECK(f_big->error().code == ErrorCode::InvalidArgument);
 
-        std::optional<result<MongoUpdateResult>> u_big;
+        std::optional<result<WriteResult>> u_big;
         BOOST_REQUIRE(
             RunInCoroutine([&] { u_big.emplace(bbt_co_await coll->UpdateMany(oversized, UpdateDoc(), Opt())); }));
         BOOST_REQUIRE(!*u_big);
@@ -1379,14 +1379,15 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
         BOOST_REQUIRE(!*u_big);
         BOOST_CHECK(u_big->error().code == ErrorCode::InvalidArgument);
 
-        std::optional<result<std::uint64_t>> d_big;
+        std::optional<result<WriteResult>> d_big;
         BOOST_REQUIRE(RunInCoroutine([&] { d_big.emplace(bbt_co_await coll->DeleteMany(oversized, Opt())); }));
         BOOST_REQUIRE(!*d_big);
         BOOST_CHECK(d_big->error().code == ErrorCode::InvalidArgument);
 
-        BOOST_REQUIRE(RunInCoroutine([&] { d_big.emplace(bbt_co_await coll->CountDocuments(oversized, Opt())); }));
-        BOOST_REQUIRE(!*d_big);
-        BOOST_CHECK(d_big->error().code == ErrorCode::InvalidArgument);
+        std::optional<result<std::uint64_t>> count_big;
+        BOOST_REQUIRE(RunInCoroutine([&] { count_big.emplace(bbt_co_await coll->CountDocuments(oversized, Opt())); }));
+        BOOST_REQUIRE(!*count_big);
+        BOOST_CHECK(count_big->error().code == ErrorCode::InvalidArgument);
     }
 
     /**
@@ -1575,7 +1576,7 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
      * 兄弟句柄 h2 仍正常接纳（新入口 InsertMany 在不可达地址会进到
      * driver 后以 Unavailable 失败——证明它确实穿过了 owner 管线）。
      */
-    std::optional<result<mongo::MongoInsertManyResult>> sib;
+    std::optional<result<mongo::WriteResult>> sib;
     const std::vector<Document> one{EmptyDoc()};
     BOOST_REQUIRE(RunInCoroutine([&] { sib.emplace(bbt_co_await c2->InsertMany(one, Opt(30000))); }));
     BOOST_REQUIRE(!*sib);

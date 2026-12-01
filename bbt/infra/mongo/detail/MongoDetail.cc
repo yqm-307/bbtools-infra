@@ -109,6 +109,9 @@ Error ClassifyDriverError(const mongocxx::v1::exception& e, const char* what)
                 err.backend_code = ce.get_int32().value;
             else if (ce && ce.type_id() == bsoncxx::v1::types::id::k_int64)
                 err.backend_code = ce.get_int64().value;
+            auto payload = DocOf(raw).ToRawErrorPayload();
+            if (payload)
+                err.raw_payload = std::move(payload).value();
         } catch (...) {
         }
         if (err.domain_code == "server"

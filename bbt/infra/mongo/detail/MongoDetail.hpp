@@ -7,10 +7,13 @@
 #pragma once
 
 #include <optional>
+#include <map>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include <bsoncxx/v1/document/view.hpp>
+#include <bsoncxx/v1/types/view.hpp>
 #include <bsoncxx/v1/exception-fwd.hpp>
 #include <mongocxx/exception/exception-fwd.hpp>
 #include <mongocxx/exception/operation_exception-fwd.hpp>
@@ -42,15 +45,15 @@ struct MongoOpOutcome {
      * Find 命中页（无匹配为空）
      */
     std::vector<mongo::Document> docs;
-    std::int64_t matched = 0;
-    std::int64_t modified = 0;
-    std::int64_t upserted = 0;
-    std::int64_t deleted = 0;
-
-    /**
-     * InsertMany 已写入数
-     */
-    std::int64_t inserted = 0;
+    bool acknowledged = false;
+    std::optional<std::uint64_t> inserted;
+    std::optional<std::uint64_t> matched;
+    std::optional<std::uint64_t> modified;
+    std::optional<std::uint64_t> upserted;
+    std::optional<std::uint64_t> deleted;
+    std::map<std::size_t, mongo::Bson> inserted_ids;
+    std::map<std::size_t, mongo::Bson> upserted_ids;
+    std::optional<mongo::Document> raw_reply;
 
     /**
      * CountDocuments 精确计数
@@ -69,6 +72,8 @@ result<bsoncxx::v1::document::view> ViewOf(const mongo::Document& doc, const cha
  * document::view → 拥有型 mongo::Document（整段字节拷贝）。
  */
 mongo::Document DocOf(bsoncxx::v1::document::view v);
+
+mongo::Bson BsonOf(const bsoncxx::v1::types::view& value);
 
 /**
  * 「空谓词」判定（UpdateMany/DeleteMany 的防全表改写门禁）：bytes 为空
