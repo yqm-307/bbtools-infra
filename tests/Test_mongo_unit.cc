@@ -3591,4 +3591,103 @@ BOOST_AUTO_TEST_CASE(t_bson_empty_document)
     BOOST_CHECK(!bad.Has("a"));
 }
 
+BOOST_AUTO_TEST_CASE(t_bson_arbitrary_owned_values)
+{
+    using Type = mongo::BsonType;
+    const std::pair<Type, const char*> cases[] = {
+        {Type::k_double, "1.5"},
+        {Type::k_string, R"("a\u0000b:}")"},
+        {Type::k_document, R"({"z":2,"a":1,"z":3})"},
+        {Type::k_array, R"([1,"x",null,{"k":true}])"},
+        {Type::k_binary, R"({"$binary":{"base64":"AAEC","subType":"80"}})"},
+        {Type::k_undefined, R"({"$undefined":true})"},
+        {Type::k_object_id, R"({"$oid":"507f1f77bcf86cd799439011"})"},
+        {Type::k_bool, "true"},
+        {Type::k_date, R"({"$date":{"$numberLong":"-1"}})"},
+        {Type::k_null, "null"},
+        {Type::k_regex, R"({"$regularExpression":{"pattern":"a+","options":"i"}})"},
+        {Type::k_db_pointer, R"({"$dbPointer":{"$ref":"db.c","$id":{"$oid":"507f1f77bcf86cd799439011"}}})"},
+        {Type::k_code, R"({"$code":"return 1"})"},
+        {Type::k_symbol, R"({"$symbol":"symbol"})"},
+        {Type::k_code_with_scope, R"({"$code":"return x","$scope":{"x":1}})"},
+        {Type::k_int32, "7"},
+        {Type::k_timestamp, R"({"$timestamp":{"t":42,"i":2}})"},
+        {Type::k_int64, R"({"$numberLong":"7"})"},
+        {Type::k_decimal128, R"({"$numberDecimal":"123.4500"})"},
+        {Type::k_max_key, R"({"$maxKey":1})"},
+        {Type::k_min_key, R"({"$minKey":1})"},
+    };
+    for (const auto& [type, json] : cases) {
+        BOOST_TEST_CONTEXT(json)
+        {
+            auto parsed = mongo::Bson::FromJson(json);
+            BOOST_REQUIRE(parsed);
+            BOOST_CHECK(parsed.value().Type() == type);
+            auto canonical = parsed.value().ToJson();
+            BOOST_REQUIRE(canonical);
+            auto extracted = [&] {
+                auto parent = mongo::Document::FromJson("{\"field\":" + canonical.value() + "}");
+                BOOST_REQUIRE(parent);
+                return parent.value().Get("field");
+            }();
+            BOOST_REQUIRE(extracted);
+            BOOST_CHECK(extracted.value().Type() == type);
+            auto actual = extracted.value().ToJson();
+            BOOST_REQUIRE(actual);
+            BOOST_CHECK_EQUAL(actual.value(), canonical.value());
+            if (type == Type::k_document) {
+                auto doc = extracted.value().AsDocument();
+                BOOST_REQUIRE(doc);
+                BOOST_CHECK_EQUAL(doc.value().ToJson().value(), canonical.value());
+            } else {
+                BOOST_CHECK(extracted.value().AsDocument().error().code == ErrorCode::TypeMismatch);
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(t_bson_malformed_values_rejected)
+{
+    for (const auto* json : {"", " ", "[1,", "1,2", "1,", R"(1,"v":2)", R"(1} {"v":2)", "null true"}) {
+        auto result = mongo::Bson::FromJson(json);
+        BOOST_REQUIRE_MESSAGE(!result, "accepted malformed BSON value: " << json);
+        BOOST_CHECK(result.error().code == ErrorCode::InvalidArgument);
+    }
+
+    const mongo::Document malformed{{8, 0, 0, 0, 0x42, 'a', 0, 0}};
+    BOOST_CHECK(malformed.Get("a").error().code == ErrorCode::InvalidArgument);
+    BOOST_CHECK(malformed.ToRawErrorPayload().error().code == ErrorCode::InvalidArgument);
+    BOOST_CHECK(mongo_detail::ViewOf(malformed, "filter").error().code == ErrorCode::InvalidArgument);
+}
+
+BOOST_AUTO_TEST_CASE(t_bson_raw_error_snapshot_lifetime)
+{
+    auto copied = [] {
+        auto source = mongo::Document::FromJson(R"({"code":11000,"writeErrors":[{"index":2}]})");
+        BOOST_REQUIRE(source);
+        auto error = MakeError(ErrorCode::RemoteError, "write failed");
+        auto payload = source.value().ToRawErrorPayload();
+        BOOST_REQUIRE(payload);
+        error.raw_payload = std::move(payload).value();
+        auto failed = bbt::infra::result<void>::err(error);
+        source.value().bytes.clear();
+        return failed.error();
+    }();
+
+    BOOST_CHECK(copied.code == ErrorCode::RemoteError);
+    BOOST_CHECK(copied.details.empty());
+    auto doc = mongo::Document::FromRawError(copied);
+    BOOST_REQUIRE(doc);
+    BOOST_CHECK_EQUAL(doc.value().GetInt64("code").value(), 11000);
+    doc.value().bytes.clear();
+    auto fresh = mongo::Document::FromRawError(copied);
+    BOOST_REQUIRE(fresh);
+    BOOST_CHECK(fresh.value().Get("writeErrors").value().Type() == mongo::BsonType::k_array);
+
+    copied.raw_payload = std::make_shared<const bbt::infra::RawErrorPayload>("other", fresh.value().bytes);
+    BOOST_CHECK(mongo::Document::FromRawError(copied).error().code == ErrorCode::TypeMismatch);
+    copied.raw_payload.reset();
+    BOOST_CHECK(mongo::Document::FromRawError(copied).error().code == ErrorCode::NotFound);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

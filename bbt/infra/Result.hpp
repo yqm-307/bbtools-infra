@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -177,6 +178,41 @@ struct Error {
      * OutcomeUnknown 的机器可读判定：阶段与 code 一起看；domain_code、backend_* 与 message 保留物理原因。
      */
     std::optional<RequestPhase> request_phase;
+
+    /* 可选的诊断快照；不属于 details，不影响错误分类。Error 的副本共享不可变内容。 */
+    std::shared_ptr<const class RawErrorPayload> raw_payload{};
+};
+
+/**
+ * @brief 后端原始二进制载荷的不可变快照；格式由产生错误的 adapter 定义。
+ */
+class RawErrorPayload final {
+public:
+    /**
+     * @brief 独立复制格式和字节，不共享调用方可写的存储。
+     *
+     * @param format 载荷编码标识。
+     * @param bytes 后端原始内容。
+     */
+    RawErrorPayload(std::string_view format, const std::vector<std::uint8_t>& bytes)
+        : m_format(format)
+        , m_bytes(bytes)
+    {
+    }
+
+    /**
+     * @brief 返回编码标识，借用至载荷销毁。
+     */
+    std::string_view Format() const noexcept { return m_format; }
+
+    /**
+     * @brief 返回只读字节，借用至载荷销毁。
+     */
+    const std::vector<std::uint8_t>& Bytes() const noexcept { return m_bytes; }
+
+private:
+    const std::string m_format;
+    const std::vector<std::uint8_t> m_bytes;
 };
 
 /**
