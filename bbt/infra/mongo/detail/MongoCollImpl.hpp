@@ -65,6 +65,9 @@ public:
     bbt_co_async(result<std::vector<mongo::Document>>)
         FindAll(const mongo::Document& filter, const mongo::FindOptions& options, const CallOptions& call) override;
 
+    bbt_co_async(result<std::shared_ptr<mongo::ChangeStream>>)
+        Watch(const mongo::ChangeStreamOptions& options, const CallOptions& call) override;
+
     /**
      * 句柄关闭只做接纳门禁：封口后新命令前置校验返回 Closed；已提交的
      * 在途 op 已取得目标副本，物理收口归 runtime，句柄不等 owner drain。

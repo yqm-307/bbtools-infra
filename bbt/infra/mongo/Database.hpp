@@ -6,7 +6,9 @@
 #include <memory>
 #include <string>
 
+#include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/Result.hpp>
+#include <bbt/infra/mongo/ChangeStream.hpp>
 #include <bbt/infra/mongo/Collection.hpp>
 
 namespace bbt::infra::mongo {
@@ -41,6 +43,12 @@ public:
      * @brief 删除当前数据库中的命名集合，返回完整命令回复。
      */
     bbt_co_async(result<Document>) DropCollection(std::string name, const CallOptions& call);
+
+    /**
+     * @brief 创建 database 级 change stream，事件覆盖本数据库的全部集合。
+     */
+    bbt_co_async(result<std::shared_ptr<ChangeStream>>)
+        Watch(const ChangeStreamOptions& options, const CallOptions& call);
 
 private:
     friend class MongoClient;

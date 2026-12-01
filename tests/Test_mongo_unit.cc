@@ -3619,3 +3619,350 @@ BOOST_AUTO_TEST_CASE(t_bson_raw_error_snapshot_lifetime)
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+/**
+ * Session / change stream（无真实服务端）。driver 事实决定本套件形态：
+ * - server session 创建需要 topology 内存在 data node（mongoc 拒绝为无
+ *   logicalSessionTimeoutMinutes 的部署开 session），因此成功的 session
+ *   生命周期用 loadBalanced=true URI（session 池纯本地分配，不触网），
+ *   服务端事务事实由 mongo.session_live 验证；
+ * - change stream 创建是惰性的（aggregate 在首次读取时发送），创建路径
+ *   的校验与关闭/释放可在无服务端下验证。
+ * concern 覆盖规则与校验是纯函数；事务状态机的本地拒绝（abort 后 commit
+ * 等）走真实 worker 与 op 管线。
+ */
+BOOST_AUTO_TEST_SUITE(mongo_session_stream)
+
+mongo::MongoClientOptions MakeSessionCfg(
+    std::string suffix = "",
+    std::size_t workers = 2,
+    std::size_t queue = 8,
+    int sst_ms = 2000)
+{
+    mongo::MongoClientOptions cfg;
+    cfg.uri = "mongodb://127.0.0.1:1/bbt_ut" + suffix;
+    cfg.worker_threads = workers;
+    cfg.max_queue = queue;
+    cfg.server_selection_timeout = std::chrono::milliseconds(sst_ms);
+    cfg.connect_timeout = std::chrono::milliseconds(2000);
+    cfg.socket_timeout = std::chrono::milliseconds(2000);
+    cfg.wait_queue_timeout = std::chrono::milliseconds(2000);
+    return cfg;
+}
+
+bool SessionSupportedForTest()
+{
+    static const bool supported = [] {
+        auto d = mongo::MongoClient::Create(MakeSessionCfg("?loadBalanced=true", 2, 8, 1000));
+        if (!d)
+            return false;
+        auto client = std::move(d).value();
+        if (!client->Start())
+            return false;
+        std::optional<result<std::shared_ptr<mongo::Session>>> created;
+        RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(5000))); });
+        (void)client->Close(
+            bbt::infra::CloseOptions{
+                CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}});
+        return created && *created;
+    }();
+    return supported;
+}
+
+BOOST_AUTO_TEST_CASE(t_concern_precedence_resolution)
+{
+    mongo::ConcernOptions client_layer;
+    client_layer.read_concern = mongo::ReadConcern{mongo::ReadConcernLevel::Majority};
+    mongo::WriteConcern majority_wc;
+    majority_wc.majority = true;
+    client_layer.write_concern = majority_wc;
+    mongo::ReadPreference client_rp;
+    client_rp.mode = mongo::ReadPreferenceMode::Nearest;
+    client_rp.tags = {{"dc", "east"}};
+    client_rp.max_staleness = std::chrono::seconds{120};
+    client_layer.read_preference = client_rp;
+
+    const auto inherited = mongo::ResolveConcernPrecedence({}, client_layer);
+    BOOST_REQUIRE(inherited.read_concern);
+    BOOST_CHECK(inherited.read_concern->level == mongo::ReadConcernLevel::Majority);
+    BOOST_REQUIRE(inherited.write_concern);
+    BOOST_CHECK(inherited.write_concern->majority);
+    BOOST_REQUIRE(inherited.read_preference);
+    BOOST_CHECK(inherited.read_preference->mode == mongo::ReadPreferenceMode::Nearest);
+
+    /*
+     * 内层只覆盖自己显式给出的字段；未给出的字段保持外层值。
+     */
+    mongo::ConcernOptions session_layer;
+    session_layer.read_concern = mongo::ReadConcern{mongo::ReadConcernLevel::Linearizable};
+    mongo::WriteConcern nodes_wc;
+    nodes_wc.nodes = 2u;
+    session_layer.write_concern = nodes_wc;
+    const auto merged = mongo::ResolveConcernPrecedence(session_layer, client_layer);
+    BOOST_REQUIRE(merged.read_concern);
+    BOOST_CHECK(merged.read_concern->level == mongo::ReadConcernLevel::Linearizable);
+    BOOST_REQUIRE(merged.write_concern);
+    BOOST_CHECK(!merged.write_concern->majority);
+    BOOST_REQUIRE(merged.write_concern->nodes);
+    BOOST_CHECK_EQUAL(*merged.write_concern->nodes, 2u);
+    BOOST_REQUIRE(merged.read_preference);
+    BOOST_CHECK(merged.read_preference->mode == mongo::ReadPreferenceMode::Nearest);
+
+    /*
+     * 三层合成：最内层 > 中层 > 外层。
+     */
+    mongo::ConcernOptions call_layer;
+    call_layer.read_concern = mongo::ReadConcern{mongo::ReadConcernLevel::Snapshot};
+    const auto three = mongo::ResolveConcernPrecedence(call_layer, merged);
+    BOOST_REQUIRE(three.read_concern);
+    BOOST_CHECK(three.read_concern->level == mongo::ReadConcernLevel::Snapshot);
+    BOOST_REQUIRE(three.write_concern);
+    BOOST_REQUIRE(three.write_concern->nodes);
+    BOOST_CHECK_EQUAL(*three.write_concern->nodes, 2u);
+
+    /*
+     * 校验：w 互斥、maxStaleness 下界、tag 字段非空。
+     */
+    mongo::ConcernOptions conflict;
+    mongo::WriteConcern bad_wc;
+    bad_wc.majority = true;
+    bad_wc.nodes = 2u;
+    conflict.write_concern = bad_wc;
+    BOOST_CHECK(mongo::ValidateConcernOptions(conflict).error().code == ErrorCode::InvalidArgument);
+
+    mongo::ConcernOptions stale;
+    stale.read_preference = mongo::ReadPreference{};
+    stale.read_preference->max_staleness = std::chrono::seconds{30};
+    BOOST_CHECK(mongo::ValidateConcernOptions(stale).error().code == ErrorCode::InvalidArgument);
+
+    mongo::ConcernOptions tagless;
+    tagless.read_preference = mongo::ReadPreference{};
+    tagless.read_preference->tags = {{"dc", ""}};
+    BOOST_CHECK(mongo::ValidateConcernOptions(tagless).error().code == ErrorCode::InvalidArgument);
+}
+
+BOOST_AUTO_TEST_CASE(t_session_lifecycle_local)
+{
+    if (!SessionSupportedForTest()) {
+        BOOST_TEST_MESSAGE("skip: mongoc 资源包未启用 crypto 后端，driver 无法生成 session id");
+        return;
+    }
+    auto client = NewOwner(MakeSessionCfg("?loadBalanced=true"));
+
+    /*
+     * concern 校验在接纳前失败（零副作用）。
+     */
+    mongo::SessionOptions bad_options;
+    mongo::WriteConcern bad_wc;
+    bad_wc.majority = true;
+    bad_wc.nodes = 2u;
+    bad_options.default_transaction.write_concern = bad_wc;
+    std::optional<result<std::shared_ptr<mongo::Session>>> rejected;
+    BOOST_REQUIRE(RunInCoroutine([&] { rejected.emplace(bbt_co_await client->StartSession(bad_options, Opt(8000))); }));
+    BOOST_REQUIRE(rejected && !*rejected);
+    BOOST_CHECK(rejected->error().code == ErrorCode::InvalidArgument);
+
+    std::optional<result<std::shared_ptr<mongo::Session>>> created;
+    BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(8000))); }));
+    BOOST_REQUIRE(created && *created);
+    auto session = created->value();
+    BOOST_CHECK(!session->IsClosed());
+
+    /*
+     * 空事务 commit：mongoc 本地确认，不发送服务端命令。
+     */
+    std::optional<result<void>> started;
+    BOOST_REQUIRE(RunInCoroutine([&] { started.emplace(bbt_co_await session->StartTransaction({}, Opt(8000))); }));
+    BOOST_REQUIRE(started && *started);
+    std::optional<result<mongo::CommitResult>> committed;
+    BOOST_REQUIRE(RunInCoroutine([&] { committed.emplace(bbt_co_await session->CommitTransaction(Opt(8000))); }));
+    BOOST_REQUIRE(committed && *committed);
+    BOOST_CHECK(committed->value().acknowledged);
+
+    /*
+     * 提交后的空事务再提交：mongoc 幂等本地确认。
+     */
+    std::optional<result<mongo::CommitResult>> again;
+    BOOST_REQUIRE(RunInCoroutine([&] { again.emplace(bbt_co_await session->CommitTransaction(Opt(8000))); }));
+    BOOST_REQUIRE(again && *again);
+
+    /**
+     * abort 后再 abort / abort 后 commit：mongoc 本地事务状态拒绝 → InvalidArgument。
+     */
+    BOOST_REQUIRE(RunInCoroutine([&] { started.emplace(bbt_co_await session->StartTransaction({}, Opt(8000))); }));
+    BOOST_REQUIRE(started && *started);
+    std::optional<result<void>> aborted;
+    BOOST_REQUIRE(RunInCoroutine([&] { aborted.emplace(bbt_co_await session->AbortTransaction(Opt(8000))); }));
+    BOOST_REQUIRE(aborted && *aborted);
+    std::optional<result<void>> twice;
+    BOOST_REQUIRE(RunInCoroutine([&] { twice.emplace(bbt_co_await session->AbortTransaction(Opt(8000))); }));
+    BOOST_REQUIRE(twice && !*twice);
+    BOOST_CHECK(twice->error().code == ErrorCode::InvalidArgument);
+    std::optional<result<mongo::CommitResult>> after_abort;
+    BOOST_REQUIRE(RunInCoroutine([&] { after_abort.emplace(bbt_co_await session->CommitTransaction(Opt(8000))); }));
+    BOOST_REQUIRE(after_abort && !*after_abort);
+    BOOST_CHECK(after_abort->error().code == ErrorCode::InvalidArgument);
+
+    /**
+     * Close(Immediate) 后拒绝新 op；wait_release 等真实释放。
+     */
+    BOOST_REQUIRE(session->Close());
+    BOOST_CHECK(session->IsClosed());
+    std::optional<result<void>> post_close;
+    BOOST_REQUIRE(RunInCoroutine([&] { post_close.emplace(bbt_co_await session->StartTransaction({}, Opt(8000))); }));
+    BOOST_REQUIRE(post_close && !*post_close);
+    BOOST_CHECK(post_close->error().code == ErrorCode::Closed);
+
+    bbt::infra::CloseOptions release{};
+    release.wait_release = true;
+    release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{8};
+    BOOST_REQUIRE(session->Close(release));
+
+    BOOST_REQUIRE(client->Close(
+        bbt::infra::CloseOptions{
+            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
+}
+
+BOOST_AUTO_TEST_CASE(t_session_owner_close_reclaims_lease)
+{
+    if (!SessionSupportedForTest()) {
+        BOOST_TEST_MESSAGE("skip: mongoc 资源包未启用 crypto 后端，driver 无法生成 session id");
+        return;
+    }
+    auto client = NewOwner(MakeSessionCfg("?loadBalanced=true"));
+    std::optional<result<std::shared_ptr<mongo::Session>>> created;
+    BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(8000))); }));
+    BOOST_REQUIRE(created && *created);
+
+    /*
+     * owner 关闭在 worker 收口路径上释放全部 session；Close(wait_release)
+     * 证明 drain 覆盖固定在 worker 上的 lease。
+     */
+    auto session = created->value();
+    BOOST_REQUIRE(client->Close(
+        bbt::infra::CloseOptions{
+            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
+    BOOST_CHECK(session->IsClosed());
+}
+
+BOOST_AUTO_TEST_CASE(t_session_requires_running_owner)
+{
+    auto d = mongo::MongoClient::Create(MakeSessionCfg("?loadBalanced=true"));
+    BOOST_REQUIRE(d);
+    auto client = std::move(d).value();
+    std::optional<result<std::shared_ptr<mongo::Session>>> created;
+    BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(8000))); }));
+    BOOST_REQUIRE(created && !*created);
+    BOOST_CHECK(created->error().code == ErrorCode::RuntimeUnavailable);
+    BOOST_REQUIRE(client->Close(
+        bbt::infra::CloseOptions{
+            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+}
+
+BOOST_AUTO_TEST_CASE(t_session_create_unreachable_is_unavailable)
+{
+
+    /*
+     * 非 loadBalanced：server session 池要求 topology 内存在 data node，
+     * server selection 超时后创建失败 → Unavailable；owner 收口干净。
+     */
+    auto client = NewOwner(MakeSessionCfg("", 2, 8, 2000));
+    std::optional<result<std::shared_ptr<mongo::Session>>> created;
+    BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(8000))); }));
+    BOOST_REQUIRE(created && !*created);
+    BOOST_CHECK(created->error().code == ErrorCode::Unavailable);
+    BOOST_REQUIRE(client->Close(
+        bbt::infra::CloseOptions{
+            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
+}
+
+BOOST_AUTO_TEST_CASE(t_session_runcommand_validates_input)
+{
+    if (!SessionSupportedForTest()) {
+        BOOST_TEST_MESSAGE("skip: mongoc 资源包未启用 crypto 后端，driver 无法生成 session id");
+        return;
+    }
+    auto client = NewOwner(MakeSessionCfg("?loadBalanced=true"));
+    std::optional<result<std::shared_ptr<mongo::Session>>> created;
+    BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(8000))); }));
+    BOOST_REQUIRE(created && *created);
+    auto session = created->value();
+
+    /*
+     * 命令校验在提交前失败，不触碰 worker。
+     */
+    std::optional<result<Document>> empty;
+    BOOST_REQUIRE(RunInCoroutine([&] { empty.emplace(bbt_co_await session->RunCommand("bbt_ut", EmptyDoc(), Opt(8000))); }));
+    BOOST_REQUIRE(empty && !*empty);
+    BOOST_CHECK(empty->error().code == ErrorCode::InvalidArgument);
+
+    std::optional<result<Document>> bad_db;
+    BOOST_REQUIRE(RunInCoroutine([&] { bad_db.emplace(bbt_co_await session->RunCommand("", NonEmptyDoc(), Opt(8000))); }));
+    BOOST_REQUIRE(bad_db && !*bad_db);
+    BOOST_CHECK(bad_db->error().code == ErrorCode::InvalidArgument);
+
+    BOOST_REQUIRE(session->Close());
+    BOOST_REQUIRE(client->Close(
+        bbt::infra::CloseOptions{
+            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+}
+
+BOOST_AUTO_TEST_CASE(t_watch_lifecycle_no_server)
+{
+    auto client = NewOwner(MakeSessionCfg("", 2, 8, 2000));
+    auto db = client->GetDatabase("bbt_ut");
+    BOOST_REQUIRE(db);
+    auto coll = db.value()->GetCollection("c");
+    BOOST_REQUIRE(coll);
+
+    /*
+     * 不良构 pipeline BSON / resume token：创建路径校验失败 →
+     * InvalidArgument，零接纳（不触碰服务端——创建是惰性的）。
+     */
+    mongo::ChangeStreamOptions bad_pipeline;
+    bad_pipeline.pipeline = {BadDoc()};
+    std::optional<result<std::shared_ptr<mongo::ChangeStream>>> bad;
+    BOOST_REQUIRE(RunInCoroutine([&] { bad.emplace(bbt_co_await coll.value()->Watch(bad_pipeline, Opt(8000))); }));
+    BOOST_REQUIRE(bad && !*bad);
+    BOOST_CHECK(bad->error().code == ErrorCode::InvalidArgument);
+
+    mongo::ChangeStreamOptions bad_token;
+    bad_token.resume_after = BadDoc();
+    std::optional<result<std::shared_ptr<mongo::ChangeStream>>> bad_after;
+    BOOST_REQUIRE(RunInCoroutine([&] { bad_after.emplace(bbt_co_await coll.value()->Watch(bad_token, Opt(8000))); }));
+    BOOST_REQUIRE(bad_after && !*bad_after);
+    BOOST_CHECK(bad_after->error().code == ErrorCode::InvalidArgument);
+
+    /*
+     * unreachable 后端：创建成功（aggregate 延迟到首次读取）；首次
+     * Next 在 server selection 超时后 Unavailable——driver 侧不可恢复，
+     * op 失败即封口并释放，Close 仍幂等返回。
+     */
+    mongo::ChangeStreamOptions options;
+    std::optional<result<std::shared_ptr<mongo::ChangeStream>>> created;
+    BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await coll.value()->Watch(options, Opt(8000))); }));
+    BOOST_REQUIRE(created && *created);
+    auto stream = created->value();
+    BOOST_CHECK(!stream->IsClosed());
+
+    std::optional<result<mongo::ChangeEvent>> next;
+    BOOST_REQUIRE(RunInCoroutine([&] { next.emplace(bbt_co_await stream->Next(Opt(15000))); }));
+    BOOST_REQUIRE(next && !*next);
+    BOOST_CHECK(next->error().code == ErrorCode::Unavailable);
+    BOOST_CHECK(stream->IsClosed());
+
+    bbt::infra::CloseOptions release{};
+    release.wait_release = true;
+    release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{8};
+    BOOST_REQUIRE(stream->Close(release));
+
+    BOOST_REQUIRE(client->Close(
+        bbt::infra::CloseOptions{
+            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

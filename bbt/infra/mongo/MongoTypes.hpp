@@ -15,6 +15,7 @@
 
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mongo/Bson.hpp>
+#include <bbt/infra/mongo/Concern.hpp>
 
 namespace bbt::infra::mongo {
 
@@ -116,6 +117,13 @@ struct MongoClientOptions {
      * @brief pool 等待队列上界。
      */
     std::chrono::milliseconds wait_queue_timeout;
+
+    /*
+     * @brief client 默认 read/write concern 与 read preference（空字段继承
+     * driver/服务端默认）。只在 session/transaction 层未显式给出时生效，
+     * 覆盖规则见 Concern.hpp。
+     */
+    ConcernOptions concerns{};
 };
 
 /**

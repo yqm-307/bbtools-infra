@@ -6,6 +6,7 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/mongo/Aggregate.hpp>
+#include <bbt/infra/mongo/ChangeStream.hpp>
 #include <bbt/infra/mongo/Cursor.hpp>
 #include <bbt/infra/mongo/Index.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
@@ -178,6 +179,16 @@ public:
      * @brief 删除所有非 `_id` 索引并返回命令回复。
      */
     virtual bbt_co_async(result<Document>) DropIndexes(const CallOptions& call) = 0;
+
+    /**
+     * @brief 创建集合级 change stream（必须经 bbt_co_await 消费）。
+     *
+     * 与 Cursor 同模型：driver stream 固定在一个 worker 上，Next 单次读取，
+     * resume token 为 owning 拷贝；取消/deadline/driver 不可恢复错误后句柄
+     * 封口，续读用已发布 token 另起新流。
+     */
+    virtual bbt_co_async(result<std::shared_ptr<ChangeStream>>)
+        Watch(const ChangeStreamOptions& options, const CallOptions& call) = 0;
 };
 
 // clang-format off

@@ -314,6 +314,25 @@ result<std::shared_ptr<mongo::Cursor>> MongoCollImpl::OpenCursor(
     return result<std::shared_ptr<mongo::Cursor>>::ok(std::move(cursor));
 }
 
+bbt_co_async(result<std::shared_ptr<mongo::ChangeStream>>)
+    MongoCollImpl::Watch(const mongo::ChangeStreamOptions& options, const CallOptions& call)
+{
+    return bbt_co_bind([self = shared_from_this(), options, call]() -> result<std::shared_ptr<mongo::ChangeStream>> {
+        if (!self->Accepting())
+            return result<std::shared_ptr<mongo::ChangeStream>>::err(
+                MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
+        auto runtime = self->Runtime();
+        auto state = std::make_shared<MongoChangeStreamState>();
+        state->target = self->Target();
+        state->options = options;
+        auto created = runtime->SubmitStream(state, MongoOp::Kind::StreamCreate, call);
+        if (!created)
+            return result<std::shared_ptr<mongo::ChangeStream>>::err(std::move(created).error());
+        return result<std::shared_ptr<mongo::ChangeStream>>::ok(
+            std::shared_ptr<mongo::ChangeStream>(new mongo::ChangeStream(self->m_client, runtime, std::move(state))));
+    });
+}
+
 bbt_co_async(result<std::vector<mongo::Document>>) MongoCollImpl::FindAll(
     const mongo::Document& filter,
     const mongo::FindOptions& find_options,

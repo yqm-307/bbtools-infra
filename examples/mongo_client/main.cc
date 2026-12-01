@@ -193,6 +193,91 @@ void Crud(const std::shared_ptr<mongo::Collection>& coll, const std::string& id)
     }
 }
 
+/**
+ * Session 事务与 Change Stream 消费段：需要 replica set 部署（standalone 的
+ * mongod 拒绝事务与 $changeStream），探测到不支持时打印提示并跳过，不算失败。
+ * 事务内写入经 session 绑定的 RunCommand 提交（首命令携带 startTransaction）；
+ * change event 与 resume token 都是 owning 拷贝，token 可直接回填 resume_after。
+ */
+void SessionAndStream(
+    const std::shared_ptr<mongo::MongoClient>& client,
+    const std::shared_ptr<mongo::Collection>& coll,
+    const std::string& id)
+{
+    std::optional<result<mongo::Document>> probe;
+    auto admin = client->GetDatabase("admin");
+    RequireOk(admin, "GetDatabase(admin)");
+    probe.emplace(bbt_co_await admin.value()->RunCommand(mongo::MongoDocument::FromJson(R"({"hello": 1})").value(), Budget(5000)));
+    RequireOk(*probe, "hello");
+    if (!probe->value().Has("setName")) {
+        std::cout << "mongo_client_example: standalone 后端，跳过 Session/Change Stream 段\n";
+        return;
+    }
+
+    /*
+     * 事务：session → start → insert（事务内）→ commit → close。driver 资源包
+     * 未启用 crypto 后端时 session id 无法生成，这里按能力降级跳过事务段，
+     * Change Stream 段（不依赖显式 session）继续执行。
+     */
+    auto created = bbt_co_await client->StartSession({}, Budget(5000));
+    if (!created) {
+        std::cout << "mongo_client_example: session 不可用（" << created.error().message << "），跳过事务段\n";
+    } else {
+        auto session = created.value();
+        try {
+            RequireOk(bbt_co_await session->StartTransaction({}, Budget(10000)), "StartTransaction");
+            const auto insert_cmd = mongo::MongoDocument::FromJson(
+                "{\"insert\": \"items\", \"documents\": [{\"_id\":\"" + id + ":txn\", \"n\": 1}]}");
+            RequireOk(insert_cmd, "FromJson(txn insert)");
+            auto inserted = bbt_co_await session->RunCommand("bbt_example", insert_cmd.value(), Budget(10000));
+            RequireOk(inserted, "RunCommand(txn insert)");
+            auto committed = bbt_co_await session->CommitTransaction(Budget(10000));
+            RequireOk(committed, "CommitTransaction");
+            Require(committed.value().acknowledged, "CommitTransaction: 未确认");
+            std::cout << "mongo_client_example: transaction committed id=" << id << ":txn\n";
+        } catch (const std::exception&) {
+            bbt_co_await session->AbortTransaction(Budget(5000));
+            bbt::infra::CloseOptions release{};
+            release.wait_release = true;
+            release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+            (void)session->Close(release);
+            throw;
+        }
+        bbt::infra::CloseOptions release{};
+        release.wait_release = true;
+        release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        RequireOk(session->Close(release), "Session::Close");
+    }
+
+    /*
+     * Change Stream：watch → insert → Next 事件与 owning resume token → close。
+     */
+    mongo::ChangeStreamOptions stream_options;
+    stream_options.max_await_time = std::chrono::milliseconds{500};
+    auto stream_created = bbt_co_await coll->Watch(stream_options, Budget(5000));
+    RequireOk(stream_created, "Watch");
+    auto stream = stream_created.value();
+    try {
+        RequireOk(bbt_co_await coll->InsertOne(mongo::MongoDocument::FromJson(
+            "{\"_id\":\"" + id + ":cs\", \"n\": 2}").value(), Budget(5000)), "InsertOne(cs)");
+        auto change = bbt_co_await stream->Next(Budget(10000));
+        RequireOk(change, "ChangeStream::Next");
+        Require(change.value().event.has_value(), "ChangeStream::Next: 无事件");
+        const auto type = change.value().event->GetString("operationType");
+        RequireOk(type, "event operationType");
+        Require(type.value() == "insert", "operationType != insert");
+        Require(change.value().resume_token.has_value(), "resume token 缺失");
+        const auto token_json = change.value().resume_token->ToJson();
+        RequireOk(token_json, "resume token ToJson");
+        std::cout << "mongo_client_example: change stream event=" << type.value()
+                  << " resume_token=" << token_json.value() << "\n";
+    } catch (const std::exception&) {
+        (void)stream->Close();
+        throw;
+    }
+    RequireOk(stream->Close(), "ChangeStream::Close");
+}
+
 int Run()
 {
     const char* uri = Uri();
@@ -203,7 +288,12 @@ int Run()
 
     mongo::MongoClientOptions cfg;
     cfg.uri = uri;
-    cfg.worker_threads = 1;
+
+    /**
+     * 打开的 change stream 会固定占用一个 pool client（EffectiveUri 注入
+     * maxPoolSize = worker_threads），并发读写至少需要 2 个 worker。
+     */
+    cfg.worker_threads = 2;
     cfg.max_queue = 16;
     cfg.server_selection_timeout = std::chrono::milliseconds{5000};
     cfg.connect_timeout = std::chrono::milliseconds{3000};
@@ -230,9 +320,10 @@ int Run()
     auto completion = std::make_shared<std::promise<void>>();
     auto done = completion->get_future();
     bool registered = false;
-    bbtco_noexcept(&registered) [coll, completion, id]() {
+    bbtco_noexcept(&registered) [coll, completion, id, client]() {
         try {
             Crud(coll, id);
+            SessionAndStream(client, coll, id);
             completion->set_value();
         } catch (...) {
             completion->set_exception(std::current_exception());

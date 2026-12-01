@@ -98,6 +98,21 @@ if(TARGET bbt_infra_mongo)
         SKIP_REGULAR_EXPRESSION "skip:"
         SKIP_RETURN_CODE 77)
 
+    # Session/事务/Change Stream live（新公共入口独立二进制；要求指向
+    # replica set 的 BBT_TEST_MONGO_URI，standalone 或未设置时打印 "skip:"
+    # 退出，与 mongo.live 同规约）。
+    add_executable(Test_mongo_session_live Test_mongo_session_live.cc)
+    target_include_directories(Test_mongo_session_live PRIVATE
+        ${PROJECT_SOURCE_DIR})
+    target_link_libraries(Test_mongo_session_live PRIVATE
+        bbt_infra_mongo bbt::infra_common Boost::boost Threads::Threads)
+    target_compile_options(Test_mongo_session_live PRIVATE -Wall -Wextra)
+    add_test(NAME mongo.session_live COMMAND Test_mongo_session_live)
+    set_tests_properties(mongo.session_live PROPERTIES
+        TIMEOUT 300 LABELS "live"
+        SKIP_REGULAR_EXPRESSION "skip:"
+        SKIP_RETURN_CODE 77)
+
     # 公开 BSON/async 入口的消费示例（examples/mongo_client）：只链接
     # bbt::infra_mongo、只含公开头。真实 CRUD 由 BBT_TEST_MONGO_URI 注入；
     # 未注入时示例打印 "skip:" 并返回 77，与 mongo.live 同规约。注册点必须在

@@ -53,10 +53,14 @@
 #include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/Session.hpp>
 
 #include "bbt/infra/debug/InfraDebug.hpp"
+#include "bbt/infra/mongo/detail/MongoChangeStreamState.hpp"
 #include "bbt/infra/mongo/detail/MongoDetail.hpp"
 #include "bbt/infra/mongo/detail/MongoProcess.hpp"
+#include "bbt/infra/mongo/detail/MongoSessionCommands.hpp"
+#include "bbt/infra/mongo/detail/MongoSessionState.hpp"
 #include "bbt/infra/mongo/detail/MongoSupport.hpp"
 
 namespace bbt::infra::mongo {
@@ -92,6 +96,13 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
         BulkWrite,
         CursorCreate,
         CursorNext,
+        SessionCreate,
+        SessionStartTransaction,
+        SessionRunCommand,
+        SessionCommit,
+        SessionAbort,
+        StreamCreate,
+        StreamNext,
     };
 
     /**
@@ -125,6 +136,15 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
     std::size_t cursor_batch_size = 0;
     std::optional<std::size_t> worker_affinity;
     bool cursor_exhausted = false;
+
+    /*
+     * Session / change stream 状态：创建 op 与后续 op 都指向同一 detail 状态，
+     * worker 亲和由状态持有。transaction_options 仅 SessionStartTransaction。
+     */
+    std::shared_ptr<MongoSessionState> session;
+    std::shared_ptr<MongoChangeStreamState> stream;
+    mongo::TransactionOptions transaction_options;
+
     bbt::coroutine::sync::CoWaiter::SPtr sig;
     std::optional<result<MongoOpOutcome>> outcome;
 
@@ -209,6 +229,29 @@ public:
         const CallOptions& options);
     void RequestCursorClose(MongoCursorState& cursor) noexcept;
     result<void> WaitCursorReleased(const MongoCursorState& cursor, bbt::coroutine::Deadline deadline);
+
+    /**
+     * Session / change stream 与 Cursor 同模型：创建 op 无亲和（任一 worker
+     * 接纳并固定），后续 op 携带状态的 worker 亲和；关闭/释放请求投递回固定
+     * worker。Session op 失败不释放 session（事务重试决策归调用方），只有
+     * 创建失败、封口或 owner 关闭释放；stream op 失败即视为 driver 侧不可恢复
+     * 并释放。
+     */
+    result<MongoOpOutcome> SubmitSession(
+        const std::shared_ptr<MongoSessionState>& session,
+        MongoOp::Kind kind,
+        mongo::TransactionOptions options,
+        const CallOptions& call,
+        MongoTarget target = {},
+        mongo::Document doc = {});
+    result<MongoOpOutcome> SubmitStream(
+        const std::shared_ptr<MongoChangeStreamState>& stream,
+        MongoOp::Kind kind,
+        const CallOptions& call);
+    void RequestSessionClose(MongoSessionState& session) noexcept;
+    void RequestStreamClose(MongoChangeStreamState& stream) noexcept;
+    result<void> WaitSessionReleased(const MongoSessionState& session, bbt::coroutine::Deadline deadline);
+    result<void> WaitStreamReleased(const MongoChangeStreamState& stream, bbt::coroutine::Deadline deadline);
 
     /**
      * 统一逻辑关闭入口：校验 → 封口 + 首因 + 唤醒全部挂起业务等待者（未派发 op
@@ -382,9 +425,15 @@ private:
      */
     using WorkerCursors = std::forward_list<std::shared_ptr<MongoCursorState>>;
     result<MongoOpOutcome> Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options);
-    result<MongoOpOutcome> RunDriverCall(MongoOp& op, WorkerCursors& cursors) noexcept;
+    result<MongoOpOutcome> RunDriverCall(
+        MongoOp& op,
+        WorkerCursors& cursors,
+        WorkerSessions& sessions,
+        WorkerStreams& streams) noexcept;
     result<MongoOpOutcome> RunCursorCall(MongoOp& op, WorkerCursors& cursors);
     void ReleaseCursor(MongoCursorState& cursor) noexcept;
+    void ReleaseSession(MongoSessionState& session) noexcept;
+    void ReleaseStream(MongoChangeStreamState& stream) noexcept;
 
     /**
      * 完成回投共享 executor 后落定；执行域不可达时 worker 直接落定。

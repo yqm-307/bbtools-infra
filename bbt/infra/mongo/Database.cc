@@ -86,6 +86,24 @@ bbt_co_async(result<std::vector<std::string>>) Database::ListCollectionNames(con
     });
 }
 
+bbt_co_async(
+    result<std::shared_ptr<ChangeStream>>) Database::Watch(const ChangeStreamOptions& options, const CallOptions& call)
+{
+    return bbt_co_bind([client = m_client, database = m_name, options, call] {
+        auto ready = client->m_runtime->CheckHandleAdmission();
+        if (!ready)
+            return result<std::shared_ptr<ChangeStream>>::err(std::move(ready).error());
+        auto state = std::make_shared<mongo_detail::MongoChangeStreamState>();
+        state->target = mongo_detail::MongoTarget{database, {}};
+        state->options = options;
+        auto outcome = client->m_runtime->SubmitStream(state, MongoOp::Kind::StreamCreate, call);
+        if (!outcome)
+            return result<std::shared_ptr<ChangeStream>>::err(std::move(outcome).error());
+        return result<std::shared_ptr<ChangeStream>>::ok(
+            std::shared_ptr<ChangeStream>(new ChangeStream(client, client->m_runtime, std::move(state))));
+    });
+}
+
 // clang-format off
 }
 // clang-format on

@@ -39,6 +39,9 @@ Error InvalidArg(std::string msg)
  */
 constexpr int kMongocErrorCommandInvalidArg = 22;
 
+/* mongoc 域错误码（mongoc-error.h 枚举，MAX_TIME_MS_EXPIRED=50 之后顺延）。 */
+constexpr int kMongocErrorTransactionInvalidState = 53;
+
 // clang-format off
 }
 // clang-format on
@@ -163,17 +166,28 @@ Error ClassifyDriverError(const mongocxx::v1::exception& e, const char* what)
 
     /**
      * mongoc 域：URI/选项解析失败以 MONGOC_ERROR_COMMAND_INVALID_ARG 汇报，
-     * 属调用方输入错误；其余 server selection/socket/stream/pool 失败统一
-     * Unavailable。该码只在 mongoc 域内比较（mongocrypt 码空间不同，不参与）。
+     * 属调用方输入错误；事务状态机的本地拒绝（未开始/已中止后提交等）也是
+     * 调用方状态错误；其余 server selection/socket/stream/pool 失败统一
+     * Unavailable。这些码只在 mongoc 域内比较（mongocrypt 码空间不同，不参与）。
      */
-    if (ec == mongocxx::v1::source_errc::mongoc && ec.value() == kMongocErrorCommandInvalidArg) {
-        err.code = ErrorCode::InvalidArgument;
-        err.domain_code = "invalid_argument";
-        return err;
-    }
-    if (ec == mongocxx::v1::source_errc::mongoc || ec == mongocxx::v1::source_errc::mongocrypt) {
+    if (ec == mongocxx::v1::source_errc::mongoc) {
+        if (ec.value() == kMongocErrorCommandInvalidArg) {
+            err.code = ErrorCode::InvalidArgument;
+            err.domain_code = "invalid_argument";
+            return err;
+        }
+        if (ec.value() == kMongocErrorTransactionInvalidState) {
+            err.code = ErrorCode::InvalidArgument;
+            err.domain_code = "transaction_invalid_state";
+            return err;
+        }
         err.code = ErrorCode::Unavailable;
         err.domain_code = "mongoc";
+        return err;
+    }
+    if (ec == mongocxx::v1::source_errc::mongocrypt) {
+        err.code = ErrorCode::Unavailable;
+        err.domain_code = "mongocrypt";
         return err;
     }
     err.code = ErrorCode::InternalError;

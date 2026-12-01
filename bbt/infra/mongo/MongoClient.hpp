@@ -8,8 +8,10 @@
 #include <string>
 
 #include <bbt/infra/CloseOptions.hpp>
+#include <bbt/infra/mongo/ChangeStream.hpp>
 #include <bbt/infra/mongo/Database.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
+#include <bbt/infra/mongo/Session.hpp>
 
 namespace bbt::infra::mongo_detail {
 class MongoCollImpl;
@@ -40,6 +42,21 @@ public:
      * @brief 只校验名称和客户端状态，不发起网络操作。
      */
     result<std::shared_ptr<Database>> GetDatabase(std::string name);
+
+    /**
+     * @brief 创建 client 级 Session（必须经 bbt_co_await 消费）。
+     *
+     * 创建在某个 worker 上完成并固定 session 亲和；concern 校验失败为
+     * InvalidArgument，owner 未启动/关闭按句柄接纳拒绝；后端不可达时
+     * session 池申请按 server selection 超时上界返回 Unavailable。
+     */
+    bbt_co_async(result<std::shared_ptr<Session>>) StartSession(const SessionOptions& options, const CallOptions& call);
+
+    /**
+     * @brief 创建 client 级 change stream，事件覆盖所有数据库（必须经 bbt_co_await 消费）。
+     */
+    bbt_co_async(result<std::shared_ptr<ChangeStream>>)
+        Watch(const ChangeStreamOptions& options, const CallOptions& call);
 
     /**
      * @brief 默认只做逻辑关闭；需要物理回收时显式指定 wait_release。

@@ -473,19 +473,25 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
     }
     m_workers_cv.notify_all();
     WorkerCursors cursors;
+    WorkerSessions sessions;
+    WorkerStreams streams;
     const auto eligible = [worker_index](const auto& op) {
         return !op->worker_affinity || *op->worker_affinity == worker_index;
     };
-    const auto closed = [](const auto& cursor) {
-        return cursor->closed.load();
+    const auto closed = [](const auto& pinned) {
+        return pinned->closed.load();
     };
     for (;;) {
         std::shared_ptr<MongoOp> op;
-        std::shared_ptr<MongoCursorState> cleanup;
+        std::shared_ptr<MongoCursorState> cursor_cleanup;
+        std::shared_ptr<MongoSessionState> session_cleanup;
+        std::shared_ptr<MongoChangeStreamState> stream_cleanup;
         {
             std::unique_lock<std::mutex> lk(m_queue_mtx);
             m_queue_cv.wait(lk, [&] {
                 return m_queue_stopping || std::any_of(cursors.begin(), cursors.end(), closed)
+                       || std::any_of(sessions.begin(), sessions.end(), closed)
+                       || std::any_of(streams.begin(), streams.end(), closed)
                        || std::any_of(m_queue.begin(), m_queue.end(), eligible);
             });
             if (m_queue_stopping)
@@ -493,19 +499,47 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
             auto prev = cursors.before_begin();
             for (auto it = cursors.begin(); it != cursors.end(); ++it, ++prev) {
                 if (closed(*it)) {
-                    cleanup = std::move(*it);
+                    cursor_cleanup = std::move(*it);
                     cursors.erase_after(prev);
                     break;
                 }
             }
-            if (!cleanup) {
+            if (!cursor_cleanup) {
+                auto session_prev = sessions.before_begin();
+                for (auto it = sessions.begin(); it != sessions.end(); ++it, ++session_prev) {
+                    if (closed(*it)) {
+                        session_cleanup = std::move(*it);
+                        sessions.erase_after(session_prev);
+                        break;
+                    }
+                }
+            }
+            if (!cursor_cleanup && !session_cleanup) {
+                auto stream_prev = streams.before_begin();
+                for (auto it = streams.begin(); it != streams.end(); ++it, ++stream_prev) {
+                    if (closed(*it)) {
+                        stream_cleanup = std::move(*it);
+                        streams.erase_after(stream_prev);
+                        break;
+                    }
+                }
+            }
+            if (!cursor_cleanup && !session_cleanup && !stream_cleanup) {
                 const auto it = std::find_if(m_queue.begin(), m_queue.end(), eligible);
                 op = std::move(*it);
                 m_queue.erase(it);
             }
         }
-        if (cleanup) {
-            ReleaseCursor(*cleanup);
+        if (cursor_cleanup) {
+            ReleaseCursor(*cursor_cleanup);
+            continue;
+        }
+        if (session_cleanup) {
+            ReleaseSession(*session_cleanup);
+            continue;
+        }
+        if (stream_cleanup) {
+            ReleaseStream(*stream_cleanup);
             continue;
         }
 
@@ -524,23 +558,48 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
             op->MaybeUnregister();
             continue;
         }
-        auto r = RunDriverCall(*op, cursors);
+        auto r = RunDriverCall(*op, cursors, sessions, streams);
         if (op->cursor && op->cursor->lease && (!r || op->cursor_exhausted)) {
             if (!r)
                 op->cursor->closed.store(true);
             ReleaseCursor(*op->cursor);
             cursors.remove(op->cursor);
         }
+
+        /**
+         * session 只有创建失败或已封口才释放：普通 op 失败（服务端拒绝、
+         * 事务标签）不释放，是否重试由调用方依标签决策。stream 任一失败即
+         * driver 侧不可恢复（try_next 抛出后状态为 is_dead），封口并释放。
+         */
+        if (op->session && op->session->lease
+            && (op->session->closed.load() || (op->kind == MongoOp::Kind::SessionCreate && !r))) {
+            op->session->closed.store(true);
+            ReleaseSession(*op->session);
+            sessions.remove(op->session);
+        }
+        if (op->stream && op->stream->lease && (!r || op->stream->closed.load())) {
+            op->stream->closed.store(true);
+            ReleaseStream(*op->stream);
+            streams.remove(op->stream);
+        }
         op->phase.store(MongoOp::Phase::kDone);
         Publish(std::move(op), std::move(r));
     }
 
     /**
-     * Teardown 摘下业务队列，但游标仍由其固定 worker 释放。
+     * Teardown 摘下业务队列，但游标、session 与 stream 仍由各自固定 worker 释放。
      */
     for (const auto& cursor : cursors) {
         cursor->closed.store(true);
         ReleaseCursor(*cursor);
+    }
+    for (const auto& session : sessions) {
+        session->closed.store(true);
+        ReleaseSession(*session);
+    }
+    for (const auto& stream : streams) {
+        stream->closed.store(true);
+        ReleaseStream(*stream);
     }
     m_live_workers.fetch_sub(1);
     DrainNotify();
@@ -577,6 +636,95 @@ result<void> MongoRuntime::WaitCursorReleased(const MongoCursorState& cursor, bb
     return WaitCloseProgress(
         m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: cursor release deadline expired", [&] {
             return cursor.released.load();
+        });
+}
+
+result<MongoOpOutcome> MongoRuntime::SubmitSession(
+    const std::shared_ptr<MongoSessionState>& session,
+    MongoOp::Kind kind,
+    mongo::TransactionOptions options,
+    const CallOptions& call,
+    MongoTarget target,
+    mongo::Document doc)
+{
+    if (!session || session->closed.load())
+        return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo session is closed"));
+    auto op = std::make_shared<MongoOp>(shared_from_this(), std::move(target), kind, std::move(doc), mongo::Document{});
+    op->session = session;
+    op->transaction_options = std::move(options);
+
+    /**
+     * 创建 op 无亲和（任一 worker 接纳并固定 session）；后续 op 固定回
+     * 创建 worker——driver session 与 lease 只在那个 worker 上访问。
+     */
+    if (kind != MongoOp::Kind::SessionCreate)
+        op->worker_affinity = session->worker_affinity;
+    return Submit(op, call);
+}
+
+result<MongoOpOutcome> MongoRuntime::SubmitStream(
+    const std::shared_ptr<MongoChangeStreamState>& stream,
+    MongoOp::Kind kind,
+    const CallOptions& call)
+{
+    if (!stream || stream->closed.load())
+        return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo change stream is closed"));
+    auto op = std::make_shared<MongoOp>(shared_from_this(), stream->target, kind, mongo::Document{}, mongo::Document{});
+    op->stream = stream;
+    if (kind != MongoOp::Kind::StreamCreate)
+        op->worker_affinity = stream->worker_affinity;
+    return Submit(op, call);
+}
+
+void MongoRuntime::RequestSessionClose(MongoSessionState& session) noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(m_queue_mtx);
+        if (session.closed.exchange(true))
+            return;
+    }
+    m_queue_cv.notify_all();
+}
+
+void MongoRuntime::RequestStreamClose(MongoChangeStreamState& stream) noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(m_queue_mtx);
+        if (stream.closed.exchange(true))
+            return;
+    }
+    m_queue_cv.notify_all();
+}
+
+void MongoRuntime::ReleaseSession(MongoSessionState& session) noexcept
+{
+    session.session.reset();
+    session.lease.reset();
+    session.released.store(true);
+    WakePublishWaiters();
+}
+
+void MongoRuntime::ReleaseStream(MongoChangeStreamState& stream) noexcept
+{
+    stream.stream.reset();
+    stream.lease.reset();
+    stream.released.store(true);
+    WakePublishWaiters();
+}
+
+result<void> MongoRuntime::WaitSessionReleased(const MongoSessionState& session, bbt::coroutine::Deadline deadline)
+{
+    return WaitCloseProgress(
+        m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: session release deadline expired", [&] {
+            return session.released.load();
+        });
+}
+
+result<void> MongoRuntime::WaitStreamReleased(const MongoChangeStreamState& stream, bbt::coroutine::Deadline deadline)
+{
+    return WaitCloseProgress(
+        m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: change stream release deadline expired", [&] {
+            return stream.released.load();
         });
 }
 
@@ -693,7 +841,11 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
     return result<MongoOpOutcome>::ok(std::move(out));
 }
 
-result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& cursors) noexcept
+result<MongoOpOutcome> MongoRuntime::RunDriverCall(
+    MongoOp& op,
+    WorkerCursors& cursors,
+    WorkerSessions& sessions,
+    WorkerStreams& streams) noexcept
 {
     MongoOpOutcome out;
 #ifdef BBT_INFRA_STRINGENT_DEBUG
@@ -718,7 +870,8 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& c
         bsoncxx::v1::document::view empty_doc_v{};
         bsoncxx::v1::document::view doc_v{};
         if (op.kind != MongoOp::Kind::InsertMany && op.kind != MongoOp::Kind::BulkWrite
-            && op.kind != MongoOp::Kind::ListCollections && op.kind != MongoOp::Kind::ListIndexes && !op.cursor) {
+            && op.kind != MongoOp::Kind::ListCollections && op.kind != MongoOp::Kind::ListIndexes && !op.cursor
+            && !op.session && !op.stream) {
             const bool empty_ok = op.kind == MongoOp::Kind::CountDocuments;
             if (empty_ok && op.doc.bytes.empty()) {
                 doc_v = empty_doc_v;
@@ -789,6 +942,10 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& c
          */
         if (op.cursor)
             return RunCursorCall(op, cursors);
+        if (op.session)
+            return RunSessionCall(op, *this, m_pool->pool, sessions, g_worker_index);
+        if (op.stream)
+            return RunStreamCall(op, *this, m_pool->pool, streams, g_worker_index);
 
         auto entry = m_pool->pool.acquire();
 #ifdef BBT_INFRA_STRINGENT_DEBUG
@@ -913,6 +1070,13 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& c
         case MongoOp::Kind::RunCommand:
         case MongoOp::Kind::ListCollections:
         case MongoOp::Kind::ListIndexes:
+        case MongoOp::Kind::SessionCreate:
+        case MongoOp::Kind::SessionStartTransaction:
+        case MongoOp::Kind::SessionRunCommand:
+        case MongoOp::Kind::SessionCommit:
+        case MongoOp::Kind::SessionAbort:
+        case MongoOp::Kind::StreamCreate:
+        case MongoOp::Kind::StreamNext:
             return result<MongoOpOutcome>::err(MakeError(ErrorCode::InternalError, "mongo: operation dispatch error"));
         }
     } catch (const mongocxx::v_noabi::operation_exception& e) {
@@ -929,12 +1093,16 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(MongoOp& op, WorkerCursors& c
                 error.raw_payload = std::move(payload).value();
             if (op.kind == MongoOp::Kind::BulkWrite)
                 AddBulkErrorDetails(error, view, op);
+            if (op.session)
+                AddTransactionErrorDetails(error, view);
         }
         return result<MongoOpOutcome>::err(std::move(error));
     } catch (const mongocxx::v1::server_error& e) {
         auto error = ClassifyDriverError(e, "mongo: driver call failed");
         if (op.kind == MongoOp::Kind::BulkWrite)
             AddBulkErrorDetails(error, e.raw(), op);
+        if (op.session)
+            AddTransactionErrorDetails(error, e.raw());
         return result<MongoOpOutcome>::err(std::move(error));
     } catch (const mongocxx::v1::exception& e) {
         return result<MongoOpOutcome>::err(ClassifyDriverError(e, "mongo: driver call failed"));

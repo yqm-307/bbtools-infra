@@ -36,8 +36,11 @@ if(BBT_INFRA_MONGO AND BBT_MONGOCXX_PREFIX)
         mongo/Bson.cc
         mongo/Cursor.cc
         mongo/Database.cc
+        mongo/Session.cc
+        mongo/ChangeStream.cc
         mongo/detail/MongoCollectionCommands.cc
         mongo/detail/MongoBulkWrite.cc
+        mongo/detail/MongoSessionCommands.cc
         mongo/detail/MongoDetail.cc
         mongo/detail/MongoProcess.cc
         mongo/detail/MongoRuntime.cc
