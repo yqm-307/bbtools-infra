@@ -258,6 +258,9 @@ struct CursorBatch {
     std::vector<Document> documents;
     bool exhausted;
     Document raw_result;
+
+    auto begin() const noexcept { return documents.begin(); }
+    auto end() const noexcept { return documents.end(); }
 };
 ```
 
@@ -327,6 +330,62 @@ public:
 - 取消、deadline 和 owner Close 只发布一次逻辑结果。driver getMore 不能被强杀，cursor state、lease 和 payload 保活到物理回收。
 - Cursor Close 是幂等的。已关闭 cursor 的新读取返回 `Closed`。
 - Cursor 析构只请求释放，不在析构线程等待 worker。
+
+### 异步遍历与 range-for
+
+普通 C++ range-for 只适合已经取得的 batch。`CursorBatch` 提供同步 `begin/end`，因此下面的内层循环不需要额外语法。
+
+```cpp
+for (;;) {
+    auto batch = bbt_co_await cursor->NextBatch(options, call);
+    if (!batch)
+        bbt_co_return result<void>::err(std::move(batch).error());
+
+    for (const auto& document : batch.value()) {
+        auto handled = bbt_co_await Handle(document);
+        if (!handled)
+            bbt_co_return result<void>::err(std::move(handled).error());
+    }
+
+    if (batch.value().exhausted)
+        break;
+}
+bbt_co_return_void;
+```
+
+Cursor 另外提供单项读取，适合业务需要逐项处理的场景。
+
+```cpp
+bbt_co_async(result<std::optional<Document>>) Next(
+    const CursorOptions& options,
+    const CallOptions& call);
+```
+
+它的规范使用方式是显式等待下一项，然后在循环体内等待业务异步操作。
+
+```cpp
+for (;;) {
+    auto item = bbt_co_await cursor->Next(options, call);
+    if (!item)
+        bbt_co_return result<void>::err(std::move(item).error());
+    if (!item.value())
+        break;
+
+    auto handled = bbt_co_await Handle(*item.value());
+    if (!handled)
+        bbt_co_return result<void>::err(std::move(handled).error());
+}
+bbt_co_return_void;
+```
+
+如果上层把文档映射为带异步业务方法的对象，循环体可以自然写成 `bbt_co_await item->Foo()`。这个 await 只负责业务处理，下一项的获取仍由 Cursor 的 `Next` 负责。
+
+`Cursor` 不直接实现标准 `begin/end`，原因有两点。
+
+- 标准 range-for 的 `operator++` 没有异步返回位置，无法等待 MongoDB 的 getMore。
+- 在 `operator++` 内部隐藏挂起会绕过 `bbt_co_async` 的类型约束，也无法把 `result` 错误自然交给调用者。
+
+`bbt_co_for` 如果需要，应作为 bbtools-coroutine 的通用语法糖设计，不能在 Mongo 模块内单独定义一套宏。它必须同时解决下一项等待、`result` 错误传播、循环体内异步操作和 Cursor 关闭。C++17 预处理器也无法可靠地把 `bbt_co_for (auto item : cursor)` 拆成变量声明和 range 表达式，因此候选语法应采用明确的参数形态，例如 `bbt_co_for(item, cursor)`。在 coroutine 层冻结通用语义之前，Mongo 先提供 `NextBatch`、`Next` 和 batch 的普通 range-for，避免把异步控制流藏进普通迭代器。
 
 ### `FindAll`
 
@@ -459,7 +518,7 @@ public MongoClient / Database / Collection
 | T1 公共值与错误载荷 | 无 | `bbt/infra/Result.hpp`、`bbt/infra/mongo/Bson.*`、`bbt/infra/mongo/MongoTypes.*`、对应 unit | 编译 public header consumer，验证 BSON owning 往返、非法输入和 raw payload 生命周期 |
 | T2 Client/Database/Collection 层级 | T1 | `bbt/infra/mongo/CoMongoDb.*`、`CoMongoColl.*`、新公共头、detail owner 文件、CMake | 编译并运行 owner/多句柄 unit，证明同一 client 共享 worker、不同 client 隔离、关闭后拒绝新句柄 |
 | T3 基础 CRUD Result | T1、T2 | `MongoRuntime.*`、`MongoDetail.*`、Collection 实现、CRUD unit/live、example | 真实 Mongo 验证 inserted id、matched zero、upserted id、deleted count、raw result 和 DuplicateKey raw error |
-| T4 Cursor、FindAll、Aggregate | T3 | Cursor 公共头与 detail、runtime operation、unit/live、async compile | 真实 Mongo 验证批次、limit、skip、projection、排序、耗尽、取消、关闭和资源回收 |
+| T4 Cursor、FindAll、Aggregate | T3 | Cursor 公共头与 detail、runtime operation、unit/live、async compile | 真实 Mongo 验证批次 range-for、单项 `Next`、getMore、limit、skip、projection、排序、耗尽、取消、关闭和资源回收 |
 | T5 BulkWrite、Distinct、Database、Index、RunCommand | T3 | Database/Collection 公共头与 detail、unit/live、example | 真实 Mongo 验证部分成功、有序/无序、索引名称、命令 raw reply 和 distinct 值 |
 | T6 Session、Transaction、Concern、Read Preference | T2、T3 | Session/option 公共头与 detail、unit/live、async compile | 真实 Mongo 验证事务成功、abort、commit 标签传递、层级覆盖和 session 关闭 |
 | T7 Change Stream | T4、T6 | ChangeStream 公共头与 detail、live、async compile | 真实 Mongo 验证事件读取、resume token、max await time、断线、取消和 owner Close |
@@ -485,7 +544,7 @@ T1 到 T3 是第一可交付垂直切片。T4 到 T7 依次扩展能力。T8 必
 
 实现评审需要额外核对以下五个容易被主流程掩盖的输入或失败模式。
 
-- 查询 command 的 cursor id、firstBatch、getMore 和 exhausted 组合必须由 T4 覆盖，避免只验证普通文档读取。
+- 查询 command 的 cursor id、firstBatch、getMore、exhausted、batch range-for 和单项 `Next` 组合必须由 T4 覆盖，避免只验证普通文档读取。
 - 未确认服务端回复时的 write concern 和网络断开必须由 T3 覆盖，不能把错误结果当成未写入。
 - unordered bulk write 的多项错误和部分成功必须由 T5 覆盖，不能只测试 ordered duplicate key。
 - Session 与 transaction 共享 owner 关闭时的 lease 归还必须由 T6 覆盖，不能只验证 commit 成功。
