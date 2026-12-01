@@ -16,11 +16,17 @@
 #include <mongocxx/exception/operation_exception-fwd.hpp>
 #include <mongocxx/v1/exception.hpp>
 
-#include <bbt/infra/CoMongoCli.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/mongo/MongoTypes.hpp>
 
 namespace bbt::infra::mongo_detail {
+
+/**
+ * @brief 提交时从集合复制的命名空间，不保留客户端引用。
+ */
+struct MongoTarget {
+    std::string database;
+    std::string collection;
+};
 
 /**
  * 一次 CRUD 调用的结果载荷（worker 线程产出，协程消费）。
@@ -30,12 +36,12 @@ struct MongoOpOutcome {
     /**
      * FindOne 命中（未命中为 nullopt）
      */
-    std::optional<MongoDocument> doc;
+    std::optional<mongo::Document> doc;
 
     /**
      * Find 命中页（无匹配为空）
      */
-    std::vector<MongoDocument> docs;
+    std::vector<mongo::Document> docs;
     std::int64_t matched = 0;
     std::int64_t modified = 0;
     std::int64_t upserted = 0;
@@ -53,16 +59,16 @@ struct MongoOpOutcome {
 };
 
 /**
- * MongoDocument.bytes → bsoncxx 只读视图：空字节或结构不良构 →
+ * Document.bytes → bsoncxx 只读视图：空字节或结构不良构 →
  * InvalidArgument（完整校验经 libbson validate，不止长度一致性）。
  * 视图仅借用入参字节不拷贝；调用方保证 view 使用期内 bytes 存活。
  */
-result<bsoncxx::v1::document::view> ViewOf(const MongoDocument& doc, const char* what);
+result<bsoncxx::v1::document::view> ViewOf(const mongo::Document& doc, const char* what);
 
 /**
- * document::view → 拥有型 MongoDocument（整段字节拷贝）。
+ * document::view → 拥有型 mongo::Document（整段字节拷贝）。
  */
-MongoDocument DocOf(bsoncxx::v1::document::view v);
+mongo::Document DocOf(bsoncxx::v1::document::view v);
 
 /**
  * 「空谓词」判定（UpdateMany/DeleteMany 的防全表改写门禁）：bytes 为空
@@ -70,7 +76,7 @@ MongoDocument DocOf(bsoncxx::v1::document::view v);
  * + 结尾 0x00）都算空谓词；调用方须写显式匹配条件来表达「匹配全部」。
  * 不良构字节不算空谓词——由 ViewOf 的良构校验单独归类 InvalidArgument。
  */
-bool IsEmptyBson(const MongoDocument& doc) noexcept;
+bool IsEmptyBson(const mongo::Document& doc) noexcept;
 
 /**
  * mongocxx 异常 → 契约 Error：
@@ -114,10 +120,10 @@ Error ClassifyBsonError(const bsoncxx::v1::exception& e, const char* what);
  * 装配 URI → 生效 URI：缺省注入 serverSelectionTimeoutMS/
  * connectTimeoutMS/socketTimeoutMS/waitQueueTimeoutMS/maxPoolSize；
  * 已在 URI 中显式给出的同名项（大小写不敏感）不覆盖。
- * 输入是 owner 级 MongoRuntimeConfig：pool 与 worker 预算归 owner
+ * 输入是 owner 级 MongoClientOptions：pool 与 worker 预算归 owner
  * （mongo owner 契约），database/collection 不再参与生效 URI。
  */
-std::string EffectiveUri(const mongo::MongoRuntimeConfig& cfg);
+std::string EffectiveUri(const mongo::MongoClientOptions& cfg);
 
 // clang-format off
 }

@@ -3,7 +3,8 @@
  */
 #pragma once
 
-#include <bbt/infra/ICoNetwork.hpp>
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
 
 namespace bbt::infra::mongo {
@@ -15,8 +16,7 @@ namespace bbt::infra::mongo {
  * （`auto r = bbt_co_await coll->FindOne(...)`）。接口返回惰性 async 操作，必须通过
  * `bbt_co_await` 或 `bbt_co_fire` 消费；
  * `await` 表达式在非协程域会先撞 AwaitHelper 的 std::logic_error（早于本组件的
- * InvalidContext 校验）。`fire` 由调度器创建 detached 协程。Create/Start/Collection/Close 不挂起，保持裸
- * result<void>/void。
+ * InvalidContext 校验）。`fire` 由调度器创建 detached 协程。句柄 Close 不等待客户端的在途操作。
  *
  * 空 filter 的语义：
  *   - 单条操作仅拒绝 bytes 为空的未初始化 filter；良构的空 BSON `{}` 可匹配首条文档。
@@ -26,8 +26,10 @@ namespace bbt::infra::mongo {
  *     例如 `{"_id":{"$exists":true}}`；
  *   - Find / CountDocuments 的空 filter 表示「全集合」谓词，合法。
  */
-class CoMongoColl : public ICoNetwork {
+class Collection {
 public:
+    virtual ~Collection() = default;
+
     /**
      * @brief 幂等封口本句柄，可在任意线程调用；不影响兄弟句柄，也不等待 owner 的在途操作。
      */
@@ -39,27 +41,26 @@ public:
     virtual bool IsClosed() const noexcept = 0;
 
     /**
-     * @brief 句柄级命令：语义与 CoMongoCli 同名方法一致，差别只在目标集合由句柄携带
-     * 而非 owner 绑定。
+     * @brief 插入一份 owning BSON 文档。
      */
-    virtual bbt_co_async(result<void>) InsertOne(const MongoDocument& doc, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<void>) InsertOne(const Document& doc, const CallOptions& options) = 0;
 
     /**
      * @brief 查询首个命中 filter 的文档；仅拒绝 bytes 为空的 filter，合法空 BSON `{}` 可匹配首条文档。
      */
-    virtual bbt_co_async(result<std::optional<MongoDocument>>)
-        FindOne(const MongoDocument& filter, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<std::optional<Document>>)
+        FindOne(const Document& filter, const CallOptions& options) = 0;
 
     /**
      * @brief 更新首个命中 filter 的文档，返回 matched/modified/upserted；仅拒绝 bytes 为空的 filter，合法 `{}` 可匹配首条文档。
      */
     virtual bbt_co_async(result<MongoUpdateResult>)
-        UpdateOne(const MongoDocument& filter, const MongoDocument& update, const CallOptions& options) = 0;
+        UpdateOne(const Document& filter, const Document& update, const CallOptions& options) = 0;
 
     /**
      * @brief 删除首个命中 filter 的文档，返回 0 或 1；仅拒绝 bytes 为空的 filter，合法 `{}` 可匹配首条文档。
      */
-    virtual bbt_co_async(result<std::uint64_t>) DeleteOne(const MongoDocument& filter, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<std::uint64_t>) DeleteOne(const Document& filter, const CallOptions& options) = 0;
 
     /**
      * @brief 有序批量插入。
@@ -72,7 +73,7 @@ public:
      * @param options 绝对期限选项。
      */
     virtual bbt_co_async(result<MongoInsertManyResult>)
-        InsertMany(const std::vector<MongoDocument>& docs, const CallOptions& options) = 0;
+        InsertMany(const std::vector<Document>& docs, const CallOptions& options) = 0;
 
     /**
      * @brief 多文档读取。
@@ -86,8 +87,8 @@ public:
      * @param find_options 多文档选项，见 FindOptions。
      * @param options 绝对期限选项。
      */
-    virtual bbt_co_async(result<std::vector<MongoDocument>>)
-        Find(const MongoDocument& filter, const FindOptions& find_options, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<std::vector<Document>>)
+        Find(const Document& filter, const FindOptions& find_options, const CallOptions& options) = 0;
 
     /**
      * @brief 批量更新：复用 UpdateOne 的 update 文档校验。
@@ -96,19 +97,18 @@ public:
      * kMongoLimitsMaxInputDocBytes 同样 InvalidArgument（零接纳）。返回 matched/modified/upserted。
      */
     virtual bbt_co_async(result<MongoUpdateResult>)
-        UpdateMany(const MongoDocument& filter, const MongoDocument& update, const CallOptions& options) = 0;
+        UpdateMany(const Document& filter, const Document& update, const CallOptions& options) = 0;
 
     /**
      * @brief 批量删除：空 filter 一律 InvalidArgument；filter BSON 超
      * kMongoLimitsMaxInputDocBytes 同样 InvalidArgument。返回删除数量。
      */
-    virtual bbt_co_async(result<std::uint64_t>) DeleteMany(const MongoDocument& filter, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<std::uint64_t>) DeleteMany(const Document& filter, const CallOptions& options) = 0;
 
     /**
      * @brief 精确计数：filter 可为空（统计全集合）；filter BSON 超上限为 InvalidArgument。
      */
-    virtual bbt_co_async(result<std::uint64_t>)
-        CountDocuments(const MongoDocument& filter, const CallOptions& options) = 0;
+    virtual bbt_co_async(result<std::uint64_t>) CountDocuments(const Document& filter, const CallOptions& options) = 0;
 };
 
 // clang-format off

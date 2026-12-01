@@ -1,5 +1,5 @@
 #include "bbt/infra/mongo/detail/MongoRuntime.hpp"
-#include <bbt/infra/mongo/detail/CoMongoCliImpl.hpp>
+#include <bbt/infra/mongo/MongoClient.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -157,7 +157,7 @@ result<void> WaitCloseProgress(
 /**
  * MongoRuntime
  */
-std::shared_ptr<MongoRuntime> MongoRuntime::Create(mongo::MongoRuntimeConfig config, bbt::coroutine::CoObjectInfo info)
+std::shared_ptr<MongoRuntime> MongoRuntime::Create(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info)
 {
 
     /**
@@ -209,100 +209,52 @@ MongoRuntime::~MongoRuntime()
 
 result<void> MongoRuntime::Start()
 {
-
-    /**
-     * Start 的前置是协程运行时已初始化（共享 executor 由此而来）；未初始化返回
-     * RuntimeUnavailable，此时还不存在可回收的 worker 或 lease。
-     */
-    if (!g_scheduler->IsInitialized())
-        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "coroutine runtime not initialized"));
-
-    /**
-     * 先取得进程级 pool 与完成回投域；失败留在 kCreated，调用方可待
-     * 条件就绪后重试 Start。
-     */
-    auto pool = AcquireMongoPool(EffectiveUri(m_config));
-    if (!pool)
-        return result<void>::err(std::move(pool).error());
-    auto ready = m_engine.Start();
-    if (!ready)
-        return result<void>::err(std::move(ready).error());
-
-    /**
-     * 状态迁移与 lease 发布在同一临界区：与 Close 取关闭权、finalizer 归还
-     * lease 互斥——消除同一 m_pool shared_ptr 对象的并发赋值/reset。
-     */
+    bool spawn_failed = false;
     {
-        std::lock_guard<std::mutex> lk(m_lifecycle_mtx);
-        if (m_state.load() != kCreated)
-            return result<void>::err(MakeError(
-                m_state.load() == kRunning ? ErrorCode::InvalidArgument : ErrorCode::Closed,
-                m_state.load() == kRunning ? "mongo runtime already started" : "mongo runtime is closing or closed"));
+        std::lock_guard<std::mutex> lifecycle(m_lifecycle_mtx);
+        const int state = m_state.load();
+        if (state == kClosingOrClosed)
+            return result<void>::err(MakeError(ErrorCode::Closed, "mongo runtime is closing or closed"));
+        if (state != kCreated)
+            return result<void>::err(
+                MakeError(ErrorCode::InvalidArgument, "mongo runtime already started or starting"));
+        if (!g_scheduler->IsInitialized())
+            return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "coroutine runtime not initialized"));
 
-        /**
-         * 前置准备唯一 finalizer：成功启动的 owner 从此刻起就有确定回收责任，
-         * 关闭/最后引用不再依赖临时建线程。失败发生在 worker 与队列创建之前，
-         * 本 owner 不进入 Running，lease 随局部 pool 归还：返回有界、无 join。
+        /*
+         * Close 与启动资源装配串行；若 Close 先封口，Start 连临时 lease 都不会取得。
+         * worker 创建前先准备 finalizer，部分启动失败也走同一回收路径。
          */
+        auto pool = AcquireMongoPool(EffectiveUri(m_config));
+        if (!pool)
+            return result<void>::err(std::move(pool).error());
+        auto ready = m_engine.Start();
+        if (!ready)
+            return result<void>::err(std::move(ready).error());
         if (!StartFinalizerThread())
             return result<void>::err(MakeError(ErrorCode::InternalError, "mongo: failed to prepare finalizer thread"));
-        m_state.store(kRunning);
         m_pool = std::move(pool).value();
-    }
+        m_state.store(kStarting);
 
-    /**
-     * 拉起固定上限的 worker 组；spawn 与 Close 的关闭权迁移同临界区：
-     * 「关闭权已被 Close 取得（state 不再 kRunning）则不再 spawn」。
-     * 线程创建失败按 stopping 收口已起线程——经同一 finalizer 完成。
-     */
-    bool spawn_failed = false;
-    bool closed_during_start = false;
-    {
-        std::lock_guard<std::mutex> llock(m_lifecycle_mtx);
-        std::lock_guard<std::mutex> wlock(m_workers_mtx);
-        if (m_state.load() != kRunning) {
-            closed_during_start = true;
-        } else {
-            try {
-
-                /**
-                 * 测试注入点：reserve 前失败，等价 reserve 抛
-                 * bad_alloc；第 N 个 worker 创建前失败等价 emplace_back
-                 * 抛 system_error（此时已起 N 个 worker）。生产路径默认
-                 * kSpawnFailNone，不进入任一分支。
-                 */
-                if (m_spawn_fail_at.load(std::memory_order_relaxed) == kSpawnFailReserve)
-                    throw std::bad_alloc();
-                m_workers.reserve(m_config.worker_threads);
-                for (std::size_t i = 0; i < m_config.worker_threads; ++i) {
-                    if (m_spawn_fail_at.load(std::memory_order_relaxed) == i)
-                        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-                    m_workers.emplace_back([this] { WorkerLoop(); });
-                }
-            } catch (...) {
-                spawn_failed = true;
+        std::lock_guard<std::mutex> workers(m_workers_mtx);
+        try {
+            if (m_spawn_fail_at.load(std::memory_order_relaxed) == kSpawnFailReserve)
+                throw std::bad_alloc();
+            m_workers.reserve(m_config.worker_threads);
+            for (std::size_t i = 0; i < m_config.worker_threads; ++i) {
+                if (m_spawn_fail_at.load(std::memory_order_relaxed) == i)
+                    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+                m_workers.emplace_back([this] { WorkerLoop(); });
             }
+        } catch (...) {
+            spawn_failed = true;
         }
     }
-    if (closed_during_start) {
-
-        /**
-         * 关闭权已被 Close 取得：本 owner lease 由该 Close 的 finalizer
-         * 统一归还，Start 不再零散 reset。
-         */
-        return result<void>::err(MakeError(ErrorCode::Closed, "mongo runtime is closing or closed"));
-    }
     if (spawn_failed) {
-
-        /**
-         * 与 Close/析构走同一 finalizer：封口清队列、join 已起线程、归还
-         * lease、发布终态——不在 Start 内零散 join/reset。
-         */
         RequestClose(MakeError(ErrorCode::Closed, "mongo runtime closed by owner"));
 
         /**
-         * native 控制线程保持「Start 失败返回即已归还 lease」的既有同步承诺；
-         * 受管协程不 join，物理收口交后台 finalizer。
+         * 保留宿主 Start 失败返回时已归还 lease 的约定；协程域交给 finalizer。
          */
         if (bbt::infra::detail::CurrentCloseWaitDomain() == bbt::infra::detail::CloseWaitDomain::NativeHost) {
             auto stopped = WaitPhysicalClose(bbt::coroutine::Deadline::max());
@@ -312,52 +264,53 @@ result<void> MongoRuntime::Start()
     }
 
     /**
-     * 起跑闩：等全部 worker 完成入口登记后再返回，消除「worker 尚未起跑、
-     * live_workers 仍为 0 即被判定已收口」的窗口。m_started_workers 只增不减，
-     * 且 Close 抢跑时 worker 仍先完成入口登记（不依赖 live_workers==配置数，
-     * 不会自锁）；state 逃逸条件覆盖 Close 与 Start 并发。
+     * 每个已创建的 worker 即使遇到并发 Close 也先登记再退出。等登记时不持有
+     * 生命周期锁，让 Close 可先封口；发布 Running 时再与 Close 竞争一次。
      */
     {
-        std::unique_lock<std::mutex> lk(m_workers_mtx);
-        m_workers_cv.wait(lk, [this] {
-            return m_started_workers == static_cast<int>(m_config.worker_threads) || m_state.load() != kRunning;
-        });
+        std::unique_lock<std::mutex> workers(m_workers_mtx);
+        m_workers_cv.wait(workers, [this] { return m_started_workers == static_cast<int>(m_config.worker_threads); });
     }
-
-    /**
-     * Close 抢跑并已收口：诚实返回 Closed，不把「线程已起但随即被关」
-     * 冒充成功启动（IsRunning 也为假）。
-     */
-    if (m_state.load() != kRunning)
+    std::lock_guard<std::mutex> lifecycle(m_lifecycle_mtx);
+    if (m_state.load() != kStarting)
         return result<void>::err(MakeError(ErrorCode::Closed, "mongo runtime is closing or closed"));
+    m_state.store(kRunning);
     return result<void>::ok();
+}
+
+result<void> MongoRuntime::CheckHandleAdmission() const
+{
+    const int state = m_state.load();
+    if (!m_close.IsOpen() || state == kClosingOrClosed)
+        return result<void>::err(MakeError(ErrorCode::Closed, "mongo runtime is closing or closed"));
+    if (state != kRunning)
+        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "mongo runtime not started"));
+    return result<void>::ok();
+}
+
+std::shared_ptr<MongoRuntime> MongoRuntime::FromClientForTest(const mongo::MongoClient& client)
+{
+    return client.m_runtime;
 }
 
 result<void> MongoRuntime::PreCheck() const
 {
     if (g_bbt_tls_coroutine_co == nullptr)
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "mongo command must run in coroutine context"));
-    if (!m_close.IsOpen())
-        return result<void>::err(MakeError(ErrorCode::Closed, "mongo runtime is closing or closed"));
-    const int st = m_state.load();
-    if (st != kRunning)
-        return result<void>::err(MakeError(
-            st == kCreated ? ErrorCode::RuntimeUnavailable : ErrorCode::Closed,
-            st == kCreated ? "mongo runtime not started" : "mongo runtime is closing or closed"));
-    return result<void>::ok();
+    return CheckHandleAdmission();
 }
 
 result<MongoOpOutcome> MongoRuntime::Submit(
-    std::shared_ptr<MongoCollImpl> handle,
+    MongoTarget target,
     MongoOp::Kind kind,
-    MongoDocument doc,
-    MongoDocument update,
+    mongo::Document doc,
+    mongo::Document update,
     const CallOptions& options,
-    std::vector<MongoDocument> docs,
+    std::vector<mongo::Document> docs,
     std::size_t find_limit,
     std::size_t find_skip,
-    MongoDocument find_sort,
-    MongoDocument find_projection)
+    mongo::Document find_sort,
+    mongo::Document find_projection)
 {
     auto pre = PreCheck();
     if (!pre)
@@ -368,7 +321,7 @@ result<MongoOpOutcome> MongoRuntime::Submit(
         return result<MongoOpOutcome>::err(
             MakeError(ErrorCode::RuntimeUnavailable, "mongo: coroutine waiter unavailable"));
 
-    auto op = std::make_shared<MongoOp>(shared_from_this(), std::move(handle), kind, std::move(doc), std::move(update));
+    auto op = std::make_shared<MongoOp>(shared_from_this(), std::move(target), kind, std::move(doc), std::move(update));
     op->docs = std::move(docs);
     op->find_limit = find_limit;
     op->find_skip = find_skip;
@@ -460,10 +413,10 @@ void MongoRuntime::WorkerLoop() noexcept
      */
     {
         std::lock_guard<std::mutex> lk(m_workers_mtx);
+        m_live_workers.fetch_add(1);
         ++m_started_workers;
     }
     m_workers_cv.notify_all();
-    m_live_workers.fetch_add(1);
     for (;;) {
         std::shared_ptr<MongoOp> op;
         {
@@ -574,7 +527,7 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(const MongoOp& op) noexcept
          * acquire 由 waitQueueTimeoutMS 保底，不会无限等待。目标集合
          * 由发起句柄携带——同 worker 可为不同集合服务，不新建线程。
          */
-        const auto& target = op.handle->Target();
+        const auto& target = op.target;
 #ifdef BBT_INFRA_STRINGENT_DEBUG
         bool acquired = false;
 
@@ -1166,14 +1119,9 @@ void MongoRuntime::FinalizeOnce() noexcept
 
 namespace bbt::infra::mongo_detail {
 
-MongoOp::MongoOp(
-    std::shared_ptr<MongoRuntime> rt,
-    std::shared_ptr<MongoCollImpl> h,
-    Kind k,
-    MongoDocument d,
-    MongoDocument u)
+MongoOp::MongoOp(std::shared_ptr<MongoRuntime> rt, MongoTarget ns, Kind k, mongo::Document d, mongo::Document u)
     : runtime(std::move(rt))
-    , handle(std::move(h))
+    , target(std::move(ns))
     , kind(k)
     , doc(std::move(d))
     , update(std::move(u))
@@ -1187,6 +1135,16 @@ void MongoOp::Finish(result<MongoOpOutcome> r) noexcept
         return;
     }
     MaybeUnregister();
+}
+
+void MongoOp::MaybeUnregister()
+{
+
+    /**
+     * 两条路径先推进各自的原子状态再检查，至少一方看到两者均已落定。
+     */
+    if (IsPublished() && phase.load() == Phase::kDone)
+        runtime->UnregisterOp(shared_from_this());
 }
 
 bool MongoOp::TryClaimPublication() noexcept
@@ -1210,7 +1168,7 @@ void MongoOp::PublishOutcome(result<MongoOpOutcome> r) noexcept
         runtime->WakePublishWaiters();
 }
 
-MongoRuntime::MongoRuntime(mongo::MongoRuntimeConfig config, bbt::coroutine::CoObjectInfo info)
+MongoRuntime::MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info)
     : m_config(std::move(config))
     , m_info(std::move(info))
 {

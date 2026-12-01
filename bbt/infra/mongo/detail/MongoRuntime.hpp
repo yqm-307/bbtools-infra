@@ -49,23 +49,26 @@
 #include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/infra/CloseOptions.hpp>
-#include <bbt/infra/CoMongoCli.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/NetworkTypes.hpp>
 
 #include "bbt/infra/debug/InfraDebug.hpp"
 #include "bbt/infra/mongo/detail/MongoDetail.hpp"
 #include "bbt/infra/mongo/detail/MongoProcess.hpp"
 #include "bbt/infra/mongo/detail/MongoSupport.hpp"
 
+namespace bbt::infra::mongo {
+class MongoClient;
+// clang-format off
+}
+// clang-format on
+
 namespace bbt::infra::mongo_detail {
 
 class MongoRuntime;
-class MongoCollImpl;
 
 /**
  * 一次命令的堆上 operation state：晚到收口只访问它，不借用调用者栈。
- * runtime 保活 owner 资源（worker/队列/pool）；handle 保活发起句柄，
- * 句柄关闭后在途 op 仍可物理收口并向其 sig 落定。
+ * runtime 保活资源，target 保留命名空间副本，不通过 op 延长客户端句柄的寿命。
  * sig 只承担「等待/唤醒」（CoWaiter，唯一等待位、跨线程 Notify 安全）；
  * 协议结果与终态一律落在本对象，等待者恢复后自己读 outcome。
  */
@@ -89,23 +92,23 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
     enum class Phase : int { kQueued = 0, kRunning = 1, kDone = 2 };
 
     std::shared_ptr<MongoRuntime> runtime;
-    std::shared_ptr<MongoCollImpl> handle;
+    MongoTarget target;
     Kind kind;
 
     /**
      * insert 文档 / 谓词
      */
-    MongoDocument doc;
+    mongo::Document doc;
 
     /**
      * UpdateOne/UpdateMany
      */
-    MongoDocument update;
+    mongo::Document update;
 
     /**
      * 仅 InsertMany
      */
-    std::vector<MongoDocument> docs;
+    std::vector<mongo::Document> docs;
 
     /**
      * 仅 Find（必填）
@@ -120,12 +123,12 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
     /**
      * 仅 Find
      */
-    MongoDocument find_sort;
+    mongo::Document find_sort;
 
     /**
      * 仅 Find
      */
-    MongoDocument find_projection;
+    mongo::Document find_projection;
     bbt::coroutine::sync::CoWaiter::SPtr sig;
     std::optional<result<MongoOpOutcome>> outcome;
 
@@ -135,12 +138,7 @@ struct MongoOp : std::enable_shared_from_this<MongoOp> {
 
     bool IsPublished() const noexcept { return m_publication.load() == Publication::kPublished; }
 
-    MongoOp(
-        std::shared_ptr<MongoRuntime> rt,
-        std::shared_ptr<MongoCollImpl> h,
-        Kind k,
-        MongoDocument d,
-        MongoDocument u);
+    MongoOp(std::shared_ptr<MongoRuntime> rt, MongoTarget ns, Kind k, mongo::Document d, mongo::Document u);
 
     /**
      * 可在任意线程调用：首次落定者独占 outcome 写入并唤醒等待者；
@@ -176,7 +174,7 @@ public:
      * 唯一创建入口：finalizer 在 Start 成功前前置创建；删除器只投递收口请求，
      * 绝不在引用归零线程（可能是 Co worker）执行 join。
      */
-    static std::shared_ptr<MongoRuntime> Create(mongo::MongoRuntimeConfig config, bbt::coroutine::CoObjectInfo info);
+    static std::shared_ptr<MongoRuntime> Create(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info);
 
     /**
      * op 经 shared_ptr 保活 runtime；句柄不持 worker。~MongoRuntime 只会在
@@ -185,25 +183,28 @@ public:
     ~MongoRuntime();
 
     result<void> Start();
+    result<void> CheckHandleAdmission() const;
+
+    static std::shared_ptr<MongoRuntime> FromClientForTest(const mongo::MongoClient& client);
 
     /**
      * 命令提交（调用协程）：校验→登记→（on_registered 内）入队→挂起；
      * 返回结果载荷或提前失败错误（未接触 worker/driver 也可产生的失败）。
-     * handle 为目标集合来源；调用方须保证其处于接纳态（MongoCollImpl 已校验）。
+     * target 是集合句柄准入后复制的命名空间。
      * docs/find_limit/find_skip/find_sort/find_projection 为可选扩展载荷：
      * docs 仅 InsertMany 携带，find_* 仅 Find 携带；其余 kind 保持默认。
      */
     result<MongoOpOutcome> Submit(
-        std::shared_ptr<MongoCollImpl> handle,
+        MongoTarget target,
         MongoOp::Kind kind,
-        MongoDocument doc,
-        MongoDocument update,
+        mongo::Document doc,
+        mongo::Document update,
         const CallOptions& options,
-        std::vector<MongoDocument> docs = {},
+        std::vector<mongo::Document> docs = {},
         std::size_t find_limit = 0,
         std::size_t find_skip = 0,
-        MongoDocument find_sort = {},
-        MongoDocument find_projection = {});
+        mongo::Document find_sort = {},
+        mongo::Document find_projection = {});
 
     /**
      * 统一逻辑关闭入口：校验 → 封口 + 首因 + 唤醒全部挂起业务等待者（未派发 op
@@ -253,7 +254,7 @@ public:
 
     bbt::coroutine::CoObjectInfo GetObjectInfo() const;
 
-    const mongo::MongoRuntimeConfig& Config() const { return m_config; }
+    const mongo::MongoClientOptions& Config() const { return m_config; }
 
     /**
      * op 生命周期（m_ops_mtx 保护，跨线程可触达）
@@ -359,7 +360,7 @@ public:
     static FinalizerReclaimForTest ObservedFinalizerReclaimForTest() noexcept;
 
 private:
-    MongoRuntime(mongo::MongoRuntimeConfig config, bbt::coroutine::CoObjectInfo info);
+    MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info);
 
     /**
      * 非协程上下文/已关闭/未启动的公共前置校验。
@@ -450,7 +451,7 @@ private:
 private:
     friend struct MongoOp;
 
-    mongo::MongoRuntimeConfig m_config;
+    mongo::MongoClientOptions m_config;
     bbt::coroutine::CoObjectInfo m_info;
     ManagedCloseState m_close;
 
@@ -579,7 +580,7 @@ private:
     bbt::infra::debug::MongoRuntimeObservation m_obs;
 #endif
 
-    enum State : int { kCreated = 0, kRunning = 1, kClosingOrClosed = 2 };
+    enum State : int { kCreated, kStarting, kRunning, kClosingOrClosed };
 };
 
 // clang-format off

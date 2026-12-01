@@ -43,7 +43,7 @@ constexpr int kMongocErrorCommandInvalidArg = 22;
 }
 // clang-format on
 
-result<bsoncxx::v1::document::view> ViewOf(const MongoDocument& doc, const char* what)
+result<bsoncxx::v1::document::view> ViewOf(const mongo::Document& doc, const char* what)
 {
     if (doc.bytes.empty())
         return result<bsoncxx::v1::document::view>::err(InvalidArg(std::string("mongo: empty ") + what + " document"));
@@ -60,15 +60,15 @@ result<bsoncxx::v1::document::view> ViewOf(const MongoDocument& doc, const char*
     }
 }
 
-MongoDocument DocOf(bsoncxx::v1::document::view v)
+mongo::Document DocOf(bsoncxx::v1::document::view v)
 {
-    MongoDocument out;
+    mongo::Document out;
     if (v.data() != nullptr && v.length() > 0)
         out.bytes.assign(v.data(), v.data() + v.length());
     return out;
 }
 
-bool IsEmptyBson(const MongoDocument& doc) noexcept
+bool IsEmptyBson(const mongo::Document& doc) noexcept
 {
     if (doc.bytes.empty())
         return true;
@@ -304,7 +304,7 @@ Error ClassifyBsonError(const bsoncxx::v1::exception& e, const char* what)
     return err;
 }
 
-std::string EffectiveUri(const mongo::MongoRuntimeConfig& cfg)
+std::string EffectiveUri(const mongo::MongoClientOptions& cfg)
 {
     std::string uri = cfg.uri;
 

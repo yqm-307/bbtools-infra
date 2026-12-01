@@ -1,18 +1,6 @@
 /**
  * @file MongoTypes.hpp
- * @brief Mongo 装配参数、集合目标与命令值类型。
- *
- * 归属模型：MongoRuntime 显式拥有连接配置、进程级 pool lease、有界
- * worker 组、接纳队列与关闭排空；集合句柄（CoMongoColl）只是
- * db.collection 目标值 + owner 引用，不新建线程。
- *   - 同一 owner 的 N 个集合句柄共享同一组 worker 与同一 max_queue
- *     接纳队列：worker 数不随句柄数增长，跨集合共享背压；
- *   - 不同 owner 各自持有 worker 组/队列/ops 表，资源相互隔离；
- *   - 每项 operation 在同一 worker 上 acquire/use/release pooled
- *     client；driver 同步调用不可强杀，deadline/close 只发布
- *     一次逻辑终态，物理收口由 worker 完成路径继续；
- *   - mongocxx/bsoncxx/pool/thread 细节全部隐藏于 bbt/infra/mongo/detail/ 实现，
- *     本头只出现 infra/标准库类型。
+ * @brief Mongo 客户端装配参数与集合命令的值类型。
  */
 #pragma once
 
@@ -24,21 +12,16 @@
 #include <string>
 #include <vector>
 
-#include <bbt/coroutine/syntax/Async.hpp>
-
-#include <bbt/infra/CloseOptions.hpp>
-#include <bbt/infra/ICoNetwork.hpp>
-#include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mongo/Bson.hpp>
 
 namespace bbt::infra::mongo {
 
-/**
- * @brief worker 线程数上限。
+/*
+ * worker 线程数上限。
  *
  * 与 kMongoLimitsMaxQueue、kMongoLimitsMaxTimeout 同属 mongo 装配参数的公共上限：
- * owner 与 CoMongoCli 共用同一组边界，逐项大于零且不超上限，违规返回 InvalidArgument。
+ * 装配参数逐项大于零且不超上限，违规返回 InvalidArgument。
  */
 inline constexpr std::size_t kMongoLimitsMaxWorkerThreads = 8;
 
@@ -89,12 +72,12 @@ inline constexpr std::size_t kMongoLimitsMaxFindLimit = 1000;
 inline constexpr std::size_t kMongoLimitsMaxFindResultBytes = 16u * 1024u * 1024u;
 
 /**
- * @brief CoMongoDb 装配参数（owner 级资源预算）。
+ * @brief MongoClient 装配参数（owner 级资源预算）。
  *
  * 一个 owner 绑定一组 worker、一条接纳队列与一个生效 URI 的 pool lease；
  * database/collection 不属于 owner，由集合句柄携带。
  */
-struct MongoRuntimeConfig {
+struct MongoClientOptions {
 
     /**
      * @brief mongodb:// 或 mongodb+srv:// 连接串，可能含凭据。
@@ -113,8 +96,8 @@ struct MongoRuntimeConfig {
      */
     std::size_t max_queue;
 
-    /**
-     * @brief 驱动层服务器选择阻塞上界，语义同 MongoClientConfig。
+    /*
+     * @brief 驱动层服务器选择阻塞上界。
      */
     std::chrono::milliseconds server_selection_timeout;
 
@@ -139,32 +122,7 @@ struct MongoRuntimeConfig {
  * @param cfg 待校验的装配参数。
  * @return 通过返回 ok；违规返回 InvalidArgument。
  */
-result<void> ValidateMongoRuntimeConfig(const MongoRuntimeConfig& cfg);
-
-/**
- * @brief 一次命令的目标集合：owner 不关心 database/collection，句柄只携带目标值。
- *
- * database/collection 语法校验仍在提交时进行，非法输入返回 InvalidArgument。
- */
-struct MongoTarget {
-
-    /**
-     * @brief 数据库名，不能为空。
-     */
-    std::string database;
-
-    /**
-     * @brief 集合名，不能为空。
-     */
-    std::string collection;
-};
-
-/**
- * @brief 校验目标集合：database 与 collection 均不得为空。
- * @param t 待校验的目标。
- * @return 通过返回 ok；空数据库名或空集合名返回 InvalidArgument。
- */
-result<void> ValidateMongoTarget(const MongoTarget& t);
+result<void> ValidateMongoClientOptions(const MongoClientOptions& cfg);
 
 /**
  * @brief 多文档 Find 的谓词选项。
@@ -172,7 +130,7 @@ result<void> ValidateMongoTarget(const MongoTarget& t);
  * limit **必填**（调用方必须显式给出），杜绝无界游标物化——limit==0 或
  * > kMongoLimitsMaxFindLimit 都在接纳前返回 InvalidArgument；skip 为分页偏移（0 起），
  * > INT64_MAX 无法交给 driver，同样在接纳前 InvalidArgument（不另设分页上限——driver 的
- * int64 表示范围即边界）。sort/projection 为可选 BSON 文档（MongoDocument），bytes 为空
+ * int64 表示范围即边界）。sort/projection 为可选 BSON 文档（Document），bytes 为空
  * 视为未设置；filter/sort/projection 任一字节数超 kMongoLimitsMaxInputDocBytes 也在
  * 接纳前 InvalidArgument。
  *
@@ -194,12 +152,12 @@ struct FindOptions {
     /**
      * @brief 可选：BSON sort 文档，bytes 为空视为未设置。
      */
-    MongoDocument sort{};
+    Document sort{};
 
     /**
      * @brief 可选：BSON projection 文档，bytes 为空视为未设置。
      */
-    MongoDocument projection{};
+    Document projection{};
 };
 
 /**
