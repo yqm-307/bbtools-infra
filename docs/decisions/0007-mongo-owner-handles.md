@@ -269,4 +269,7 @@ live 通过与否不受本轮证据支持；前置 finalizer 的线程创建失�
 
 ## 取代关系
 
-关闭公开入口由 [ADR 0023](0023-single-close.md) 取代；本文其余历史决策保留。
+关闭公开入口由 [ADR 0023](0023-single-close.md) 取代。`CoMongoDb`、`CoMongoColl`、
+`CoMongoCli` 及旧集合目标签名仅作为迁移历史，由 [Mongo API 契约](../architecture/mongo-api-contract.md)
+定义的 `MongoClient`、`Database`、`Collection` 取代。owner 集中预算、句柄轻量及 driver 隔离仍有效；
+管理命令、`BulkWrite` 和游标的拥有型成功回执以当前契约为准。

@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/Result.hpp>
@@ -13,6 +14,13 @@
 
 namespace bbt::infra::mongo {
 class MongoClient;
+
+struct ListCollectionNamesResult {
+    std::vector<std::string> names;
+
+    /* 完整 listCollections 和后续 getMore 回复，按接收顺序。 */
+    std::vector<Document> raw_replies;
+};
 
 /**
  * @brief 只保留名称和客户端引用，不独占资源。
@@ -30,9 +38,9 @@ public:
     bbt_co_async(result<Document>) RunCommand(const Document& command, const CallOptions& call);
 
     /**
-     * @brief 跨批次收集集合与视图名称；不包含原始批次信封。
+     * @brief 跨批次收集集合与视图名称，保留完整命令回复。
      */
-    bbt_co_async(result<std::vector<std::string>>) ListCollectionNames(const CallOptions& call);
+    bbt_co_async(result<ListCollectionNamesResult>) ListCollectionNames(const CallOptions& call);
 
     /**
      * @brief 在当前数据库显式创建集合，返回完整命令回复。

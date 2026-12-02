@@ -70,6 +70,7 @@
 
 #include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/mongo/detail/MongoCollImpl.hpp>
+#include <bbt/infra/mongo/detail/MongoProcess.hpp>
 
 /**
  * impl 观测钩子分两类：
@@ -1184,6 +1185,28 @@ BOOST_AUTO_TEST_CASE(t_cursor_batch_owning_range)
         BOOST_CHECK(&doc == &batch.documents[index++]);
     }
     BOOST_CHECK_EQUAL(index, batch.documents.size());
+}
+
+BOOST_AUTO_TEST_CASE(t_raw_reply_capture_owns_bytes_and_restores_scope)
+{
+    using Capture = mongo_detail::MongoReplyCapture;
+    auto source = EmptyDoc();
+    const auto raw = mongo_detail::ViewOf(source, "test reply").value();
+    Capture listing{Capture::Kind::ListIndexes};
+    Capture::Record("ping", raw);
+    {
+        Capture write{Capture::Kind::BulkWrite};
+        Capture::Record("listIndexes", raw);
+        Capture::Record("insert", raw);
+        BOOST_REQUIRE_EQUAL(write.Take().size(), 1u);
+    }
+    Capture::Record("listIndexes", raw);
+    Capture::Record("getMore", raw);
+    source.bytes.assign(source.bytes.size(), 0xff);
+    const auto replies = listing.Take();
+    BOOST_REQUIRE_EQUAL(replies.size(), 2u);
+    for (const auto& reply : replies)
+        BOOST_CHECK(reply.bytes == EmptyDoc().bytes);
 }
 
 BOOST_AUTO_TEST_CASE(t_dp_param_validation)
@@ -3895,12 +3918,14 @@ BOOST_AUTO_TEST_CASE(t_session_runcommand_validates_input)
      * 命令校验在提交前失败，不触碰 worker。
      */
     std::optional<result<Document>> empty;
-    BOOST_REQUIRE(RunInCoroutine([&] { empty.emplace(bbt_co_await session->RunCommand("bbt_ut", EmptyDoc(), Opt(8000))); }));
+    BOOST_REQUIRE(
+        RunInCoroutine([&] { empty.emplace(bbt_co_await session->RunCommand("bbt_ut", EmptyDoc(), Opt(8000))); }));
     BOOST_REQUIRE(empty && !*empty);
     BOOST_CHECK(empty->error().code == ErrorCode::InvalidArgument);
 
     std::optional<result<Document>> bad_db;
-    BOOST_REQUIRE(RunInCoroutine([&] { bad_db.emplace(bbt_co_await session->RunCommand("", NonEmptyDoc(), Opt(8000))); }));
+    BOOST_REQUIRE(
+        RunInCoroutine([&] { bad_db.emplace(bbt_co_await session->RunCommand("", NonEmptyDoc(), Opt(8000))); }));
     BOOST_REQUIRE(bad_db && !*bad_db);
     BOOST_CHECK(bad_db->error().code == ErrorCode::InvalidArgument);
 

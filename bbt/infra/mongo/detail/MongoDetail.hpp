@@ -54,6 +54,7 @@ struct MongoOpOutcome {
     std::map<std::size_t, mongo::Bson> inserted_ids;
     std::map<std::size_t, mongo::Bson> upserted_ids;
     std::optional<mongo::Document> raw_reply;
+    std::vector<mongo::Document> raw_replies;
 
     /* ChangeStreamNext 的 driver resume token 整字节 owning 拷贝（worker 线程完成）；暂不可用时为空。 */
     std::optional<mongo::Bson> resume_token;

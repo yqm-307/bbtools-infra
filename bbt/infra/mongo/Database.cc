@@ -67,22 +67,22 @@ bbt_co_async(result<Document>) Database::DropCollection(std::string name, const 
     });
 }
 
-bbt_co_async(result<std::vector<std::string>>) Database::ListCollectionNames(const CallOptions& call)
+bbt_co_async(result<ListCollectionNamesResult>) Database::ListCollectionNames(const CallOptions& call)
 {
-    return bbt_co_bind([client = m_client, database = m_name, call]() -> result<std::vector<std::string>> {
+    return bbt_co_bind([client = m_client, database = m_name, call]() -> result<ListCollectionNamesResult> {
         auto reply = client->m_runtime->Submit({database, {}}, MongoOp::Kind::ListCollections, {}, {}, call);
         if (!reply)
-            return result<std::vector<std::string>>::err(std::move(reply).error());
+            return result<ListCollectionNamesResult>::err(std::move(reply).error());
         std::vector<std::string> names;
         names.reserve(reply.value().docs.size());
         for (const auto& item : reply.value().docs) {
             auto name = item.GetString("name");
             if (!name)
-                return result<std::vector<std::string>>::err(
+                return result<ListCollectionNamesResult>::err(
                     MakeError(ErrorCode::ProtocolError, "mongo listCollections: missing name"));
             names.push_back(std::move(name).value());
         }
-        return result<std::vector<std::string>>::ok(std::move(names));
+        return result<ListCollectionNamesResult>::ok({std::move(names), std::move(reply.value().raw_replies)});
     });
 }
 

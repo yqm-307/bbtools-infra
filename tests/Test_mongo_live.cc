@@ -32,8 +32,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -786,6 +788,108 @@ BOOST_AUTO_TEST_CASE(t_public_bson_api_live)
     (void)db->Close();
     BOOST_REQUIRE(WaitUntil([&] { return db->IsClosed(); }, 15000));
     BOOST_CHECK(db->IsClosed());
+}
+
+BOOST_AUTO_TEST_CASE(t_owning_raw_replies_live)
+{
+    if (!PhaseIs('A'))
+        return;
+    DpNsGuard ns{DpDbName("raw")};
+    auto client = mongo::MongoClient::Create(LiveRuntimeConfig()).value();
+    BOOST_REQUIRE(client->Start());
+    auto db = client->GetDatabase(ns.Name()).value();
+    auto coll = db->GetCollection("c").value();
+
+    struct Replies {
+        std::string error;
+        mongo::WriteResult bulk;
+        mongo::ListCollectionNamesResult names;
+        mongo::ListIndexesResult indexes;
+        mongo::CursorBatch first, buffered, last, exhausted, empty;
+    };
+
+    auto replies = std::make_shared<Replies>();
+    BOOST_REQUIRE(RunInCoroutine([db, coll, replies] {
+        const auto take = [](auto result) {
+            if (!result)
+                throw std::runtime_error(result.error().message);
+            return std::move(result).value();
+        };
+        try {
+            using Kind = mongo::WriteModel::Kind;
+            std::vector<mongo::WriteModel> models;
+            for (int i = 0; i != 5; ++i)
+                models.push_back({Kind::InsertOne, {}, JsonDoc("{\"_id\":" + std::to_string(i) + "}")});
+            models.push_back({Kind::UpdateOne, JsonDoc(R"({"_id":0})"), JsonDoc(R"({"$set":{"tag":1}})")});
+            replies->bulk = take(bbt_co_await coll->BulkWrite(models, {}, Opt()));
+            replies->names = take(bbt_co_await db->ListCollectionNames(Opt()));
+            replies->indexes = take(bbt_co_await coll->ListIndexes(Opt()));
+
+            mongo::AggregateOptions aggregate;
+            aggregate.pipeline = {JsonDoc(R"({"$sort":{"_id":1}})")};
+            aggregate.batch_size = 3;
+            auto cursor = take(bbt_co_await coll->Aggregate(aggregate, Opt()));
+            replies->first = take(bbt_co_await cursor->NextBatch({1}, Opt()));
+            replies->buffered = take(bbt_co_await cursor->NextBatch({1}, Opt()));
+            replies->last = take(bbt_co_await cursor->NextBatch({8}, Opt()));
+            replies->exhausted = take(bbt_co_await cursor->NextBatch({8}, Opt()));
+            auto empty = take(bbt_co_await coll->Find(JsonDoc(R"({"_id":-1})"), {}, Opt()));
+            replies->empty = take(bbt_co_await empty->NextBatch({}, Opt()));
+        } catch (const std::exception& error) {
+            replies->error = error.what();
+        }
+    }));
+    coll->Close();
+    BOOST_REQUIRE(client->Close());
+    BOOST_REQUIRE(WaitUntil([&] { return client->IsClosed(); }));
+    BOOST_REQUIRE(ns.Finish());
+    BOOST_REQUIRE_MESSAGE(replies->error.empty(), replies->error);
+
+    const auto view = [](const mongo::Document& doc) {
+        BOOST_REQUIRE(!doc.bytes.empty());
+        const bsoncxx::document::view raw{doc.bytes.data(), doc.bytes.size()};
+        BOOST_REQUIRE(raw["ok"]);
+        BOOST_CHECK_EQUAL(raw["ok"].get_double().value, 1.0);
+        return raw;
+    };
+    const auto envelope = [&](const mongo::Document& doc, const char* batch) {
+        const auto raw = view(doc);
+        BOOST_REQUIRE(raw["cursor"]);
+        const auto cursor = raw["cursor"].get_document().value;
+        BOOST_REQUIRE(cursor["id"] && cursor["ns"] && cursor[batch]);
+        BOOST_CHECK(cursor["ns"].get_string().value.find(ns.Name()) == 0);
+        return cursor;
+    };
+    BOOST_REQUIRE_EQUAL(replies->names.names.size(), 1u);
+    BOOST_CHECK_EQUAL(replies->names.names.front(), "c");
+    BOOST_REQUIRE_EQUAL(replies->names.raw_replies.size(), 1u);
+    const auto names = envelope(replies->names.raw_replies.front(), "firstBatch")["firstBatch"].get_array().value;
+    BOOST_CHECK_EQUAL(std::distance(names.begin(), names.end()), 1);
+    BOOST_REQUIRE_EQUAL(replies->indexes.indexes.size(), 1u);
+    BOOST_CHECK_EQUAL(replies->indexes.indexes.front().name, "_id_");
+    BOOST_REQUIRE_EQUAL(replies->indexes.raw_replies.size(), 1u);
+    (void)envelope(replies->indexes.raw_replies.front(), "firstBatch");
+
+    BOOST_REQUIRE(replies->bulk.acknowledged && replies->bulk.raw_reply);
+    BOOST_REQUIRE_EQUAL(replies->bulk.additional_raw_replies.size(), 1u);
+    BOOST_CHECK_EQUAL(view(*replies->bulk.raw_reply)["n"].get_int32().value, 5);
+    BOOST_CHECK_EQUAL(view(replies->bulk.additional_raw_replies.front())["nModified"].get_int32().value, 1);
+
+    BOOST_REQUIRE_EQUAL(replies->first.documents.size(), 1u);
+    const auto first = envelope(replies->first.raw_reply, "firstBatch");
+    const auto first_batch = first["firstBatch"].get_array().value;
+    BOOST_CHECK_NE(first["id"].get_int64().value, 0);
+    BOOST_CHECK_EQUAL(std::distance(first_batch.begin(), first_batch.end()), 3);
+    BOOST_REQUIRE_EQUAL(replies->buffered.documents.size(), 1u);
+    BOOST_CHECK(replies->buffered.raw_reply.bytes.empty());
+    BOOST_REQUIRE_EQUAL(replies->last.documents.size(), 3u);
+    BOOST_CHECK(replies->last.exhausted);
+    const auto last = envelope(replies->last.raw_reply, "nextBatch");
+    BOOST_CHECK_EQUAL(last["id"].get_int64().value, 0);
+    BOOST_CHECK(replies->exhausted.raw_reply.bytes.empty());
+    BOOST_CHECK(replies->empty.exhausted && replies->empty.documents.empty());
+    const auto empty = envelope(replies->empty.raw_reply, "firstBatch")["firstBatch"].get_array().value;
+    BOOST_CHECK(empty.begin() == empty.end());
 }
 
 /**

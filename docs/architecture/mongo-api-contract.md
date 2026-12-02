@@ -227,8 +227,9 @@ struct WriteResult {
     std::vector<IndexedBson> inserted_ids;
     std::vector<IndexedBson> upserted_ids;
 
-    // 未收到服务端回执时为空，例如 unacknowledged write。
-    std::optional<Document> raw_result;
+    // BulkWrite 的首个完整服务端回复；未确认写入时为空。
+    std::optional<Document> raw_reply;
+    std::vector<Document> additional_raw_replies;
 };
 ```
 
@@ -242,7 +243,9 @@ struct WriteResult {
 | `DeleteOne`、`DeleteMany` | `deleted_count` | 空 |
 | `BulkWrite` | driver 回执提供的全部计数 | 插入和 upsert 分别按输入下标记录 |
 
-`acknowledged == false` 时不假设任何计数或 ID 已由服务端确认，`raw_result` 为空。服务端确认了零条匹配、零条修改或零条删除时，对应 optional 有值且为 0。这一区分避免把“该字段不适用”和“该操作结果为零”混在一起。
+`acknowledged == false` 时不假设任何计数或 ID 已由服务端确认，`raw_reply` 和 `additional_raw_replies` 为空。服务端确认了零条匹配、零条修改或零条删除时，对应 optional 有值且为 0。这一区分避免把“该字段不适用”和“该操作结果为零”混在一起。
+
+确认成功的 `BulkWrite` 保留首个完整写命令 BSON 回复，后续写命令回复按接收顺序保存在 `additional_raw_replies`。模型类型混合和驱动拆批都可能产生多条命令，不能把它们合成为一个服务端回复。其他 CRUD 写操作的 `raw_reply` 仍可能是既有的驱动计数摘要，不保证是完整命令回复。
 
 `matched_count == 0`、`modified_count == 0` 和 `deleted_count == 0` 都是成功结果。它们不转换成 `NotFound` 或 infra 异常。
 
@@ -250,28 +253,22 @@ struct WriteResult {
 
 ### 查询结果
 
-查询结果也保留统一的回执对象，但它们不与写入结果混用。
+`FindOne` 返回 owning 文档或 `std::nullopt`，`FindAll` 返回 owning 文档列表，`CountDocuments` 返回计数；这三个入口不公开原始回执。需要查询回执时使用 `NextBatch` 或 `RunCommand`。
 
 ```cpp
-struct FindOneResult {
-    std::optional<Document> document;
-    Document raw_result;
-};
-
 struct CursorBatch {
     std::vector<Document> documents;
     bool exhausted = false;
     Document raw_reply;
+    std::vector<Document> additional_raw_replies;
 
     auto begin() const noexcept { return documents.begin(); }
     auto end() const noexcept { return documents.end(); }
 };
 ```
 
-`FindOne` 未命中返回成功的 `FindOneResult`，其中 `document` 为 `std::nullopt`。`raw_result` 保存对应命令的完整服务端回执。
-
-- 写操作公开结构化结果和 `raw_reply`。
-- Cursor batch 公开 owning 文档和 `exhausted`。当前 `mongocxx::v1::cursor` 迭代器只暴露结果文档，不暴露 find/aggregate/getMore 的成功命令回执，因此 `raw_reply` 留空，不拿结果文档冒充回执。
+- `NextBatch` 公开 owning 文档和 `exhausted`。创建游标时收到的 `find`/`aggregate` 回复由第一次读取交付，即使 `firstBatch` 为空；读取时收到的 `getMore` 回复（包括预取）由该次读取交付。首份回复在 `raw_reply`，其余按接收顺序在 `additional_raw_replies`。只读到已缓冲文档且没有新回复时，两者均为空。服务端批次与本地读取批次不要求一一对应，`Next` 仍只返回文档并推进同一位置。
+- 这些接口在固定 worker 的同步 driver 调用期间通过池级命令监控复制完整 BSON，不从结果文档重建回执，也不改变关闭、取消或 lease 归还的仲裁。每次监控范围保留的 BSON 信封上限为 64 MiB，超限返回错误，不交付不完整的成功结果。
 - `RunCommand` 直接返回完整 `Document`，作为未包装 Mongo 能力的入口。
 
 ### 错误结果
@@ -412,7 +409,7 @@ for (const auto& document : rows.value())
 Database 负责数据库级命令和集合句柄取得。
 
 - `GetCollection`。
-- `ListCollectionNames`。
+- `ListCollectionNames` 返回 `ListCollectionNamesResult`，包含 `names` 和按接收顺序保留 `listCollections` / `getMore` 完整 BSON 回复的 `raw_replies`。
 - `CreateCollection`。
 - `DropCollection`。
 - `RunCommand`。
@@ -425,7 +422,7 @@ Index 属于 Collection 的管理入口。
 
 - 创建单索引和复合索引。
 - 唯一、稀疏、TTL、部分和文本索引选项。
-- 列出索引并返回名称与 raw reply。
+- `ListIndexes` 返回 `ListIndexesResult`，包含索引名称、规格以及按接收顺序保留 `listIndexes` / `getMore` 完整 BSON 回复的 `raw_replies`。
 - 按名称删除索引。
 - 删除全部非 `_id` 索引。
 
@@ -546,7 +543,7 @@ T1 到 T3 是第一可交付垂直切片。T4 到 T7 依次扩展能力。T8 必
 - 公共入口只包含 `MongoClient`、`Database`、`Collection`、`Document`、`Bson`、option、Result、Cursor、Session 和 Change Stream 等当前契约类型。
 - 公共头不出现 mongocxx、bsoncxx、pool、worker、thread 或 driver exception。
 - 同一 MongoClient 的多个 Database/Collection 共享 owner 资源，不随句柄数量创建 worker 或 pool。
-- 所有写操作统一返回 `WriteResult`，保留 `acknowledged`、适用的结构化字段和可用的完整 `raw_result`。
+- 所有写操作统一返回 `WriteResult`，保留 `acknowledged` 和适用的结构化字段；确认成功的 `BulkWrite` 另保留每条写命令的完整 BSON 回复。
 - 服务端错误保留 raw BSON、code、codeName、error labels 和批量错误数组。
 - `matched_count == 0` 是正常结果，DuplicateKey、write concern、部分批量成功、网络失败、超时、取消、关闭和回复未知都有稳定分类。
 - Find、Aggregate 和 Change Stream 使用 Cursor/stream 语义，不强制无界物化。

@@ -173,7 +173,7 @@ struct FindOptions {
  * @brief 所有 Mongo 写操作共用的服务端回执。
  *
  * optional 计数区分未确认写入与确认后服务端返回的零值。索引映射保留批量
- * 插入和 upsert 的请求位置，raw_reply 独立拥有服务端回复。
+ * 插入和 upsert 的请求位置。BulkWrite 保留完整服务端回复；其他写入口可能只提供驱动计数摘要。
  */
 struct WriteResult {
     bool acknowledged = false;
@@ -185,6 +185,9 @@ struct WriteResult {
     std::map<std::size_t, Bson> inserted_ids;
     std::map<std::size_t, Bson> upserted_ids;
     std::optional<Document> raw_reply;
+
+    /* BulkWrite 后续命令的完整回复，按接收顺序；首个回复在 raw_reply。 */
+    std::vector<Document> additional_raw_replies{};
 };
 
 // clang-format off

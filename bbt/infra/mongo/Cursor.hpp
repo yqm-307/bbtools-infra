@@ -35,8 +35,11 @@ struct CursorBatch {
     std::vector<Document> documents;
     bool exhausted = false;
 
-    /* driver 迭代器不提供命令回执时留空。 */
+    /* 首个完整命令回复；只消耗本地缓冲且没有待交付回复时为空。 */
     Document raw_reply;
+
+    /* 同一次读取取得的后续回复，按接收顺序（含 driver 预取）。 */
+    std::vector<Document> additional_raw_replies{};
 
     auto begin() const noexcept { return documents.begin(); }
 

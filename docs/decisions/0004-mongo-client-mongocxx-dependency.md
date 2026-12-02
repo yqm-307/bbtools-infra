@@ -137,3 +137,10 @@ superseded by [0002 修订记录](0002-co-network-contract.md)。本契约（进
 - URI 显式给出的驱动超时项不被覆盖——调用方须自行保证有限值，否则
   阻塞上界不再由 config 保证。
 - 每 client 绑定单一 `db.collection`；跨库/集合操作不在本切片。
+
+## 取代关系
+
+单集合客户端、legacy 入口和历史关闭签名由 [Mongo API 契约](../architecture/mongo-api-contract.md)
+及 [ADR 0023](0023-single-close.md) 取代。固定驱动版本和有界 worker bridge 仍适用。
+成功回执由驱动的池级命令监控取得，不能仅凭结构化游标或批量写结果判断原始回复是否可用；
+公开返回形态和所有权以上述 Mongo API 契约为准。

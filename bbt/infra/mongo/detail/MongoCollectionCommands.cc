@@ -145,7 +145,8 @@ bbt_co_async(result<mongo::WriteResult>) MongoCollImpl::BulkWrite(
              out.upserted,
              std::move(out.inserted_ids),
              std::move(out.upserted_ids),
-             std::move(out.raw_reply)});
+             std::move(out.raw_reply),
+             std::move(out.raw_replies)});
     });
 }
 
@@ -216,21 +217,21 @@ bbt_co_async(result<mongo::CreateIndexResult>)
     });
 }
 
-bbt_co_async(result<std::vector<mongo::IndexInfo>>) MongoCollImpl::ListIndexes(const CallOptions& call)
+bbt_co_async(result<mongo::ListIndexesResult>) MongoCollImpl::ListIndexes(const CallOptions& call)
 {
-    return bbt_co_bind([self = shared_from_this(), call]() -> result<std::vector<mongo::IndexInfo>> {
+    return bbt_co_bind([self = shared_from_this(), call]() -> result<mongo::ListIndexesResult> {
         auto reply = self->SubmitCommand(MongoOp::Kind::ListIndexes, {}, call);
         if (!reply)
-            return result<std::vector<mongo::IndexInfo>>::err(std::move(reply).error());
+            return result<mongo::ListIndexesResult>::err(std::move(reply).error());
         std::vector<mongo::IndexInfo> indexes;
         for (auto& spec : reply.value().docs) {
             auto name = spec.GetString("name");
             if (!name)
-                return result<std::vector<mongo::IndexInfo>>::err(
+                return result<mongo::ListIndexesResult>::err(
                     MakeError(ErrorCode::ProtocolError, "mongo listIndexes: missing name"));
             indexes.push_back({std::move(name).value(), std::move(spec)});
         }
-        return result<std::vector<mongo::IndexInfo>>::ok(std::move(indexes));
+        return result<mongo::ListIndexesResult>::ok({std::move(indexes), std::move(reply.value().raw_replies)});
     });
 }
 

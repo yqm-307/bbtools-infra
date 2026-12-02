@@ -35,6 +35,13 @@ struct IndexInfo {
     Document specification;
 };
 
+struct ListIndexesResult {
+    std::vector<IndexInfo> indexes;
+
+    /* 完整 listIndexes 和后续 getMore 回复，按接收顺序。 */
+    std::vector<Document> raw_replies;
+};
+
 // clang-format off
 }
 // clang-format on

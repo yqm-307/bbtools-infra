@@ -22,6 +22,10 @@ struct MongoCursorState {
     std::atomic_bool closed{false};
     std::atomic_bool released{false};
     bool exhausted = false;
+
+    /* 创建时的 find/aggregate 回复交给第一次 NextBatch（即使没有匹配文档）。 */
+    std::vector<mongo::Document> initial_replies;
+
     std::optional<mongocxx::v1::pool::entry> lease;
     std::unique_ptr<mongocxx::v1::cursor> cursor;
     std::optional<mongocxx::v1::cursor::iterator> position;

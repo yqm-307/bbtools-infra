@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <system_error>
@@ -51,6 +52,15 @@ namespace {
 thread_local MongoRuntime* g_worker_runtime = nullptr;
 thread_local std::thread::id g_worker_thread;
 thread_local std::size_t g_worker_index = 0;
+
+void SetRawReplies(MongoOpOutcome& out, std::vector<mongo::Document> replies)
+{
+    if (replies.empty())
+        return;
+    out.raw_reply = std::move(replies.front());
+    replies.erase(replies.begin());
+    out.raw_replies = std::move(replies);
+}
 
 mongo::Document RawWriteReply(const mongocxx::v1::bulk_write::result& result)
 {
@@ -365,7 +375,12 @@ result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
     auto outcome = Submit(op, options);
     if (!outcome)
         return result<mongo::CursorBatch>::err(std::move(outcome).error());
-    return result<mongo::CursorBatch>::ok({std::move(outcome).value().docs, op->cursor_exhausted, {}});
+    auto out = std::move(outcome).value();
+    return result<mongo::CursorBatch>::ok(
+        {std::move(out.docs),
+         op->cursor_exhausted,
+         std::move(out.raw_reply).value_or(mongo::Document{}),
+         std::move(out.raw_replies)});
 }
 
 result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options)
@@ -627,6 +642,8 @@ void MongoRuntime::ReleaseCursor(MongoCursorState& cursor) noexcept
     cursor.position.reset();
     cursor.cursor.reset();
     cursor.lease.reset();
+    if (cursor.closed.load())
+        cursor.initial_replies.clear();
     cursor.released.store(true);
     WakePublishWaiters();
 }
@@ -737,6 +754,7 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
 
     MongoOpOutcome out;
     if (op.kind == MongoOp::Kind::CursorCreate) {
+        MongoReplyCapture capture{MongoReplyCapture::Kind::Cursor};
 
         /**
          * 先登记，保证创建失败或调用方取消时仍由本 worker 释放资源。
@@ -817,23 +835,38 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
             state.cursor = std::make_unique<mongocxx::v1::cursor>(coll.find(filter, options));
         }
         state.position.emplace(state.cursor->begin());
-    } else if (!state.exhausted) {
-        auto& position = *state.position;
-        const auto end = state.cursor->end();
-        const auto batch_size = op.cursor_batch_size ? op.cursor_batch_size : default_batch_size;
-        std::size_t bytes = 0;
-        while (position != end && out.docs.size() < batch_size) {
-            const auto doc = *position;
+        state.initial_replies = capture.Take();
+        if (state.initial_replies.empty())
+            return result<MongoOpOutcome>::err(MakeError(ErrorCode::InternalError, "mongo: missing cursor reply"));
+    } else {
+        MongoReplyCapture capture{MongoReplyCapture::Kind::Cursor};
+        if (!state.exhausted) {
+            auto& position = *state.position;
+            const auto end = state.cursor->end();
+            const auto batch_size = op.cursor_batch_size ? op.cursor_batch_size : default_batch_size;
+            std::size_t bytes = 0;
+            while (position != end && out.docs.size() < batch_size) {
+                const auto doc = *position;
 
-            /**
+                /**
              * 超出批次预算的下一条留在 worker 上，由后续读取取得。
              */
-            if (!out.docs.empty() && doc.length() > mongo::kMongoLimitsMaxFindResultBytes - bytes)
-                break;
-            out.docs.push_back(DocOf(doc));
-            bytes += doc.length();
-            ++position;
+                if (!out.docs.empty() && doc.length() > mongo::kMongoLimitsMaxFindResultBytes - bytes)
+                    break;
+                out.docs.push_back(DocOf(doc));
+                bytes += doc.length();
+                ++position;
+            }
         }
+        auto replies = capture.Take();
+        if (!state.initial_replies.empty()) {
+            state.initial_replies.insert(
+                state.initial_replies.end(),
+                std::make_move_iterator(replies.begin()),
+                std::make_move_iterator(replies.end()));
+            replies.swap(state.initial_replies);
+        }
+        SetRawReplies(out, std::move(replies));
     }
     if (state.position)
         state.exhausted = *state.position == state.cursor->end();
@@ -963,6 +996,9 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         if (op.kind == MongoOp::Kind::ListCollections || op.kind == MongoOp::Kind::ListIndexes) {
+            MongoReplyCapture capture{
+                op.kind == MongoOp::Kind::ListCollections ? MongoReplyCapture::Kind::ListCollections
+                                                          : MongoReplyCapture::Kind::ListIndexes};
             auto cursor = op.kind == MongoOp::Kind::ListCollections ? db.list_collections()
                                                                     : db.collection(target.collection).indexes().list();
             std::size_t bytes = 0;
@@ -973,12 +1009,24 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
                 bytes += item.length();
                 out.docs.push_back(DocOf(item));
             }
+            out.raw_replies = capture.Take();
+            if (out.raw_replies.empty())
+                return result<MongoOpOutcome>::err(MakeError(ErrorCode::InternalError, "mongo: missing listing reply"));
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         auto coll = db.collection(target.collection);
         switch (op.kind) {
-        case MongoOp::Kind::BulkWrite:
-            return RunBulkWrite(coll, op);
+        case MongoOp::Kind::BulkWrite: {
+            MongoReplyCapture capture{MongoReplyCapture::Kind::BulkWrite};
+            auto written = RunBulkWrite(coll, op);
+            if (!written || !written.value().acknowledged)
+                return written;
+            SetRawReplies(written.value(), capture.Take());
+            if (!written.value().raw_reply)
+                return result<MongoOpOutcome>::err(
+                    MakeError(ErrorCode::OutcomeUnknown, "mongo: missing bulk write reply"));
+            return written;
+        }
         case MongoOp::Kind::InsertOne: {
             const auto r = coll.insert_one(doc_v);
             if (!r)

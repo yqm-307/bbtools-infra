@@ -56,7 +56,7 @@ public:
         const CallOptions& call) override;
     bbt_co_async(result<mongo::CreateIndexResult>)
         CreateIndex(const mongo::IndexModel& model, const CallOptions& call) override;
-    bbt_co_async(result<std::vector<mongo::IndexInfo>>) ListIndexes(const CallOptions& call) override;
+    bbt_co_async(result<mongo::ListIndexesResult>) ListIndexes(const CallOptions& call) override;
     bbt_co_async(result<mongo::Document>) DropIndex(std::string name, const CallOptions& call) override;
     bbt_co_async(result<mongo::Document>) DropIndexes(const CallOptions& call) override;
 
