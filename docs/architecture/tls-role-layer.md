@@ -1,0 +1,140 @@
+# TLS 角色层
+
+> 状态：实现位于工作区 `refactor-http-net`，尚未提交，未经独立审查；仓库内暂无已提交的 TLS 专属用例。组件用法见 [TLS 角色指南](../guides/tls-net.md)，决策与例外见 [ADR 0026](../decisions/0026-tls-role-layer.md)。下层 TCP 角色的基线见 [TCP 连接角色层](tcp-role-layer.md)。
+
+协议代码仍只依赖 `ISource` 或 `IAcceptor`。TLS 通过包装这两个角色接口接入，协议看到的是 `ICoConnection` 与 `ConnectionResult`，不接触 OpenSSL 或 TCP 实现。
+
+```text
+协议会话 ──依赖──> ISource / IAcceptor
+                       ▲ 包装
+TlsSource / TlsAcceptor ──下层必须交付──> ISource / IAcceptor（TCP 角色）──> CoTcpConnection
+       │ 交付
+       └──> ICoConnection（TLS 视图）+ 原始 ReclaimReceipt
+```
+
+## 1. 组合
+
+- `TlsSource` 实现 `ISource`，`TlsAcceptor` 实现 `IAcceptor`。两者的构造参数是下层角色与 TLS 选项，下层为空时抛出 `std::invalid_argument`。
+- 下层必须交付 `CoTcpConnection`（实现中以 `dynamic_pointer_cast` 检查）。否则结果为 `operation_not_supported`，已交付的连接被关闭。
+- 生命周期与身份转发给下层：`TlsSource` 转发 `IsRunning`、`IsStopped`、`GetDomain`；`TlsAcceptor` 转发 `StopAccepting`、`Close`、`AcceptingStopped`、`IsRunning`、`IsDeliveryConfigured`、`LocalAddresses`、`GetDomain`。
+- 结果中的 `ConnectionResult::reclaim` 是下层 TCP 的原始凭据。TLS 握手成功与握手失败时都保留它，不另造凭据。
+
+## 2. 没有第二运行时
+
+不变量：TLS 不引入线程、Reactor、`io_context`、Engine 或其它执行域。
+
+- 握手与写的每一步都在调用者的受管协程中执行。等待使用既有的 `CoWaiter`（`CreateWaiter` 加 `WaitWithCallback`）和连接内的 `WaitSet`。
+- TLS 不持有独立的 fd 或 owner。它共享下层 `CoTcpConnection` 指向的同一个 `ConnectionState`，底层 I/O 仍走原 TCP 路径。
+- `bbt/infra/net/detail/CoTlsConnection.cc` 中没有 `std::thread`、`io_context` 或 Reactor 的直接引用（grep 核对）。
+- 同域：组合方用 `RoleDomain::SameDomain` 比较身份。同域不表示域已启动或仍接纳新操作。
+
+## 3. OpenSSL 依赖边界
+
+- `bbt/infra/net/CMakeLists.txt` 中 `find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL)`，并把 `OpenSSL::SSL` 列入 `bbt_infra_net` 的 `PRIVATE` 依赖。这一条件对整个 `bbt_infra_net` 生效，即使不使用 TLS，构建也需要 OpenSSL 开发包。
+- OpenSSL 头只在 `detail/CoTlsConnection.cc` 中包含。公共头 `TlsSource.hpp`、`TlsAcceptor.hpp` 不含 OpenSSL 头，也不暴露 `SSL`、`SSL_CTX` 等类型，`TlsContext` 只前向声明。
+- 静态库的 `PRIVATE` 依赖按 CMake 语义在链接期传递，头文件不传递（未单独验证）。
+- 验证版本：仅 OpenSSL 3.5.5 通过构建与探针。1.1.1 是 CMake 下限，未测试。
+
+## 4. 握手与对端校验
+
+客户端（`TlsSource`）：
+
+- `server_name` 必填；为空或含 NUL 时返回 `invalid_argument`。`ca_file` 为空时使用系统默认信任库，否则加载该 PEM CA 文件，加载失败为 `protocol_error`。
+- 始终 `SSL_VERIFY_PEER`。`server_name` 是数值 IP 时用 IP 校验，且不发送 SNI；是 DNS 名时用 `SSL_set1_host` 校验并发送 SNI。
+- 主机名只比对 SAN，不回退到 CN（`X509_CHECK_FLAG_NEVER_CHECK_SUBJECT`），部分通配符匹配被禁止（`X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS`）。
+- 不做 DNS 解析。`Connect` 收到的是已解析的数值地址，`server_name` 只用于证书校验与 SNI。
+
+服务端（`TlsAcceptor`）：
+
+- 加载 PEM 证书链与私钥，并用 `SSL_CTX_check_private_key` 校验配对。路径为空或含 NUL 时为 `invalid_argument`，加载失败为 `protocol_error`。不支持加密私钥。
+- 不设置 `SSL_VERIFY_PEER`，不请求客户端证书。
+
+两端共用的协议参数：TLS 1.2 固定（`min` 与 `max` 均为 1.2），套件限定为 ECDHE 加 AES-GCM（SHA256 或 SHA384），设置 `SSL_OP_NO_RENEGOTIATION`、`SSL_OP_NO_COMPRESSION`、`SSL_OP_NO_TICKET`。代码中没有 ALPN 设置，因此不声称 HTTP/2。
+
+握手循环（`Handshake`）：每一轮先检查等待（绝对期限与取消）。OpenSSL 需要输出的记录经同一写路径发送；需要输入时经下层 TCP `Read` 读取密文后喂给 OpenSSL。
+
+- 超时与取消按原等待错误码返回。
+- OpenSSL 的其它失败（证书链、主机名不匹配、版本或套件不匹配等）统一映射为 `std::errc::protocol_error`，不暴露 OpenSSL 细节。
+- 握手中对端关闭（`SSL_ERROR_ZERO_RETURN`）映射为 `NetErrc::Eof`。
+- 下层错误保留原始 `std::error_code`。
+
+失败处理（`CoTlsConnection::Wrap`）：TCP 已交付后，握手失败或选项错误都会以该错误关闭 TCP 连接，结果中的连接为空，`reclaim` 保留。因此选项错误在 TCP 建连之后才报告，已建立的 TCP 连接随即关闭。
+
+## 5. 写结果：加密前与加密后
+
+分界点是 SSL 状态是否推进。`Encrypt` 调用 `SSL_write` 产生一条记录即推进状态，此后该 TLS 流不能安全续写。
+
+| 阶段 | 典型情形 | 对连接的影响 | 返回的 n |
+|---|---|---|---|
+| 加密前，本次调用尚无已加密记录 | 非受管协程；空数据（成功，n 为 0）；`MaxFragment()` 为 0；`AsyncWrite` 超过单记录上限；容量等待超时或取消；`TlsAdmission` 容量不足 | SSL 状态不变，连接不停用，可重试。`AsyncWrite` 零接纳，返回 `no_buffer_space` 等接纳错误 | 0 |
+| 加密前，但本次调用已有记录推进 | 多记录 `Write` 中，第二条及之后的记录加密前等待超时或取消 | 永久停用：`Retire` 以原错误 `Close` TCP，之后所有操作返回该终态 | 已完整发送记录的明文 |
+| 加密后 | `SSL_write` 之后的提交失败；记录发送超时或取消；传输错误；记录未发完；`AsyncWrite` 加密后的提交失败 | 永久停用，同上 | 已完整发送记录的明文 |
+
+- 多记录 `Write` 中，第二条记录加密前的等待超时也会停用连接。这比必要的更严格，是实现的既定行为，见 ADR 0026 的未决项。
+- Read 侧不属于写例外：读的等待超时与取消不停用连接（`FinishRead` 原样返回）；对端 EOF 与终止错误才停用。
+- `AsyncWrite` 成功只表示库接纳了一条记录。TLS 在该记录被 owner 结算前不加密下一条。发送失败使 owner 关闭连接，可经 `Status()` 与 `WaitClosed` 观察。
+
+## 6. 明文前缀记账
+
+- `Write` 的 `n` 是已完整交给内核的 TLS 记录所对应明文的字节数之和。它不含记录头、显式 nonce 与 GCM tag；部分发送的记录不计入。
+- 与普通 TCP 不同：TCP 的 `n` 是交给内核的字节前缀，TLS 的 `n` 是明文前缀。调用方不能把两者当作同一单位。
+- 单条记录的明文上限为 `min(SSL3_RT_MAX_PLAIN_LENGTH, MaxOutboundBytes() - 29)`，其中 29 字节 = 5 字节记录头 + 8 字节显式 nonce + 16 字节 GCM tag；`SSL3_RT_MAX_PLAIN_LENGTH` 在 OpenSSL 中为 16384。
+- `Write` 按上限切片，每片一条记录。`AsyncWrite` 不切片，超过上限返回 `no_buffer_space`；与进行中的 `Write` 并发时返回 `no_buffer_space`。
+
+## 7. Owner 栅栏
+
+TLS 绑定后，TCP 连接的写生产者槽位只属于 TLS 记录。`ConnectionState` 中的约束如下：
+
+- 绑定条件（`BindTlsTransport`）：无在途写、接纳为 Open、未请求关闭。绑定后普通 TCP 写被 `SubmitWrite` 拒绝（`operation_not_supported`）。
+- 准入（`TlsAdmission`）：关闭已请求、接纳或服务已封口时返回终态原因或 `Closed`。有在途写、待决操作达上限或超过出站上限时返回 `no_buffer_space`。TLS 同一时刻最多一条记录在途。
+- 失败（`FailCurrentLocked`）与取消（`CancelWrite`）：对 TLS 记录的失败，包括零字节发送产生的 `io_error`，在同一写锁内调用 `RequestCloseLocked`，接纳转为 Settling，随后完成该操作，并交由既有 TCP 逻辑关闭与物理回收路径收口。
+- 发送（`PumpWrites`）：关闭已请求后，待决的 TLS 记录不再发送。
+- 因此写失败或取消后，不存在半条记录续发，也不存在关闭后再次提交 TLS 记录的路径。
+
+## 8. 关闭、等待、物理回收与凭据
+
+| 观察点 | 语义 | 不代表 |
+|---|---|---|
+| `Close()`，默认 Immediate 且不等待 | TLS 先本地标记终态，不输出 `close_notify`；以 `reason` 请求 TCP 立即关闭，原因为空时不补默认值（与 TCP `Close` 一致）；首个原因保留 | 不等待物理回收；不冲刷未发完的写 |
+| `Close(wait_release=true)` | 同上，并在 TCP owner 上等待物理回收；要求受管协程与有限期限 | 仅接受 Immediate；其它模式（如 `Graceful`）或协议原因在封口前返回 `invalid_argument` |
+| `WaitClosed(options)` | 等待下层 TCP 的逻辑关闭终态 | 不等物理回收，不消费数据 |
+| `IsReleased()` 与 `Status().released` | 底层 fd 已真实关闭且 owner 清理完成 | 不由 `WaitClosed` 推出 |
+| `ConnectionResult::reclaim.Released()` | 原始 TCP 建连或接纳的物理回收凭据；握手成功与握手失败时都有效 | 不是等待句柄，不取消也不回收 |
+
+`Status()` 在 TCP 投影上叠加 TLS 状态：`readable_bytes` 为 TLS 明文缓冲，`read_eof` 与 `read_error` 来自 TLS 终态；TLS 终态且接纳仍为 Open 时，写状态显示为 Settling。
+
+## 9. 不做同流重试
+
+- `ISource::Connect` 与 `IAcceptor::Accept` 不重试。握手失败后，已交付的 TCP 连接被关闭，调用方需要发起新的 `Connect` 或 `Accept`，即新 TCP、新握手。
+- TLS 流进入终态后，同一流的 `Write`、`AsyncWrite`、`Read` 都返回该终态错误，不重发，不续写。
+- 协议会话若需要重试，属于会话层策略，不属于 TLS 角色层。
+
+## 10. 普通 TCP 行为不变
+
+- 未绑定 TLS 的连接，`SubmitWrite` 的 `tls_record` 为 false 路径、`PumpWrites` 的 TLS 分支、`FailCurrentLocked` 与 `CancelWrite` 的 TLS 分支都只对 `tls_record` 条目生效。普通写的超时与取消仍撤销未发后缀，连接可用。
+- `ICoConnection::Write` 中对 TCP 的承诺保持不变，TLS 例外是其中单独说明的一段。
+- 回归证据（由 tls-core 验证交接提供，本次未重跑）：`ctest -R '^net\.(tcp_roles_|reclaim_|co_write_(partial|capacity))'` 14/14 通过。这是 TCP 子集，不是全量。
+
+## 11. 已批准的 TLS-local 退役例外
+
+用户已批准一项例外，并且只作用于 TLS 绑定连接的写路径：加密后的任何超时、取消、传输错误或记录未发完，都永久停用该连接。
+
+它不改变以下内容：普通 TCP 写的撤销与连接可用性，`ICoConnection` 对 TCP 的既有承诺，`WaitClosed` 与 `IsReleased` 的观察含义，`ReclaimReceipt` 的物理语义。
+
+## 12. 测试与证书归属
+
+- 仓库内目前没有已提交的 TLS 测试。tls-core 的验证来自一次性探针，复用 `tests/net/Test_net_tcp_roles.cc` 的回环装配，探针未入库。
+- 证书归属：测试或探针生成的证书与私钥只由创建它的一方使用。它们生成到自己的临时目录，只以路径传入，用后删除。仓库不保存私钥或测试证书，测试也不依赖系统信任库。
+- 探针证书的形态是 RSA 2048、1 天有效期、`CN=localhost`，SAN 为 `DNS:localhost,IP:127.0.0.1`。
+- 探针覆盖：同域校验、证书校验握手、40000 字节多记录往返、预过期写后继续复用、`AsyncWrite`、仅等待的 `WaitClosed` 超时、对端 EOF、两端物理释放、主机名不匹配时保留凭据、纯 TCP 对端导致 TLS 握手超时时保留凭据；以及 `ConnectionState` 的确定性检查（零字节发送取消、部分发送取消、部分发送后的 `EPIPE`）。
+- 未覆盖，不得声称：端到端注入的部分记录明文记账；完整 TLS 栈上的加密后取消；owner 队列满时的压力取消；输入中的 `close_notify`；Close 与 Write 同时发生的顺序；双向饱和；应用写在途期间 SSL 引擎的读写串行（实现已串行化，未压测）。
+
+## 13. 明确不支持，不得由此推断
+
+- DNS 解析与主机名到地址的选择。
+- ALPN 与 HTTP/2。
+- QUIC、DTLS，以及 UDP 上的 TLS。
+- TLS 1.3、客户端证书、会话票据与恢复、重协商、压缩。
+- 同流重试与自动重连。
+- 第二执行域、独立线程或 Reactor。
+- 非 Linux 平台、sanitizer、长时压力与性能门槛。

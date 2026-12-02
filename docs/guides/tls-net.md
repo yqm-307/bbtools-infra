@@ -1,0 +1,122 @@
+# TLS 角色指南（bbt::infra::net）
+
+> 状态：实现位于工作区 `refactor-http-net`，尚未提交，未经独立审查；仓库内暂无已提交的 TLS 用例。写语义与生命周期的细节见 [TLS 角色层](../architecture/tls-role-layer.md)，决策与例外见 [ADR 0026](../decisions/0026-tls-role-layer.md)。
+
+## 职责
+
+- 包装 TCP 角色，提供 TLS 握手与记录加解密。对协议暴露的仍是 `ISource`、`IAcceptor` 与 `ICoConnection`。
+- 握手与读写只能在受管协程中调用。
+- 不负责 DNS 解析、重试、重连、连接池、ALPN、客户端证书、TLS 1.3。
+
+## 公共接口
+
+```cpp
+// bbt/infra/net/TlsSource.hpp
+struct TlsClientOptions {
+    std::string server_name; // 必填：DNS 名或数值 IP
+    std::string ca_file;     // 为空时使用系统信任库
+};
+class TlsSource final : public ISource {
+public:
+    TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options);
+    ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
+    // IsRunning、IsStopped、GetDomain 转发给下层 source
+};
+
+// bbt/infra/net/TlsAcceptor.hpp
+struct TlsServerOptions {
+    std::string certificate_chain_file; // 必填：PEM 证书链，叶证书在前
+    std::string private_key_file;       // 必填：PEM 私钥，不支持加密私钥
+};
+class TlsAcceptor final : public IAcceptor {
+public:
+    TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options);
+    ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
+    // StopAccepting、Close、AcceptingStopped、IsRunning、IsDeliveryConfigured、LocalAddresses、GetDomain 转发给下层 acceptor
+};
+```
+
+构造时只检查下层是否为空，为空抛出 `std::invalid_argument`。选项错误不在构造时报告。
+
+## 装配
+
+下层必须交付 `CoTcpConnection`，即 TCP 角色（`TcpClient` 或 `TcpServer`）。装配方式见 [TCP 连接角色层](../architecture/tcp-role-layer.md)。
+
+```cpp
+// 客户端：tcp_source 是交付 CoTcpConnection 的 ISource
+bbt::infra::net::TlsClientOptions client;
+client.server_name = "localhost";     // 必须与证书 SAN 一致
+client.ca_file = "/path/to/ca.pem";   // 为空则使用系统信任库
+bbt::infra::net::TlsSource source(tcp_source, client);
+
+// 在受管协程内
+auto result = source.Connect(address, options);
+if (result.error) {
+    // result.connection 为空；result.reclaim 仍可观察（见下表）
+    return;
+}
+auto conn = result.connection; // ICoConnection，读写关闭与 TCP 视图一致
+auto [n, err] = conn->Write(payload, options); // n 为完整记录的明文字节数
+```
+
+```cpp
+// 服务端
+bbt::infra::net::TlsServerOptions server;
+server.certificate_chain_file = "/path/to/server.pem";
+server.private_key_file = "/path/to/server.key";
+bbt::infra::net::TlsAcceptor acceptor(tcp_acceptor, server);
+
+// 在受管协程内
+auto result = acceptor.Accept(options);
+```
+
+## 错误
+
+所有 TCP 已交付后的失败，都会以该错误关闭 TCP 连接，结果中的连接为空，`reclaim` 保留。
+
+| 情形 | `error` | 连接 | `reclaim` |
+|---|---|---|---|
+| 非受管协程调用 `Connect` 或 `Accept` | `operation_not_permitted`（TCP 未发起） | 无 | 无效，`Released()` 为 true |
+| 下层不交付 `CoTcpConnection` | `operation_not_supported` | 无 | 原 TCP 凭据 |
+| `server_name` 为空或含 NUL；`ca_file` 含 NUL | `invalid_argument`，TCP 建连之后报告 | 无 | 原 TCP 凭据 |
+| 证书或私钥路径为空或含 NUL | `invalid_argument`，TCP 接纳之后报告 | 无 | 原 TCP 凭据 |
+| CA、证书链或私钥加载失败 | `protocol_error` | 无 | 原 TCP 凭据 |
+| 证书校验失败或主机名不匹配 | `protocol_error`，不区分细节 | 无 | 原 TCP 凭据 |
+| 握手中对端关闭 | `NetErrc::Eof` | 无 | 原 TCP 凭据 |
+| 握手超时或取消 | 原等待错误码 | 无 | 原 TCP 凭据 |
+| 其它 OpenSSL 失败 | `protocol_error` | 无 | 原 TCP 凭据 |
+| 下层 TCP 失败 | 原 `std::error_code` | 无 | 按 TCP 角色规则 |
+
+握手失败后不会自动重试，也不会降级为明文。需要再次尝试时，调用方应重新 `Connect` 或 `Accept`。
+
+## 关闭与回收
+
+- `Close()` 默认为 Immediate 且不等待。TLS 立即封口，不发送 `close_notify`，之后由 TCP owner 收口。
+- `Close` 只接受 Immediate 模式且不带协议原因；其它模式（如 `Graceful`）或带原因的调用，在封口前返回 `invalid_argument`。
+- `wait_release=true` 要求受管协程与有限期限，等待的是物理回收。
+- `WaitClosed` 只表示逻辑关闭，不表示物理回收。
+- `IsReleased()` 与 `reclaim.Released()` 表示 fd 已关闭且 owner 清理完成。
+
+## 写入
+
+- `Write` 的 `n` 是已完整交给内核的记录所对应的明文字节数之和，与 TCP 的字节前缀单位不同。
+- 加密前的等待失败（容量、超时、取消）不停用连接，可以重试。
+- 加密后的任何失败，包括超时、取消、传输错误与记录未发完，都永久停用该流，不得在同一流上重试。需要新的连接时重新 `Connect` 或 `Accept`。
+- `AsyncWrite` 每次只接纳一条记录。超过单记录上限返回 `no_buffer_space`。成功只表示接纳，发送失败会使连接关闭。
+
+## 不支持，不要假设
+
+- DNS 解析与主机名选址。`Connect` 的 `address` 必须是数值地址，`server_name` 只用于证书校验与 SNI。
+- ALPN 与 HTTP/2。
+- TLS 1.3、客户端证书、会话票据与恢复、重协商、压缩。
+- QUIC 与 DTLS。
+- 加密私钥。
+- 同流重试与自动重连。
+
+## 构建与测试
+
+- 需要 OpenSSL 1.1.1 或更高版本的开发包。本次仅在 OpenSSL 3.5.5 下完成构建与探针验证。
+- 仓库内暂无已提交的 TLS 测试。tls-core 的验证来自一次性探针，未入库。
+- 测试证书由测试自己生成到临时目录，只以路径传入，用后删除。仓库不保存私钥或测试证书。
+- 未覆盖的场景见 [TLS 角色层](../architecture/tls-role-layer.md) 第 12 节。
+- 本地验证的范围与命令遵循 [开发指南](development.md)。
