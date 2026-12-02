@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-03",
+  "commit": "69649d96c7a91b76db2b63d7d83ae37858d6889f",
+  "base": "160ad53cac32c033fb2911d9a9c4a6a6bd9d5ee7",
+  "result": "pass",
+  "reviewer": "独立复审（gpt-6.2-astra）",
+  "summary": "复核 IAcceptor 公共接口收敛、HTTP/RPC 启动语义、TLS 转发、物理 listener 收口、调用点与文档同步。独立复审结论为 SHIP，发现的两处非阻塞文档与测试覆盖问题已修复。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读复审确认接口删除、协议调用方、TLS 装饰器和停止收口路径一致，无阻塞性问题。",
+      "evidence": {
+        "reviewer": "deleg_26f756a1 / gpt-6.2-astra",
+        "scope": "160ad53cac32c033fb2911d9a9c4a6a6bd9d5ee7..69649d96c7a91b76db2b63d7d83ae37858d6889f，覆盖 IAcceptor、TcpServer、TlsAcceptor、HTTP/RPC 启动路径、AcceptingStopped 收口、测试和相关文档"
+      }
+    }
+  ]
+}
