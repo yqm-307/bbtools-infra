@@ -198,7 +198,7 @@ auto stopped = server->Close({CloseMode::Immediate, true, {}, deadline}); // 物
 
 实现范围（本地验收命令见上文，不代表全部 HTTPX 功能）：http scheme、数值 IPv4 host、GET/POST/扩展 token 方法 `Request`、raw body（含二进制）、base_url/默认 headers/params 合并（params client 在前、请求级追加、百分号编码）、分阶段超时、连接池复用/上限/排队/过载/退役/过期、关闭与取消竞争、坏流退役。
 
-未实现（接口不暗示）：https/TLS、主机名 DNS（host 名显式报 `InvalidArgument`，DNS 方案需单独决策）、json/form 编码、客户端流式响应（`Client::Send` 仍是有界 buffered）、重定向、代理、HTTP/2、请求自动重试、事件 hook。DNS/新依赖/native worker 属未授权决策点，不在本模块内悄悄实施。
+未实现（接口不暗示）：https URL scheme 的自动 TLS 选择、主机名 DNS（host 名显式报 `InvalidArgument`，DNS 方案需单独决策）、json/form 编码、客户端流式响应（`Client::Send` 仍是有界 buffered）、重定向、代理、HTTP/2、请求自动重试、事件 hook。TLS 可通过注入 `net::TlsSource` 或 `net::TlsAcceptor` 使用，DNS/新依赖/native worker 属未授权决策点，不在本模块内悄悄实施。
 
 ## 已知局限
 
