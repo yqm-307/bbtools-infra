@@ -9,8 +9,8 @@
 | 入口 | 责任 | 不承担 |
 |---|---|---|
 | `IRedisCli` | 公共命令、显式 Connect、逻辑 Close/IsClosed 的消费契约 | Engine、拨号、池配置、借还、集群拓扑 |
-| `CoRedisCli` | 单连接、握手、RESP2、故障后的显式重连 | 排队、自动重试、共享 Engine 的停止 |
-| `CoRedisPool` | 复用单连接命令、有界借还和等待、显式修复 | 向业务转移连接所有权、自动重放命令 |
+| `CoRedisCli` | 单连接、握手（RESP2 默认，RESP3 与 TLS 显式 opt-in）、故障后的显式重连、显式 Session 获取 | 排队、自动重试、共享 Engine 的停止 |
+| `CoRedisPool` | 复用单连接命令、有界借还和等待、显式修复、显式 Session 获取（占用一个 slot）、Sentinel 主节点发现 | 向业务转移普通借用的连接所有权、自动重放命令 |
 
 接口按本仓规范放在 `redis/interface/IRedisCli.hpp`，命名空间保持 `bbt::infra::redis`，不为目录标记增加第四层命名空间。公共值类型移到 `redis/RedisTypes.hpp`；旧的 `CoRedisCli.hpp` 仍经包含链提供这些类型，不改变既有源码用法。
 

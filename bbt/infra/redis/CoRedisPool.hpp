@@ -1,6 +1,6 @@
 /**
  * @file CoRedisPool.hpp
- * @brief 固定大小 Redis 连接池：业务侧无手动 Acquire，命令内部借还连接。
+ * @brief 固定大小 Redis 连接池：命令内部借还连接，Session 独占一个 slot。
  *
  * 只持有 CoRedisCli 句柄，不关共享 Engine；排队、借用与关闭语义见 CoRedisPool 类说明。
  */
@@ -69,6 +69,21 @@ public:
          * 非法配置在建连时由 CoRedisCli::Create 拒绝并按 rollback 归还预算。
          */
         RedisHandshake handshake{};
+        std::optional<RedisSentinelOptions> sentinel;
+
+        PoolOptions() = delete;
+
+        PoolOptions(
+            std::size_t connection_count,
+            std::size_t waiter_count,
+            RedisHandshake connection_handshake = {},
+            std::optional<RedisSentinelOptions> sentinel_options = {})
+            : connections(connection_count)
+            , max_waiters(waiter_count)
+            , handshake(std::move(connection_handshake))
+            , sentinel(std::move(sentinel_options))
+        {
+        }
     };
 
     /**
@@ -110,7 +125,7 @@ public:
             std::shared_ptr<CoRedisCli> client,
             std::size_t index,
             std::uint64_t borrower = 0);
-        void GiveBack();
+        void GiveBack(bool force_retire = false, RedisSession::Lease* session = nullptr);
 
     private:
         std::shared_ptr<State> state_;
@@ -151,11 +166,26 @@ public:
     CoRedisPool& operator=(const CoRedisPool&) = delete;
 
     /**
+     * @brief Published master generation, incremented after a successful master switch.
+     */
+    std::uint64_t Generation() const noexcept;
+
+    /**
+     * @brief Published data endpoint for the current master generation.
+     */
+    net::Address DataAddress() const;
+
+    /**
      * @brief 显式建连/修复：全池就绪才 ok；部分失败回滚本次建连；已就绪且无坏
      * slot 时幂等零动作。并发 Connect 竞争返回 Overloaded。
      * @param options 绝对期限选项，同时约束建连各步。
      */
     bbt_co_async(result<void>) Connect(const CallOptions& options) override;
+
+    /**
+     * @brief Pin one pool slot using the same bounded FIFO as ordinary commands.
+     */
+    bbt_co_async(result<RedisSession>) AcquireSession(const CallOptions& options);
 
     /**
      * @brief 命令方法：内部借连接执行归还，业务无需手动 Acquire；与单连接 CoRedisCli

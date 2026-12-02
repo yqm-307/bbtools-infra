@@ -13,6 +13,10 @@ target_include_directories(bbt_infra_net PUBLIC
 target_compile_features(bbt_infra_net PUBLIC cxx_std_17)
 target_link_libraries(bbt_infra_net PUBLIC bbt_coroutine bbt::infra_common PRIVATE Boost::headers)
 target_compile_options(bbt_infra_net PRIVATE -Wall -Wextra -Wpedantic)
+if(BBT_INFRA_REDIS_TLS)
+    target_sources(bbt_infra_net PRIVATE detail/TlsClientStream.cc)
+    target_link_libraries(bbt_infra_net PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 # 白名单单头 C++17 自检；只覆盖 net 公共头。
 # Options/LB/Types/Error 是值类型；ReadView、Connection、RawHandler、

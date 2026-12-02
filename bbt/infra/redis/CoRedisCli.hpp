@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +23,7 @@
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
+#include <bbt/infra/redis/RedisSession.hpp>
 #include <bbt/infra/redis/interface/IRedisCli.hpp>
 
 namespace bbt::infra::redis {
@@ -84,6 +86,11 @@ public:
      * @return 成功表示连接可用；失败见映射后的错误分类。
      */
     bbt_co_async(result<void>) Connect(const CallOptions& options) override;
+
+    /**
+     * Pin the ready connection; concurrent commands and leases are rejected.
+     */
+    bbt_co_async(result<RedisSession>) AcquireSession(const CallOptions& options);
 
     /**
      * @brief PING，期望 +PONG；其余回复形态按 ProtocolError 处理。
@@ -190,8 +197,7 @@ public:
     /**
      * @brief HGETALL：field/value 对按服务端顺序。
      *
-     * 嵌套数组、奇数元素、nil 元素、元素或字节超 detail::kMaxArrayElements/kMaxArrayBytes
-     * 时退役连接，命令为 OutcomeUnknown（cause=ProtocolError）。
+     * 嵌套数组、奇数元素、nil 元素或超出解码预算时返回 ProtocolError 并退役连接。
      */
     bbt_co_async(result<HashEntries>) HGetAll(std::string_view key, const CallOptions& options) override;
 
@@ -219,8 +225,15 @@ public:
 private:
     void _CloseConnection(Error reason) noexcept;
     friend class CoRedisPool;
+    friend class RedisSession;
     bool StreamHealthy() const noexcept;
     struct State;
+    using SessionRelease = std::function<void(RedisSession::Lease&)>;
+    static result<RedisSession> LeaseConnection(
+        const std::shared_ptr<State>& state,
+        const CallOptions& options,
+        SessionRelease release = {});
+    static void PublishPoolSessionSettlement(RedisSession::Lease& lease, bool retired) noexcept;
     explicit CoRedisCli(std::shared_ptr<State> state) noexcept;
 
 private:
