@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "commit": "42cbe75cbc1548dd34953e39eca6276b0d53ee20",
+  "base": "4cc5540c8c2829aa71ab83599a478ed1c7c37b42",
+  "result": "pass",
+  "reviewer": "独立 reviewer 与 QA（mongo-pr-ready/review、verify）",
+  "summary": "独立审查与最终验证覆盖 Mongo 公共 API、raw reply owning 生命周期、Cursor/Session/Change Stream 收口、公共头 driver 边界、迁移文档和真实 replica-set 验收，未发现本次 infra 改动的 PR 阻塞问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立审查确认 raw reply 捕获与 owning 拷贝、关闭收口、公共面和完整 Mongo focused/live 验证通过。",
+      "evidence": {
+        "reviewer": "独立 reviewer 与 QA（mongo-pr-ready/review、verify）",
+        "scope": "bbtools-infra 4cc5540c8c2829aa71ab83599a478ed1c7c37b42..42cbe75cbc1548dd34953e39eca6276b0d53ee20；覆盖 bbt/infra/mongo、tests、CMake、examples、docs/architecture、docs/decisions 和 CI 映射，含 Mongo 8.0.32 replica-set fresh acceptance"
+      }
+    }
+  ]
+}
