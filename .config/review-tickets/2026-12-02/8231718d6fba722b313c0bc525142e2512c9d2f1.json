@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "commit": "8231718d6fba722b313c0bc525142e2512c9d2f1",
+  "base": "ddc73066d62e3ecf4600e1cd150b52ea9a6dfc0b",
+  "result": "pass",
+  "reviewer": "独立 reviewer（协程 async 写法规则）",
+  "summary": "独立审查确认规则与当前 coroutine pin 的惰性操作语义一致，直接函数体 async 作为默认写法，bbt_co_bind 的合法例外、生命周期核对和执行时机判断均有明确边界。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "审查覆盖两份规则文档、当前 coroutine pin 的 Async.hpp 与 API reference，并核对链接和合法 bind 场景。",
+      "evidence": {
+        "reviewer": "builtin:reviewer",
+        "scope": "bbtools-infra ddc73066d62e3ecf4600e1cd150b52ea9a6dfc0b..8231718d6fba722b313c0bc525142e2512c9d2f1；docs/guides/development.md、docs/conventions.md 及 bbtools-coroutine pin 3ebcd9679386fc9180fe9ef236dbe6c705ecf7df 的 async 语义"
+      }
+    }
+  ]
+}
