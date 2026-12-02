@@ -12,7 +12,7 @@ infra net 提供稳定可靠、并发安全、有界的 TCP 字节收发，尽�
 - infra 自有 main/sub Asio context、listener、socket、连接、缓冲与物理收口；每个 Reactor 绑定一个已登记 Processer driver 槽，不另建网络 I/O 线程。
 - 原始入口为异步操作与短回调；协程同步接口是复用 CoWaiter/Chan 等原语的可选薄封装，不另建网络内核。
 - 上层负责分帧、请求匹配、等待业务回包、重试、避让、重连及业务关闭策略。net 不因普通等待超时、读 EOF 或写错误自动关闭连接或重发。
-- 本次设计覆盖完整 TCP server/client；不包含 HTTP/RPC 接入、消费者迁移、UDP/TLS、动态 owner 迁移或自愈平台。旧模块与原语保留，不因设计确认变成已迁移。
+- 本文设计范围是完整 TCP server/client 执行域；HTTP/RPC/Redis 等消费者和 TLS 角色层另有对应契约与指南，UDP、动态 owner 迁移和自愈平台不在本文范围。旧模块与原语保留，不因设计确认变成已迁移。
 - 依赖保持 `bbt-framework → bbtools-infra → bbtools-coroutine`；不向 coroutine 下沉网络类型、缓冲或业务策略。
 
 ## 2. 目标线程拓扑
@@ -191,7 +191,7 @@ PR #104 把公共面收口落地：`Connection::State()`、两处内部构造、
 
 验证面：`tests/net/` 的 `Test_net_foundation`、`Test_net_primitives`、`Test_net_allocation`、`net.reactor_driver_*`、`net.tcp_*`、`net.freeze_*`、`net.ico_*`、`net.stop_*`、`net.reclaim_*`、`net_foundation_consumer`、`example_co_net_service_roundtrip`、契约回归 `net.<case>`（`Test_net_contract_regressions` 分发），以及 `net.consumer_coroutine_first_{configure,build,run}` 与 `net.consumer_source_dir_mismatch` 负向配置；CI 的 `build-and-gates` job（`network_gate.sh` step）用 `scripts/ci/check_network_tests.py` 强制注册集与 JUnit 实跑集一致、零跳过。合入后主线 run `39305113509` 的该 job 为 success —— 该 success 属于 PR #84 的形态；PR #104 的 CI 结果以该 PR run 为准。
 
-未覆盖：Long-running/多连接压力与性能门槛、Release/ASAN/TSAN、非 Linux 平台、ReusePort 跨 loop 验收、TLS、高层 UDP（仅编译拒绝入口）、HTTP/RPC/Redis/Mongo/config 消费者迁移、Engine 级 graceful drain。文末旧用例与次数只绑定其当时版本，不能转记为当前通过证据。
+R2 TCP 验收未覆盖：Long-running/多连接压力与性能门槛、Release/ASAN/TSAN、非 Linux 平台、ReusePort 跨 loop 验收、高层 UDP（仅编译拒绝入口）和 Engine 级 graceful drain。TLS 角色层及 HTTP/RPC/Redis 等消费者的当前状态由各自契约、指南和 focused 测试记录，不能把本节 R2 结果转记为这些能力的通过证据。文末旧用例与次数只绑定其当时版本，不能转记为当前通过证据。
 
 本地复现照 README「新 net 构建与消费」执行：只冒烟 + 本次功能与直接耦合测试，全量走 PR CI。性能先建立 raw/Co 吞吐、尾延迟、内存和队列峰值基线，不设未经确认的硬门槛。
 
