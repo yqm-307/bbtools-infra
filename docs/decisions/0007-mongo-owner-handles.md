@@ -2,6 +2,8 @@
 
 ## 状态与范围
 
+> **当前状态（2026-12-02）**：资源归属结论仍有效。公共接口已由 [Mongo API 契约](../architecture/mongo-api-contract.md) 取代：当前为 `MongoClient` → `Database` → `Collection`，写入结果为 `WriteResult`，文档为 `Document`。`CoMongoCli`、`CoMongoDb`、`CoMongoColl`、`MongoDocument`、`MongoUpdateResult`、旧单操作结果结构与 `Co` 别名均已删除，不在活跃公共代码中出现。下文标注「已取代」的条目只作迁移历史保留。
+
 状态：owner + 集合句柄形态已合入 main（PR #44 `feat(mongo): move client ownership into runtime`，`3bd558a`；Issue #40 已关闭）。本记录不代表完整生命周期/跨平台验收已完成。
 日期：2026-09-25。基线：remote main `562a14bc3e03315d994b4834e0c0a01b53287dc9`。
 
@@ -20,12 +22,14 @@ mongocxx 同步 driver + 有界 worker bridge 形态。
 
 ## 决策
 
-1. **资源 owner 是 `bbt::infra::mongo::CoMongoDb`**（实现实体
+以下各条的资源归属结论仍有效；标注「已取代」的公共名与兼容安排以 [Mongo API 契约](../architecture/mongo-api-contract.md) 为准。
+
+1. **资源 owner（已取代：原名 `CoMongoDb`，当前为 `bbt::infra::mongo::MongoClient`）**（实现实体
    `mongo_detail::MongoRuntime`）：连接配置（生效 URI）、进程级
    pool lease、固定 worker 组、有界接纳队列、ops 注册表与关闭排空
    全部集中在 owner。worker 数与队列容量是 owner 级预算，不随
    集合句柄数增长。
-2. **集合句柄是 `bbt::infra::mongo::CoMongoColl`**（实现实体
+2. **集合句柄（已取代：原名 `CoMongoColl`，当前为 `bbt::infra::mongo::Collection`，经 `Database::GetCollection()` 取得）**（实现实体
    `mongo_detail::MongoCollImpl`）：只携带 `MongoTarget{database,
    collection}` 与 owner 共享指针，不新建线程。句柄关闭是接纳
    门禁（`Close()` 后新命令 → Closed），不影响兄弟句柄与
@@ -35,11 +39,11 @@ mongocxx 同步 driver + 有界 worker bridge 形态。
    只发布一次逻辑终态，op、client lease 与 payload 保活到物理
    收口；owner 同步 `Close()` 返回即 ops 清空且 worker 全退，不提前
    宣告物理完成。
-4. **旧契约 `bbt::infra::CoMongoCli` 保留兼容**：内部实现为
+4. **（已取代）旧契约 `bbt::infra::CoMongoCli` 保留兼容已删除，不再存在。原决策（仅作历史）**：内部实现为
    「独占 owner + 单个集合句柄」，公开 API 与命令语义不变；不
    新增能力，需要多集合共享执行资源的新代码用 `mongo::CoMongoDb`
    + `Collection()`。
-5. **公共面不泄漏** mongocxx/bsoncxx/pool/thread：`include/bbt/
+5. **公共面不泄漏** mongocxx/bsoncxx/pool/thread（当前：公共头在 `bbt/infra/mongo/*.hpp`，driver 类型只在 `bbt/infra/mongo/detail/`；下方旧路径仅作历史）：`include/bbt/
    infra/mongo/Client.hpp` 只出现 infra/标准库类型；mongocxx 只
    在 `src/mongo/` 内部头出现。
 6. **C++17**：不使用 `co_await`/`Task<T>`；等待经
@@ -66,11 +70,14 @@ mongocxx 同步 driver + 有界 worker bridge 形态。
 
 ### 增量：BSON 入口与 async 等待标记（2026-10-27，未合入，待独立审查）
 
+> **已取代项**：第 1 条的 `MongoDocument` / `MongoUpdateResult` 别名与第 5 条挂在 `CoMongoColl` 上的 async 标记已删除，当前为 `Document`、`WriteResult` 与契约中的 `bbt_co_async` 方法。第 2–4 条的 BSON 语义是增量时点记录，当前以契约与源码为准；第 6 条描述的是旧 `CoMongoColl` 入口的口径。
+
+
 本增量只做**适配迁移**，不扩 Mongo 能力（无 `insert_many`、聚合、事务、ChangeStream、
 跨集合批量）；`MongoRuntime`/`MongoProcess`/`MongoSupport` 的 owner、pool lease、
 worker 组、`max_queue` 背压、deadline/取消与 Close 收口语义**一行未改**。
 
-1. **单一定义 + 旧名别名**。`MongoDocument` / `MongoUpdateResult` 的唯一实现在
+1. **（已取代：别名已删除）单一定义 + 旧名别名**。`MongoDocument` / `MongoUpdateResult` 的唯一实现在
    `include/bbt/infra/mongo/Bson.hpp`（`bbt::infra::mongo`）；`include/bbt/infra/CoMongoCli.hpp`
    改为 `#include <bbt/infra/mongo/Client.hpp>` + `using mongo::MongoDocument; using
    mongo::MongoUpdateResult;`，`kMongoLimits*` 边界也移到 `mongo/Client.hpp` 并以 `using`
@@ -102,7 +109,7 @@ worker 组、`max_queue` 背压、deadline/取消与 Close 收口语义**一行�
    因此默认 canonical：需要 int64 必须写 `$numberLong`，且只有 canonical 往返能保住类型。
    另：libbson 会把顶层数组 `[1,2]` 解析成数字键文档，`FromJson` 显式拒绝（`InvalidArgument`），
    不把数组静默变成文档。
-5. **async 标记只在 `mongo::CoMongoColl` 的 4 个 CRUD**：返回类型为
+5. **（已取代）async 标记只在 `mongo::CoMongoColl` 的 4 个 CRUD**：返回类型为
    `bbt_co_async(result<...>)`，调用方必须经 `bbt_co_await` 消费。旧
    `bbt::infra::CoMongoCli` 的 4 个方法**保持裸 `result<T>`**（framework 与仓内既有调用点
    不动）；`Create/Start/Collection/Close/IsClosed/Validate*` 与观测访问器不挂起。标记只
@@ -148,6 +155,9 @@ mongo-c-driver `2.5.4`（上游 commit `ad87ab88907a0105823469fb5d393ed717bed9ba
 - 0005（co-io-adapter）不变：完成回投仍走共享 executor strand。
 
 ### 增量：多文档数据面（2026-10-30，未合入，待独立审查）
+
+> **已取代项**：入口名与返回类型已由契约取代：`InsertMany`、`UpdateMany`、`DeleteMany` 返回 `WriteResult`，`CountDocuments` 返回 `std::uint64_t`，`Find` 改为返回 `Cursor`，有界物化便捷方法为 `FindAll`。`MongoInsertManyResult` 与 `MongoUpdateResult` 已删除。第 1 条的签名已取代；第 2–5 条的上限与错误语义是增量时点记录，当前以契约与源码为准。
+
 
 本增量为 `bbt::infra::mongo::CoMongoColl` 新增 5 个多文档入口：`InsertMany`、`Find`、
 `UpdateMany`、`DeleteMany`、`CountDocuments`（声明在 `include/bbt/infra/mongo/Client.hpp`；
@@ -226,6 +236,9 @@ WaitUntil ok==2）未消除，非本增量引入，本轮单次全过不构成�
 
 ### 增量：关闭控制面与后台 finalizer（2026-11-11，未合入，待独立审查）
 
+> **已取代项**：`CoMongoDb`、`CoMongoColl` 的关闭入口已由 `MongoClient::Close`、`Cursor::Close`、`Session::Close`、`ChangeStream::Close` 取代（见契约）。关闭模式与 `wait_release` 语义以 [close-options-contract](../architecture/close-options-contract.md) 与契约为准。
+
+
 本增量只改 owner 的关闭/保活/回收链：mongocxx 同步 driver、有界 worker、队列、错误映射与
 `Submit` 的等待范式一行未改；不新增公共生命周期类型、通用回收器或第二套关闭入口。
 
@@ -268,6 +281,8 @@ live 通过与否不受本轮证据支持；前置 finalizer 的线程创建失�
 （Start 在建 worker 前失败返回、lease 归还、无 join/假 Closed），真实资源耗尽场景未做压测。
 
 ## 取代关系
+
+- 公共名 `CoMongoCli`、`CoMongoDb`、`CoMongoColl`、`MongoDocument`、`MongoUpdateResult`、单操作结果结构与 `Co` 别名已删除；当前公共面以 [Mongo API 契约](../architecture/mongo-api-contract.md) 的「迁移状态」和「原始回执边界」为准。
 
 关闭公开入口由 [ADR 0023](0023-single-close.md) 取代。`CoMongoDb`、`CoMongoColl`、
 `CoMongoCli` 及旧集合目标签名仅作为迁移历史，由 [Mongo API 契约](../architecture/mongo-api-contract.md)
