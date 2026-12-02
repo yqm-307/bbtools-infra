@@ -10,14 +10,19 @@ enforce_blocks = true
 # 不开 T302/T304：本仓布局以聚合头（类型/常量集合）与 detail 支撑头为约定，
 # 与两条规则「stem 对应单一类型」的前提不合，启用即整仓误报，登记豁免等于永久关闭。
 [scan]
-rules = ["coroutine-sugar", "T101", "T301", "T401", "T501"]
+rules = ["coroutine-sugar", "T101", "T301", "T401", "T501", "func-naming"]
 
 # 确定性规则进 hook，默认级别 fatal（首错即停）；error 级会阻断但跑完其余规则统一报告。
 [commit]
-rules = ["whitespace", "format", "comment-form", "template-layout", "new-root", "third-party-layout", "header-implementation"]
+rules = ["whitespace", "format", "comment-form", "template-layout", "new-root", "third-party-layout", "retired-symbol", "header-implementation"]
 
 [push]
-rules = ["review-ticket", "llm-review", "format", "secrets"]
+rules = ["retired-symbol", "header-implementation", "review-ticket", "llm-review", "format", "secrets"]
+
+[[retired]]
+path = "*"
+# 退役机制不得重新进入新增 C/C++ 代码。
+symbols = ["ICoCloseable", "WakeHub"]
 
 # 顶层目录契约（AGENTS.md）：allowed_roots 之外的新增顶层目录会被拦截。
 [layout]
@@ -25,12 +30,12 @@ allowed_roots = ["bbt", "tests", "examples", "proto", "cmake", "docs", "scripts"
 allowed_gitlinks = ["third-party/bbtools-pub"]
 
 [scope]
-exclude = ["build/*", "build-*", "proto/*", "*.pb.h", "*.pb.cc"]
+exclude = ["third-party/*", "build/*", "build-*/*", ".worktrees/*", ".ci-work/*", "proto/*", "*.pb.h", "*.pb.cc"]
 
 [format]
 binary = "clang-format"
 
-# retired-symbol 待首个退役符号登记 [[retired]] 后再加入 commit.rules（建议 error 级）。
+# 退役符号只登记已确认不能重新出现的标识符。
 # header-implementation 误报率高，只留一行简注。
 [rules.header-implementation]
 level = "notice"
@@ -130,3 +135,17 @@ rule = "T301"
 path = "tests/*"
 symbol = "*"
 reason = "测试文件长度随用例规模增长，不作为职责拆分依据"
+
+# 命名规则只约束产品代码；测试符号有自己的场景命名和链接器接缝。
+[[exclude]]
+rule = "func-naming"
+path = "tests/*"
+symbol = "*"
+reason = "测试函数、fixture 和 extern C 接缝不属于产品 API 命名契约"
+
+# 该测试必须投递到指定 Processer，当前语法糖没有对应形式。
+[[exclude]]
+rule = "coroutine-sugar"
+path = "tests/mcp/Test_mcp_http_transport.cc"
+symbol = "RegistCoroutineTaskOn"
+reason = "测试验证指定 Processer 的取消语义，bbtco 没有 target-Processer 形式"
