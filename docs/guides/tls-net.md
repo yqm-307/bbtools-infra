@@ -1,12 +1,12 @@
 # TLS 角色指南（bbt::infra::net）
 
-> 状态：实现位于工作区 `refactor-http-net`，尚未提交，未经独立审查；仓库内暂无已提交的 TLS 用例。写语义与生命周期的细节见 [TLS 角色层](../architecture/tls-role-layer.md)，决策与例外见 [ADR 0026](../decisions/0026-tls-role-layer.md)。
+> 状态：TLS 角色层、mTLS、握手超时与回收回归已接入当前测试面。写语义与生命周期的细节见 [TLS 角色层](../architecture/tls-role-layer.md)，决策见 [ADR 0026](../decisions/0026-tls-role-layer.md)。
 
 ## 职责
 
 - 包装 TCP 角色，提供 TLS 握手与记录加解密。对协议暴露的仍是 `ISource`、`IAcceptor` 与 `ICoConnection`。
 - 握手与读写只能在受管协程中调用。
-- 不负责 DNS 解析、重试、重连、连接池、ALPN、客户端证书、TLS 1.3。
+- 不负责 DNS 解析、重试、重连、连接池、ALPN、TLS 1.3。
 
 ## 公共接口
 
@@ -15,6 +15,9 @@
 struct TlsClientOptions {
     std::string server_name; // 必填：DNS 名或数值 IP
     std::string ca_file;     // 为空时使用系统信任库
+    std::string certificate_chain_file; // 可选：mTLS 客户端 PEM 链
+    std::string private_key_file;       // 与上项同时设置，PEM 未加密私钥
+    std::chrono::milliseconds handshake_timeout{std::chrono::seconds{5}};
 };
 class TlsSource final : public ISource {
 public:
@@ -27,6 +30,8 @@ public:
 struct TlsServerOptions {
     std::string certificate_chain_file; // 必填：PEM 证书链，叶证书在前
     std::string private_key_file;       // 必填：PEM 私钥，不支持加密私钥
+    std::string client_ca_file;         // 非空时要求并验证客户端证书
+    std::chrono::milliseconds handshake_timeout{std::chrono::seconds{5}};
 };
 class TlsAcceptor final : public IAcceptor {
 public:
@@ -80,14 +85,14 @@ auto result = acceptor.Accept(options);
 | 下层不交付 `CoTcpConnection` | `operation_not_supported` | 无 | 原 TCP 凭据 |
 | `server_name` 为空或含 NUL；`ca_file` 含 NUL | `invalid_argument`，TCP 建连之后报告 | 无 | 原 TCP 凭据 |
 | 证书或私钥路径为空或含 NUL | `invalid_argument`，TCP 接纳之后报告 | 无 | 原 TCP 凭据 |
-| CA、证书链或私钥加载失败 | `protocol_error` | 无 | 原 TCP 凭据 |
+| CA、证书链或私钥加载失败 | `TlsAcceptor` 为 `invalid_argument`，`TlsSource` 为 `protocol_error` | 无 | 原 TCP 凭据 |
 | 证书校验失败或主机名不匹配 | `protocol_error`，不区分细节 | 无 | 原 TCP 凭据 |
-| 握手中对端关闭 | `NetErrc::Eof` | 无 | 原 TCP 凭据 |
+| 接纳时对端重置、断管、异常 EOF 或提前 `close_notify` | `protocol_error` | 无 | 原 TCP 凭据 |
 | 握手超时或取消 | 原等待错误码 | 无 | 原 TCP 凭据 |
 | 其它 OpenSSL 失败 | `protocol_error` | 无 | 原 TCP 凭据 |
 | 下层 TCP 失败 | 原 `std::error_code` | 无 | 按 TCP 角色规则 |
 
-握手失败后不会自动重试，也不会降级为明文。需要再次尝试时，调用方应重新 `Connect` 或 `Accept`。
+握手失败后不会自动重试，也不会降级为明文。HTTP、RPC 在有回收凭据的逐连接 `protocol_error` 或握手超时后继续接纳。配置、容量、内存和底层接纳或运行时错误会结束接纳循环。需要再次尝试时，调用方应重新 `Connect` 或 `Accept`。`handshake_timeout` 默认 5 秒，独立于 `TlsAcceptor` 内部的 50 ms 接纳轮询，也受调用方更早的期限约束。
 
 ## 关闭与回收
 
@@ -96,11 +101,12 @@ auto result = acceptor.Accept(options);
 - `wait_release=true` 要求受管协程与有限期限，等待的是物理回收。
 - `WaitClosed` 只表示逻辑关闭，不表示物理回收。
 - `IsReleased()` 与 `reclaim.Released()` 表示 fd 已关闭且 owner 清理完成。
+- `Close()` 使用 Immediate 模式时跳过 `close_notify`。因此对端收到未认证的 TCP EOF 会得到 `protocol_error`。只有收到 TLS `close_notify`，即 `SSL_ERROR_ZERO_RETURN`，才映射为正常 `NetErrc::Eof`。
 
 ## 写入
 
 - `Write` 的 `n` 是已完整交给内核的记录所对应的明文字节数之和，与 TCP 的字节前缀单位不同。
-- 加密前的等待失败（容量、超时、取消）不停用连接，可以重试。
+- 加密前的等待失败（容量、超时、取消）不停用连接，可以重试，包括多记录 `Write` 已经完整发送前面记录之后等待下一条记录的情况。
 - 加密后的任何失败，包括超时、取消、传输错误与记录未发完，都永久停用该流，不得在同一流上重试。需要新的连接时重新 `Connect` 或 `Accept`。
 - `AsyncWrite` 每次只接纳一条记录。超过单记录上限返回 `no_buffer_space`。成功只表示接纳，发送失败会使连接关闭。
 
@@ -108,15 +114,15 @@ auto result = acceptor.Accept(options);
 
 - DNS 解析与主机名选址。`Connect` 的 `address` 必须是数值地址，`server_name` 只用于证书校验与 SNI。
 - ALPN 与 HTTP/2。
-- TLS 1.3、客户端证书、会话票据与恢复、重协商、压缩。
+- TLS 1.3、会话票据与恢复、重协商、压缩。
 - QUIC 与 DTLS。
 - 加密私钥。
 - 同流重试与自动重连。
 
 ## 构建与测试
 
-- 需要 OpenSSL 1.1.1 或更高版本的开发包。本次仅在 OpenSSL 3.5.5 下完成构建与探针验证。
-- 仓库内暂无已提交的 TLS 测试。tls-core 的验证来自一次性探针，未入库。
+- 需要 OpenSSL 1.1.1 或更高版本的开发包。本次在 OpenSSL 3.5.5 下完成构建与测试验证。
+- 当前测试面包含 20 个 `net.tls.*` 用例和 HTTP、RPC、Redis 各 1 个 TLS 往返用例。传输层用例覆盖角色握手、mTLS、握手超时/取消、EOF 与 `close_notify`、多记录写入与物理回收。
 - 测试证书由测试自己生成到临时目录，只以路径传入，用后删除。仓库不保存私钥或测试证书。
-- 未覆盖的场景见 [TLS 角色层](../architecture/tls-role-layer.md) 第 12 节。
+- 仍未覆盖的场景见 [TLS 角色层](../architecture/tls-role-layer.md) 第 12 节。
 - 本地验证的范围与命令遵循 [开发指南](development.md)。

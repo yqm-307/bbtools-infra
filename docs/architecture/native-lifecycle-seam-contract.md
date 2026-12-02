@@ -5,9 +5,9 @@
 ## 1. 范围与所有权
 
 - 一个应用运行实例恰好一个 `net::Engine`。Engine 由应用根（framework `v2::CoApp`）在主协程内创建并在整个运行期持有；创建只占 Idle 状态，不监听、不建线程。
-- 应用在主协程完成全部 **Idle 阶段装配**（所有要求 `Engine Idle` 的 `Create`，包括 HTTP/RPC Server 的 accept handoff 登记、HTTP/RPC Client、Redis 池、发现用 HTTP Client）后，把 `{shared_ptr<Engine>, EngineConfig}` 发布给入口宿主闸门（framework 拥有，进程内单槽位，不是通用管理器）；发布即表示「装配完成，可以 Run」。
+- 应用在主协程完成网络角色与协议装配后，把 `{shared_ptr<Engine>, EngineConfig}` 发布给入口宿主闸门（framework 拥有，进程内单槽位，不是通用管理器）。需要入站交付的 `TcpServer` 必须在 Engine Idle 阶段完成 `EnableAcceptHandoff`；HTTP/RPC Server、HTTP/RPC Client、Redis 池和发现用 HTTP Client 只接收已装配的角色，不拥有或配置 Engine。发布即表示「装配完成，可以 Run」。
 - 发布之后，runtime 提交后 native host hook 在**原生 main 线程**上调用一次 `Engine::Run(config)`。本代回收按 §4 判定。只有该线程执行 Run。
-- 网络宿主、Redis、发现等组件**借用**同一 Engine（`shared_ptr` 只在装配与调用期有效）：只关闭自己拥有的客户端、连接、会话、watcher；不调用 `Run`，不调用共享 Engine 的 `Close(Immediate)`，不在自身 `Close`/`OnStop`/析构中关闭 Engine。
+- 网络宿主、Redis、发现等组件**借用**宿主网络执行域（`shared_ptr` 只在装配与调用期有效）：只关闭自己拥有的客户端、连接、会话、watcher；不调用 `Run`，不调用宿主 Engine 的 `Close(Immediate)`，不在自身 `Close`/`OnStop`/析构中关闭网络执行域。
 - `Engine::Run` 只允许应用入口的 native host hook 调用；业务协程、Service、Component、模块 `Close` 都不调用它。runtime 不认识 Engine：只提供「提交后 native hook 的执行位置」与「主任务完成通知」，不 include infra，不持有 Engine/runner/future/join。
 - 同一应用运行实例不再出现第二个 Engine，也不以 Engine 注册表、按地址自动合并或多 Engine 管理器替代本形态；本条只约束 framework 宿主形态，不禁止不经 framework 的 infra 独立消费者各自持有自己的 Engine。
 
@@ -55,7 +55,7 @@ public:
 
 - **监听**：`EngineConfig.listen_addresses` 是地址向量，全部由 server 布局的 main reactor 安装；每个 Engine 只有一条 accept handoff 队列（`Engine::EnableAcceptHandoff`，`Run` 前开启一次），因此同一 Engine 只由一个入站协议 owner 消费（`http::Server` 或 `rpc::CoRpcServer`）。**「单 CoAccept 消费面」与「单协议」不是逻辑等价**：它只说明当前宿主恰好只选一个入站协议，证据是选择点本身——`InfraHttpHost::Create` 在 HTTP 与 RPC handler 同时存在时直接返回 `InvalidArgument`（"HTTP and RPC cannot share a listener"），否则按 `if (m_state->http) … else if (m_state->rpc)` 只创建一个 server；`CoApp` 默认装配只装 RPC admission（`InstallRpcAdmission` → `InfraHttpHost::InstallRpcHandler`）。当前不存在「同一 Engine 必须同时承载 HTTP 与 RPC 入站」的必需路径，故共享 Engine 在本宿主形态下可行、不 blocked；若将来出现该必需路径，按 blocked 上报用户，本轮不加 handoff 路由、线程或多 Engine 注册表。本结论也不推广为「禁止所有独立 infra 进程内多 Engine」：不经 framework 的消费者各自持有自己的 Engine 属既有能力，与本契约的「一个应用运行实例一个 Engine」无关。
 - **driver 槽**：`slot_count = num_event_loop + (server ? 1 : 0)`，与地址数无关；`num_event_loop=1` 时 server 布局占 2 个 P 槽、client-only 占 1 个。现有示例固定 4 个静态 worker，单 Engine 不会因组件数量增加占槽；只有多 Engine 才会叠加占槽。
-- **现有消费者**：`http::Server`/`http::Client`、`rpc::CoRpcServer`/`CoRpcClient`、`redis::CoRedisCli`/`CoRedisPool` 的 `Create` 都接收 `std::shared_ptr<net::Engine>`；`consul::Client` 经专属 `http::Client` 走同一 Engine；`mongo` 不使用 Engine（自有 worker）。因此「同一 Engine 被网络宿主/Redis/发现共用」不需要新接缝。
+- **现有消费者**：HTTP、RPC、Redis 通过 `TcpClient`/`TcpServer` 实现的 `ISource`/`IAcceptor` 消费连接；Consul 经专属 HTTP Client 使用调用方装配的 source；`mongo` 不使用 Engine（自有 worker）。因此网络执行域仍由宿主统一推进，协议层不再直接依赖 Engine。
 - **不做的形态**：不为每个组件新建 Engine，不建多 Engine 注册表，不按地址自动合并，不引入 Tick/control 线程；不为「两个入站协议共用一个 Engine」扩 handoff 路由。
 
 ## 6. 下游落点与归属（目标，不表示已实现）

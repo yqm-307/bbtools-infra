@@ -378,7 +378,7 @@ void SessionCore::Kill(std::error_code reason)
     if (out_signal) {
         out_signal->Notify();
     }
-    if (channel->Raw().Valid()) {
+    if (channel->Valid()) {
         channel->RequestClose(reason == std::error_code{} ? std::make_error_code(std::errc::io_error) : reason);
     }
 

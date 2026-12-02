@@ -14,7 +14,7 @@
  *   - Read、Write、WaitClosed 必须在受管协程内调用。非受管协程（普通线程、runtime idle、
  *     raw owner 回调）返回 operation_not_permitted，包括有现成数据、零长写或连接已就绪的快路径。
  *     门禁先于任何状态判定与副作用。
- *   - Write 的超时或取消撤销本次写的未发部分；Read 与 WaitClosed 只结束本次等待。
+ *   - TCP Write 的超时或取消撤销本次写的未发部分；TLS Write 见下方例外。Read 与 WaitClosed 只结束本次等待。
  *     不消费供其它等待者取得的资源。
  *
  * 输出语义：Read 失败不交付 Buffer，也不消费数据。Write 返回本次已发前缀与最终错误。
@@ -31,10 +31,8 @@
 #include <tuple>
 #include <utility>
 
-#include <bbt/coroutine/sync/CoWaiter.hpp>
-
+#include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/net/Buffer.hpp>
-#include <bbt/infra/net/Connection.hpp>
 #include <bbt/infra/net/ReadView.hpp>
 #include <bbt/infra/net/Types.hpp>
 
@@ -144,6 +142,7 @@ public:
      * 队列满、连接关闭等接纳错误直接返回，不返回可等待票据、不自动重试。
      * 需要等待容量与本地发送完成时使用 Write。后续发送错误由 raw OnWrite/LastWriteError 观察。
      * 按值取得字符串，move 后即使被拒绝，也不保证调用方原字符串内容保留。
+     * TLS 每次只接纳一条记录。加密前容量不足时零接纳且可重试；加密后提交失败或 owner 发送失败时永久关闭。
      */
     virtual std::error_code AsyncWrite(std::string data) = 0;
 
@@ -155,6 +154,12 @@ public:
      * 返回即终值，不表示对端已收到。超时或取消在写锁内撤销本次未发后缀，
      * 前后其他写不受影响；撤销不关闭连接，也不记录为传输错误。
      * 写锁内已经发布终态时返回该终态。零长写返回 (0, {})。
+     *
+     * TLS 例外：加密前等待底层接纳容量，超时或取消仍可复用连接。每次只暂存一条密文记录，n 仅累计
+     * 完整发送记录对应的明文。TLS 状态推进后，超时、取消、传输错误或记录未发完均永久停用该连接，
+     * 即使尚未发送任何密文也如此。返回原错误，owner 封口并丢弃未发后缀，同一 TLS 流不可重试。
+     * WaitClosed 仍只观察逻辑关闭，IsReleased 和原始 ReclaimReceipt 仍观察原 TCP owner 的物理回收。
+     * 普通 TCP 行为不变。
      *
      * @param data 本次待发数据，接纳时取得其所有权。
      * @param options 容量与完成等待共用的绝对期限和取消条件。

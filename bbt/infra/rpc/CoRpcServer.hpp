@@ -28,7 +28,7 @@
 #include <bbt/infra/rpc/Response.hpp>
 
 namespace bbt::infra::net {
-class Engine;
+class IAcceptor;
 }
 
 namespace bbt::infra::rpc {
@@ -59,7 +59,7 @@ ServerLedger ServerLedgerForTest(const CoRpcServer& server) noexcept;
 /**
  * @brief 双向 RPC 会话入站服务端。
  *
- * 装配时校验共享 Engine、CoRpcClient owner、admission handler 与 options，
+ * 装配时校验接纳角色与出站来源同域、CoRpcClient owner、admission handler 与 options，
  * 不监听、不建线程；由应用启动并最终收口。
  */
 class CoRpcServer : public bbt::coroutine::CoObject {
@@ -85,17 +85,15 @@ public:
     /**
      * @brief 双向会话 Server 装配。
      *
-     * Engine 必须 Idle（Create 内预留 accept-handoff 容量），且必须与
-     * session_owner 装配的 net::Engine 是同一实例——accept/收口与 owner 的
-     * 出站拨号、session 台账、关闭由同一宿主推进；跨 Engine 装配返回
-     * InvalidArgument。session_owner 必须非空且启用 trusted-network 明文
-     * 模式，handler 非空，options.Validate() 通过。只装配，不监听、不建线程；
-     * Engine 由应用 Run/收口。
+     * acceptor 必须与 session_owner 的出站来源具有相同且有效的执行域身份，
+     * 否则返回 InvalidArgument。session_owner 必须启用 trusted-network 明文模式；
+     * handler 非空，options.Validate() 通过。监听配置、交付队列与执行设施归宿主；
+     * Create 只装配，不启动监听、不建线程。
      * Server 不另建 session registry——完成握手的入站 link 交给同一
      * session_owner（CoRpcClient owner），实现一条双向 link 的 Call/Send 复用。
      */
     static result<std::shared_ptr<CoRpcServer>> Create(
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::IAcceptor> acceptor,
         std::shared_ptr<CoRpcClient> session_owner,
         AdmissionHandler admission_handler,
         ServerOptions options);
@@ -117,12 +115,13 @@ public:
     result<void> UnregisterRpc(std::string_view rpc_name);
 
     /**
-     * @brief 启动监听（任意域；Engine 须 Running 且 scheduler 已启动）。
+     * @brief 启动 RPC 接纳任务（任意域；acceptor 与 scheduler 已运行且连接交付已配置）。
      *
      * native 线程与受管协程都可直接调用。admission worker 创建与 accept
      * 任务登记都在 server 状态锁外完成——Co 域栈池未命中会挂起注册，持锁
      * 会阻塞 Close/Stats/收口观察。成功后重复 Start 幂等；启动窗口内被
      * Close 时返回 Closed；accept 任务登记失败时启动权与队列全部回滚。
+     * @return 接纳角色未运行或连接交付未配置时返回 InvalidContext。
      */
     result<void> Start();
 

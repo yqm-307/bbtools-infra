@@ -31,7 +31,7 @@ int RequiredPort(const char* variable)
 
 std::shared_ptr<Client> MakeHandshake(Host& host, net::Address address, RedisHandshake handshake)
 {
-    auto value = Client::Create(host.engine, address, std::move(handshake));
+    auto value = Client::Create(host.source, address, std::move(handshake));
     CHECK(value);
     auto client = std::move(value).value();
     return client;
@@ -45,7 +45,7 @@ std::shared_ptr<Pool> MakePoolWith(
     RedisHandshake handshake = {})
 {
     Pool::PoolOptions opts{connections, max_waiters, std::move(handshake)};
-    auto value = Pool::Create(host.engine, address, opts);
+    auto value = Pool::Create(host.source, address, opts);
     CHECK(value);
     return std::move(value).value();
 }
@@ -731,9 +731,9 @@ void HandshakeAuthSelect()
      */
     {
         auto invalid =
-            Client::Create(host_ready.engine, Loopback(port), {acl.user(), acl.password(), redis::kMaxDatabase + 1});
+            Client::Create(host_ready.source, Loopback(port), {acl.user(), acl.password(), redis::kMaxDatabase + 1});
         ExpectCode(invalid, ErrorCode::InvalidArgument);
-        invalid = Client::Create(host_ready.engine, Loopback(port), {acl.user(), acl.password(), -2});
+        invalid = Client::Create(host_ready.source, Loopback(port), {acl.user(), acl.password(), -2});
         ExpectCode(invalid, ErrorCode::InvalidArgument);
         auto cli = MakeHandshake(host_ready, Loopback(port), {acl.user(), acl.password(), redis::kMaxDatabase});
         auto failed = host_ready.Call([&] { return bbt_co_await cli->Connect(Until()); });

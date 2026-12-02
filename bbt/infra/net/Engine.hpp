@@ -46,9 +46,10 @@
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/net/ConnectionResult.hpp>
+#include <bbt/infra/net/CoTcpConnection.hpp>
 #include <bbt/infra/net/Options.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
+#include <bbt/infra/net/ReclaimReceipt.hpp>
 
 namespace bbt::infra::net {
 
@@ -264,6 +265,15 @@ public:
     bool AcceptingStopped() const noexcept;
 
     /**
+     * @brief 底层 TCP 交付结果；协议使用角色层的 ConnectionResult。
+     */
+    struct TcpResult {
+        std::error_code error;
+        CoTcpConnection connection;
+        ReclaimReceipt reclaim;
+    };
+
+    /**
      * ---- Co 成员入口 ---------------------------------------------------------
      * 协程消费面以成员函数的形式提供：执行域 gate 先于
      * 一切状态判定，包括已就绪的快路径；非受管协程返回 operation_not_permitted，
@@ -273,12 +283,12 @@ public:
      * 实现落在 Engine.cc，经私有步骤 CoSubmitConnect/CoWaitConnect/CoWaitAccepted 完成。
      * @brief 取一条已接纳的连接。必须在受管协程内调用，可挂起。
      */
-    ConnectionResult CoAccept(const bbt::coroutine::WaitOptions& options = {});
+    TcpResult CoAccept(const bbt::coroutine::WaitOptions& options = {});
 
     /**
      * @brief 拨号并等待结果。必须在受管协程内调用，可挂起。
      */
-    ConnectionResult CoDial(const Address& address, const bbt::coroutine::WaitOptions& options = {});
+    TcpResult CoDial(const Address& address, const bbt::coroutine::WaitOptions& options = {});
 
     /**
      * @brief 受管协程内等待本代进入 Running。
@@ -308,6 +318,8 @@ private:
     void ClearConnectInjectionForTest();
 
     friend class EngineTestAccess;
+    friend class TcpClient;
+    friend class TcpServer;
     friend struct CoAccess;
 
     /**

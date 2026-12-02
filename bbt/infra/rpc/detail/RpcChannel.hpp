@@ -12,6 +12,7 @@
  * 的 Close 入口表达。本接缝也不是 transport 插件平台——新传输按同一最小
  * 契约加 adapter（如后续 HttpChannel），不引入 registry/ABI。
  */
+#include <memory>
 #include <string>
 #include <system_error>
 #include <tuple>
@@ -19,7 +20,7 @@
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/net/Buffer.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
+#include <bbt/infra/net/ICoConnection.hpp>
 
 namespace bbt::infra::rpc {
 namespace detail {
@@ -86,34 +87,27 @@ public:
 };
 
 /**
- * @brief TCP Channel adapter：持有一条 net::CoTcpConnection 值视图。
+ * @brief 连接通道适配器：持有角色交付的字节流。
  *
  * 只转发字节与关闭请求，自身不维护 RPC 接收/发送缓存——那属于 RpcSession。
  */
-class TcpChannel final : public ICoChannel {
+class ConnectionChannel final : public ICoChannel {
 public:
-    TcpChannel() = default;
-
-    explicit TcpChannel(net::CoTcpConnection conn) noexcept
+    explicit ConnectionChannel(std::shared_ptr<net::ICoConnection> conn) noexcept
         : m_conn(std::move(conn))
     {
     }
 
-    ~TcpChannel() override = default;
-    TcpChannel(const TcpChannel&) = delete;
-    TcpChannel& operator=(const TcpChannel&) = delete;
-    TcpChannel(TcpChannel&&) noexcept = default;
-    TcpChannel& operator=(TcpChannel&&) noexcept = default;
+    ~ConnectionChannel() override = default;
+    ConnectionChannel(const ConnectionChannel&) = delete;
+    ConnectionChannel& operator=(const ConnectionChannel&) = delete;
+    ConnectionChannel(ConnectionChannel&&) noexcept = default;
+    ConnectionChannel& operator=(ConnectionChannel&&) noexcept = default;
 
     /**
-     * @brief 底层连接视图（只读访问权；握手台账取 Raw()/Id()）。
+     * @brief 供握手和关闭台账共享同一条底层连接。
      */
-    const net::CoTcpConnection& Connection() const noexcept { return m_conn; }
-
-    /**
-     * @brief 底层共享句柄（连接台账与 RequestClose 透传点）。
-     */
-    const net::Connection& Raw() const noexcept { return m_conn.Raw(); }
+    const std::shared_ptr<net::ICoConnection>& Connection() const noexcept { return m_conn; }
 
     /**
      * 基类的 tuple 便捷重载不被本类同名 override 遮蔽。
@@ -122,30 +116,30 @@ public:
 
     std::error_code ReadBytes(net::Buffer& out, const bbt::coroutine::WaitOptions& options = {}) override
     {
-        return m_conn.Read(out, options);
+        return m_conn->Read(out, options);
     }
 
-    std::error_code TryReadBytes(net::Buffer& out) override { return m_conn.TryRead(out); }
+    std::error_code TryReadBytes(net::Buffer& out) override { return m_conn->TryRead(out); }
 
-    std::error_code WriteBytes(std::string bytes) override { return m_conn.AsyncWrite(std::move(bytes)); }
+    std::error_code WriteBytes(std::string bytes) override { return m_conn->AsyncWrite(std::move(bytes)); }
 
     std::tuple<std::size_t, std::error_code> WriteBytes(
         std::string bytes,
         const bbt::coroutine::WaitOptions& options) override
     {
-        return m_conn.Write(std::move(bytes), options);
+        return m_conn->Write(std::move(bytes), options);
     }
 
-    void RequestClose(std::error_code reason = {}) override { (void)m_conn.Close({}, reason); }
+    void RequestClose(std::error_code reason = {}) override { (void)m_conn->Close({}, reason); }
 
-    bool IsClosed() const override { return m_conn.IsClosed(); }
+    bool IsClosed() const override { return m_conn->IsClosed(); }
 
-    bool IsReleased() const override { return m_conn.IsReleased(); }
+    bool IsReleased() const override { return m_conn->IsReleased(); }
 
-    bool Valid() const override { return m_conn.Raw().Valid(); }
+    bool Valid() const override { return static_cast<bool>(m_conn); }
 
 private:
-    net::CoTcpConnection m_conn;
+    std::shared_ptr<net::ICoConnection> m_conn;
 };
 
 // clang-format off

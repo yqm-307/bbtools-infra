@@ -10,7 +10,7 @@ struct ReclaimRecord;
 struct CoAccess;
 
 /**
- * @brief 一次带句柄 CoDial 的物理回收观察句柄。
+ * @brief 一次建连提交或成功接纳的物理回收观察句柄。
  *
  * 值语义，默认无效。
  *   - 无效句柄：Released() 为 true。没有已提交的资源责任，即默认构造，或调用在上下文或提交前被拒绝。
@@ -27,7 +27,7 @@ public:
     ReclaimReceipt() = default;
 
     /**
-     * @brief 是否来自一次已提交的建连；默认构造与提交前被拒绝的调用为 false。
+     * @brief 是否来自已接纳的建连提交或成功接纳；默认构造与提交前拒绝为 false。
      */
     bool Valid() const noexcept;
 
@@ -38,7 +38,7 @@ public:
 
 private:
     /**
-     * 内部构造：只有带句柄 CoDial 凭本次提交的共享记录构造有效句柄。
+     * 内部构造：用本次建连提交或成功接纳的 owner 记录构造有效句柄。
      */
     friend struct CoAccess;
     explicit ReclaimReceipt(std::shared_ptr<ReclaimRecord> record);

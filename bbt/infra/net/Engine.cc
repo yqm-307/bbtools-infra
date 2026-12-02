@@ -166,13 +166,13 @@ std::error_code Engine::CoSubmitConnect(
 /**
  * ---- Co 成员入口（docs/decisions/0012-icoconn-member-interface.md）：薄转发到既有私有步骤，不新增第二路径。----
  * 判定优先级依次为门禁、终态、配置。
- * 成员形态返回 ConnectionResult{error, conn, reclaim}：失败不覆盖 conn，
+ * 成员形态返回 TcpResult{error, conn, reclaim}：失败不覆盖 conn，
  * reclaim 按提交阶段描述本次 socket 责任（提交前拒绝=无效，提交接纳后=
  * 有效且 Released() 与连接同终态）。
  */
-ConnectionResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
+Engine::TcpResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
 {
-    ConnectionResult result;
+    TcpResult result;
 
     /**
      * 门禁先于一切状态判定：非法域即使
@@ -199,9 +199,9 @@ ConnectionResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
     return result;
 }
 
-ConnectionResult Engine::CoDial(const Address& address, const bbt::coroutine::WaitOptions& options)
+Engine::TcpResult Engine::CoDial(const Address& address, const bbt::coroutine::WaitOptions& options)
 {
-    ConnectionResult result;
+    TcpResult result;
 
     /**
      * gate 先于提交：非法域不创建责任记录、

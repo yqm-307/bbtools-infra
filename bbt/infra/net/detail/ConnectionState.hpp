@@ -60,6 +60,7 @@ struct WriteEntry {
     std::size_t end{0};
     std::size_t sent{0};
     WriteWait* waiter{nullptr};
+    bool tls_record{false};
 };
 
 struct CompletedWrite {
@@ -108,7 +109,10 @@ public:
     std::error_code TryRead(Buffer& out);
     ReadView View();
     std::error_code Read(Buffer& out, const bbt::coroutine::WaitOptions& options);
-    std::tuple<std::size_t, std::error_code> Write(std::string data, const bbt::coroutine::WaitOptions& options);
+    std::tuple<std::size_t, std::error_code> Write(
+        std::string_view data,
+        const bbt::coroutine::WaitOptions& options,
+        bool tls_record = false);
     std::error_code WaitClosed(const bbt::coroutine::WaitOptions& options);
     void PrepareReceiveStorage(std::size_t capacity);
     ReceiveRing::AppendGrant ReserveReceive(std::size_t want);
@@ -152,7 +156,14 @@ public:
      * ---- 接纳（任意线程）----
      */
     std::error_code AcceptFire(std::string_view data);
-    std::error_code SubmitWrite(std::string_view data, std::uint64_t& out_id, WriteWait* waiter = nullptr);
+    std::error_code SubmitWrite(
+        std::string_view data,
+        std::uint64_t& out_id,
+        WriteWait* waiter = nullptr,
+        bool tls_record = false);
+    std::error_code BindTlsTransport();
+    std::error_code TlsAdmission(std::size_t bytes);
+    std::error_code WaitTlsAdmission(std::size_t bytes, const bbt::coroutine::WaitOptions& options);
     WriteWait QueryWrite(const WriteWait& waiter);
     std::tuple<std::size_t, std::error_code> CancelWrite(std::uint64_t id, WriteWait& waiter, std::error_code error);
 
@@ -239,6 +250,7 @@ private:
     void CompleteLocked(WriteEntry& entry, std::error_code error);
 
     void FailCurrentLocked(std::error_code error);
+    void RequestCloseLocked(std::error_code reason);
 
     class WriteGuard {
     public:
@@ -274,6 +286,7 @@ private:
      * 持久关闭 intent（RequestClose 起永久）
      */
     bool m_close_requested{false};
+    bool m_tls_transport{false};
 
     /**
      * ring 读 EOF 是否已发布

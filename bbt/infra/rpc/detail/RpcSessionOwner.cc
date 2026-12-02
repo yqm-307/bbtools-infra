@@ -103,7 +103,7 @@ result<std::shared_ptr<SessionCore>> InstallSession(
             return R::err(Err(ErrorCode::Overloaded, "max sessions reached"));
         }
 
-        const LinkLease lease{session, session->channel->Raw()};
+        const LinkLease lease{session, session->channel->Connection()};
         // 所有可分配步骤先于发布；失败时原握手台账仍持有连接。
         owner->link_leases.reserve(owner->link_leases.size() + 1);
         if (inbound) {
@@ -122,7 +122,7 @@ result<std::shared_ptr<SessionCore>> InstallSession(
         owner->link_leases.push_back(lease);
         if (inbound) {
             inbound->links.push_back(lease);
-            inbound->handshakes.at(lease.conn.Id()).conn = {};
+            inbound->handshakes.at(lease.conn.get()).conn = {};
         } else {
             establishing->reserved = false;
             establishing->conn = {};
@@ -176,7 +176,7 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     bbt::coroutine::Deadline deadline)
 {
     using R = result<std::shared_ptr<SessionCore>>;
-    const auto dialed = owner->engine->CoDial(target, {deadline});
+    const auto dialed = owner->source->Connect(target, {deadline});
     {
         std::lock_guard<std::mutex> lock(owner->mu);
         // 失败也可能已有排队或 fd 责任；未交付时由 net owner 关闭。
@@ -184,12 +184,12 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
         if (dialed.error) {
             return R::err(detail::TcpCallError(dialed.error, "connect failed", false));
         }
-        establishing->conn = dialed.connection.Raw();
+        establishing->conn = dialed.connection;
         if (owner->closed) {
             return R::err(Err(ErrorCode::Closed, "owner closed"));
         }
     }
-    detail::TcpChannel channel(dialed.connection);
+    detail::ConnectionChannel channel(dialed.connection);
 
     /**
      * 固定动作检查点：拨号已成功、额度已占，link 还没发布。Pause 在库内
@@ -217,7 +217,7 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     }
     auto session = std::make_shared<SessionCore>();
     session->owner = owner;
-    session->channel = std::make_shared<detail::TcpChannel>(std::move(channel));
+    session->channel = std::make_shared<detail::ConnectionChannel>(std::move(channel));
     session->peer_identity = std::move(peer_identity);
     session->outbound = true;
     session->epoch = epoch.value();
@@ -302,8 +302,8 @@ result<std::shared_ptr<SessionCore>> GetSession(
     } catch (...) {
         made = R::err(Err(ErrorCode::InternalError, "session establish threw"));
     }
-    if (mine->conn.Valid()) {
-        (void)mine->conn.Close();
+    if (mine->conn) {
+        (void)mine->conn->Close();
     }
     {
         std::lock_guard<std::mutex> lock(owner->mu);
@@ -322,7 +322,7 @@ result<std::shared_ptr<SessionCore>> GetSession(
 
 } // namespace
 
-void detail::ServeInbound(std::shared_ptr<ServerState> server, detail::TcpChannel channel)
+void detail::ServeInbound(std::shared_ptr<ServerState> server, detail::ConnectionChannel channel)
 {
     const auto deadline = RpcClock::now() + server->options.IncomingTimeout();
     auto owner = server->owner;
@@ -347,7 +347,7 @@ void detail::ServeInbound(std::shared_ptr<ServerState> server, detail::TcpChanne
     auto session = std::make_shared<SessionCore>();
     session->owner = owner;
     session->server = server;
-    session->channel = std::make_shared<detail::TcpChannel>(std::move(channel));
+    session->channel = std::make_shared<detail::ConnectionChannel>(std::move(channel));
     session->peer_identity = std::move(peer_identity);
     session->outbound = false;
     session->epoch = epoch.value();

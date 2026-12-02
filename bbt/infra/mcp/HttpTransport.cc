@@ -20,7 +20,7 @@
  *     （不承诺重放）、无视 Last-Event-ID、绝不写 Mcp-Session-Id。
  *   - 关闭：连接终止/超时/peer RST → http 层 Cancel 一次 → McpEventBody 封队
  *     并 EndAllSubscriptions（断连驱动）；transport Close 委托
- *     http::Server 四段收口，不关 Engine。
+ *     http::Server 四段收口，不关闭 acceptor 背后的共享网络执行域。
  */
 #include <bbt/infra/mcp/McpHttpTransport.hpp>
 
@@ -49,7 +49,7 @@
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/mcp/JsonValue.hpp>
 #include <bbt/infra/mcp/McpTypes.hpp>
-#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/IAcceptor.hpp>
 
 namespace bbt::infra::mcp {
 namespace {
@@ -534,15 +534,15 @@ std::shared_ptr<http::ResponseBody> MakeMcpEventBody(
 }
 
 struct McpHttpTransport::Impl {
-    Impl(std::shared_ptr<McpServer> server, std::shared_ptr<net::Engine> engine, McpHttpOptions options)
+    Impl(std::shared_ptr<McpServer> server, std::shared_ptr<net::IAcceptor> acceptor, McpHttpOptions options)
         : m_server(std::move(server))
-        , m_engine(std::move(engine))
+        , m_acceptor(std::move(acceptor))
         , m_options(std::move(options))
     {
     }
 
     std::shared_ptr<McpServer> m_server;
-    std::shared_ptr<net::Engine> m_engine;
+    std::shared_ptr<net::IAcceptor> m_acceptor;
     McpHttpOptions m_options;
     std::shared_ptr<http::Server> m_http;
     std::atomic<bool> m_closed{false};
@@ -933,7 +933,7 @@ struct McpHttpTransport::Impl {
  */
 result<std::shared_ptr<McpHttpTransport>> McpHttpTransport::Create(
     std::shared_ptr<McpServer> server,
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     McpHttpOptions options)
 {
     using R = result<std::shared_ptr<McpHttpTransport>>;
@@ -948,10 +948,10 @@ result<std::shared_ptr<McpHttpTransport>> McpHttpTransport::Create(
         || options.keepalive_interval > kNetworkLimitsMaxIncomingTimeout
         || options.max_body_bytes > kNetworkLimitsMaxBodyBytes || options.max_chunk_bytes > kNetworkLimitsMaxBodyBytes)
         return R::err(MakeMcpHttpError(ErrorCode::InvalidArgument, "mcp.http.bad_options"));
-    if (!engine)
-        return R::err(MakeMcpHttpError(ErrorCode::InvalidArgument, "mcp.http.null_engine"));
+    if (!acceptor)
+        return R::err(MakeMcpHttpError(ErrorCode::InvalidArgument, "mcp.http.null_acceptor"));
 
-    auto impl = std::make_shared<Impl>(std::move(server), engine, std::move(options));
+    auto impl = std::make_shared<Impl>(std::move(server), std::move(acceptor), std::move(options));
     std::weak_ptr<Impl> weak = impl;
 
     http::ServerOptions http_options;
@@ -967,7 +967,7 @@ result<std::shared_ptr<McpHttpTransport>> McpHttpTransport::Create(
     streaming.stream_write_timeout = impl->m_options.stream_write_timeout;
 
     auto made = http::Server::CreateStreaming(
-        engine,
+        impl->m_acceptor,
         [weak](IncomingCallContext context, IncomingRequest request) {
             auto impl = weak.lock();
             if (!impl)
@@ -1001,14 +1001,14 @@ result<void> McpHttpTransport::Start()
 
     /**
      * Loopback 默认（architecture §8.4 Security）：未显式 opt-in 时，任一非
-     * loopback 监听地址即拒。绑定地址在 Create 时（engine 尚 Idle，无
-     * LocalAddresses 快照）不可知，故检查落在 Start——engine Running 后
+     * loopback 监听地址即拒。绑定地址在 Create 时（acceptor 尚未运行，无
+     * LocalAddresses 快照）不可知，故检查落在 Start——acceptor 运行后
      * LocalAddresses 是内核真实绑定（port 0 已解析）。allowed_hosts/
      * allowed_origins 防的是头伪造，与本检查职责不同，不代替它。
      */
     if (!m_impl->m_options.allow_non_loopback) {
         std::vector<net::Address> addresses;
-        if (!m_impl->m_engine->LocalAddresses(addresses)) {
+        if (!m_impl->m_acceptor->LocalAddresses(addresses)) {
             for (const auto& address : addresses) {
                 if (!address.IsLoopback())
                     return result<void>::err(MakeMcpHttpError(ErrorCode::UnsupportedRoute, "mcp.http.non_loopback"));

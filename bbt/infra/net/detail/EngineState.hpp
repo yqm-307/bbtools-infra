@@ -325,6 +325,7 @@ public:
     std::error_code Close(const CloseOptions& options) noexcept;
     void RequestStopAccepting() noexcept;
     bool AcceptingStopped() const noexcept;
+    bool IsAcceptHandoffConfigured() const noexcept;
     EnginePhase Phase() const noexcept;
     std::error_code EnableAcceptHandoff(std::size_t capacity);
     std::error_code Run(const EngineConfig& config);

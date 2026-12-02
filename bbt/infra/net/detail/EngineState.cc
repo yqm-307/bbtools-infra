@@ -1464,6 +1464,12 @@ bool EngineImpl::AcceptingStopped() const noexcept
     return accepts.StopRequested() && accepts.Stopped();
 }
 
+bool EngineImpl::IsAcceptHandoffConfigured() const noexcept
+{
+    auto guard = control.Acquire();
+    return accepts.EnabledLocked(guard);
+}
+
 EnginePhase EngineImpl::Phase() const noexcept
 {
     auto guard = control.Acquire();

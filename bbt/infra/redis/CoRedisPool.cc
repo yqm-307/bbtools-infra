@@ -88,7 +88,7 @@ struct CoRedisPool::State {
         bool in_queue{false};
     };
 
-    const std::shared_ptr<net::Engine> engine;
+    const std::shared_ptr<net::ISource> source;
     const net::Address address;
     const PoolOptions options;
 
@@ -133,8 +133,8 @@ struct CoRedisPool::State {
     std::size_t borrowed{0};
     std::unordered_map<bbt::coroutine::detail::CoroutineId, std::uint32_t> borrowers;
 
-    State(std::shared_ptr<net::Engine> e, net::Address a, PoolOptions opt)
-        : engine(std::move(e))
+    State(std::shared_ptr<net::ISource> src, net::Address a, PoolOptions opt)
+        : source(std::move(src))
         , address(std::move(a))
         , options(opt)
     {
@@ -364,20 +364,20 @@ CoRedisPool::~CoRedisPool() noexcept
 }
 
 result<std::shared_ptr<CoRedisPool>> CoRedisPool::Create(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::ISource> source,
     net::Address address,
     PoolOptions options)
 {
-    if (!engine || !address.Valid()
+    if (!source || !address.Valid()
         || (address.Family() != net::AddressFamily::IPv4 && address.Family() != net::AddressFamily::IPv6)) {
         return result<std::shared_ptr<CoRedisPool>>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis pool: Engine and IP address required"));
+            MakeError(ErrorCode::InvalidArgument, "redis pool: source and IP address required"));
     }
     if (options.connections == 0) {
         return result<std::shared_ptr<CoRedisPool>>::err(
             MakeError(ErrorCode::InvalidArgument, "redis pool: connections must be greater than zero"));
     }
-    auto state = std::make_shared<State>(std::move(engine), std::move(address), options);
+    auto state = std::make_shared<State>(std::move(source), std::move(address), options);
     return result<std::shared_ptr<CoRedisPool>>::ok(std::shared_ptr<CoRedisPool>(new CoRedisPool(std::move(state))));
 }
 
@@ -464,7 +464,7 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
              * 每条连接（含修复/重建）都用池配置的握手走三参 Create；
              * 握手配置非法或握手失败时下方 rollback 统一归还预算。
              */
-            auto created = CoRedisCli::Create(state->engine, state->address, state->options.handshake);
+            auto created = CoRedisCli::Create(state->source, state->address, state->options.handshake);
             if (!created) {
                 for (auto& item : established) {
                     (void)item->Close();

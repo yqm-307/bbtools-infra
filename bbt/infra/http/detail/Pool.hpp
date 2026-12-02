@@ -42,8 +42,7 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/infra/NetError.hpp>
 #include <bbt/infra/Result.hpp>
-#include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/ISource.hpp>
 
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
@@ -114,13 +113,13 @@ public:
     };
 
     ConnectionPool(
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::ISource> source,
         PoolLimits limits,
         std::uint64_t max_body_bytes,
         std::optional<std::uint64_t> max_header_bytes);
 
     /**
-     * @brief 借用一条 origin 匹配连接：快路径 / 预算内新建（Engine::CoDial）/ 有界排队。
+     * @brief 借用一条 origin 匹配连接：快路径 / 预算内新建（ISource::Connect）/ 有界排队。
      *
      * 同一把锁内检查状态并 inflight++（非 Open 即拒绝）；本入口失败即
      * inflight--，成功则把这份在途责任随租借移交归还方（Release/Retire）。
@@ -132,7 +131,7 @@ public:
      * @brief 立即逻辑封口（任意线程）。
      *
      * 拒绝新请求、对全部条目（含在飞/拨号）请求关闭并退役、唤醒全部排队与排空
-     * 等待者、发布首个关闭原因；不等待在飞请求，不关共享 Engine，不假装物理排空。
+     * 等待者、发布首个关闭原因；不等待在飞请求，不关闭连接来源，不假装物理排空。
      */
     void RequestClose(Error reason) noexcept;
 
@@ -183,7 +182,7 @@ private:
 
         Origin origin;
         net::Address address;
-        net::Connection connection;
+        std::shared_ptr<net::ICoConnection> connection;
 
         /* 未交回责任时为空；已确认未提交则持有无效 receipt，两者不能混用。 */
         std::optional<net::ReclaimReceipt> reclaim;
@@ -206,12 +205,12 @@ private:
 
     struct State {
         State(
-            std::shared_ptr<net::Engine> engine_arg,
+            std::shared_ptr<net::ISource> source_arg,
             PoolLimits limits_arg,
             std::uint64_t body,
             std::optional<std::uint64_t> header);
 
-        const std::shared_ptr<net::Engine> engine;
+        const std::shared_ptr<net::ISource> source;
         const PoolLimits limits;
         const std::uint64_t body_limit;
         const std::optional<std::uint64_t> header_limit;
@@ -267,7 +266,7 @@ private:
          */
         Error ClosedErrorLocked() const;
 
-        Entry* FindLocked(std::uint64_t connection_id);
+        Entry* FindLocked(const Http11Connection* connection);
 
         void DequeueLocked(const std::shared_ptr<Waiter>& waiter);
 
@@ -311,7 +310,7 @@ private:
         const PhaseDeadlines& deadlines);
 
     /**
-     * 完成预留的 Dialing entry：锁外 Engine::CoDial，锁内交回连接/receipt 或确认未提交。
+     * 完成预留的 Dialing entry：锁外 ISource::Connect，锁内交回连接/receipt 或确认未提交。
      */
     static result<Lease> DialReserved(
         const std::shared_ptr<State>& state,

@@ -114,7 +114,7 @@ void GetPostReuse()
     HttpPeer peer;
     Host host;
     const auto sockets_base = SocketCount();
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, {}));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, {}));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -210,7 +210,7 @@ void PoolQueueTimeout()
     limits.max_keepalive_connections = 1;
     limits.max_queue = 1;
     limits.keepalive_expiry = std::chrono::milliseconds{30000};
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, limits));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, limits));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -304,7 +304,7 @@ void CloseCancelRace()
     limits.max_keepalive_connections = 1;
     limits.max_queue = 2;
     limits.keepalive_expiry = std::nullopt;
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, limits));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, limits));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -397,7 +397,7 @@ void ClientCloseReason()
         (void)hold->WaitRelease(5s);
         (void)HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "late"));
     });
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, {}));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, {}));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -451,7 +451,7 @@ void ClientShutdownDrain()
         (void)hold->WaitRelease(5s);
         CHECK(HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "drained")));
     });
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, {}));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, {}));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -501,7 +501,7 @@ void ClientShutdownInterruptedByClose()
         (void)hold->WaitRelease(5s);
         (void)HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "late"));
     });
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, {}));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, {}));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -576,7 +576,7 @@ void BadStreamRetire()
     limits.max_connections = 2;
     limits.max_keepalive_connections = 1;
     limits.keepalive_expiry = std::nullopt;
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, limits));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, limits));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -636,7 +636,7 @@ void OmittedCallOptionsDeadline()
     HttpPeer peer;
     Host host;
     const auto sockets_base = SocketCount();
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, {}));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, {}));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -705,7 +705,7 @@ void KeepaliveExpiry()
     limits.max_connections = 4;
     limits.max_keepalive_connections = 2;
     limits.keepalive_expiry = std::chrono::milliseconds{0};
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, limits));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, limits));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -753,7 +753,7 @@ void LeaseOwnership()
     http::PoolLimits limits;
     limits.max_connections = 2;
     limits.max_keepalive_connections = 2;
-    Pool pool(host.engine, limits, 1024 * 1024, std::nullopt);
+    Pool pool(host.source, limits, 1024 * 1024, std::nullopt);
     const http::detail::Origin origin{"http", "127.0.0.1", static_cast<std::uint16_t>(peer.port())};
     const auto acquire = [&](Pool& owner) {
         return host.Call([&] {
@@ -778,13 +778,13 @@ void LeaseOwnership()
         source.Release(true);
     }
     CHECK(pool.Stats().active == 1);
-    CHECK(!moved.connection->Net().Closed());
-    const auto reused_id = moved.connection->Net().Id();
+    CHECK(!moved.connection->Net()->IsClosed());
+    const auto reused_connection = moved.connection->Net();
 
     /**
      * 完整 HTTP 回程后确认可复用；移动源销毁没有关闭目标持有的连接。
      */
-    auto builder = http::Client::Create(host.engine, ClientOptionsFor(peer, limits));
+    auto builder = http::Client::Create(host.source, ClientOptionsFor(peer, limits));
     CHECK(builder);
     auto request = builder.value()->BuildRequest("GET", "/lease", http::RequestOptions{});
     CHECK(request);
@@ -813,17 +813,17 @@ void LeaseOwnership()
      */
     auto first = acquire(pool);
     CHECK(first);
-    CHECK(first.value().connection->Net().Id() == reused_id);
+    CHECK(first.value().connection->Net() == reused_connection);
     auto old_connection = first.value().connection->Net();
     auto second = acquire(pool);
     CHECK(second);
     auto new_connection = second.value().connection->Net();
     first.value() = std::move(second).value();
-    CHECK(WaitUntil([&] { return old_connection.Closed(); }));
-    CHECK(!new_connection.Closed());
+    CHECK(WaitUntil([&] { return old_connection->IsClosed(); }));
+    CHECK(!new_connection->IsClosed());
     CHECK(!second.value().connection);
     first.value().Release(false);
-    CHECK(WaitUntil([&] { return new_connection.Closed(); }));
+    CHECK(WaitUntil([&] { return new_connection->IsClosed(); }));
     CHECK(empty());
 
     /**
@@ -843,9 +843,9 @@ void LeaseOwnership()
         CHECK(!pool.IsClosed());
         return acquired.value().connection->Net();
     });
-    CHECK(WaitUntil([&] { return early.Closed(); }));
+    CHECK(WaitUntil([&] { return early->IsClosed(); }));
     CHECK(empty());
-    net::Connection exceptional;
+    std::shared_ptr<net::ICoConnection> exceptional;
     bool caught = false;
     try {
         host.Call([&] {
@@ -863,7 +863,7 @@ void LeaseOwnership()
         caught = true;
     }
     CHECK(caught);
-    CHECK(WaitUntil([&] { return exceptional.Closed(); }));
+    CHECK(WaitUntil([&] { return exceptional->IsClosed(); }));
     CHECK(empty());
 
     /**
@@ -878,13 +878,13 @@ void LeaseOwnership()
     CHECK(pool.Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 1s)));
     CHECK(empty());
 
-    auto owner = std::make_unique<Pool>(host.engine, limits, 1024 * 1024, std::nullopt);
+    auto owner = std::make_unique<Pool>(host.source, limits, 1024 * 1024, std::nullopt);
     auto survivor = acquire(*owner);
     CHECK(survivor);
     auto surviving_connection = survivor.value().connection->Net();
     owner.reset();
     survivor.value().Release(false);
-    CHECK(WaitUntil([&] { return surviving_connection.Released(); }));
+    CHECK(WaitUntil([&] { return surviving_connection->IsReleased(); }));
 
     (void)builder.value()->Close(bbt::infra::CloseOptions::Immediate());
     (void)pool.Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Closed, "test complete")));
@@ -910,7 +910,7 @@ void CloseOptionsCo()
         (void)hold->WaitRelease(5s);
         CHECK(HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "co-drain")));
     });
-    auto created = http::Client::Create(host.engine, ClientOptionsFor(peer, {}));
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, {}));
     CHECK(created);
     auto client = std::move(created).value();
 
@@ -988,7 +988,7 @@ void ImmediateDuringDial()
     Watchdog watchdog;
     HttpPeer peer;
     Host host;
-    auto pool = std::make_shared<http::detail::ConnectionPool>(host.engine, http::PoolLimits{}, 1024, std::nullopt);
+    auto pool = std::make_shared<http::detail::ConnectionPool>(host.source, http::PoolLimits{}, 1024, std::nullopt);
     auto entered = std::make_shared<std::promise<void>>();
     auto arrival = entered->get_future();
     auto resume = std::make_shared<bbt::coroutine::sync::CoSignal>();

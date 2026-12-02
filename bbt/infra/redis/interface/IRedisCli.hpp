@@ -25,7 +25,7 @@ namespace bbt::infra::redis {
  * 等待入口要求协程域并经 bbt_co_await 消费，保留 result、deadline、
  * RemoteError 与 OutcomeUnknown 语义，不隐式重放命令。
  * 并发额度由实现决定：单连接竞争立即拒绝，池可按配置有界等待。
- * Close 不关闭共享 Engine，也不证明在途任务或物理连接已排空。
+ * Close 不关闭 source 背后的共享网络执行域，也不证明在途任务或物理连接已排空。
  * 装配、握手参数、池容量和未来集群拓扑不属于接口。
  */
 class IRedisCli {
