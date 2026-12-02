@@ -591,12 +591,9 @@ result<void> Server::State::Start()
             return Failure(ErrorCode::Closed, "Server already started or sealed");
         }
         std::vector<net::Address> addresses;
-        if (!g_scheduler->IsInitialized() || !state->acceptor->IsRunning() || state->acceptor->LocalAddresses(addresses)
-            || addresses.empty()) {
-            return Failure(ErrorCode::InvalidContext, "Server::Start requires a running acceptor with bound addresses");
-        }
-        if (!state->acceptor->IsDeliveryConfigured()) {
-            return Failure(ErrorCode::InvalidContext, "Server::Start requires configured acceptor delivery");
+        if (!g_scheduler->IsInitialized() || state->acceptor->LocalAddresses(addresses) || addresses.empty()) {
+            return Failure(
+                ErrorCode::InvalidContext, "Server::Start requires a bound acceptor and initialized scheduler");
         }
         state->started = true;
     }

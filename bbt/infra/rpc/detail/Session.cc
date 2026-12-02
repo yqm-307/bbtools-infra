@@ -450,13 +450,6 @@ result<void> detail::ServerStart(const std::shared_ptr<ServerState>& state)
              */
             return ErrV(ErrorCode::InvalidContext, "server start already in progress");
         }
-        if (!state->acceptor->IsRunning()) {
-            return ErrV(ErrorCode::InvalidContext, "acceptor must be running");
-        }
-        if (!state->acceptor->IsDeliveryConfigured()) {
-            return ErrV(ErrorCode::InvalidContext, "RPC server start requires configured acceptor delivery");
-        }
-
         /**
          * 只在本临界区认领启动权：AdmissionQueue::Create 与两次协程任务
          * 注册都可能因栈池未命中在 Co 域挂起，不能持 state->mu 完成（Close/

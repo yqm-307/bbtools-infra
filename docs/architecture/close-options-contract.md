@@ -37,7 +37,7 @@ result<void> Close(const CloseOptions& options = {});
 | config::Watcher | 已授权 callback 完成 | 轮询协程退出；wait_release 仅 native 宿主，Co 组合副作用前拒绝 |
 | consul::Client | Graceful 等在途请求发布结果；Immediate 中断专属 HTTP，迟到成功不交付 | 专属 HTTP Client 连接退役；Co/native |
 | MCP HTTP transport | 委托 http::Server | 同 HTTP Server，不关闭 acceptor 背后的共享网络执行域 |
-| net::IAcceptor / net::TcpServer | 不支持 Graceful；只接受 Immediate 且不等待、不带 reason | 停止接纳并回收未交付责任；不关闭已交付连接；等待限 native/Co 由宿主与协议层负责 |
+| net::IAcceptor / net::TcpServer | 提供 Accept、StopAccepting 与 AcceptingStopped；不承载 CloseOptions、执行域状态或协议关闭原因 | 停止接纳并回收未交付责任；不关闭已交付连接；协议服务以 AcceptingStopped 和自身任务状态确认收口 |
 | MCP stdio transport | 已接纳请求写终态、输出队列及 writer 当前帧均结算 | reader/writer 退出、sink 卸载、O_NONBLOCK 还原；Co/native |
 | mongo::MongoClient | 不提供独立的 Graceful 阶段 | `Immediate` 封口；`wait_release=true` 等 native finalizer 完成 worker 退出、join、lease 归还；Co/native 等信号，不在 Co worker join |
 | net::Connection / ICoConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 wait_release，等待限 Co；非等待任意线程 |

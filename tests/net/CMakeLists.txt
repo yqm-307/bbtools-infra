@@ -225,7 +225,7 @@ endforeach()
 add_executable(Test_net_tcp_roles Test_net_tcp_roles.cc)
 target_link_libraries(Test_net_tcp_roles PRIVATE bbt::infra_net)
 target_compile_options(Test_net_tcp_roles PRIVATE -Wall -Wextra -Wpedantic)
-foreach(_case stop_accepting close wait_failures)
+foreach(_case stop_accepting wait_failures)
     add_test(NAME net.tcp_roles_${_case} COMMAND Test_net_tcp_roles ${_case})
     set_tests_properties(net.tcp_roles_${_case} PROPERTIES TIMEOUT 30 LABELS "unit"
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")

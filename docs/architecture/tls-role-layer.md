@@ -16,7 +16,7 @@ TlsSource / TlsAcceptor ──下层必须交付──> ISource / IAcceptor（TC
 
 - `TlsSource` 实现 `ISource`，`TlsAcceptor` 实现 `IAcceptor`。两者的构造参数是下层角色与 TLS 选项，下层为空时抛出 `std::invalid_argument`。
 - 下层必须交付 `CoTcpConnection`（实现中以 `dynamic_pointer_cast` 检查）。否则结果为 `operation_not_supported`，已交付的连接被关闭。
-- 生命周期与身份转发给下层：`TlsSource` 转发 `IsRunning`、`IsStopped`、`GetDomain`；`TlsAcceptor` 转发 `StopAccepting`、`Close`、`AcceptingStopped`、`IsRunning`、`IsDeliveryConfigured`、`LocalAddresses`、`GetDomain`。
+- 生命周期与身份转发给下层：`TlsSource` 转发 `IsRunning`、`IsStopped`、`GetDomain`；`TlsAcceptor` 转发 `StopAccepting`、`AcceptingStopped`、`LocalAddresses`、`GetDomain`。`AcceptingStopped` 只用于确认 listener 的物理收口。
 - 结果中的 `ConnectionResult::reclaim` 是下层 TCP 的原始凭据。TLS 握手成功与握手失败时都保留它，不另造凭据。
 
 ## 2. 没有第二运行时

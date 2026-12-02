@@ -632,10 +632,9 @@ void StartWithoutAcceptHandoff()
 {
     ServerHost host(Echo(), {}, false, 1024 * 1024, 1, 0);
     CHECK(host.address.Port() != 0);
-    const auto started = host.server->Start();
-    ExpectCode(started, ErrorCode::InvalidContext);
-    CHECK(host.server->Stats().tasks == 0);
-    CHECK(!host.server->CloseReason());
+    CHECK(host.server->Start());
+    CHECK(WaitUntil([&] { return host.server->Stats().tasks == 0; }));
+    host.Finish();
 }
 
 void StartAndCapacity()

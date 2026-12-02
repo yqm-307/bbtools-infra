@@ -25,6 +25,6 @@
 
 ## 关闭与物理回收
 
-`StopAccepting` 封掉接纳入口，不等待物理完成。TCP 的 `Close(Immediate)` 复用同一接纳封口：唤醒等待者，由 owner 收口 listener 及未交付连接。`AcceptingStopped()` 只证明 listener 已物理关闭、handoff 已封口且等待者已唤醒，不代表所有连接已释放。两种入口都不停止出站拨号或关闭已交付连接。接纳角色不接受 `Graceful`、`wait_release` 或协议关闭原因；协议会话负责自己的排空，宿主另行负责整个 Engine 的关闭。参见[关闭契约](close-options-contract.md)。
+`StopAccepting` 封掉接纳入口，不等待物理完成；它会唤醒等待者，由 owner 收口 listener 及未交付连接。`AcceptingStopped()` 只确认 listener 已物理关闭和接纳等待者已唤醒，不代表已交付连接释放。接纳角色不接受 `Graceful`、`wait_release` 或协议关闭原因；协议服务负责自己的业务排空，宿主另行负责整个 Engine 的关闭。参见[关闭契约](close-options-contract.md)。
 
 成功交付非空的 `ICoConnection` 和有效回收凭据；会话须显式关闭连接，丢弃视图不会关闭它。失败不交付连接。提交前拒绝和 TCP 接纳失败返回无效凭据（`Released()` 为 true，表示没有本次已提交的责任）；TCP 拨号一旦获准提交，即使随后超时、取消或失败，也保留有效凭据，由原 owner 收口未交付资源。成功后的 `connection->IsReleased()` 和 `reclaim.Released()` 来自同一份 owner 记录；只有 fd 真实关闭、owner 完成清理后才为 true。返回、逻辑 `Closed` 或接纳停止都不是物理释放凭据。

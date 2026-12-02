@@ -115,13 +115,15 @@ public:
     result<void> UnregisterRpc(std::string_view rpc_name);
 
     /**
-     * @brief 启动 RPC 接纳任务（任意域；acceptor 与 scheduler 已运行且连接交付已配置）。
+     * @brief 启动 RPC 接纳任务。
      *
      * native 线程与受管协程都可直接调用。admission worker 创建与 accept
      * 任务登记都在 server 状态锁外完成——Co 域栈池未命中会挂起注册，持锁
-     * 会阻塞 Close/Stats/收口观察。成功后重复 Start 幂等；启动窗口内被
-     * Close 时返回 Closed；accept 任务登记失败时启动权与队列全部回滚。
-     * @return 接纳角色未运行或连接交付未配置时返回 InvalidContext。
+     * 会阻塞 Close/Stats/收口观察。下层 acceptor 的启动与连接交付由宿主
+     * Engine 控制；接纳执行错误由 AcceptLoop 按服务端生命周期处理。
+     * 成功后重复 Start 幂等；启动窗口内被 Close 时返回 Closed；accept
+     * 任务登记失败时启动权与队列全部回滚。
+     * @return 服务端已关闭、任务登记或运行时不可用时返回错误。
      */
     result<void> Start();
 
