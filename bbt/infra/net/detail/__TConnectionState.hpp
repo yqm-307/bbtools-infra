@@ -45,6 +45,8 @@ inline ConnectionState::SendResult ConnectionState::_PumpWrites(
         if (max_rounds == 0 || byte_budget == 0) {
             break;
         }
+        if (m_close_requested && !m_writeIntervals.empty() && m_writeIntervals.front().tls_record)
+            break;
         std::string_view views[kMaxViews];
         const std::size_t count = m_queue.GatherViews(views, kMaxViews);
         if (count == 0) {
@@ -74,7 +76,10 @@ inline ConnectionState::SendResult ConnectionState::_PumpWrites(
         if (sent < 0 && errno == EINTR) {
             continue;
         }
-        FailCurrentLocked(std::error_code(errno, std::system_category()));
+        const auto error = sent == 0 && !m_writeIntervals.empty() && m_writeIntervals.front().tls_record
+                               ? std::make_error_code(std::errc::io_error)
+                               : std::error_code(errno, std::system_category());
+        FailCurrentLocked(error);
         result.terminal_changed = true;
         break;
     }

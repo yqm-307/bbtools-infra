@@ -9,7 +9,7 @@
 | 入口 | 责任 | 不承担 |
 |---|---|---|
 | `IRedisCli` | 公共命令、显式 Connect、逻辑 Close/IsClosed 的消费契约 | Engine、拨号、池配置、借还、集群拓扑 |
-| `CoRedisCli` | 单连接、握手、RESP2、故障后的显式重连 | 排队、自动重试、共享 Engine 的停止 |
+| `CoRedisCli` | 单连接、握手、RESP2、故障后的显式重连 | 排队、自动重试、共享网络执行域的停止 |
 | `CoRedisPool` | 复用单连接命令、有界借还和等待、显式修复 | 向业务转移连接所有权、自动重放命令 |
 
 接口按本仓规范放在 `redis/interface/IRedisCli.hpp`，命名空间保持 `bbt::infra::redis`，不为目录标记增加第四层命名空间。公共值类型移到 `redis/RedisTypes.hpp`；旧的 `CoRedisCli.hpp` 仍经包含链提供这些类型，不改变既有源码用法。
@@ -18,7 +18,7 @@
 
 消费函数接收 `IRedisCli&` 或 `std::shared_ptr<IRedisCli>`，仍用 `bbt_co_await client.Get(key, options)`。接口不改变当前的返回值、绝对 deadline、参数校验、二进制安全、RemoteError 和 OutcomeUnknown 契约；详细规则见 [Redis 指南](../guides/redis-net.md)。单连接竞争时立即 Overloaded，池可按其配置有界等待，统一接口不承诺相同并发容量或排队策略。
 
-`Connect` 显式建立或修复实现拥有的连接；`Close` 幂等封口、不可重开，不关共享 Engine；`IsClosed` 不代表物理回收完成。公开句柄寿命与宿主任务排空责任不变，不继承语义不同的旧 `ICoCloseable`。接口虚析构只支持正确的多态销毁，不增加等待行为。
+`Connect` 显式建立或修复实现拥有的连接；`Close` 幂等封口、不可重开，不关闭 source 背后的共享网络执行域；`IsClosed` 不代表物理回收完成。公开句柄寿命与宿主任务排空责任不变，不继承语义不同的旧 `ICoCloseable`。接口虚析构只支持正确的多态销毁，不增加等待行为。
 
 ## 扩展与兼容
 

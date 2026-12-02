@@ -19,7 +19,7 @@
 #include <bbt/infra/rpc/Options.hpp>
 
 namespace bbt::infra::net {
-class Engine;
+class IAcceptor;
 }
 
 namespace bbt::infra::rpc {
@@ -62,7 +62,7 @@ public:
 /**
  * @brief 在一个注入的 `ICoChannel` 上跑一次入站握手。
  *
- * 握手步骤的正式入口：只依赖 `ICoChannel`，伪 channel 与真实 `TcpChannel`
+ * 握手步骤的正式入口：只依赖 `ICoChannel`，伪 channel 与真实 `ConnectionChannel`
  * 走同一条代码路径（生产 ServeInbound 也调它）。调用方须在受管协程内调用
  * （内部会 Read/Write 挂起），并自己持有 channel 的寿命——本函数不接管、
  * 不关闭连接。返回选定的 epoch，`out_decoder` 收编握手后同批余帧。
@@ -152,12 +152,12 @@ result<void> ServerWaitStopped(const std::shared_ptr<ServerState>& state, bbt::c
 /**
  * @brief Server 入站状态装配（实现唯一在 detail/Session.cc）。
  *
- * 校验 options、Engine Idle、accept-handoff 容量，构造 ServerState 并把
+ * 校验 options、接纳角色域身份，构造 ServerState 并把
  * 完成握手的入站 link 挂回同一 session_owner（inbound_server）。CoRpcServer
  * 的公共 Create 负责从 CoRpcClient 取 owner 并做 CoObject 包装。
  */
 result<std::shared_ptr<ServerState>> ServerCreate(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     const std::shared_ptr<SessionOwnerState>& owner,
     AdmissionHandler admission_handler,
     ServerOptions options);

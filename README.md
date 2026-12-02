@@ -7,6 +7,7 @@ C++17 基础接入层：TCP 网络执行域、HTTP、Redis、RPC、Mongo 与基�
 | 模块 | 公开 target | 当前边界 |
 |---|---|---|
 | TCP 网络底座 | `bbt::infra_net` | Processer driver 推进；Engine + ICoConnection 的建连、收发、关闭与回收 |
+| TLS 角色层 | `bbt::infra_net` | `TlsSource` / `TlsAcceptor`，TLS 1.2、可选 mTLS、原始回收凭据与协议错误语义；见 [TLS 指南](docs/guides/tls-net.md) |
 | HTTP Client / Server | `bbt::infra_http_net` | 唯一现役 HTTP 实现；连接池、HTTP/1.1、请求级派发（每连接 reader/parser + 请求任务 + 单顺序 writer）与流式响应；见 [HTTP 指南](docs/guides/http-net.md) |
 | Redis | `bbt::infra_redis_net` | 单连接与有界池，RESP2、KV/Hash、AUTH/SELECT；见 [Redis 指南](docs/guides/redis-net.md) |
 | RPC | `bbt::infra_rpc_net` | RPC 会话（`SessionFrame` + u32be + Hello/HelloAck），锁定 protobuf 3.21.12；不依赖 HTTP 开关；见 [RPC 指南](docs/guides/rpc-net.md) |

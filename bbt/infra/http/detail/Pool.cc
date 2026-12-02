@@ -17,11 +17,11 @@ ConnectionPool::Lease& ConnectionPool::Lease::operator=(Lease&& other) noexcept
 }
 
 ConnectionPool::ConnectionPool(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::ISource> source,
     PoolLimits limits,
     std::uint64_t max_body_bytes,
     std::optional<std::uint64_t> max_header_bytes)
-    : m_state(std::make_shared<State>(std::move(engine), limits, max_body_bytes, max_header_bytes))
+    : m_state(std::make_shared<State>(std::move(source), limits, max_body_bytes, max_header_bytes))
 {
 }
 
@@ -277,11 +277,11 @@ PoolStats ConnectionPool::Stats() const noexcept
 }
 
 ConnectionPool::State::State(
-    std::shared_ptr<net::Engine> engine_arg,
+    std::shared_ptr<net::ISource> source_arg,
     PoolLimits limits_arg,
     std::uint64_t body,
     std::optional<std::uint64_t> header)
-    : engine(std::move(engine_arg))
+    : source(std::move(source_arg))
     , limits(limits_arg)
     , body_limit(body)
     , header_limit(header)
@@ -304,10 +304,10 @@ Error ConnectionPool::State::ClosedErrorLocked() const
     return MakeError(ErrorCode::Closed, "http pool: closed");
 }
 
-ConnectionPool::Entry* ConnectionPool::State::FindLocked(std::uint64_t connection_id)
+ConnectionPool::Entry* ConnectionPool::State::FindLocked(const Http11Connection* connection)
 {
     for (auto& entry : entries) {
-        if (entry->connection.Valid() && entry->connection.Id() == connection_id) {
+        if (entry->http.get() == connection) {
             return entry.get();
         }
     }
@@ -336,8 +336,8 @@ void ConnectionPool::State::RetireLocked(Entry& entry)
      * 拨号中可能还没有连接可关。先标记退役，DialReserved 交付迟到连接时再请求关闭。
      */
     entry.phase = Entry::Phase::Retiring;
-    if (entry.connection.Valid()) {
-        (void)entry.connection.Close();
+    if (entry.connection) {
+        (void)entry.connection->Close();
     }
     cv.notify_all();
 }
@@ -387,7 +387,7 @@ void ConnectionPool::State::AdmitHandedLocked(const std::shared_ptr<Waiter>& wai
     }
     auto connection = std::move(waiter->handed);
     waiter->has_handed = false;
-    auto* entry = FindLocked(connection->Net().Id());
+    auto* entry = FindLocked(connection.get());
     if (!entry) {
         return;
     }
@@ -428,22 +428,21 @@ void ConnectionPool::State::SweepLocked()
     for (auto it = entries.begin(); it != entries.end();) {
         auto& entry = *it;
         if (entry->phase == Entry::Phase::Retiring && entry->reclaim) {
-            const bool released = entry->connection.Valid() ? entry->connection.Released() : entry->reclaim->Released();
 
             /**
              * 只消费 net 真实物理回收凭据，逻辑 Closed 不释放名额；
              * 条目出账后仍在途的租借只由 inflight 记账，归还时按
-             * conn.Id 找不到条目也只结算名额（见 Release/Retire）。
+             * HTTP 连接对象找不到条目也只结算名额（见 Release/Retire）。
              */
-            if (released) {
+            if (entry->reclaim->Released()) {
                 it = entries.erase(it);
                 continue;
             }
         } else if (entry->phase == Entry::Phase::Idle) {
-            const bool stale =
-                entry->connection.ReadEof() || entry->connection.ReadError() || entry->connection.ReadableBytes() > 0;
+            const auto status = entry->connection->Status();
+            const bool stale = status.read_eof || status.read_error || status.readable_bytes > 0;
             const bool expired = limits.keepalive_expiry && entry->expire_at <= now;
-            if (stale || expired || entry->connection.Closed()) {
+            if (stale || expired || status.closed) {
                 RetireLocked(*entry);
             }
         }
@@ -479,7 +478,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
     }
 
     /**
-     * 预算内新建（Dialing 名额锁内预留、锁外 Engine::CoDial）。
+     * 预算内新建（Dialing 名额锁内预留、锁外 ISource::Connect）。
      */
     {
         std::unique_lock<std::mutex> lock(state->mutex);
@@ -617,7 +616,7 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
     auto error = CheckCall(deadlines.total);
     if (!error) {
         dialed =
-            state->engine->CoDial(dial_entry->address, {StageDeadline(deadlines.connect_timeout, deadlines.total)});
+            state->source->Connect(dial_entry->address, {StageDeadline(deadlines.connect_timeout, deadlines.total)});
         error = dialed.error;
         if (!error && state->before_dial_handoff_for_test) {
             state->before_dial_handoff_for_test();
@@ -641,7 +640,7 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
          */
         return result<Lease>::err(NetToError(error, "http pool: connect failed: " + error.message()));
     }
-    dial_entry->connection = dialed.connection.Raw();
+    dial_entry->connection = std::move(dialed.connection);
     if (state->phase != Phase::Open) {
         state->RetireLocked(*dial_entry);
         return result<Lease>::err(state->ClosedErrorLocked());
@@ -680,7 +679,7 @@ void ConnectionPool::Lease::Release(bool healthy) noexcept
     auto task = state->operation_tasks.find(m_task);
     if (--task->second == 0)
         state->operation_tasks.erase(task);
-    auto* entry = state->FindLocked(http->Net().Id());
+    auto* entry = state->FindLocked(http.get());
     if (!entry) {
         state->cv.notify_all();
         return;

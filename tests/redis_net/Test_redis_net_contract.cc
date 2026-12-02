@@ -302,7 +302,7 @@ void ConnectFailureOwned()
     CHECK(Access::ConnectTableSize(*raw_host.engine) == 0);
     raw_cli.reset();
     raw_host.Finish();
-    auto idle = net::Engine::Create(nullptr);
+    auto idle = std::make_shared<net::TcpClient>(net::Engine::Create(nullptr));
     auto idle_cli = Client::Create(idle, Loopback());
     CHECK(idle_cli);
     ExpectCode(
@@ -524,7 +524,7 @@ void DestroyLateCallback()
     CHECK(terminals.load() == 1);
 
     /**
-     * Connect 已经进入 CoDial 后销毁公开句柄；只允许入口持有的 State 保活。
+     * Connect 已经进入 source Connect 后销毁公开句柄；只允许入口持有的 State 保活。
      */
     Endpoint listener(true);
     Host connecting;
@@ -746,7 +746,7 @@ using Pool = redis::CoRedisPool;
 std::shared_ptr<Pool> MakePool(Host& host, std::size_t connections, std::size_t max_waiters)
 {
     Pool::PoolOptions opts{connections, max_waiters};
-    auto value = Pool::Create(host.engine, Loopback(), opts);
+    auto value = Pool::Create(host.source, Loopback(), opts);
     CHECK(value);
     return std::move(value).value();
 }
@@ -911,7 +911,7 @@ void CloseOptionsCase()
         },
         3);
     Host host;
-    auto created = redis::CoRedisPool::Create(host.engine, backend.address, {1, 2});
+    auto created = redis::CoRedisPool::Create(host.source, backend.address, {1, 2});
     CHECK(created);
     auto pool = std::move(created).value();
     CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));
@@ -1013,7 +1013,7 @@ void CloseOptionsCase()
      * Graceful 超时保留首因；显式 Immediate 升级和后续 Graceful 都不能覆盖它，
      * 在借出责任未归还时，升级后的 Graceful 返回首因而不是继续等待。
      */
-    auto upgrade_created = redis::CoRedisPool::Create(host.engine, backend.address, {1, 1});
+    auto upgrade_created = redis::CoRedisPool::Create(host.source, backend.address, {1, 1});
     CHECK(upgrade_created);
     auto upgrade_pool = std::move(upgrade_created).value();
     CHECK(host.Call([&] { return bbt_co_await upgrade_pool->Connect(Until()); }));
@@ -1110,7 +1110,7 @@ void CloseOptionsCase()
          */
         int observed_pool = -1;
         {
-            auto first_cause_created = redis::CoRedisPool::Create(host.engine, backend.address, {1, 1});
+            auto first_cause_created = redis::CoRedisPool::Create(host.source, backend.address, {1, 1});
             CHECK(first_cause_created);
             auto first_cause_pool = std::move(first_cause_created).value();
             CHECK(host.Call([&] { return bbt_co_await first_cause_pool->Connect(Until()); }));

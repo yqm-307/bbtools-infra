@@ -25,7 +25,7 @@ struct Fixture {
         options.limits.max_connections = maximum;
         options.limits.max_keepalive_connections = 1;
         options.limits.keepalive_expiry = std::nullopt;
-        auto made = http::Client::Create(host.engine, options);
+        auto made = http::Client::Create(host.source, options);
         CHECK(made);
         client = made.value();
     }
@@ -121,7 +121,7 @@ void Protocol(const std::string& mode)
         http::ClientOptions options;
         options.base_url = f.peer.base_url();
         options.max_body_bytes = 3;
-        auto small = http::Client::Create(f.host.engine, options);
+        auto small = http::Client::Create(f.host.source, options);
         CHECK(small);
         auto rejected = f.host.Call([&] { return bbt_co_await small.value()->Get("/large", {}, Until()); });
         ExpectCode(rejected, ErrorCode::ProtocolError);
@@ -187,7 +187,7 @@ void InputBoundary()
         && all_disabled.write_timeout == std::chrono::milliseconds::max()
         && all_disabled.pool_timeout == std::chrono::milliseconds::max());
     all_disabled.SetTimeout(1s).DisableTimeout();
-    auto unlimited = http::Client::Create(f.host.engine, all_disabled);
+    auto unlimited = http::Client::Create(f.host.source, all_disabled);
     CHECK(unlimited);
     auto unlimited_request = unlimited.value()->BuildRequest("GET", f.peer.base_url(), {});
     CHECK(unlimited_request && unlimited_request.value().read_timeout == std::chrono::milliseconds::max());
@@ -196,7 +196,7 @@ void InputBoundary()
     for (const auto invalid : {0ms, -1ms}) {
         auto bad = defaults;
         bad.SetReadTimeout(invalid);
-        auto created = http::Client::Create(f.host.engine, bad);
+        auto created = http::Client::Create(f.host.source, bad);
         ExpectCode(created, ErrorCode::InvalidArgument);
         override.SetReadTimeout(invalid);
         ExpectCode(f.client->BuildRequest("GET", "/invalid", override), ErrorCode::InvalidArgument);
@@ -222,7 +222,7 @@ void InputBoundary()
         == bbt::coroutine::Deadline::max());
     http::ClientOptions bad_defaults;
     bad_defaults.headers = {{"X-Test", "safe\r\nInjected: yes"}};
-    CHECK(!http::Client::Create(f.host.engine, bad_defaults));
+    CHECK(!http::Client::Create(f.host.source, bad_defaults));
     CHECK(!f.client->BuildRequest("BAD METHOD", "/", {}));
     CHECK(!f.client->BuildRequest("GET", "http://127.0.0.1:80garbage/", {}));
     CHECK(!f.client->BuildRequest("GET", "/with space", {}));
@@ -270,7 +270,7 @@ void Quotas()
     http::ClientOptions options;
     options.base_url = f.peer.base_url();
     options.max_request_body_bytes = 3;
-    auto bounded = http::Client::Create(f.host.engine, options);
+    auto bounded = http::Client::Create(f.host.source, options);
     CHECK(bounded);
 
     /* 恰好达到上限时仍须送出完整请求；随后用同一连接池验证超限拒绝。 */
@@ -319,7 +319,7 @@ void Quotas()
 
     options.max_request_body_bytes.reset();
     options.max_header_bytes = 64;
-    auto header_bounded = http::Client::Create(f.host.engine, options);
+    auto header_bounded = http::Client::Create(f.host.source, options);
     CHECK(header_bounded);
     f.peer.set_canned([](const HttpPeer::Recorded&) {
         return std::string("HTTP/1.1 200 OK\r\nX-Large: ") + std::string(80, 'x') + "\r\nContent-Length: 2\r\n\r\nok";
@@ -335,12 +335,12 @@ void Quotas()
 
     http::ClientOptions invalid;
     invalid.max_request_body_bytes = 0;
-    CHECK(!http::Client::Create(f.host.engine, invalid));
+    CHECK(!http::Client::Create(f.host.source, invalid));
     invalid.max_request_body_bytes.reset();
     invalid.max_header_bytes = 0;
-    CHECK(!http::Client::Create(f.host.engine, invalid));
+    CHECK(!http::Client::Create(f.host.source, invalid));
     invalid.max_header_bytes = std::numeric_limits<std::uint64_t>::max();
-    CHECK(!http::Client::Create(f.host.engine, invalid));
+    CHECK(!http::Client::Create(f.host.source, invalid));
     (void)bounded.value()->Close(bbt::infra::CloseOptions::Immediate());
     (void)header_bounded.value()->Close(bbt::infra::CloseOptions::Immediate());
     f.Finish();
@@ -526,7 +526,7 @@ void AbandonHoldsInflight()
 
         ServerHost(http::ServerHandler handler, http::ServerOptions options)
         {
-            auto made = http::Server::Create(engine, std::move(handler), options);
+            auto made = http::Server::Create(MakeTcpAcceptor(engine), std::move(handler), options);
             CHECK(made);
             server = std::move(made).value();
             net::EngineConfig config;

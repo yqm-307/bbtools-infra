@@ -10,7 +10,7 @@ namespace wire = boost::beast::http;
 
 namespace {
 struct ServerHost {
-    std::shared_ptr<net::Engine> engine{net::Engine::Create(std::shared_ptr<net::RawHandler>{})};
+    std::shared_ptr<net::Engine> engine;
     std::shared_ptr<http::Server> server;
     std::thread runner;
     std::error_code run_error;
@@ -21,10 +21,20 @@ struct ServerHost {
         http::ServerOptions options = {},
         bool start = true,
         std::int64_t outbound = 1024 * 1024,
-        unsigned loops = 1)
+        unsigned loops = 1,
+        std::size_t handoff_capacity = 16)
     {
+
+        /**
+         * 无 handoff 时用 raw handler 保证 Engine 仍能绑定 listener。
+         */
+        engine = net::Engine::Create(handoff_capacity == 0 ? std::make_shared<net::RawHandler>() : nullptr);
         Access::ClearConnectInjection(*engine);
-        auto made = http::Server::Create(engine, std::move(handler), options);
+        auto acceptor = std::make_shared<net::TcpServer>(engine);
+        if (handoff_capacity != 0) {
+            CHECK(!acceptor->EnableAcceptHandoff(handoff_capacity));
+        }
+        auto made = http::Server::Create(acceptor, std::move(handler), options);
         CHECK(made);
         server = std::move(made).value();
         CHECK(engine->Phase() == net::EnginePhase::Idle);
@@ -618,11 +628,21 @@ void IncomingDeadline()
     host.Finish();
 }
 
+void StartWithoutAcceptHandoff()
+{
+    ServerHost host(Echo(), {}, false, 1024 * 1024, 1, 0);
+    CHECK(host.address.Port() != 0);
+    const auto started = host.server->Start();
+    ExpectCode(started, ErrorCode::InvalidContext);
+    CHECK(host.server->Stats().tasks == 0);
+    CHECK(!host.server->CloseReason());
+}
+
 void StartAndCapacity()
 {
     {
         auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
-        auto made = http::Server::Create(engine, Echo());
+        auto made = http::Server::Create(MakeTcpAcceptor(engine), Echo());
         CHECK(made && engine->Phase() == net::EnginePhase::Idle);
         ExpectCode(made.value()->Start(), ErrorCode::InvalidContext);
         CHECK(made.value()->Stats().tasks == 0);
@@ -633,9 +653,8 @@ void StartAndCapacity()
     }
     http::ServerOptions options;
     options.limits.max_connections = 1;
-    options.handoff_capacity = 1;
     options.limits.incoming_timeout = 200ms;
-    ServerHost host(Echo(), options, false);
+    ServerHost host(Echo(), options, false, 1024 * 1024, 1, 1);
     http::ServerTestAccess::FailNextTask(*host.server);
     ExpectCode(host.server->Start(), ErrorCode::RuntimeUnavailable);
     CHECK(host.server->Stats().tasks == 0);
@@ -648,7 +667,7 @@ void StartAndCapacity()
     ExpectCode(host.server->Start(), ErrorCode::Closed);
     host.Finish();
     {
-        ServerHost next(Echo(), options);
+        ServerHost next(Echo(), options, true, 1024 * 1024, 1, 1);
         ExpectCode(next.server->Start(), ErrorCode::Closed);
         http::ServerTestAccess::FailNextTask(*next.server);
         Peer first(next.address);
@@ -669,9 +688,8 @@ void PhysicalCapacity()
     NativeGate gate;
     http::ServerOptions options;
     options.limits.max_connections = 1;
-    options.handoff_capacity = 1;
     options.limits.incoming_timeout = 3s;
-    ServerHost host(Echo(), options, true, 1024 * 1024, 2);
+    ServerHost host(Echo(), options, true, 1024 * 1024, 2, 1);
     OpenOnExit cleanup{gate};
     Access::SetShutdownBarrierOnce(*host.engine, [&] { gate.PauseOnce(); });
     Peer first(host.address);
@@ -981,6 +999,8 @@ int Run(int argc, char** argv)
             IncomingDeadline();
         } else if (name == "server_start_capacity") {
             StartAndCapacity();
+        } else if (name == "server_start_without_accept_handoff") {
+            StartWithoutAcceptHandoff();
         } else if (name == "server_physical_capacity") {
             PhysicalCapacity();
         } else if (name == "server_inflight_limit") {

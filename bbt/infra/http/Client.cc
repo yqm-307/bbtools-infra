@@ -401,10 +401,9 @@ RequestOptions& RequestOptions::DisablePoolTimeout() noexcept
  * State：公开句柄复制 state 后挂起，恢复后不再访问公开对象（仓内同范式）。
  */
 struct Client::State {
-    State(std::shared_ptr<net::Engine> engine_arg, ClientOptions options_arg)
-        : engine(std::move(engine_arg))
-        , options(std::move(options_arg))
-        , pool(engine, options.limits, options.max_body_bytes, options.max_header_bytes)
+    State(std::shared_ptr<net::ISource> source, ClientOptions options_arg)
+        : options(std::move(options_arg))
+        , pool(std::move(source), options.limits, options.max_body_bytes, options.max_header_bytes)
     {
     }
 
@@ -416,15 +415,14 @@ struct Client::State {
     static bbt_co_async(result<Response>)
         Send(std::shared_ptr<State> state, const PreparedRequest& request, const CallOptions& call);
 
-    const std::shared_ptr<net::Engine> engine;
     const ClientOptions options;
     detail::ConnectionPool pool;
 };
 
-result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<net::Engine> engine, ClientOptions options)
+result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<net::ISource> source, ClientOptions options)
 {
-    if (!engine || engine->Phase() == net::EnginePhase::Stopped) {
-        return result<std::shared_ptr<Client>>::err(InvalidArgument("engine required (client 不自建执行底座)"));
+    if (!source || source->IsStopped()) {
+        return result<std::shared_ptr<Client>>::err(InvalidArgument("a non-stopped connection source is required"));
     }
     if (options.limits.max_connections == 0) {
         return result<std::shared_ptr<Client>>::err(
@@ -466,7 +464,7 @@ result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<net::Engine> engi
         }
     }
     return result<std::shared_ptr<Client>>::ok(
-        std::shared_ptr<Client>(new Client(std::make_shared<State>(std::move(engine), std::move(options)))));
+        std::shared_ptr<Client>(new Client(std::make_shared<State>(std::move(source), std::move(options)))));
 }
 
 Client::Client(std::shared_ptr<State> state) noexcept

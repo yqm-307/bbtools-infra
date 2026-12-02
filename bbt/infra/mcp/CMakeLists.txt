@@ -81,7 +81,7 @@ endif()
 
 # 公开头自给编译自检：公开头各自单独成 TU（detail/schema 内部头不列入）。
 # McpHttpTransport.hpp 经 bbt_infra_mcp_http（HTTP_NET 路径）单独 selfcheck——
-# 它引用 http::Server/net::Engine 类型，不能进 mcp_stdio 的闭包。
+# 它引用 http::Server/net::IAcceptor 类型，不能进 mcp_stdio 的闭包。
 set(_mcp_headers JsonValue.hpp McpTypes.hpp McpServer.hpp McpStdioTransport.hpp)
 set(_mcp_selfcheck_srcs "")
 foreach(_hdr IN LISTS _mcp_headers)

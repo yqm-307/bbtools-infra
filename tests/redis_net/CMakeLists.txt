@@ -1,3 +1,8 @@
+add_executable(Test_redis_net_tls Test_redis_net_tls.cc)
+target_link_libraries(Test_redis_net_tls PRIVATE bbt::infra_redis_net bbt_infra_tls_test_support)
+add_test(NAME redis_net.tls_roundtrip COMMAND Test_redis_net_tls)
+set_tests_properties(redis_net.tls_roundtrip PROPERTIES TIMEOUT 20 LABELS "unit")
+
 add_executable(Test_redis_net_contract Test_redis_net_contract.cc)
 target_link_libraries(Test_redis_net_contract PRIVATE bbt::infra_redis_net hiredis::hiredis)
 target_compile_options(Test_redis_net_contract PRIVATE -Wall -Wextra -Wpedantic)

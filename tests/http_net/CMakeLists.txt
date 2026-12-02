@@ -1,3 +1,8 @@
+add_executable(Test_http_net_tls Test_http_net_tls.cc)
+target_link_libraries(Test_http_net_tls PRIVATE bbt::infra_http_net bbt_infra_tls_test_support)
+add_test(NAME http_net.tls_roundtrip COMMAND Test_http_net_tls)
+set_tests_properties(http_net.tls_roundtrip PROPERTIES TIMEOUT 20 LABELS "unit")
+
 # http_net 契约测试：单可执行 + 用例名分发（case-dispatch 约定见
 # tests/README.md；命名与 label 约定见 docs/conventions.md §6）。
 add_executable(Test_http_net_contract Test_http_net_contract.cc)
@@ -26,6 +31,7 @@ target_compile_options(Test_http_net_server PRIVATE -Wall -Wextra -Wpedantic)
 foreach(_case server_wire server_stop_authorization server_reply_drain server_close_timeout
         server_shutdown_drain server_shutdown_timeout server_shutdown_interrupted_by_close
         server_security server_incoming_deadline server_start_capacity server_physical_capacity server_inflight_limit
+        server_start_without_accept_handoff
         server_pipeline_order server_pipeline_close_immediate server_pipeline_parse_failure server_pipeline_disconnect)
     add_test(NAME http.net.${_case} COMMAND Test_http_net_server ${_case})
     set_tests_properties(http.net.${_case} PROPERTIES TIMEOUT 30 LABELS "unit")

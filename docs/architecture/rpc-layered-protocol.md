@@ -53,7 +53,7 @@ codec/PositionalCodec.hpp                   payload 位置参数 codec，不被�
 
 客户端与服务端均通过 `Close(const CloseOptions&)` 关闭。模式、首因、绝对期限与物理回收遵循[统一关闭契约](close-options-contract.md)。
 
-RPC 服务端排空已接纳的请求、回复、lease 与写责任。Graceful 到期时返回 `TimedOut` 并保留在途责任。`wait_release` 在同一期限内等待本对象责任退出及真实 `Released`，不等待共享 Engine 退出。执行域和调用示例见 [RPC 指南](../guides/rpc-net.md)。
+RPC 服务端排空已接纳的请求、回复、lease 与写责任。Graceful 到期时返回 `TimedOut` 并保留在途责任。`wait_release` 在同一期限内等待本对象责任退出及真实 `Released`，不等待 source/acceptor 背后的共享网络执行域退出。执行域和调用示例见 [RPC 指南](../guides/rpc-net.md)。
 
 - 会话 owner 在拨号前占 `MaxSessions`，成功安装后由 link 租约接管；被替换的 link 只退出路由索引，仍占额度直到收口。未安装的出站连接及已提交但未交付的拨号由原占位保留回收凭据；未回收的同地址拨号不新建。
 - 服务端从 `CoAccept` 成功交付起负责入站连接。握手安装时同一事务将连接交给会话 owner 并登记服务端 link 租约，握手任务仍须退出；未安装的连接由握手台账保留到释放。服务端 `MaxConnections` 覆盖握手和入站 link 退役期；超额或封口竞态下，至多额外保留一条已交付、待拒绝连接，未释放前不再领取新的连接。未交付的 accept 仍由 net 负责。

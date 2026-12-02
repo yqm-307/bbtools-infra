@@ -31,11 +31,12 @@
  *     未服务 revision 拒绝）。无 session profile：与 modern 同一条 POST 管线，
  *     无 GET 流、无会话表、无重放。
  *
- * 生命周期：Create 要求 server 已 Start、engine 为 Idle（与 http::Server 同一
- * 规则）；Start 要求 engine Running 且有监听。transport 持 server 强引用，core
+ * 生命周期：Create 要求 server 已 Start、acceptor 由宿主在 Engine::Run 前完成
+ * handoff 装配；Start 要求 acceptor 正在运行且有监听。
+ * transport 持 server 强引用，core
  * 对 transport 只经会话 sink 弱引用（无环）。`Close(CloseOptions)`、`Close(Immediate)`
  * 与 `Close(wait_release=true)` 与 http::Server 同一契约，直接委托内部 server：逻辑封口/在途
- * 请求排空由 server 承担，本层不重复实现等待；Close 不关 Engine、幂等、取消每个
+ * 请求排空由 server 承担，本层不重复实现等待；Close 不关宿主执行域、幂等、取消每个
  * 活动流源一次（http::Server 的 session 收口完成）。
  * 断连驱动订阅结束（HTTP 帧取消不支持，连接终止经 EndAllSubscriptions 结束本会话
  * 订阅）。
@@ -61,7 +62,7 @@
 #include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mcp/McpServer.hpp>
-#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/IAcceptor.hpp>
 
 namespace bbt::infra {
 namespace http {
@@ -137,28 +138,29 @@ struct McpHttpOptions {
  * @brief MCP Streamable HTTP transport：POST /mcp 的 modern + legacy 路由。
  *
  * 持 server 强引用，core 对 transport 只经会话 sink 弱引用（无环）；收口与
- * http::Server 同一契约，不关共享 Engine。
+ * http::Server 同一契约，不关闭 acceptor 背后的共享网络执行域。
  */
 class McpHttpTransport {
 public:
     /**
      * @brief 校验 options（白名单/字节/期限全为正且有限）并创建内部 streaming http::Server。
      *
-     * engine 必须 Idle；http limits.max_body_bytes 收紧到 options.max_body_bytes。失败不留
+     * acceptor 必须绑定宿主 Engine，且宿主须在 Engine Run 前配置接纳交接；
+     * http limits.max_body_bytes 收紧到 options.max_body_bytes。失败不留
      * 半装配 transport。
      * @param server 已 Start 的服务实例
-     * @param engine 应用独占并推进的 net::Engine
+     * @param acceptor 宿主装配并推进的入站 TCP 接纳角色
      * @param options 安全门禁、请求体上限与 SSE 流配额
      * @return transport 或装配失败原因
      */
     static result<std::shared_ptr<McpHttpTransport>> Create(
         std::shared_ptr<McpServer> server,
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::IAcceptor> acceptor,
         McpHttpOptions options);
     ~McpHttpTransport();
 
     /**
-     * @brief 开始接纳（一次性；要求 engine Running 且有监听地址，与 http::Server::Start 同契约）。
+     * @brief 开始接纳（一次性；要求 acceptor 正在运行且有监听地址，与 http::Server::Start 同契约）。
      *
      * 默认要求所有监听地址为 loopback（127.0.0.0/8、::1、Unix）；任一非 loopback 监听地址
      * 且未显式 opt-in（McpHttpOptions::allow_non_loopback）→ ErrorCode::UnsupportedRoute
@@ -172,7 +174,7 @@ public:
      *
      * Close 逻辑封口并按模式等待在途请求：Graceful 到写终态，Immediate 直接失败在途并取消
      * 每流源一次；wait_release=true 在同一 Close 内等物理回收到同一期限（listener 停止、
-     * callback/源销毁、连接 Released）。Close(Immediate) 任意域非阻塞封口。均不关共享 Engine。
+     * callback/源销毁、连接 Released）。Close(Immediate) 任意域非阻塞封口。均不关闭 acceptor 背后的共享网络执行域。
      * @param options 模式、首因与优雅关闭的有限绝对期限
      */
     result<void> Close(const CloseOptions& options = {});

@@ -15,11 +15,11 @@ CoRpcClient::CoRpcClient(std::shared_ptr<SessionOwnerState> owner) noexcept
 {
 }
 
-result<std::shared_ptr<CoRpcClient>> CoRpcClient::Create(std::shared_ptr<net::Engine> engine, ClientOptions options)
+result<std::shared_ptr<CoRpcClient>> CoRpcClient::Create(std::shared_ptr<net::ISource> source, ClientOptions options)
 {
     using R = result<std::shared_ptr<CoRpcClient>>;
-    if (!engine) {
-        return R::err(Err(ErrorCode::InvalidArgument, "engine required"));
+    if (!source) {
+        return R::err(Err(ErrorCode::InvalidArgument, "source required"));
     }
     if (auto valid = options.Validate(); !valid) {
         return R::err(valid.error());
@@ -28,7 +28,7 @@ result<std::shared_ptr<CoRpcClient>> CoRpcClient::Create(std::shared_ptr<net::En
         return R::err(Err(ErrorCode::UnsupportedRoute, "no verifier: trusted-network plaintext required"));
     }
     auto owner = std::make_shared<SessionOwnerState>();
-    owner->engine = std::move(engine);
+    owner->source = std::move(source);
     owner->options = std::move(options);
     return R::ok(
         bbt::coroutine::MakeCoObject<CoRpcClient>("infra.rpc.CoRpcClient", owner->options.LocalIdentity(), [&] {

@@ -36,9 +36,10 @@ struct ServerHost {
         int send_buffer = 4096,
         bool ordinary = false)
     {
+        auto acceptor = MakeTcpAcceptor(engine);
         auto made =
             ordinary ? http::Server::Create(
-                           engine,
+                           acceptor,
                            [handler = std::move(handler)](IncomingCallContext context, http::IncomingRequest request) {
                                auto reply = handler(std::move(context), std::move(request));
                                if (!reply) {
@@ -47,7 +48,7 @@ struct ServerHost {
                                return result<http::Response>::ok(std::get<http::Response>(std::move(reply).value()));
                            },
                            options)
-                     : http::Server::CreateStreaming(engine, std::move(handler), options, streaming);
+                     : http::Server::CreateStreaming(acceptor, std::move(handler), options, streaming);
         CHECK(made);
         server = std::move(made).value();
         CHECK(engine->Phase() == net::EnginePhase::Idle);

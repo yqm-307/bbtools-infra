@@ -14,6 +14,8 @@
 #include <bbt/infra/rpc/SessionCodec.hpp>
 #include <bbt/infra/rpc/Stats.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 

@@ -11,8 +11,6 @@
 
 #include <bbt/infra/NetError.hpp>
 #include <bbt/infra/detail/CloseWait.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
-#include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/ICoConnection.hpp>
 #include "detail/RedisDetail.hpp"
 
@@ -71,7 +69,7 @@ const char* CauseName(ErrorCode code)
 
 /**
  * 底层分类交给公共桥 NetToError；closed/runtime_unavailable 是 Redis
- * 客户端自身事实（close 封口、engine 非 Running），桥无从知晓，仍在此覆盖。
+ * 客户端自身封口及未接纳的建连失败，由调用方补充分类。
  */
 Error NetError(std::error_code code, bool closed, bool runtime_unavailable = false)
 {
@@ -147,15 +145,15 @@ bool ExpectedReply(const std::string& command, const RawReply& reply, bool set_n
 
 struct CoRedisCli::State {
 
-    /**
+    /*
      * mutex 保护接纳/发布/封口；活动操作独占 reader，Close 在 busy 时不能释放它。
-     * 这一个位置同时串行化 Connect 与五个命令，锁永不跨 CoDial/Write/Read。
+     * 这一个位置同时串行化 Connect 与五个命令，锁永不跨 Connect/Write/Read。
      */
     std::mutex mutex;
-    const std::shared_ptr<net::Engine> engine;
+    const std::shared_ptr<net::ISource> source;
     const net::Address address;
     const RedisHandshake handshake;
-    net::Connection connection;
+    std::shared_ptr<net::ICoConnection> connection;
     Reader reader{redisReaderCreate(), &redisReaderFree};
     std::vector<net::ReclaimReceipt> reclaims;
     std::optional<Error> close_reason;
@@ -163,8 +161,8 @@ struct CoRedisCli::State {
     bool busy{false};
     bool broken{false};
 
-    State(std::shared_ptr<net::Engine> target, net::Address endpoint, RedisHandshake shake)
-        : engine(std::move(target))
+    State(std::shared_ptr<net::ISource> target, net::Address endpoint, RedisHandshake shake)
+        : source(std::move(target))
         , address(std::move(endpoint))
         , handshake(std::move(shake))
     {
@@ -183,6 +181,13 @@ struct CoRedisCli::State {
         }
     };
 
+    void CloseConnectionLocked()
+    {
+        if (connection) {
+            (void)connection->Close();
+        }
+    }
+
     /**
      * 仅活动操作调用；先退役整条流，再发布失败。迟到回复永不进入下一次命令。
      */
@@ -191,7 +196,7 @@ struct CoRedisCli::State {
         {
             std::lock_guard<std::mutex> lock(mutex);
             broken = true;
-            (void)connection.Close();
+            CloseConnectionLocked();
             connection = {};
             reader.reset();
         }
@@ -217,19 +222,19 @@ struct CoRedisCli::State {
                 /**
              * 已健康连接的幂等 Connect 不触碰 reader，也不占活动位置。
              */
-                if (!broken && connection.Valid() && !connection.Closed()) {
+                if (!broken && connection && !connection->IsClosed()) {
                     return result<void>::ok();
                 }
                 if (busy) {
                     return result<void>::err(BusyError());
                 }
                 busy = true;
-                (void)connection.Close();
+                CloseConnectionLocked();
                 connection = {};
             }
             Active active{*this};
-            auto dialed = engine->CoDial(address, {options.deadline});
-            net::Connection local;
+            auto dialed = source->Connect(address, {options.deadline});
+            std::shared_ptr<net::ICoConnection> local;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 reclaims.erase(
@@ -238,12 +243,19 @@ struct CoRedisCli::State {
                     reclaims.end());
                 reclaims.push_back(dialed.reclaim);
                 if (closed) {
-                    (void)dialed.connection.Close();
+                    if (dialed.connection) {
+                        (void)dialed.connection->Close();
+                    }
                     return result<void>::err(ClosedError());
                 }
                 if (dialed.error) {
-                    return result<void>::err(
-                        NetError(dialed.error, false, engine->Phase() != net::EnginePhase::Running));
+
+                    /*
+                     * A source reports runtime availability without exposing Engine. A running source
+                     * may still reject delivery after the post was attempted, which remains Cancelled.
+                     */
+                    const bool unavailable = !source->IsRunning() && dialed.error == std::errc::operation_canceled;
+                    return result<void>::err(NetError(dialed.error, false, unavailable));
                 }
 
                 /**
@@ -253,11 +265,11 @@ struct CoRedisCli::State {
                     reader.reset(redisReaderCreate());
                 }
                 if (!reader) {
-                    (void)dialed.connection.Close();
+                    (void)dialed.connection->Close();
                     return result<void>::err(MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
                 }
                 broken = false;
-                connection = dialed.connection.Raw();
+                connection = std::move(dialed.connection);
 
                 /**
              * 握手全程用锁内快照的本地句柄：Close 可能与握手 I/O 并发，不在
@@ -283,7 +295,7 @@ struct CoRedisCli::State {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     broken = true;
-                    (void)connection.Close();
+                    CloseConnectionLocked();
                     connection = {};
                     reader.reset();
                 }
@@ -298,7 +310,7 @@ struct CoRedisCli::State {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (closed) {
                     broken = true;
-                    (void)connection.Close();
+                    CloseConnectionLocked();
                     connection = {};
                     reader.reset();
                     return result<void>::err(ClosedError());
@@ -314,7 +326,8 @@ struct CoRedisCli::State {
      * 快照的本地句柄，握手期间不再访问共享成员 connection。
      */
 
-    bbt_co_async(result<void>) RunHandshake(const CallOptions& options, const net::Connection& local)
+    bbt_co_async(result<void>)
+        RunHandshake(const CallOptions& options, const std::shared_ptr<net::ICoConnection>& local)
     {
         return bbt_co_bind([this, options, local]() -> result<void> {
             if (!handshake.password.empty()) {
@@ -350,7 +363,7 @@ struct CoRedisCli::State {
         std::vector<std::string> args,
         const CallOptions& options,
         bool set_nil_ok,
-        net::Connection local)
+        std::shared_ptr<net::ICoConnection> local)
     {
         return bbt_co_bind([this, args = std::move(args), options, set_nil_ok, local]() mutable -> result<RawReply> {
             std::vector<const char*> argv;
@@ -368,12 +381,11 @@ struct CoRedisCli::State {
             }
             const std::string command(formatted, static_cast<std::size_t>(size));
             const bbt::coroutine::WaitOptions wait{options.deadline};
-            net::CoTcpConnection co{local};
             // 编码耗尽预算时必须在 Write 接纳命令前返回。
             if (std::chrono::steady_clock::now() >= options.deadline) {
                 return result<RawReply>::err(MakeError(ErrorCode::TimedOut, "redis: deadline expired before write"));
             }
-            const auto [sent, write_error] = co.Write(command, wait);
+            const auto [sent, write_error] = local->Write(command, wait);
             if (write_error) {
                 bool sealed;
                 {
@@ -394,7 +406,7 @@ struct CoRedisCli::State {
          * Read 交付一次可用字节而非一条 RESP 帧。整个循环复用同一个绝对 deadline。
          */
             for (;;) {
-                auto [read_data, read_error] = co.Read(wait);
+                auto [read_data, read_error] = local->Read(wait);
                 if (bool(read_error)) {
                     bool sealed;
                     {
@@ -485,7 +497,7 @@ struct CoRedisCli::State {
                     return result<RawReply>::err(MakeError(ErrorCode::InvalidArgument, "redis: empty key or field"));
                 }
             }
-            net::Connection local;
+            std::shared_ptr<net::ICoConnection> local;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (closed) {
@@ -494,21 +506,21 @@ struct CoRedisCli::State {
                 if (busy) {
                     return result<RawReply>::err(BusyError());
                 }
-                if (broken || (connection.Valid() && connection.Closed())) {
+                if (broken || (connection && connection->IsClosed())) {
                     broken = true;
-                    (void)connection.Close();
+                    CloseConnectionLocked();
                     reader.reset();
                     return result<RawReply>::err(
                         MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
                 }
-                if (!connection.Valid()) {
+                if (!connection) {
                     return result<RawReply>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
                 }
                 busy = true;
                 local = connection;
             }
             Active active{*this};
-            if (local.ReadableBytes() != 0) {
+            if (local->Status().readable_bytes != 0) {
                 return result<RawReply>::err(Fail(ProtocolError(), false));
             }
             return bbt_co_await RedisRoundtrip(std::move(args), options, set_nil_ok, std::move(local));
@@ -526,26 +538,26 @@ CoRedisCli::~CoRedisCli() noexcept
     (void)Close();
 }
 
-result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(std::shared_ptr<net::Engine> engine, net::Address address)
+result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(std::shared_ptr<net::ISource> source, net::Address address)
 {
-    return Create(std::move(engine), std::move(address), RedisHandshake{});
+    return Create(std::move(source), std::move(address), RedisHandshake{});
 }
 
 result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::ISource> source,
     net::Address address,
     RedisHandshake handshake)
 {
-    if (!engine || !address.Valid()
+    if (!source || !address.Valid()
         || (address.Family() != net::AddressFamily::IPv4 && address.Family() != net::AddressFamily::IPv6)) {
         return result<std::shared_ptr<CoRedisCli>>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis: Engine and IP address required"));
+            MakeError(ErrorCode::InvalidArgument, "redis: source and IP address required"));
     }
     if (handshake.database < -1 || handshake.database > kMaxDatabase) {
         return result<std::shared_ptr<CoRedisCli>>::err(
             MakeError(ErrorCode::InvalidArgument, "redis: handshake database out of range"));
     }
-    auto state = std::make_shared<State>(std::move(engine), std::move(address), std::move(handshake));
+    auto state = std::make_shared<State>(std::move(source), std::move(address), std::move(handshake));
     if (!state->reader) {
         return result<std::shared_ptr<CoRedisCli>>::err(
             MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
@@ -564,7 +576,7 @@ void CoRedisCli::_CloseConnection(Error reason) noexcept
      * 与接纳和连接发布共用短锁的线性化点。
      */
     state->closed = true;
-    (void)state->connection.Close();
+    state->CloseConnectionLocked();
     if (!state->busy) {
         state->reader.reset();
     }
@@ -574,7 +586,7 @@ bool CoRedisCli::StreamHealthy() const noexcept
 {
     const auto state = state_;
     std::lock_guard<std::mutex> lock(state->mutex);
-    return !state->closed && !state->broken && state->connection.Valid() && !state->connection.Closed();
+    return !state->closed && !state->broken && state->connection && !state->connection->IsClosed();
 }
 
 bool CoRedisCli::IsClosed() const noexcept
@@ -879,9 +891,9 @@ bool CoRedisCli::Released() const noexcept
 {
     const auto state = state_;
     std::lock_guard<std::mutex> lock(state->mutex);
-    return !state->busy && state->connection.Released()
-           && std::all_of(
-               state->reclaims.begin(), state->reclaims.end(), [](const auto& receipt) { return receipt.Released(); });
+    return !state->busy && std::all_of(state->reclaims.begin(), state->reclaims.end(), [](const auto& receipt) {
+        return receipt.Released();
+    });
 }
 
 std::optional<Error> CoRedisCli::CloseReason() const noexcept

@@ -7,6 +7,8 @@
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 #include <bbt/coroutine/coroutine.hpp>
 
 #include <atomic>
@@ -99,7 +101,11 @@ int bbtco_main()
      */
     auto peer_requests = std::make_shared<std::atomic<unsigned>>(0u);
     auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
-    auto made = http::Server::Create(engine, [peer_requests](IncomingCallContext ctx, http::IncomingRequest request) {
+    auto source = std::make_shared<net::TcpClient>(engine);
+    auto acceptor = std::make_shared<net::TcpServer>(engine);
+    Check(source->GetDomain().SameDomain(acceptor->GetDomain()), "shared network domain");
+    Check(!acceptor->EnableAcceptHandoff(16), "accept handoff configuration");
+    auto made = http::Server::Create(acceptor, [peer_requests](IncomingCallContext ctx, http::IncomingRequest request) {
         return Handle(std::move(ctx), std::move(request), *peer_requests);
     });
     Check(static_cast<bool>(made), "Server Create");
@@ -128,11 +134,11 @@ int bbtco_main()
     Check(static_cast<bool>(server_ready), "server Engine ready");
     Check(static_cast<bool>(server->Start()), "Server Start");
     std::vector<net::Address> addresses;
-    Check(!engine->LocalAddresses(addresses) && addresses.size() == 1, "bound address");
+    Check(!acceptor->LocalAddresses(addresses) && addresses.size() == 1, "bound address");
 
     http::ClientOptions options;
     options.base_url = "http://127.0.0.1:" + std::to_string(addresses.front().Port());
-    auto created = http::Client::Create(engine, options);
+    auto created = http::Client::Create(source, options);
     Check(static_cast<bool>(created), "Client Create");
     auto client = std::move(created).value();
 

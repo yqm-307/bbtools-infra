@@ -576,7 +576,7 @@ Fixture MakeClient(
     http::ClientOptions options;
     options.limits.max_connections = 8;
     options.SetTimeout(5s);
-    auto created_http = http::Client::Create(host.engine, std::move(options));
+    auto created_http = http::Client::Create(host.source, std::move(options));
     CHECK(created_http);
     consul::Options consul_options;
     consul_options.agent_url = agent_url;
@@ -627,7 +627,7 @@ void CaseValidation(Host& host)
           "http://127.0.0.1:8500/v1",
           "127.0.0.1:8500"}) {
         http::ClientOptions options;
-        auto created_http = http::Client::Create(host.engine, std::move(options));
+        auto created_http = http::Client::Create(host.source, std::move(options));
         CHECK(created_http);
         consul::Options consul_options;
         consul_options.agent_url = url;
@@ -641,7 +641,7 @@ void CaseValidation(Host& host)
      */
     {
         http::ClientOptions options;
-        auto created_http = http::Client::Create(host.engine, std::move(options));
+        auto created_http = http::Client::Create(host.source, std::move(options));
         CHECK(created_http);
         consul::Options consul_options;
         consul_options.agent_url = "http://127.0.0.1:8500";
@@ -656,7 +656,7 @@ void CaseValidation(Host& host)
      */
     {
         http::ClientOptions options;
-        auto created_http = http::Client::Create(host.engine, std::move(options));
+        auto created_http = http::Client::Create(host.source, std::move(options));
         CHECK(created_http);
         consul::Options consul_options;
         consul_options.agent_url = "http://127.0.0.1:8500";

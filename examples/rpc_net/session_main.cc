@@ -14,7 +14,10 @@
 #include <bbt/infra/rpc/CoRpcServer.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -77,7 +80,7 @@ struct Assembly {
     {
         rpc::ClientOptions co;
         co.SetLocalIdentity(identity).SetTrustedNetworkPlaintext(true);
-        auto made_client = rpc::CoRpcClient::Create(engine, co);
+        auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(engine), co);
         if (!made_client) {
             return false;
         }
@@ -89,8 +92,12 @@ struct Assembly {
         if (error) {
             return false;
         }
+        auto acceptor = std::make_shared<net::TcpServer>(engine);
+        if (acceptor->EnableAcceptHandoff(std::min<std::size_t>(so.MaxConnections(), 64))) {
+            return false;
+        }
         auto made = rpc::CoRpcServer::Create(
-            engine,
+            acceptor,
             client,
             [this](rpc::AdmissionItem&& item) -> bbt::infra::result<void> {
                 std::lock_guard<std::mutex> lock(mu);

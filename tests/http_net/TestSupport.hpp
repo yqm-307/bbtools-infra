@@ -8,6 +8,9 @@
  * HTTP 协议本身。
  */
 #include <bbt/infra/http/Client.hpp>
+#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
 #include <bbt/coroutine/coroutine.hpp>
@@ -161,6 +164,15 @@ struct Ledger {
     std::atomic<unsigned> completed{0};
 };
 
+inline std::shared_ptr<net::TcpServer> MakeTcpAcceptor(
+    const std::shared_ptr<net::Engine>& engine,
+    std::size_t handoff_capacity = 16)
+{
+    auto acceptor = std::make_shared<net::TcpServer>(engine);
+    CHECK(!acceptor->EnableAcceptHandoff(handoff_capacity));
+    return acceptor;
+}
+
 inline bool Drained(bool run_returned, net::EnginePhase phase, unsigned submitted, unsigned completed)
 {
     return run_returned && phase == net::EnginePhase::Stopped && submitted == completed;
@@ -172,12 +184,14 @@ inline bool Drained(bool run_returned, net::EnginePhase phase, unsigned submitte
 class Host {
 public:
     std::shared_ptr<net::Engine> engine;
+    std::shared_ptr<net::ISource> source;
     std::shared_ptr<Ledger> ledger{std::make_shared<Ledger>()};
     std::error_code run_error;
     std::atomic<bool> run_returned{false};
 
     Host()
         : engine(net::Engine::Create(std::shared_ptr<net::RawHandler>{}))
+        , source(std::make_shared<net::TcpClient>(engine))
     {
         Access::ClearConnectInjection(*engine);
         net::EngineConfig config;
