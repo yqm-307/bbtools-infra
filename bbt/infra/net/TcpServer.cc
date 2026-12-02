@@ -43,27 +43,9 @@ void TcpServer::StopAccepting() noexcept
     m_engine->RequestStopAccepting();
 }
 
-std::error_code TcpServer::Close(const CloseOptions& options) noexcept
-{
-    if (options.mode != CloseMode::Immediate || options.wait_release || options.reason)
-        return std::make_error_code(std::errc::invalid_argument);
-    StopAccepting();
-    return {};
-}
-
 bool TcpServer::AcceptingStopped() const noexcept
 {
     return m_engine->AcceptingStopped();
-}
-
-bool TcpServer::IsRunning() const noexcept
-{
-    return m_engine->Phase() == EnginePhase::Running;
-}
-
-bool TcpServer::IsDeliveryConfigured() const noexcept
-{
-    return m_engine->m_impl->IsAcceptHandoffConfigured();
 }
 
 std::error_code TcpServer::LocalAddresses(std::vector<Address>& out) const

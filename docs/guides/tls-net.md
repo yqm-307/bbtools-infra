@@ -37,7 +37,7 @@ class TlsAcceptor final : public IAcceptor {
 public:
     TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options);
     ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
-    // StopAccepting、Close、AcceptingStopped、IsRunning、IsDeliveryConfigured、LocalAddresses、GetDomain 转发给下层 acceptor
+    // StopAccepting、AcceptingStopped、LocalAddresses、GetDomain 转发给下层 acceptor
 };
 ```
 

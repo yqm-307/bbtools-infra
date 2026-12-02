@@ -191,10 +191,10 @@ public:
         StreamingOptions streaming = {});
 
     /**
-     * @brief 开始接纳：接纳角色运行、配置了连接交付且有绑定地址后调用。
+     * @brief 启动接纳任务：调度器已初始化且 acceptor 提供绑定地址后调用。
      *
-     * 一次性；登记失败封口并显式报错。
-     * @return 接纳条件不满足时返回 InvalidContext，登记失败时返回错误。
+     * 一次性；登记失败封口并显式报错。接纳执行失败由 Accept 返回并按服务端生命周期处理。
+     * @return 调度器、绑定地址或任务登记不可用时返回错误。
      */
     result<void> Start();
 

@@ -36,13 +36,7 @@ public:
 
     void StopAccepting() noexcept override;
 
-    std::error_code Close(const CloseOptions& options = {}) noexcept override;
-
     bool AcceptingStopped() const noexcept override;
-
-    bool IsRunning() const noexcept override;
-
-    bool IsDeliveryConfigured() const noexcept override;
 
     std::error_code LocalAddresses(std::vector<Address>& out) const override;
 

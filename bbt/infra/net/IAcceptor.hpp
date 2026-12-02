@@ -8,7 +8,6 @@
 #include <vector>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/ConnectionResult.hpp>
 #include <bbt/infra/net/RoleDomain.hpp>
@@ -36,29 +35,9 @@ public:
     virtual void StopAccepting() noexcept = 0;
 
     /**
-     * @brief 请求关闭 listener、唤醒接纳等待者并回收未交付资源；不关闭已交付连接。
-     *
-     * @param options 仅支持不等待且不带协议原因的 Immediate；其他输入在封口前拒绝。
-     * @return 空表示已请求封口，不代表物理完成；不支持的输入返回 invalid_argument。
-     */
-    virtual std::error_code Close(const CloseOptions& options = {}) noexcept = 0;
-
-    /**
      * @brief 观察 listener 已物理关闭且接纳等待者已唤醒；不是连接回收凭据。
      */
     virtual bool AcceptingStopped() const noexcept = 0;
-
-    /**
-     * @brief 观察接纳执行域是否已进入运行状态；不是接纳成功保证。
-     */
-    virtual bool IsRunning() const noexcept = 0;
-
-    /**
-     * @brief 观察入站连接交付是否已配置。
-     *
-     * 仅观察配置。执行域状态、监听地址与封口由各自的查询接口报告。
-     */
-    virtual bool IsDeliveryConfigured() const noexcept = 0;
 
     /**
      * @brief 查询实际绑定地址，不改变监听状态。

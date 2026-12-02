@@ -3985,8 +3985,8 @@ void StartWithoutAcceptHandoff()
     std::vector<net::Address> addresses;
     CHECK(!host.engine->LocalAddresses(addresses) && addresses.size() == 1 && addresses.front().Port() != 0);
     const auto started = CallCo([&] { return host.server->Start(); });
-    CHECK(!started && started.error().code == ErrorCode::InvalidContext);
-    CHECK(!host.server->IsClosed());
+    CHECK(started);
+    CHECK(WaitUntil([&] { return host.server->IsClosed(); }));
 }
 
 /**

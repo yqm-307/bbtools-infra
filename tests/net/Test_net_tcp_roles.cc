@@ -99,17 +99,11 @@ struct Host {
     {
         CHECK(!client.IsRunning());
         CHECK(!client.IsStopped());
-        CHECK(!server.IsRunning());
-        CHECK(!server.IsDeliveryConfigured());
         CHECK(server.EnableAcceptHandoff(0) == std::errc::invalid_argument);
-        CHECK(!server.IsDeliveryConfigured());
         CHECK(!server.EnableAcceptHandoff(1));
-        CHECK(server.IsDeliveryConfigured());
         loop = std::thread([this, config = LoopbackConfig()] { run_error = engine->Run(config); });
         Take(StartCo([this] { CHECK(engine->CoWaitRunning(Until(3s))); }));
         CHECK(client.IsRunning());
-        CHECK(server.IsRunning());
-        CHECK(server.IsDeliveryConfigured());
         CHECK(server.EnableAcceptHandoff(1) == std::errc::device_or_resource_busy);
     }
 
@@ -163,7 +157,7 @@ void Exchange(net::ICoConnection& sender, net::ICoConnection& receiver, const st
     CHECK(received == bytes);
 }
 
-void CheckRoundtrip(bool close_acceptor)
+void CheckRoundtrip()
 {
     Host host;
     net::ISource& source = host.client;
@@ -196,21 +190,13 @@ void CheckRoundtrip(bool close_acceptor)
         Exchange(*dialed.connection, *accepted.connection, "second");
     }));
 
-    CHECK(acceptor.Close(bbt::infra::CloseOptions::Graceful(Until(1s).deadline)) == std::errc::invalid_argument);
     armed->store(true);
     auto waiting = StartCo([&] { return acceptor.Accept(Until(5s)); });
     Take(registered->get_future());
-    if (close_acceptor) {
-        CHECK(!acceptor.Close());
-        CHECK(!acceptor.Close());
-    } else {
-        acceptor.StopAccepting();
-        acceptor.StopAccepting();
-    }
+    acceptor.StopAccepting();
+    acceptor.StopAccepting();
     ExpectFailure(Take(std::move(waiting)), std::errc::operation_canceled);
     Await([&] { return acceptor.AcceptingStopped(); });
-    CHECK(acceptor.IsRunning());
-    CHECK(acceptor.IsDeliveryConfigured());
     CHECK(!source.IsStopped());
     CHECK(!dialed.reclaim.Released() && !accepted.reclaim.Released());
     Take(StartCo([&] {
@@ -289,9 +275,7 @@ int main(int argc, char** argv)
             g_scheduler->Start();
             const std::string test = argv[1];
             if (test == "stop_accepting")
-                CheckRoundtrip(false);
-            else if (test == "close")
-                CheckRoundtrip(true);
+                CheckRoundtrip();
             else if (test == "wait_failures")
                 CheckWaitFailures();
             else
