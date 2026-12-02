@@ -3644,15 +3644,10 @@ BOOST_AUTO_TEST_CASE(t_bson_raw_error_snapshot_lifetime)
 BOOST_AUTO_TEST_SUITE_END()
 
 /**
- * Session / change stream（无真实服务端）。driver 事实决定本套件形态：
- * - server session 创建需要 topology 内存在 data node（mongoc 拒绝为无
- *   logicalSessionTimeoutMinutes 的部署开 session），因此成功的 session
- *   生命周期用 loadBalanced=true URI（session 池纯本地分配，不触网），
- *   服务端事务事实由 mongo.session_live 验证；
+ * Session / change stream（无真实服务端）。loadBalanced=true 允许本地分配
+ * session，但 mongoc 的 StartTransaction 仍需建立写连接；事务状态由 live 用例验证。
  * - change stream 创建是惰性的（aggregate 在首次读取时发送），创建路径
  *   的校验与关闭/释放可在无服务端下验证。
- * concern 覆盖规则与校验是纯函数；事务状态机的本地拒绝（abort 后 commit
- * 等）走真实 worker 与 op 管线。
  */
 BOOST_AUTO_TEST_SUITE(mongo_session_stream)
 
@@ -3792,39 +3787,12 @@ BOOST_AUTO_TEST_CASE(t_session_lifecycle_local)
     BOOST_CHECK(!session->IsClosed());
 
     /*
-     * 空事务 commit：mongoc 本地确认，不发送服务端命令。
+     * 即使事务尚无命令，启动也需要可用的写连接。
      */
     std::optional<result<void>> started;
     BOOST_REQUIRE(RunInCoroutine([&] { started.emplace(bbt_co_await session->StartTransaction({}, Opt(8000))); }));
-    BOOST_REQUIRE(started && *started);
-    std::optional<result<mongo::CommitResult>> committed;
-    BOOST_REQUIRE(RunInCoroutine([&] { committed.emplace(bbt_co_await session->CommitTransaction(Opt(8000))); }));
-    BOOST_REQUIRE(committed && *committed);
-    BOOST_CHECK(committed->value().acknowledged);
-
-    /*
-     * 提交后的空事务再提交：mongoc 幂等本地确认。
-     */
-    std::optional<result<mongo::CommitResult>> again;
-    BOOST_REQUIRE(RunInCoroutine([&] { again.emplace(bbt_co_await session->CommitTransaction(Opt(8000))); }));
-    BOOST_REQUIRE(again && *again);
-
-    /**
-     * abort 后再 abort / abort 后 commit：mongoc 本地事务状态拒绝 → InvalidArgument。
-     */
-    BOOST_REQUIRE(RunInCoroutine([&] { started.emplace(bbt_co_await session->StartTransaction({}, Opt(8000))); }));
-    BOOST_REQUIRE(started && *started);
-    std::optional<result<void>> aborted;
-    BOOST_REQUIRE(RunInCoroutine([&] { aborted.emplace(bbt_co_await session->AbortTransaction(Opt(8000))); }));
-    BOOST_REQUIRE(aborted && *aborted);
-    std::optional<result<void>> twice;
-    BOOST_REQUIRE(RunInCoroutine([&] { twice.emplace(bbt_co_await session->AbortTransaction(Opt(8000))); }));
-    BOOST_REQUIRE(twice && !*twice);
-    BOOST_CHECK(twice->error().code == ErrorCode::InvalidArgument);
-    std::optional<result<mongo::CommitResult>> after_abort;
-    BOOST_REQUIRE(RunInCoroutine([&] { after_abort.emplace(bbt_co_await session->CommitTransaction(Opt(8000))); }));
-    BOOST_REQUIRE(after_abort && !*after_abort);
-    BOOST_CHECK(after_abort->error().code == ErrorCode::InvalidArgument);
+    BOOST_REQUIRE(started && !*started);
+    BOOST_CHECK_MESSAGE(started->error().code == ErrorCode::Unavailable, started->error().message);
 
     /**
      * Close(Immediate) 后拒绝新 op；wait_release 等真实释放。

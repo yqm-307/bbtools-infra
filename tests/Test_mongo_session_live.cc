@@ -6,9 +6,10 @@
  * 在 standalone 上不可用；hello 无 setName 时整件打印 "skip:" 退出）。driver
  * 资源包若未启用 crypto 后端（session id 无法生成），session 用例按探测跳过。
  *
- * 覆盖：事务内 session 命令 + commit 确认；abort 后写入不可见；killSessions
- * 后 commit 的 NoSuchTransaction 标签（UnknownTransactionCommitResult /
- * TransientTransactionError）原样进 Error.details 与 raw payload；change
+ * 覆盖：事务内 session 命令 + commit 确认；abort 后写入不可见；killAllSessions
+ * 后 commit 的 TransientTransactionError 原样进 Error.details 与 raw payload。
+ * BBT_TEST_MONGO_COMMIT_FAILPOINT=1 在启用测试命令的临时部署上另验
+ * UnknownTransactionCommitResult；change
  * event 的 owning 读取、resume token 的 owning 拷贝（句柄关闭后仍可读）、
  * resume_after 续读、无事件有界返回、deadline 取消封口；Close(wait_release)
  * 的 lease 释放。
@@ -187,6 +188,44 @@ BOOST_AUTO_TEST_CASE(t_transaction_commit_abort_labels)
     const auto collname = "c";
 
     /**
+     * 启动空事务也需要写连接；空事务的提交和中止状态由 driver 在本地处理。
+     */
+    {
+        std::optional<result<std::shared_ptr<mongo::Session>>> created;
+        BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt())); }));
+        BOOST_REQUIRE(created && *created);
+        auto session = created->value();
+
+        std::optional<result<void>> started;
+        BOOST_REQUIRE(RunInCoroutine([&] { started.emplace(bbt_co_await session->StartTransaction({}, Opt())); }));
+        BOOST_REQUIRE(started && *started);
+        std::optional<result<mongo::CommitResult>> committed;
+        BOOST_REQUIRE(RunInCoroutine([&] { committed.emplace(bbt_co_await session->CommitTransaction(Opt())); }));
+        BOOST_REQUIRE(committed && *committed);
+        BOOST_CHECK(committed->value().acknowledged);
+        BOOST_REQUIRE(RunInCoroutine([&] { committed.emplace(bbt_co_await session->CommitTransaction(Opt())); }));
+        BOOST_REQUIRE(committed && *committed);
+        BOOST_CHECK(committed->value().acknowledged);
+
+        BOOST_REQUIRE(RunInCoroutine([&] { started.emplace(bbt_co_await session->StartTransaction({}, Opt())); }));
+        BOOST_REQUIRE(started && *started);
+        std::optional<result<void>> aborted;
+        BOOST_REQUIRE(RunInCoroutine([&] { aborted.emplace(bbt_co_await session->AbortTransaction(Opt())); }));
+        BOOST_REQUIRE(aborted && *aborted);
+        BOOST_REQUIRE(RunInCoroutine([&] { aborted.emplace(bbt_co_await session->AbortTransaction(Opt())); }));
+        BOOST_REQUIRE(aborted && !*aborted);
+        BOOST_CHECK(aborted->error().code == ErrorCode::InvalidArgument);
+        BOOST_REQUIRE(RunInCoroutine([&] { committed.emplace(bbt_co_await session->CommitTransaction(Opt())); }));
+        BOOST_REQUIRE(committed && !*committed);
+        BOOST_CHECK(committed->error().code == ErrorCode::InvalidArgument);
+
+        bbt::infra::CloseOptions release{};
+        release.wait_release = true;
+        release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        BOOST_REQUIRE(session->Close(release));
+    }
+
+    /**
      * 事务提交：事务内 insert 命中服务端（startTransaction 随首命令发出），
      * commit 确认后可从事务外读到。
      */
@@ -270,12 +309,14 @@ BOOST_AUTO_TEST_CASE(t_transaction_commit_abort_labels)
         BOOST_REQUIRE(session->Close(release));
     }
 
-    /**
-     * commit 标签传递：killAllSessions 中止在途事务后，commit 拿到
-     * NoSuchTransaction（errorLabels 含 UnknownTransactionCommitResult），
-     * 标签进 details，完整错误进 raw payload；不自动重试提交。
+    /*
+     * NoSuchTransaction 表明事务已丢失；MaxTimeMSExpired 触发 driver 的
+     * commit 结果未知分支。测试命令仅用于显式启用的临时部署。
      */
-    {
+    const char* failpoint = EnvOr("BBT_TEST_MONGO_COMMIT_FAILPOINT");
+    for (const bool timeout : {false, true}) {
+        if (timeout && (!failpoint || std::strcmp(failpoint, "1") != 0))
+            continue;
         std::optional<result<std::shared_ptr<mongo::Session>>> created;
         BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt())); }));
         BOOST_REQUIRE(created && *created);
@@ -286,36 +327,50 @@ BOOST_AUTO_TEST_CASE(t_transaction_commit_abort_labels)
         BOOST_REQUIRE(started && *started);
         std::optional<result<Document>> inserted;
         BOOST_REQUIRE(RunInCoroutine([&] {
-            inserted.emplace(
-                bbt_co_await session->RunCommand(
-                    dbname, JsonDoc(R"({"insert": "c", "documents": [{"_id": "bbt:txn:killed", "v": 1}]})"), Opt()));
+            const auto* command = timeout ? R"({"insert":"c","documents":[{"_id":"bbt:txn:timeout"}]})"
+                                          : R"({"insert":"c","documents":[{"_id":"bbt:txn:killed"}]})";
+            inserted.emplace(bbt_co_await session->RunCommand(dbname, JsonDoc(command), Opt()));
         }));
         BOOST_REQUIRE(inserted && *inserted);
 
-        std::optional<result<Document>> killed;
+        std::optional<result<Document>> triggered;
         BOOST_REQUIRE(RunInCoroutine([&] {
             auto db = client->GetDatabase("admin");
             BOOST_REQUIRE(db);
-            killed.emplace(bbt_co_await db.value()->RunCommand(JsonDoc(R"({"killAllSessions": []})"), Opt()));
+            const auto* command = timeout ? R"({"configureFailPoint":"failCommand","mode":{"times":1},)"
+                                            R"("data":{"failCommands":["commitTransaction"],"errorCode":50}})"
+                                          : R"({"killAllSessions":[]})";
+            triggered.emplace(bbt_co_await db.value()->RunCommand(JsonDoc(command), Opt()));
         }));
-        BOOST_REQUIRE(killed && *killed);
+        BOOST_REQUIRE(triggered);
+        BOOST_REQUIRE_MESSAGE(*triggered, (*triggered ? "" : triggered->error().message));
 
         std::optional<result<mongo::CommitResult>> committed;
         BOOST_REQUIRE(RunInCoroutine([&] { committed.emplace(bbt_co_await session->CommitTransaction(Opt())); }));
         BOOST_REQUIRE(committed && !*committed);
         const auto& error = committed->error();
         BOOST_CHECK(error.code == ErrorCode::RemoteError);
-        const auto labels = DetailsValue(error, "error_labels");
-        BOOST_CHECK_MESSAGE(
-            labels.find("UnknownTransactionCommitResult") != std::string::npos,
-            "error_labels missing UnknownTransactionCommitResult: " << labels);
+        const auto* label = timeout ? "UnknownTransactionCommitResult" : "TransientTransactionError";
+        BOOST_CHECK_EQUAL(DetailsValue(error, "error_labels"), label);
         BOOST_CHECK(error.raw_payload != nullptr);
 
         auto raw = Document::FromRawError(error);
         BOOST_REQUIRE(raw);
+        auto raw_code = raw.value().GetInt64("code");
+        BOOST_REQUIRE(raw_code);
+        BOOST_CHECK_EQUAL(raw_code.value(), timeout ? 50 : 251);
+        auto errmsg = raw.value().GetString("errmsg");
+        BOOST_REQUIRE(errmsg);
+        BOOST_CHECK(!errmsg.value().empty());
         auto raw_labels = raw.value().Get("errorLabels");
         BOOST_REQUIRE(raw_labels);
         BOOST_CHECK(raw_labels.value().Type() == mongo::BsonType::k_array);
+        auto labels_json = raw_labels.value().ToJson();
+        auto expected_labels = mongo::Bson::FromJson(std::string{"[\""} + label + "\"]");
+        BOOST_REQUIRE(labels_json && expected_labels);
+        auto expected_json = expected_labels.value().ToJson();
+        BOOST_REQUIRE(expected_json);
+        BOOST_CHECK_EQUAL(labels_json.value(), expected_json.value());
 
         bbt::infra::CloseOptions release{};
         release.wait_release = true;
