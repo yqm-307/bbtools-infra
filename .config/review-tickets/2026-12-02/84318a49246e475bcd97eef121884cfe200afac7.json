@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "commit": "84318a49246e475bcd97eef121884cfe200afac7",
+  "base": "4cc5540c8c2829aa71ab83599a478ed1c7c37b42",
+  "result": "pass",
+  "reviewer": "独立审查子代理（deleg_bfe6b2c8）",
+  "summary": "复核 lint workflow、T000 覆盖报告分层、测试目录与指定 Processer 例外的路径和符号范围，未发现阻塞问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "审查 base..commit 的 infra lint 配置与 workflow，并结合公共工具审查核对排除范围、旧报告字段兼容性和报告校验边界。",
+      "evidence": {
+        "reviewer": "独立审查子代理（deleg_bfe6b2c8）",
+        "scope": "4cc5540c8c2829aa71ab83599a478ed1c7c37b42..84318a49246e475bcd97eef121884cfe200afac7，覆盖 .config/lint.toml、.github/workflows/lint.yml 及公共工具报告分层的消费兼容性"
+      }
+    }
+  ]
+}
