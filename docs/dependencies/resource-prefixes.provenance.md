@@ -157,8 +157,7 @@ LD_LIBRARY_PATH=<prefix-root>/hiredis/lib:<prefix-root>/mongoc/lib:<prefix-root>
    | `libm`/`libresolv` | libc6 提供 | mongoc `NEEDED`（现代 glibc 已并入 libc6） |
 
    - 本 recipe 以 `-DENABLE_SSL=OFF` 构建，**不需要** `libssl3`/`libcrypto3`，也无需
-     zstd/snappy/zlib（`NEEDED` 未出现）。若将来需要 Redis/Mongo TLS，需改用带 SSL 的
-     构建并在镜像补 `libssl3`，同时更新本文件。
+     zstd/snappy/zlib（`NEEDED` 未出现）。Redis TLS（`BBT_INFRA_REDIS_TLS=ON`）不走 hiredis SSL，由 net 的 OpenSSL 3 内存 BIO 实现（[ADR 0026](../decisions/0026-redis-tls-transport.md)），运行时需 `libssl3`/`libcrypto3`，本 recipe 不覆盖该依赖；Mongo TLS 若需要，须改用带 SSL 的构建并补 `libssl3`，同时更新本文件。
    - runner 若已含 g++/libstdc++（当前 runner 有），通常已满足上表；无需额外安装。
 4. **不扩大范围**：不在本仓发布 bundle/镜像、不部署 runner、不改 `ci.yml` job 结构；
    镜像方案落地前仍需授权，本文件只说明 recipe 如何复用到镜像层。

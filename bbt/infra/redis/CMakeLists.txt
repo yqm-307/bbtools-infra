@@ -16,6 +16,8 @@ find_package(hiredis 1.4.0 EXACT CONFIG REQUIRED
 add_library(bbt_infra_redis_net STATIC
     CoRedisCli.cc
     CoRedisPool.cc
+    RedisSession.cc
+    RedisTransaction.cc
     detail/RedisDetail.cc)
 add_library(bbt::infra_redis_net ALIAS bbt_infra_redis_net)
 target_include_directories(bbt_infra_redis_net
@@ -28,9 +30,12 @@ target_link_libraries(bbt_infra_redis_net
     PUBLIC bbt::infra_net bbt::infra_common
     PRIVATE hiredis::hiredis)
 target_compile_options(bbt_infra_redis_net PRIVATE -Wall -Wextra -Wpedantic)
+if(BBT_INFRA_REDIS_TLS)
+    target_compile_definitions(bbt_infra_redis_net PRIVATE BBT_INFRA_REDIS_TLS)
+endif()
 
 # 公开头自给编译自检：接口、公共值与实现头各自单独成 TU。
-set(_redis_net_headers interface/IRedisCli.hpp RedisTypes.hpp CoRedisCli.hpp CoRedisPool.hpp)
+set(_redis_net_headers interface/IRedisCli.hpp RedisTypes.hpp RedisValueCodec.hpp CoRedisCli.hpp CoRedisPool.hpp RedisSession.hpp RedisPipeline.hpp RedisTransaction.hpp RedisSubscription.hpp)
 set(_redis_net_selfcheck_srcs "")
 foreach(_hdr IN LISTS _redis_net_headers)
     set(_tu "${CMAKE_CURRENT_BINARY_DIR}/header_selfcheck/${_hdr}.cc")

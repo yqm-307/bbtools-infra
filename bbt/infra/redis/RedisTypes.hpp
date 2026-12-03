@@ -8,14 +8,301 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
+
+#include <bbt/infra/net/Address.hpp>
 
 namespace bbt::infra::redis {
 
 /**
- * @brief 连接级握手配置（AUTH/SELECT）：每次 Connect（含故障后显式重连）在
- * 已接纳操作内按 AUTH 再 SELECT 顺序各等 +OK，不流水线、不缓存终态。
+ * @brief 自持有的 RESP 回复；文本按字节保存，聚合值按服务端顺序持有子值。
+ * Error 是完整的服务端回复而非传输错误。访问负载前须检查 GetType()。
+ */
+class RespValue {
+public:
+    enum class Type {
+        Nil,
+        Status,
+        Error,
+        Integer,
+        Bulk,
+        Array,
+        Map,
+        Set,
+        Double,
+        Boolean,
+        BigNumber,
+        VerbatimString,
+        Attribute,
+        Push,
+        BlobError
+    };
+    using Elements = std::vector<RespValue>;
+
+    RespValue() = default;
+
+    static RespValue Status(std::string text) { return MakeText<StatusTag>(std::move(text)); }
+
+    static RespValue Error(std::string text) { return MakeText<ErrorTag>(std::move(text)); }
+
+    static RespValue Integer(std::int64_t value) { return RespValue{IntegerValue{value}}; }
+
+    static RespValue Bulk(std::string text) { return MakeText<BulkTag>(std::move(text)); }
+
+    static RespValue Array(Elements elements) { return MakeAggregate<ArrayTag>(std::move(elements)); }
+
+    static RespValue Map(Elements elements) { return MakeAggregate<MapTag>(std::move(elements)); }
+
+    static RespValue Set(Elements elements) { return MakeAggregate<SetTag>(std::move(elements)); }
+
+    static RespValue Push(Elements elements) { return MakeAggregate<PushTag>(std::move(elements)); }
+
+    static RespValue Attribute(Elements metadata, RespValue value)
+    {
+        metadata.push_back(std::move(value));
+        return MakeAggregate<AttributeTag>(std::move(metadata));
+    }
+
+    static RespValue Double(double value, std::string text) { return RespValue{DecimalValue{value, std::move(text)}}; }
+
+    static RespValue Boolean(bool value) { return RespValue{BooleanValue{value}}; }
+
+    static RespValue BigNumber(std::string text) { return MakeText<BigNumberTag>(std::move(text)); }
+
+    static RespValue BlobError(std::string text) { return MakeText<BlobErrorTag>(std::move(text)); }
+
+    static RespValue VerbatimString(std::string format, std::string text)
+    {
+        return RespValue{VerbatimValue{std::move(format), std::move(text)}};
+    }
+
+    Type GetType() const noexcept
+    {
+        return std::visit([](const auto& value) { return std::decay_t<decltype(value)>::type; }, m_payload);
+    }
+
+    const std::string& GetText() const&
+    {
+        return std::visit(
+            [](const auto& value) -> const std::string& {
+                using Value = std::decay_t<decltype(value)>;
+                if constexpr (std::is_base_of_v<TextValueBase, Value>) {
+                    return value.value;
+                } else {
+                    throw std::bad_variant_access();
+                }
+            },
+            m_payload);
+    }
+
+    std::string GetText() &&
+    {
+        return std::visit(
+            [](auto&& value) -> std::string {
+                using Value = std::decay_t<decltype(value)>;
+                if constexpr (std::is_base_of_v<TextValueBase, Value>) {
+                    return std::move(value.value);
+                } else {
+                    throw std::bad_variant_access();
+                }
+            },
+            std::move(m_payload));
+    }
+
+    std::int64_t GetInteger() const { return std::get<IntegerValue>(m_payload).value; }
+
+    double GetDouble() const { return std::get<DecimalValue>(m_payload).value; }
+
+    const std::string& GetDoubleText() const& { return std::get<DecimalValue>(m_payload).text; }
+
+    bool GetBoolean() const { return std::get<BooleanValue>(m_payload).value; }
+
+    const std::string& GetVerbatimFormat() const& { return std::get<VerbatimValue>(m_payload).format; }
+
+    const std::string& GetVerbatimText() const& { return std::get<VerbatimValue>(m_payload).text; }
+
+    const Elements& GetElements() const&
+    {
+        return std::visit(
+            [](const auto& value) -> const Elements& {
+                using Value = std::decay_t<decltype(value)>;
+                if constexpr (std::is_base_of_v<AggregateValueBase, Value>) {
+                    return value.values;
+                } else {
+                    throw std::bad_variant_access();
+                }
+            },
+            m_payload);
+    }
+
+    Elements GetElements() &&
+    {
+        return std::visit(
+            [](auto&& value) -> Elements {
+                using Value = std::decay_t<decltype(value)>;
+                if constexpr (std::is_base_of_v<AggregateValueBase, Value>) {
+                    return std::move(value.values);
+                } else {
+                    throw std::bad_variant_access();
+                }
+            },
+            std::move(m_payload));
+    }
+
+    const RespValue& GetAttributedValue() const& { return GetElements().back(); }
+
+private:
+    struct NilValue {
+        static constexpr Type type = Type::Nil;
+    };
+
+    struct IntegerValue {
+        static constexpr Type type = Type::Integer;
+        std::int64_t value;
+    };
+
+    struct DecimalValue {
+        static constexpr Type type = Type::Double;
+        double value;
+        std::string text;
+    };
+
+    struct BooleanValue {
+        static constexpr Type type = Type::Boolean;
+        bool value;
+    };
+
+    struct VerbatimValue {
+        static constexpr Type type = Type::VerbatimString;
+        std::string format;
+        std::string text;
+    };
+
+    struct TextValueBase {};
+
+    struct StatusTag {
+        static constexpr Type type = Type::Status;
+    };
+
+    struct ErrorTag {
+        static constexpr Type type = Type::Error;
+    };
+
+    struct BulkTag {
+        static constexpr Type type = Type::Bulk;
+    };
+
+    struct BigNumberTag {
+        static constexpr Type type = Type::BigNumber;
+    };
+
+    struct BlobErrorTag {
+        static constexpr Type type = Type::BlobError;
+    };
+
+    template <class Tag> struct TextValue : TextValueBase {
+        static constexpr Type type = Tag::type;
+        std::string value;
+
+        explicit TextValue(std::string text)
+            : value(std::move(text))
+        {
+        }
+    };
+
+    struct AggregateValueBase {};
+
+    struct ArrayTag {
+        static constexpr Type type = Type::Array;
+    };
+
+    struct MapTag {
+        static constexpr Type type = Type::Map;
+    };
+
+    struct SetTag {
+        static constexpr Type type = Type::Set;
+    };
+
+    struct AttributeTag {
+        static constexpr Type type = Type::Attribute;
+    };
+
+    struct PushTag {
+        static constexpr Type type = Type::Push;
+    };
+
+    template <class Tag> struct AggregateValue : AggregateValueBase {
+        static constexpr Type type = Tag::type;
+        Elements values;
+
+        explicit AggregateValue(Elements elements)
+            : values(std::move(elements))
+        {
+        }
+    };
+
+    using Payload = std::variant<
+        NilValue,
+        TextValue<StatusTag>,
+        TextValue<ErrorTag>,
+        IntegerValue,
+        TextValue<BulkTag>,
+        AggregateValue<ArrayTag>,
+        AggregateValue<MapTag>,
+        AggregateValue<SetTag>,
+        DecimalValue,
+        BooleanValue,
+        TextValue<BigNumberTag>,
+        TextValue<BlobErrorTag>,
+        AggregateValue<AttributeTag>,
+        AggregateValue<PushTag>,
+        VerbatimValue>;
+
+    template <class Tag> static RespValue MakeText(std::string text)
+    {
+        return RespValue{TextValue<Tag>{std::move(text)}};
+    }
+
+    template <class Tag> static RespValue MakeAggregate(Elements elements)
+    {
+        return RespValue{AggregateValue<Tag>{std::move(elements)}};
+    }
+
+    explicit RespValue(Payload payload)
+        : m_payload(std::move(payload))
+    {
+    }
+
+private:
+    Payload m_payload;
+};
+
+enum class RedisProtocol { Resp2, Resp3 };
+
+/**
+ * @brief Verified TLS configuration; paths refer to PEM files, never inline credentials.
+ */
+struct RedisTlsOptions {
+
+    /* Empty uses the configured endpoint's numeric IP. */
+    std::string peer_name;
+
+    /* Empty uses OpenSSL's default trust paths. */
+    std::string ca_file;
+
+    /* Optional client chain; configure together with the key. */
+    std::string certificate_file;
+
+    /* Unencrypted PEM; no password prompt. */
+    std::string private_key_file;
+};
+
+/**
+ * @brief 每次物理 Connect 按 AUTH、HELLO（仅 RESP3）、SELECT 的顺序握手。
  *
  * 默认构造为不握手，行为与未配置时完全一致。密码只在编码命令内短暂存在，
  * 不写入任何错误消息、日志或 details。
@@ -36,6 +323,22 @@ struct RedisHandshake {
      * @brief <0 表示不 SELECT；合法值 0..kMaxDatabase。
      */
     std::int64_t database = -1;
+    RedisProtocol protocol = RedisProtocol::Resp2;
+
+    /* Opt in; never falls back to plaintext. */
+    std::optional<RedisTlsOptions> tls{};
+};
+
+/**
+ * @brief Sentinel control-plane discovery configuration.
+ *
+ * Sentinel clients are separate from data clients and are never returned by
+ * data acquisition APIs. Addresses are attempted in declaration order.
+ */
+struct RedisSentinelOptions {
+    std::vector<net::Address> addresses;
+    std::string master_name;
+    RedisHandshake handshake{};
 };
 
 /**
@@ -88,6 +391,41 @@ struct TtlResult {
  * @brief HGETALL 的 field/value 对序列：保持服务端顺序与二进制安全。
  */
 using HashEntries = std::vector<std::pair<std::string, std::string>>;
+
+/**
+ * Key and value returned by a blocking list pop.
+ */
+using ListPop = std::pair<std::string, std::string>;
+
+struct ScoredMember {
+    std::string member;
+    double score;
+};
+
+/**
+ * A deleted entry can still be referenced by a consumer group's pending list.
+ */
+struct StreamEntry {
+    std::string id;
+    std::optional<HashEntries> fields;
+};
+
+struct StreamReadOptions {
+    std::optional<std::int64_t> count;
+
+    /* Absent is nonblocking. Zero blocks until data arrives or the CallOptions deadline expires. */
+    std::optional<std::chrono::milliseconds> block;
+};
+
+struct ScanOptions {
+    std::optional<std::string> match;
+    std::optional<std::int64_t> count;
+};
+
+template <class Item> struct ScanPage {
+    std::uint64_t cursor;
+    std::vector<Item> items;
+};
 
 // clang-format off
 }

@@ -8,15 +8,28 @@ target_link_options(Test_redis_net_contract PRIVATE
 foreach(_case connect_failure_owned seal_during_connect_start close_invalidates_immediately close_idempotent
         close_during_connect close_pending_command_once handle_destroy_late_callback
         shared_engine_isolation host_drain_no_residue set_get_remote_error
-        fragmented_reply unknown_disconnect framing_and_faults
+        fragmented_reply unknown_disconnect framing_and_faults operation_settlement
         pool_connect pool_basic_commands pool_concurrent pool_overloaded pool_close
         pool_stages pool_wait_exits pool_wait_windows pool_repair_waiter pool_connect_rollback
+        session_single_lease session_pool_handoff session_retire_and_repair session_pipeline_wire
+        raw_session_execute typed_family_live typed_family_settlement typed_family_blocking
+        resp3_values resp3_negotiation_failure resp3_push_interleaving resp3_parser_limits
+        pubsub_settlement pubsub_ack pubsub_cancel pubsub_cancel_read pubsub_overflow pubsub_overflow_after_reply
+        pubsub_close pubsub_close_pending pubsub_live
+        transaction_normal transaction_watch_abort transaction_item_error transaction_discard transaction_dirty_lease
+        transaction_exec_disconnect transaction_exec_timeout transaction_exec_cancel transaction_exec_close
         set_options_contract expire_ttl_contract incr_family_contract hash_contract
         handshake_auth_select pool_new_commands pool_handshake_auth hgetall_protocol_faults
         close_during_handshake lazy_command_argument_ownership close_options)
     add_test(NAME redis.net.${_case} COMMAND Test_redis_net_contract ${_case})
     set_tests_properties(redis.net.${_case} PROPERTIES TIMEOUT 30 LABELS "unit")
 endforeach()
+
+add_executable(Test_redis_resp2 Test_redis_resp2.cc)
+target_link_libraries(Test_redis_resp2 PRIVATE bbt::infra_redis_net hiredis::hiredis)
+target_compile_options(Test_redis_resp2 PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME redis.net.resp2_decode COMMAND Test_redis_resp2)
+set_tests_properties(redis.net.resp2_decode PROPERTIES TIMEOUT 30 LABELS "unit")
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/async-includes.txt"
     CONTENT "$<JOIN:$<TARGET_PROPERTY:Test_redis_net_contract,INCLUDE_DIRECTORIES>,\n>\n")
@@ -30,4 +43,42 @@ set_tests_properties(redis.net.async_compile PROPERTIES TIMEOUT 60 LABELS "integ
 set_tests_properties(redis.net.fragmented_reply redis.net.close_pending_command_once redis.net.connect_failure_owned PROPERTIES LABELS "smoke;unit")
 
 # 需要真实 Redis 的用例归 live；PR 的 unit 代表项使用独占原始对端。
+set_tests_properties(redis.net.transaction_normal redis.net.transaction_watch_abort redis.net.transaction_item_error
+    redis.net.transaction_discard redis.net.transaction_dirty_lease PROPERTIES LABELS "live")
 set_tests_properties(redis.net.set_get_remote_error redis.net.close_invalidates_immediately redis.net.close_during_connect redis.net.framing_and_faults redis.net.close_idempotent redis.net.shared_engine_isolation redis.net.host_drain_no_residue redis.net.pool_connect redis.net.pool_basic_commands redis.net.pool_concurrent redis.net.pool_overloaded redis.net.pool_close redis.net.set_options_contract redis.net.expire_ttl_contract redis.net.incr_family_contract redis.net.hash_contract redis.net.handshake_auth_select redis.net.pool_new_commands redis.net.pool_handshake_auth PROPERTIES LABELS "live")
+
+set_tests_properties(redis.net.typed_family_live redis.net.pubsub_live PROPERTIES LABELS "live")
+
+find_program(BBT_SENTINEL_BASH_EXECUTABLE NAMES bash REQUIRED)
+add_test(NAME redis.net.sentinel_topology COMMAND "${BBT_SENTINEL_BASH_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/run-sentinel-case.sh" "" "${CMAKE_CURRENT_BINARY_DIR}" "$<TARGET_FILE:Test_redis_net_contract>" sentinel_topology)
+add_test(NAME redis.net.sentinel_discovery_failure COMMAND "${BBT_SENTINEL_BASH_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/run-sentinel-case.sh" "" "${CMAKE_CURRENT_BINARY_DIR}" "$<TARGET_FILE:Test_redis_net_contract>" sentinel_discovery_failure)
+set_tests_properties(redis.net.sentinel_topology redis.net.sentinel_discovery_failure PROPERTIES TIMEOUT 30 LABELS "live;sentinel")
+
+if(BBT_INFRA_REDIS_TLS)
+    find_program(BBT_OPENSSL_TEST_EXECUTABLE NAMES openssl HINTS "${BBT_OPENSSL_PREFIX}/bin")
+    if(NOT BBT_OPENSSL_TEST_EXECUTABLE)
+        message(FATAL_ERROR "Redis TLS loopback tests require the openssl CLI to generate ephemeral certificates")
+    endif()
+    target_compile_definitions(Test_redis_net_contract PRIVATE BBT_INFRA_REDIS_TLS)
+    target_link_libraries(Test_redis_net_contract PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    foreach(_case valid_sni ip_san bad_ca bad_hostname client_auth client_untrusted client_missing invalid_config
+            timeout cancel close pool_repair redaction partial_write)
+        add_test(NAME redis.net.tls_${_case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-tls-case.sh"
+            "${BBT_OPENSSL_TEST_EXECUTABLE}" "${CMAKE_CURRENT_BINARY_DIR}" $<TARGET_FILE:Test_redis_net_contract> tls_${_case})
+        set_tests_properties(redis.net.tls_${_case} PROPERTIES TIMEOUT 30 LABELS "unit;tls")
+    endforeach()
+    find_program(_redis_tls_live_server NAMES redis-server)
+    find_program(_redis_tls_live_cli NAMES redis-cli)
+    find_program(_redis_tls_live_python NAMES python3)
+    if(_redis_tls_live_server AND _redis_tls_live_cli AND _redis_tls_live_python)
+        add_test(NAME redis.net.tls_live COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-tls-case.sh"
+            "${BBT_OPENSSL_TEST_EXECUTABLE}" "${CMAKE_CURRENT_BINARY_DIR}" $<TARGET_FILE:Test_redis_net_contract>
+            tls_live "${_redis_tls_live_server}" "${_redis_tls_live_cli}" "${_redis_tls_live_python}")
+        set_tests_properties(redis.net.tls_live PROPERTIES TIMEOUT 30 LABELS "live;tls")
+    endif()
+else()
+    add_test(NAME redis.net.tls_unavailable COMMAND Test_redis_net_contract tls_unavailable)
+    set_tests_properties(redis.net.tls_unavailable PROPERTIES TIMEOUT 30 LABELS "unit;tls")
+endif()
