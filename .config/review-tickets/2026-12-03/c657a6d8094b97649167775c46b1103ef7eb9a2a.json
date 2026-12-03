@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-03",
+  "commit": "c657a6d8094b97649167775c46b1103ef7eb9a2a",
+  "base": "918b6a1064f230816a798a684a9e1a074b194407",
+  "result": "pass",
+  "reviewer": "独立 reviewer（MongoRuntime Close 简化）",
+  "summary": "独立生命周期审查确认 MongoRuntime 关闭控制面收敛为 Close(CloseOptions)，单一 Created/Starting/Running/Closing/Closed 状态、finalizer 回收、wait_release 物理凭据和 Co worker 不自 join 约束保持。审查发现一处历史文档仍把默认 Close 描述为物理收口，已修正并复核。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "只读独立审查 MongoRuntime、MongoOp、MongoClient、关闭测试和相关契约文档，未发现代码阻塞问题。",
+      "evidence": {
+        "reviewer": "builtin:reviewer",
+        "scope": "bbtools-infra 918b6a1064f230816a798a684a9e1a074b194407..c657a6d8094b97649167775c46b1103ef7eb9a2a；MongoRuntime Close 控制面、生命周期状态、finalizer、wait_release、析构和关闭测试"
+      }
+    }
+  ]
+}

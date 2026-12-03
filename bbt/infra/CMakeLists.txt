@@ -34,14 +34,21 @@ if(BBT_INFRA_MONGO AND BBT_MONGOCXX_PREFIX)
     # （目录级可见性，见根 CMakeLists.txt 的接入注释）。
     add_library(bbt_infra_mongo STATIC
         mongo/Bson.cc
+        mongo/Concern.cc
+        mongo/Cursor.cc
+        mongo/Database.cc
+        mongo/Session.cc
+        mongo/ChangeStream.cc
+        mongo/detail/MongoCollectionCommands.cc
+        mongo/detail/MongoBulkWrite.cc
+        mongo/detail/MongoSessionCommands.cc
         mongo/detail/MongoDetail.cc
+        mongo/detail/MongoOp.cc
         mongo/detail/MongoProcess.cc
         mongo/detail/MongoRuntime.cc
         mongo/detail/MongoCollImpl.cc
-        mongo/detail/CoMongoCliImpl.cc
+        mongo/MongoClient.cc
         mongo/MongoTypes.cc
-        mongo/CoMongoDb.cc
-        mongo/detail/CoMongoDbImpl.cc
         mongo/detail/MongoSupport.cc)
     add_library(bbt::infra_mongo ALIAS bbt_infra_mongo)
 

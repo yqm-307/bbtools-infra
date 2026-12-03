@@ -2,7 +2,7 @@
 #include <bbt/infra/config/Watch.hpp>
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/net/CoTcpConnection.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/redis/CoRedisCli.hpp>
@@ -44,7 +44,7 @@ template <class T> constexpr bool SingleClose()
 static_assert(SingleClose<bbt::infra::http::Client>());
 static_assert(SingleClose<bbt::infra::http::Server>());
 static_assert(SingleClose<bbt::infra::config::Watcher>());
-static_assert(SingleClose<bbt::infra::mongo::CoMongoDb>());
+static_assert(SingleClose<bbt::infra::mongo::MongoClient>());
 static_assert(SingleClose<bbt::infra::redis::CoRedisCli>());
 static_assert(SingleClose<bbt::infra::redis::CoRedisPool>());
 static_assert(SingleClose<bbt::infra::rpc::CoRpcClient>());

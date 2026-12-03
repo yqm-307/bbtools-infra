@@ -9,16 +9,21 @@
  */
 #pragma once
 
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
+#include <bsoncxx/v1/document/view.hpp>
 #include <mongocxx/v1/instance.hpp>
 #include <mongocxx/v1/pool.hpp>
 #include <mongocxx/v1/uri.hpp>
 
 #include <bbt/infra/Result.hpp>
+#include <bbt/infra/mongo/Bson.hpp>
 
 namespace bbt::infra::mongo_detail {
 
@@ -26,6 +31,31 @@ namespace bbt::infra::mongo_detail {
  * 进程内 distinct 生效 URI 数上限：防止注册表无界增长。
  */
 inline constexpr std::size_t kMongoMaxPools = 8;
+
+/**
+ * @brief 仅在同步 driver 调用所在的 worker 上登记；池回调不持有任何 owner 或 op。
+ */
+class MongoReplyCapture {
+public:
+    enum class Kind { ListCollections, ListIndexes, BulkWrite, Cursor };
+
+    explicit MongoReplyCapture(Kind kind) noexcept;
+    ~MongoReplyCapture();
+    MongoReplyCapture(const MongoReplyCapture&) = delete;
+    MongoReplyCapture& operator=(const MongoReplyCapture&) = delete;
+
+    static void Record(std::string_view command, bsoncxx::v1::document::view reply) noexcept;
+    std::vector<mongo::Document> Take();
+
+private:
+    bool Matches(std::string_view command) const noexcept;
+
+    Kind m_kind;
+    MongoReplyCapture* m_previous;
+    std::vector<mongo::Document> m_replies;
+    std::size_t m_bytes = 0;
+    std::exception_ptr m_error;
+};
 
 /**
  * pool lease：共享所有权的进程级 pool。成员顺序即析构顺序——

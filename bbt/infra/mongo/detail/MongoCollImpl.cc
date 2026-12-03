@@ -1,7 +1,11 @@
-#include <bbt/infra/mongo/detail/CoMongoCliImpl.hpp>
+#include <bbt/infra/mongo/detail/MongoCollImpl.hpp>
 #include <bbt/infra/mongo/detail/MongoDetail.hpp>
 #include <bbt/infra/mongo/detail/MongoSupport.hpp>
+#include <bbt/infra/mongo/detail/MongoCursorState.hpp>
+
 #include <bbt/infra/detail/CloseWait.hpp>
+
+#include <limits>
 
 namespace bbt::infra::mongo_detail {
 
@@ -12,34 +16,19 @@ namespace {
 
 /**
  * 句柄命令公共路径：句柄接纳态校验（封口后不再收新命令）→ 目标集合由
- * 句柄携带进 op → runtime 提交。句柄关闭不取消在途 op：op 保活 handle 与
- * runtime，物理收口照常。
+ * 句柄携带进 op → runtime 提交。句柄关闭不取消在途 op：op 保留目标副本与 runtime，物理收口照常。
  */
 result<MongoOpOutcome> CollSubmit(
     const std::shared_ptr<MongoCollImpl>& self,
     MongoOp::Kind kind,
-    MongoDocument doc,
-    MongoDocument update,
+    mongo::Document doc,
+    mongo::Document update,
     const CallOptions& options,
-    std::vector<MongoDocument> docs = {},
-    std::size_t find_limit = 0,
-    std::size_t find_skip = 0,
-    MongoDocument find_sort = {},
-    MongoDocument find_projection = {})
+    std::vector<mongo::Document> docs = {})
 {
     if (!self->Accepting())
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
-    return self->Runtime()->Submit(
-        self,
-        kind,
-        std::move(doc),
-        std::move(update),
-        options,
-        std::move(docs),
-        find_limit,
-        find_skip,
-        std::move(find_sort),
-        std::move(find_projection));
+    return self->Runtime()->Submit(self->Target(), kind, std::move(doc), std::move(update), options, std::move(docs));
 }
 
 /**
@@ -52,224 +41,192 @@ result<MongoOpOutcome> CollSubmit(
 }
 // clang-format on
 
-bbt_co_async(result<void>) MongoCollImpl::InsertOne(const MongoDocument& doc, const CallOptions& options)
+bbt_co_async(result<mongo::WriteResult>)
+    MongoCollImpl::InsertOne(const mongo::Document& doc, const CallOptions& options)
 {
-    return bbt_co_bind([self = shared_from_this(), doc = doc, options]() mutable -> result<void> {
-        if (doc.bytes.empty())
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo InsertOne: empty document"));
+    return bbt_co_bind([self = shared_from_this(), doc = doc, options]() mutable -> result<mongo::WriteResult> {
+        if (doc.Bytes().empty())
+            return result<mongo::WriteResult>::err(
+                MakeError(ErrorCode::InvalidArgument, "mongo InsertOne: empty document"));
         auto r = CollSubmit(self, MongoOp::Kind::InsertOne, doc, {}, options);
         if (!r)
-            return result<void>::err(std::move(r).error());
-        return result<void>::ok();
+            return result<mongo::WriteResult>::err(std::move(r).error());
+        mongo::WriteResult out;
+        out.acknowledged = r.value().acknowledged;
+        out.inserted_count = r.value().inserted;
+        out.inserted_ids = r.value().inserted_ids;
+        out.raw_reply = r.value().raw_reply;
+        return result<mongo::WriteResult>::ok(std::move(out));
     });
 }
 
-bbt_co_async(result<std::optional<MongoDocument>>)
-    MongoCollImpl::FindOne(const MongoDocument& filter, const CallOptions& options)
+bbt_co_async(result<std::optional<mongo::Document>>)
+    MongoCollImpl::FindOne(const mongo::Document& filter, const CallOptions& options)
 {
     return bbt_co_bind(
-        [self = shared_from_this(), filter = filter, options]() mutable -> result<std::optional<MongoDocument>> {
-            if (filter.bytes.empty())
-                return result<std::optional<MongoDocument>>::err(
+        [self = shared_from_this(), filter = filter, options]() mutable -> result<std::optional<mongo::Document>> {
+            if (filter.Bytes().empty())
+                return result<std::optional<mongo::Document>>::err(
                     MakeError(ErrorCode::InvalidArgument, "mongo FindOne: empty filter"));
             auto r = CollSubmit(self, MongoOp::Kind::FindOne, filter, {}, options);
             if (!r)
-                return result<std::optional<MongoDocument>>::err(std::move(r).error());
-            return result<std::optional<MongoDocument>>::ok(std::move(r).value().doc);
+                return result<std::optional<mongo::Document>>::err(std::move(r).error());
+            return result<std::optional<mongo::Document>>::ok(std::move(r).value().doc);
         });
 }
 
-bbt_co_async(result<MongoUpdateResult>)
-    MongoCollImpl::UpdateOne(const MongoDocument& filter, const MongoDocument& update, const CallOptions& options)
+bbt_co_async(result<mongo::WriteResult>)
+    MongoCollImpl::UpdateOne(const mongo::Document& filter, const mongo::Document& update, const CallOptions& options)
 {
     return bbt_co_bind(
-        [self = shared_from_this(), filter = filter, update = update, options]() mutable -> result<MongoUpdateResult> {
-            if (filter.bytes.empty())
-                return result<MongoUpdateResult>::err(
+        [self = shared_from_this(), filter = filter, update = update, options]() mutable -> result<mongo::WriteResult> {
+            if (filter.Bytes().empty())
+                return result<mongo::WriteResult>::err(
                     MakeError(ErrorCode::InvalidArgument, "mongo UpdateOne: empty filter"));
-            if (update.bytes.empty())
-                return result<MongoUpdateResult>::err(
+            if (update.Bytes().empty())
+                return result<mongo::WriteResult>::err(
                     MakeError(ErrorCode::InvalidArgument, "mongo UpdateOne: empty update"));
             auto r = CollSubmit(self, MongoOp::Kind::UpdateOne, filter, update, options);
             if (!r)
-                return result<MongoUpdateResult>::err(std::move(r).error());
-            MongoUpdateResult out;
-            out.matched = r.value().matched;
-            out.modified = r.value().modified;
-            out.upserted = r.value().upserted;
-            return result<MongoUpdateResult>::ok(out);
+                return result<mongo::WriteResult>::err(std::move(r).error());
+            mongo::WriteResult out;
+            out.matched_count = r.value().matched;
+            out.modified_count = r.value().modified;
+            out.upserted_count = r.value().upserted;
+            out.upserted_ids = r.value().upserted_ids;
+            out.acknowledged = r.value().acknowledged;
+            out.raw_reply = r.value().raw_reply;
+            return result<mongo::WriteResult>::ok(out);
         });
 }
 
-bbt_co_async(result<std::uint64_t>) MongoCollImpl::DeleteOne(const MongoDocument& filter, const CallOptions& options)
+bbt_co_async(result<mongo::WriteResult>)
+    MongoCollImpl::DeleteOne(const mongo::Document& filter, const CallOptions& options)
 {
-    return bbt_co_bind([self = shared_from_this(), filter = filter, options]() mutable -> result<std::uint64_t> {
-        if (filter.bytes.empty())
-            return result<std::uint64_t>::err(MakeError(ErrorCode::InvalidArgument, "mongo DeleteOne: empty filter"));
+    return bbt_co_bind([self = shared_from_this(), filter = filter, options]() mutable -> result<mongo::WriteResult> {
+        if (filter.Bytes().empty())
+            return result<mongo::WriteResult>::err(
+                MakeError(ErrorCode::InvalidArgument, "mongo DeleteOne: empty filter"));
         auto r = CollSubmit(self, MongoOp::Kind::DeleteOne, filter, {}, options);
         if (!r)
-            return result<std::uint64_t>::err(std::move(r).error());
-        return result<std::uint64_t>::ok(static_cast<std::uint64_t>(r.value().deleted < 0 ? 0 : r.value().deleted));
+            return result<mongo::WriteResult>::err(std::move(r).error());
+        mongo::WriteResult out;
+        out.acknowledged = r.value().acknowledged;
+        out.deleted_count = r.value().deleted;
+        out.raw_reply = r.value().raw_reply;
+        return result<mongo::WriteResult>::ok(std::move(out));
     });
 }
 
 /**
  * 多文档数据面
  */
-bbt_co_async(result<mongo::MongoInsertManyResult>)
-    MongoCollImpl::InsertMany(const std::vector<MongoDocument>& docs, const CallOptions& options)
+bbt_co_async(result<mongo::WriteResult>)
+    MongoCollImpl::InsertMany(const std::vector<mongo::Document>& docs, const CallOptions& options)
 {
-    return bbt_co_bind(
-        [self = shared_from_this(), docs = docs, options]() mutable -> result<mongo::MongoInsertManyResult> {
-            /**
-         * 接纳前边界（零接纳）：空列表 / 文档数 / 总字节 / 单文档空值。
-         */
-            if (docs.empty())
-                return result<mongo::MongoInsertManyResult>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo InsertMany: empty docs"));
-            if (docs.size() > mongo::kMongoLimitsMaxInsertDocs)
-                return result<mongo::MongoInsertManyResult>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo InsertMany: docs count exceeds limit"));
-            std::size_t total = 0;
-            for (const auto& d : docs) {
-                if (d.bytes.empty())
-                    return result<mongo::MongoInsertManyResult>::err(
-                        MakeError(ErrorCode::InvalidArgument, "mongo InsertMany: empty document in docs"));
+    return bbt_co_bind([self = shared_from_this(), docs = docs, options]() mutable -> result<mongo::WriteResult> {
+        if (docs.empty())
+            return result<mongo::WriteResult>::err(
+                MakeError(ErrorCode::InvalidArgument, "mongo InsertMany: empty docs"));
+        if (docs.size() > mongo::kMongoLimitsMaxInsertDocs)
+            return result<mongo::WriteResult>::err(
+                MakeError(ErrorCode::InvalidArgument, "mongo InsertMany: docs count exceeds limit"));
+        std::size_t total = 0;
+        for (const auto& d : docs) {
+            if (d.Bytes().empty())
+                return result<mongo::WriteResult>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo InsertMany: empty document in docs"));
 
-                /**
+            /**
              * checked-add：减法预算同时覆盖「单文档越界」与「累计溢出回绕」。
              */
-                if (d.bytes.size() > mongo::kMongoLimitsMaxInsertTotalBytes - total)
-                    return result<mongo::MongoInsertManyResult>::err(
-                        MakeError(ErrorCode::InvalidArgument, "mongo InsertMany: total bytes exceeds limit"));
-                total += d.bytes.size();
-            }
-            auto r = CollSubmit(self, MongoOp::Kind::InsertMany, {}, {}, options, docs);
-            if (!r) {
-                Error e = std::move(r).error();
+            if (d.Bytes().size() > mongo::kMongoLimitsMaxInsertTotalBytes - total)
+                return result<mongo::WriteResult>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo InsertMany: total bytes exceeds limit"));
+            total += d.Bytes().size();
+        }
+        auto r = CollSubmit(self, MongoOp::Kind::InsertMany, {}, {}, options, docs);
+        if (!r) {
+            Error e = std::move(r).error();
 
-                /**
+            /**
              * 部分成功的请求侧事实：requested_count 服务端回执里没有，
              * 由本层补齐；inserted_count/failed_index 来自服务端 raw reply。
              */
-                e.details.emplace_back("requested_count", std::to_string(docs.size()));
-                return result<mongo::MongoInsertManyResult>::err(std::move(e));
-            }
-            mongo::MongoInsertManyResult out;
-            out.inserted = static_cast<std::uint64_t>(r.value().inserted < 0 ? 0 : r.value().inserted);
-            return result<mongo::MongoInsertManyResult>::ok(out);
-        });
+            e.details.emplace_back("requested_count", std::to_string(docs.size()));
+            return result<mongo::WriteResult>::err(std::move(e));
+        }
+        mongo::WriteResult out;
+        out.acknowledged = r.value().acknowledged;
+        out.inserted_count = r.value().inserted;
+        out.inserted_ids = r.value().inserted_ids;
+        out.raw_reply = r.value().raw_reply;
+        return result<mongo::WriteResult>::ok(out);
+    });
 }
 
-bbt_co_async(result<std::vector<MongoDocument>>)
-    MongoCollImpl::Find(const MongoDocument& filter, const mongo::FindOptions& find_options, const CallOptions& options)
+bbt_co_async(result<mongo::WriteResult>)
+    MongoCollImpl::UpdateMany(const mongo::Document& filter, const mongo::Document& update, const CallOptions& options)
 {
     return bbt_co_bind(
-        [self = shared_from_this(), filter = filter, find_options = find_options, options]() mutable
-            -> result<std::vector<MongoDocument>> {
-            /**
-         * limit 必填且有上界：无界游标物化在本层拒绝（零接纳）。
-         */
-            if (find_options.limit == 0)
-                return result<std::vector<MongoDocument>>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo Find: limit is required"));
-            if (find_options.limit > mongo::kMongoLimitsMaxFindLimit)
-                return result<std::vector<MongoDocument>>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo Find: limit exceeds max find limit"));
-
-            /**
-         * skip 的 driver 表示是 int64：>INT64_MAX 的值无法表达，须在接纳前
-         * 拒绝，不做实现相关的有符号收缩转换。
-         */
-            if (find_options.skip > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
-                return result<std::vector<MongoDocument>>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo Find: skip exceeds int64 range"));
-
-            /**
-         * BSON 输入预算（CollSubmit 之前，零接纳）：filter/sort/projection 各
-         * 自不超 kMongoLimitsMaxInputDocBytes。
-         */
-            if (filter.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes
-                || find_options.sort.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes
-                || find_options.projection.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
-                return result<std::vector<MongoDocument>>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo Find: input BSON exceeds limit"));
-
-            /**
-         * sort/projection 的良构校验在 worker 侧 ViewOf 统一归类
-         * InvalidArgument；filter 空（未初始化或 {}）= 匹配全部。
-         */
-            auto r = CollSubmit(
-                self,
-                MongoOp::Kind::Find,
-                filter,
-                {},
-                options,
-                {},
-                find_options.limit,
-                find_options.skip,
-                find_options.sort,
-                find_options.projection);
-            if (!r)
-                return result<std::vector<MongoDocument>>::err(std::move(r).error());
-            return result<std::vector<MongoDocument>>::ok(std::move(r).value().docs);
-        });
-}
-
-bbt_co_async(result<MongoUpdateResult>)
-    MongoCollImpl::UpdateMany(const MongoDocument& filter, const MongoDocument& update, const CallOptions& options)
-{
-    return bbt_co_bind(
-        [self = shared_from_this(), filter = filter, update = update, options]() mutable -> result<MongoUpdateResult> {
+        [self = shared_from_this(), filter = filter, update = update, options]() mutable -> result<mongo::WriteResult> {
             /**
          * 空 filter（未初始化或 {}）一律拒绝：防止空谓词误改全集合；
          * 要全量更新须写显式匹配条件。
          */
             if (IsEmptyBson(filter))
-                return result<MongoUpdateResult>::err(
+                return result<mongo::WriteResult>::err(
                     MakeError(ErrorCode::InvalidArgument, "mongo UpdateMany: empty filter is not allowed"));
-            if (update.bytes.empty())
-                return result<MongoUpdateResult>::err(
+            if (update.Bytes().empty())
+                return result<mongo::WriteResult>::err(
                     MakeError(ErrorCode::InvalidArgument, "mongo UpdateMany: empty update"));
-            if (filter.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes
-                || update.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
-                return result<MongoUpdateResult>::err(
+            if (filter.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes
+                || update.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
+                return result<mongo::WriteResult>::err(
                     MakeError(ErrorCode::InvalidArgument, "mongo UpdateMany: input BSON exceeds limit"));
             auto r = CollSubmit(self, MongoOp::Kind::UpdateMany, filter, update, options);
             if (!r)
-                return result<MongoUpdateResult>::err(std::move(r).error());
-            MongoUpdateResult out;
-            out.matched = r.value().matched;
-            out.modified = r.value().modified;
-            out.upserted = r.value().upserted;
-            return result<MongoUpdateResult>::ok(out);
+                return result<mongo::WriteResult>::err(std::move(r).error());
+            mongo::WriteResult out;
+            out.matched_count = r.value().matched;
+            out.modified_count = r.value().modified;
+            out.upserted_count = r.value().upserted;
+            out.upserted_ids = r.value().upserted_ids;
+            out.acknowledged = r.value().acknowledged;
+            out.raw_reply = r.value().raw_reply;
+            return result<mongo::WriteResult>::ok(out);
         });
 }
 
-bbt_co_async(result<std::uint64_t>) MongoCollImpl::DeleteMany(const MongoDocument& filter, const CallOptions& options)
+bbt_co_async(result<mongo::WriteResult>)
+    MongoCollImpl::DeleteMany(const mongo::Document& filter, const CallOptions& options)
 {
-    return bbt_co_bind([self = shared_from_this(), filter = filter, options]() mutable -> result<std::uint64_t> {
+    return bbt_co_bind([self = shared_from_this(), filter = filter, options]() mutable -> result<mongo::WriteResult> {
         if (IsEmptyBson(filter))
-            return result<std::uint64_t>::err(
+            return result<mongo::WriteResult>::err(
                 MakeError(ErrorCode::InvalidArgument, "mongo DeleteMany: empty filter is not allowed"));
-        if (filter.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
-            return result<std::uint64_t>::err(
+        if (filter.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
+            return result<mongo::WriteResult>::err(
                 MakeError(ErrorCode::InvalidArgument, "mongo DeleteMany: input BSON exceeds limit"));
         auto r = CollSubmit(self, MongoOp::Kind::DeleteMany, filter, {}, options);
         if (!r)
-            return result<std::uint64_t>::err(std::move(r).error());
-        return result<std::uint64_t>::ok(static_cast<std::uint64_t>(r.value().deleted < 0 ? 0 : r.value().deleted));
+            return result<mongo::WriteResult>::err(std::move(r).error());
+        mongo::WriteResult out;
+        out.acknowledged = r.value().acknowledged;
+        out.deleted_count = r.value().deleted;
+        out.raw_reply = r.value().raw_reply;
+        return result<mongo::WriteResult>::ok(std::move(out));
     });
 }
 
 bbt_co_async(result<std::uint64_t>)
-    MongoCollImpl::CountDocuments(const MongoDocument& filter, const CallOptions& options)
+    MongoCollImpl::CountDocuments(const mongo::Document& filter, const CallOptions& options)
 {
     return bbt_co_bind([self = shared_from_this(), filter = filter, options]() mutable -> result<std::uint64_t> {
         /**
          * filter 空（未初始化或 {}）= 统计全集合，合法谓词。
          */
-        if (filter.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
+        if (filter.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
             return result<std::uint64_t>::err(
                 MakeError(ErrorCode::InvalidArgument, "mongo CountDocuments: input BSON exceeds limit"));
         auto r = CollSubmit(self, MongoOp::Kind::CountDocuments, filter, {}, options);
@@ -279,13 +236,142 @@ bbt_co_async(result<std::uint64_t>)
     });
 }
 
-MongoCollImpl::MongoCollImpl(
-    std::shared_ptr<MongoRuntime> runtime,
-    mongo::MongoTarget target,
-    bbt::coroutine::CoObjectInfo info)
-    : m_runtime(std::move(runtime))
+bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
+    MongoCollImpl::Find(const mongo::Document& filter, const mongo::FindOptions& find_options, const CallOptions& call)
+{
+    return bbt_co_bind(
+        [self = shared_from_this(), filter, find_options, call]() -> result<std::shared_ptr<mongo::Cursor>> {
+            constexpr auto max_int64 = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+            if (find_options.skip > max_int64 || find_options.limit > max_int64)
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Find: skip or limit exceeds int64 range"));
+            if (filter.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes
+                || find_options.sort.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes
+                || find_options.projection.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Find: input BSON exceeds limit"));
+            auto state = std::make_shared<MongoCursorState>();
+            state->filter = filter;
+            state->find_options = find_options;
+            return self->OpenCursor(std::move(state), call);
+        });
+}
+
+bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
+    MongoCollImpl::Aggregate(const mongo::AggregateOptions& aggregate_options, const CallOptions& call)
+{
+    return bbt_co_bind(
+        [self = shared_from_this(), aggregate_options, call]() -> result<std::shared_ptr<mongo::Cursor>> {
+            if (aggregate_options.batch_size > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: batch size exceeds int32 range"));
+            if (aggregate_options.max_time
+                && (aggregate_options.max_time->count() < 0
+                    || *aggregate_options.max_time > mongo::kMongoLimitsMaxTimeout))
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: invalid max_time"));
+            const auto* hint_keys = std::get_if<mongo::Document>(&aggregate_options.hint);
+            const auto* hint_name = std::get_if<std::string>(&aggregate_options.hint);
+            if ((hint_keys && IsEmptyBson(*hint_keys))
+                || (hint_name && (hint_name->empty() || hint_name->find('\0') != std::string::npos)))
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: invalid hint"));
+            for (const auto* option : {&aggregate_options.collation, &aggregate_options.let, hint_keys}) {
+                if (option && option->Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
+                    return result<std::shared_ptr<mongo::Cursor>>::err(
+                        MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: option BSON exceeds limit"));
+            }
+            if ((aggregate_options.comment && aggregate_options.comment->size() > mongo::kMongoLimitsMaxInputDocBytes)
+                || (hint_name && hint_name->size() > mongo::kMongoLimitsMaxInputDocBytes))
+                return result<std::shared_ptr<mongo::Cursor>>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: option string exceeds limit"));
+            for (const auto& stage : aggregate_options.pipeline) {
+                if (stage.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
+                    return result<std::shared_ptr<mongo::Cursor>>::err(
+                        MakeError(ErrorCode::InvalidArgument, "mongo Aggregate: stage BSON exceeds limit"));
+            }
+            auto state = std::make_shared<MongoCursorState>();
+            state->aggregate = aggregate_options;
+            return self->OpenCursor(std::move(state), call);
+        });
+}
+
+result<std::shared_ptr<mongo::Cursor>> MongoCollImpl::OpenCursor(
+    std::shared_ptr<MongoCursorState> state,
+    const CallOptions& call)
+{
+    if (!Accepting())
+        return result<std::shared_ptr<mongo::Cursor>>::err(
+            MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
+    state->target = Target();
+    auto runtime = Runtime();
+
+    /* 取消可能先于 worker 发布；入队之前建立持有关闭责任的游标句柄。 */
+    auto cursor = std::shared_ptr<mongo::Cursor>(new mongo::Cursor(m_client, runtime, state));
+    auto created = runtime->SubmitCursor(state, MongoOp::Kind::CursorCreate, 0, call);
+    if (!created)
+        return result<std::shared_ptr<mongo::Cursor>>::err(std::move(created).error());
+    return result<std::shared_ptr<mongo::Cursor>>::ok(std::move(cursor));
+}
+
+bbt_co_async(result<std::shared_ptr<mongo::ChangeStream>>)
+    MongoCollImpl::Watch(const mongo::ChangeStreamOptions& options, const CallOptions& call)
+{
+    return bbt_co_bind([self = shared_from_this(), options, call]() -> result<std::shared_ptr<mongo::ChangeStream>> {
+        if (!self->Accepting())
+            return result<std::shared_ptr<mongo::ChangeStream>>::err(
+                MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
+        auto runtime = self->Runtime();
+        auto state = std::make_shared<MongoChangeStreamState>();
+        state->target = self->Target();
+        state->options = options;
+        auto created = runtime->SubmitStream(state, MongoOp::Kind::StreamCreate, call);
+        if (!created)
+            return result<std::shared_ptr<mongo::ChangeStream>>::err(std::move(created).error());
+        return result<std::shared_ptr<mongo::ChangeStream>>::ok(
+            std::shared_ptr<mongo::ChangeStream>(new mongo::ChangeStream(self->m_client, runtime, std::move(state))));
+    });
+}
+
+bbt_co_async(result<std::vector<mongo::Document>>) MongoCollImpl::FindAll(
+    const mongo::Document& filter,
+    const mongo::FindOptions& find_options,
+    const CallOptions& call)
+{
+    return bbt_co_bind([self = shared_from_this(), filter, find_options, call]()
+                           -> result<std::vector<mongo::Document>> {
+        if (find_options.limit == 0 || find_options.limit > mongo::kMongoLimitsMaxFindLimit)
+            return result<std::vector<mongo::Document>>::err(
+                MakeError(ErrorCode::InvalidArgument, "mongo FindAll: a bounded positive limit is required"));
+        auto cursor = bbt_co_await self->Find(filter, find_options, call);
+        if (!cursor)
+            return result<std::vector<mongo::Document>>::err(std::move(cursor).error());
+        std::vector<mongo::Document> documents;
+        std::size_t bytes = 0;
+        for (;;) {
+            mongo::CursorOptions cursor_options;
+            cursor_options.batch_size = find_options.limit - documents.size();
+            auto batch = bbt_co_await cursor.value()->NextBatch(cursor_options, call);
+            if (!batch)
+                return result<std::vector<mongo::Document>>::err(std::move(batch).error());
+            for (auto& document : batch.value().documents) {
+                if (document.Bytes().size() > mongo::kMongoLimitsMaxFindResultBytes - bytes) {
+                    auto error = MakeError(ErrorCode::RemoteError, "mongo: find result exceeds result-bytes cap");
+                    error.domain_code = "result_too_large";
+                    return result<std::vector<mongo::Document>>::err(std::move(error));
+                }
+                bytes += document.Bytes().size();
+                documents.push_back(std::move(document));
+            }
+            if (batch.value().exhausted || documents.size() == find_options.limit)
+                return result<std::vector<mongo::Document>>::ok(std::move(documents));
+        }
+    });
+}
+
+MongoCollImpl::MongoCollImpl(std::shared_ptr<mongo::MongoClient> client, MongoTarget target)
+    : m_client(std::move(client))
     , m_target(std::move(target))
-    , m_info(std::move(info))
 {
 }
 
@@ -298,11 +384,6 @@ void MongoCollImpl::Close() noexcept
 {
     m_close.BeginClose();
     m_close.MarkClosed();
-}
-
-bbt::coroutine::CoObjectInfo MongoCollImpl::GetObjectInfo() const
-{
-    return m_info;
 }
 
 // clang-format off
