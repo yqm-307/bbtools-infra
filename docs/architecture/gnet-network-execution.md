@@ -93,7 +93,7 @@ CoWaiter 使用现有登记、复查、投递与 Notify 仲裁，登记失败不
 
 `Engine::CoAccept` 的拒绝优先级本身是契约：执行域非法 → `operation_not_permitted`；已封口/`Closing`/`Stopped` → `operation_canceled`；`Idle`/`Starting` → `operation_not_permitted`；`Running` 未开 handoff → `operation_not_permitted`；`Running` + handoff 但无 main accept owner（client-only）→ `operation_not_supported`。终态判定先于布局判定：`Stopped` 时 main owner 已解绑，但那是收口结果，不得据此误报成「这类 Engine 不支持 accept」。完整错误码矩阵与迁移清单见 [决策 0010「冻结公共面与迁移」](../decisions/0010-gnet-network-foundation.md)。
 
-`Engine::CoDial` 是唯一 Co 建连交付，支持无 `RawHandler` 的 server 与 client-only Engine；配置了 handler 时在任何提交前拒绝。两段式（提交 → 领取）是内部步骤，不公开中间 ID。凡是**已提交**之后未交付就离开的路径（等待对象建立失败、等待名额满、等待返回 `InvalidContext`/`RuntimeUnavailable`、超时/取消）都由内部归还 claim 并让 owner 回收未交付 fd——这是资源回滚，不是对已交付连接的关闭策略；执行域 gate 失败在提交之前发生，没有 claim 需要归还。
+`Engine::CoDial` 是唯一 Co 建连交付，支持无 `RawHandler` 的 server 与 client-only Engine；配置了 handler 时在任何提交前拒绝。Engine 选定 Reactor 后就登记本次拨号，Reactor 在同一份操作上注册 socket 等待、交付结果、处理撤销。协程直接等待这份操作，完成先到时可直接领取。关停时 Reactor 会唤醒已登记的拨号，包括 owner 尚未执行的请求。拨号额度仍由 Engine 统一限制，raw `AsyncConnect` 的操作 ID 用于关联 `OnConnect`。凡是**已提交**之后未交付就离开的路径（等待对象建立失败、等待名额满、等待返回 `InvalidContext`/`RuntimeUnavailable`、超时/取消）都由内部归还 claim 并让 owner 回收未交付 fd——这是资源回滚，不是对已交付连接的关闭策略；执行域 gate 失败在提交之前发生，没有 claim 需要归还。
 
 ## 5. Handler、数据与执行上下文
 
@@ -215,7 +215,7 @@ C++17、`bbt::infra::net`、Boost 优先及现有构建目标保持，不新增�
 - 无效句柄（默认构造）：`Valid()=false`、`Released()=true`，没有已提交责任。提交未接纳（执行域、Idle、容量、投递失败等）句柄保持无效。
 - 有效句柄 `Released()=false`：本次建连/物理 socket 责任仍存活（排队、建连中、已连接未交付、已交付未物理收口）；`Released()=true` 表示 fd 已真实关闭且 owner 资源责任清理完毕。
 - 提交接纳后，无论超时/取消/未交付/Close 竞态，句柄有效并描述本次真实责任；`error` 非空时 `connection` 无效但不遗留不可观察责任。句柄只观察：不等待、不取消、不收回；寿命不延长 socket/Engine，不与 Engine 成环。已交付连接的 `Released()` 与其 `reclaim` 同一记录、同终态。不关心回收的消费者可忽略该字段。
-- 内部责任流：共享释放记录（`detail/ReclaimRecord`）在提交前预分配、沿 owner 捕获链传递并随交付转入 `ConnectionState`；标记释放只发生在真实 close 点之后（fd 关闭、`ConnCore` backend close 及析构兜底）；fd 创建前失败即时收口，fd 转交成功仅转移记录不提前标记。控制域兜底：`Run` 收口（含 driver Failed）与 `~Engine` 在同代解绑/控制收口后才对未转移记录补标记——解绑和清空容器本身不证明异步捕获已析构，不能提前发布 Released。
+- 内部责任流：共享释放记录（`detail/ReclaimRecord`）在提交前预分配，由 Reactor 的拨号操作持有，接管 fd 时转入 `ConnectionState`；标记释放只发生在真实 close 点之后（fd 关闭、`ConnCore` backend close 及析构兜底）；fd 创建前失败即时收口，fd 转交成功仅转移记录不提前标记。控制域兜底：`Run` 收口（含 driver Failed）与 `~Engine` 在同代解绑/控制收口后才对未转移记录补标记——解绑和清空容器本身不证明异步捕获已析构，不能提前发布 Released。
 
 ## 8.2 测试进程退出约定与已知限制
 

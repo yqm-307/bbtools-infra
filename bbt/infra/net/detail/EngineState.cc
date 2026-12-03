@@ -15,6 +15,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -145,18 +146,19 @@ std::error_code EngineImpl::InjectDriverFailureForTest()
 void EngineImpl::RestrictConnectCapacityForTest(std::size_t limit)
 {
     auto guard = control.Acquire();
-    connects.RestrictCapacityLocked(guard, limit);
+    connect_limit = std::max<std::size_t>(1, limit);
 }
 
 EngineTestSnapshot EngineImpl::InspectForTest()
 {
-    EngineTestSnapshot snapshot = connects.InspectForTest();
+    EngineTestSnapshot snapshot;
     std::vector<std::shared_ptr<Reactor>> owners;
     {
         auto guard = control.Acquire();
         owners = this->owners.SnapshotLocked(guard);
     }
     for (auto& owner : owners) {
+        owner->InspectConnectsForTest(snapshot);
         snapshot.m_connections += owner->ConnCount();
         snapshot.m_dirty += owner->DirtyCount();
         snapshot.m_recvHold += owner->RecvHoldBytes();
@@ -181,9 +183,21 @@ bool EngineImpl::RemoveConnForTest(std::uint64_t id)
     return false;
 }
 
+std::shared_ptr<ConnectOp> EngineImpl::FindConnectForTest(std::uint64_t id)
+{
+    auto guard = control.Acquire();
+    for (std::size_t index = 0; auto owner = owners.AtLocked(guard, index); ++index) {
+        if (auto op = owner->FindConnectForTest(id)) {
+            return op;
+        }
+    }
+    return {};
+}
+
 ConnectTestSnapshot EngineImpl::InspectConnectForTest(std::uint64_t id)
 {
-    return connects.InspectConnectForTest(id);
+    auto op = FindConnectForTest(id);
+    return op ? op->InspectForTest() : ConnectTestSnapshot{};
 }
 
 void EngineImpl::DelayForTest(std::size_t point, std::chrono::milliseconds delay)
@@ -232,7 +246,8 @@ std::size_t EngineImpl::OccupyConnectWaitersForTest(
     std::uint64_t id,
     std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep)
 {
-    return connects.OccupyWaitersForTest(id, keep);
+    auto op = FindConnectForTest(id);
+    return op ? op->OccupyWaitersForTest(keep) : 0;
 }
 
 void EngineImpl::RequestOwnerPumpForTest()
@@ -555,11 +570,6 @@ std::shared_ptr<Reactor> ReactorSet::AtLocked(const EngineControl::Guard&, std::
     return index < reactors.size() ? reactors[index] : nullptr;
 }
 
-bool ReactorSet::HasSubsLocked(const EngineControl::Guard&) const
-{
-    return sub_count != 0;
-}
-
 std::vector<std::shared_ptr<Reactor>> ReactorSet::SubsLocked(const EngineControl::Guard&) const
 {
     return {reactors.begin() + sub_begin, reactors.begin() + sub_begin + sub_count};
@@ -603,41 +613,29 @@ std::shared_ptr<Reactor> ReactorSet::Select(
 }
 
 ConnectOp::ConnectOp(
-    std::shared_ptr<Reactor> owner,
+    std::uint64_t id,
+    std::weak_ptr<Reactor> owner,
     std::shared_ptr<ReclaimRecord> record,
     bool awaitable,
     const std::shared_ptr<TestHooks>& hooks)
+    : m_id(id)
+    , m_reactor(std::move(owner))
+    , m_testHooks(hooks)
+    , m_receive_pending(awaitable)
+    , m_reclaim(std::move(record))
 {
-    m_reactor = std::move(owner);
-    m_reclaim = std::move(record);
-    m_waiter_attached = awaitable;
-    m_testHooks = hooks;
 }
 
-bool ConnectOp::Removable()
+void ConnectOp::Seal(bool owner_stopped)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_done && !m_waiter_attached && (!m_reclaim || m_reclaim->Released());
-}
-
-void ConnectOp::DetachAfterPostFailure()
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_waiter_attached = false;
-}
-
-bool ConnectOp::Seal()
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_done || m_owner_delivering)
-        return false;
-    m_done = true;
-    m_error = std::make_error_code(std::errc::operation_canceled);
-    return true;
-}
-
-void ConnectOp::Notify()
-{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_done || (m_owner_delivering && !owner_stopped)) {
+            return;
+        }
+        m_done = true;
+        m_error = std::make_error_code(std::errc::operation_canceled);
+    }
     m_hub.Notify(WaitLane::Connect);
 }
 
@@ -645,26 +643,11 @@ void ConnectOp::AuthorizeDelivery()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_owner_delivering = true;
-    m_reclaim = nullptr;
-}
 
-bool ConnectOp::CancelRequested() const
-{
-    return m_cancel_requested.load();
-}
-
-bool ConnectOp::SettleReclaim()
-{
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        MarkReclaimReleased(m_reclaim);
-    }
-    bool removable = false;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        removable = m_done && !m_waiter_attached;
-    }
-    return removable;
+    /**
+     * ConnCore 已接管 fd。此后的物理回收只由连接发布。
+     */
+    m_reclaim.reset();
 }
 
 ConnectTestSnapshot ConnectOp::InspectForTest()
@@ -686,194 +669,106 @@ std::size_t ConnectOp::OccupyWaitersForTest(std::vector<std::shared_ptr<bbt::cor
     return added;
 }
 
-bool ConnectOp::Complete(Connection connection, std::error_code result_error, bool raw)
+bool ConnectOp::Complete(Connection connection, std::error_code error, bool raw)
 {
-    bool recycle = false;
-    bool delivered = false;
+    bool delivered;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_done) {
-
-            /**
-                 * 等待者已超时或已取消，本次完成的连接无人接收 → 回收已交付的 fd。
-                 */
-            recycle = connection.Valid();
-        } else if (m_abandoned && !m_waiter_attached && !raw) {
-            m_done = true;
-            m_error = std::make_error_code(std::errc::operation_canceled);
-            recycle = connection.Valid();
-        } else {
-            m_done = true;
-            m_connection = std::move(connection);
-            m_error = result_error;
-            if (raw) {
-
-                /**
-                     * raw 已真实交付：清可等待意图，raw-only 清理不被 Co 等待阻塞；
-                     * 也不得再由 WaitConnect 二次领取。
-                     */
-                m_raw_delivered = true;
-                m_waiter_attached = false;
+            return false;
+        }
+        m_done = true;
+        delivered = raw || m_receive_pending;
+        if (delivered) {
+            if (!raw) {
+                m_connection = std::move(connection);
             }
-            delivered = true;
+            m_error = error;
+        } else {
+            m_error = std::make_error_code(std::errc::operation_canceled);
         }
     }
-    if (recycle) {
-        (void)connection.Close({}, std::make_error_code(std::errc::operation_canceled));
-    }
     m_hub.Notify(WaitLane::Connect);
-
     return delivered;
 }
 
-std::error_code ConnectOp::Wait(
-    ConnectRegistry& registry,
-    EngineImpl& engine,
-    std::uint64_t connect_id,
-    Connection& out,
-    const bbt::coroutine::WaitOptions& options)
+std::error_code ConnectOp::Wait(Connection& out, const bbt::coroutine::WaitOptions& options, bool allow_retry)
 {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_receiver_claimed) {
             return std::make_error_code(std::errc::device_or_resource_busy);
         }
-
-        /**
-         * 单接收者；超时/取消后不自动释放
-         */
+        if (!m_receive_pending) {
+            return std::make_error_code(std::errc::invalid_argument);
+        }
         m_receiver_claimed = true;
     }
 
-    /**
-     * 离开 CoDial 且未交付的唯一归还点：清 claim/attach、登记放弃意图；需要
-     * 中断真实连接尝试时同时持久化取消（post 失败由控制循环重试）。owner 在
-     * 真实完成或取消时看到「已放弃且无接收者」即回收未交付 fd，不调 owner 回调。
-     */
-    auto abandon = [&](bool cancel_owner) {
-        std::shared_ptr<Reactor> reactor;
+    auto take_ready = [&]() -> std::optional<std::error_code> {
+        Connection connection;
+        std::error_code error;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_done) {
+                return std::nullopt;
+            }
+            m_receive_pending = false;
+            m_receiver_claimed = false;
+            connection = std::move(m_connection);
+            error = m_error;
+        }
+        if (auto owner = m_reactor.lock()) {
+            owner->RetireConnect(*this);
+        }
+        if (error) {
+            return error;
+        }
+        if (!connection.Valid()) {
+            return std::make_error_code(std::errc::operation_canceled);
+        }
+        out = std::move(connection);
+        return std::error_code{};
+    };
+
+    auto abandon = [&](bool retry, bool cancel_owner) {
         Connection orphan;
+        bool cancel;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_receiver_claimed = false;
-            m_waiter_attached = false;
-            if (m_done) {
-
-                /**
-                 * 已完成但本次领取已终结：连接此刻无主，直接回收。
-                 */
-                if (!m_raw_delivered) {
-                    orphan = m_connection;
-                }
-                m_abandoned = false;
-            } else {
-
-                /**
-                 * 未完成：放弃接收意图，owner 稍后交付或取消时回收 fd。
-                 */
-                m_abandoned = true;
+            if (retry && !m_done) {
+                return;
             }
-            reactor = m_reactor;
-            if (cancel_owner) {
+            m_receive_pending = false;
+            orphan = std::move(m_connection);
+            cancel = cancel_owner && !m_done;
+            if (cancel) {
                 m_cancel_requested.store(true);
             }
         }
         if (orphan.Valid()) {
             (void)orphan.Close({}, std::make_error_code(std::errc::operation_canceled));
-            registry.MaybeErase(connect_id, shared_from_this());
         }
-        if (!cancel_owner) {
-            return;
-        }
-        if (reactor) {
-            if (engine.TakeFault(FaultPoint::CancelPost)
-                || !reactor->TryPost([reactor, connect_id] { reactor->CancelConnectOnOwner(connect_id); })) {
-                registry.RequestCancelRetry();
+        if (auto owner = m_reactor.lock()) {
+            if (cancel) {
+                owner->RequestConnectCancel(shared_from_this());
+            } else {
+                owner->RetireConnect(*this);
             }
-        } else {
-            registry.RequestCancelRetry();
         }
-    };
-
-    /**
-     * 终态 op 的收尾：只有无错误且确有连接的结果才算本次交付；否则不覆盖 out。
-     */
-    auto settle_done = [&](Connection delivered, std::error_code done_error) {
-        registry.MaybeErase(connect_id, shared_from_this());
-        if (done_error) {
-            if (!engine.Handler() && delivered.Valid()) {
-
-                /**
-                 * 无接收者的已交付连接：owner 交付时已登记，这里回收。
-                 */
-                (void)delivered.Close({}, std::make_error_code(std::errc::operation_canceled));
-            }
-            return done_error;
-        }
-        if (!delivered.Valid()) {
-            return std::make_error_code(std::errc::operation_canceled);
-        }
-        out = std::move(delivered);
-        return std::error_code{};
     };
 
     for (;;) {
-        bool already_done = false;
-        bool raw_conflict = false;
-        Connection delivered;
-        std::error_code done_error;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_done) {
-                if (m_raw_delivered) {
-
-                    /**
-                     * 已由 raw handler 唯一交付，不重复领取
-                     */
-                    raw_conflict = true;
-                } else {
-                    delivered = m_connection;
-                    done_error = m_error;
-                }
-                m_waiter_attached = false;
-                m_abandoned = false;
-                already_done = true;
-            } else {
-                m_waiter_attached = true;
-                m_abandoned = false;
-            }
+        if (auto ready = take_ready()) {
+            return *ready;
         }
-        if (already_done) {
-            if (raw_conflict) {
-                registry.MaybeErase(connect_id, shared_from_this());
-                return std::make_error_code(std::errc::operation_not_supported);
-            }
-            return settle_done(std::move(delivered), done_error);
-        }
-
-        /**
-         * 登记 → 复查 → 挂起。登记失败与建立失败都在下方向外归还 claim。
-         */
-        bbt::coroutine::WaitStatus status = bbt::coroutine::WaitStatus::InvalidContext;
-        bool add_failed = false;
-
-        /**
-         * 私有 test：一次性把"本次等待的返回值"固定成指定 WaitStatus，用于确定性
-         * 覆盖非 Completed 的退出路径（InvalidContext / RuntimeUnavailable /
-         * AlreadyWaiting）。注入点就在等待返回边界：不建立等待者、不等真实事件，
-         * 其余（claim 已取得、op 仍 pending、下方 abandon(true) 的取消投递与 owner
-         * 回收）全部走产品既有代码，不构造假网络响应。未武装时为纯产品路径。
-         * Completed 不可注入：它表示"被通知后复查"，注入会在 op 仍 pending 时
-         * 原地重试；夹带 Completed 的调用退化为真实等待，避免测试写出死循环。
-         */
-        const int injected_wait_status = (engine.TakeConnectWaitStatus());
-        const bool inject_wait = injected_wait_status >= 0
-                                 && injected_wait_status != static_cast<int>(bbt::coroutine::WaitStatus::Completed);
-        if (inject_wait) {
-            status = static_cast<bbt::coroutine::WaitStatus>(injected_wait_status);
-        } else {
+        const int injected = m_testHooks ? m_testHooks->TakeConnectWaitStatus() : -1;
+        auto status = static_cast<bbt::coroutine::WaitStatus>(injected);
+        if (injected < 0 || status == bbt::coroutine::WaitStatus::Completed) {
+            WaitChangeResult wait;
             try {
-                const auto wait = WaitChange(
+                wait = WaitChange(
                     m_hub,
                     WaitLane::Connect,
                     options,
@@ -882,238 +777,32 @@ std::error_code ConnectOp::Wait(
                         return m_done;
                     },
                     m_testHooks);
-                status = wait.status;
-                add_failed = wait.problem != WaitProblem::None;
             } catch (...) {
 
                 /**
-                 * 等待对象建立失败：本条领取没有等待者，必须放弃而不是留着 claim。
+                 * 只有私有测试接缝能在等待者分配失败后重新领取。
                  */
-                abandon(false);
+                abandon(allow_retry, false);
                 return std::make_error_code(std::errc::not_enough_memory);
             }
-        }
-        if (add_failed) {
-
-            /**
-             * 满额时结果可能已就绪：那就直接交付；否则放弃并让 owner 回收。
-             */
-            bool done = false;
-            Connection ready;
-            std::error_code ready_error;
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                done = m_done && !m_raw_delivered;
-                if (done) {
-                    ready = m_connection;
-                    ready_error = m_error;
+            if (wait.problem != WaitProblem::None) {
+                if (auto ready = take_ready()) {
+                    return *ready ? std::make_error_code(std::errc::no_buffer_space) : std::error_code{};
                 }
-                m_waiter_attached = false;
-            }
-            if (done) {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_receiver_claimed = false;
-                m_abandoned = false;
-            }
-            if (done && !ready_error && ready.Valid()) {
-                registry.MaybeErase(connect_id, shared_from_this());
-                out = std::move(ready);
-                return {};
-            }
-            if (done) {
-                registry.MaybeErase(connect_id, shared_from_this());
+                abandon(false, false);
                 return std::make_error_code(std::errc::no_buffer_space);
             }
-            abandon(false);
-            return std::make_error_code(std::errc::no_buffer_space);
+            status = wait.status;
         }
-        if (status == bbt::coroutine::WaitStatus::Completed) {
+        if (status != bbt::coroutine::WaitStatus::Completed) {
 
             /**
-             * 被通知：回到顶部按真实结果复查
+             * 等待仲裁已终结，晚到的连接归 owner 回收。
              */
-            continue;
+            abandon(false, true);
+            return WaitStatusError(status);
         }
-
-        /**
-         * 其余 WaitStatus 全部终结本次领取，且一律归还责任后再返回。
-         */
-        bool done = false;
-        Connection finished;
-        std::error_code finished_error;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            done = m_done;
-            if (done && !m_raw_delivered) {
-                finished = m_connection;
-                finished_error = m_error;
-            }
-            m_waiter_attached = false;
-        }
-        const auto mapped = WaitStatusError(status);
-        if (done) {
-            if (finished.Valid()) {
-
-                /**
-                 * 等待已按本次仲裁终结：结果无主 → 回收（raw 已交付时不动）。
-                 */
-                (void)finished.Close({}, std::make_error_code(std::errc::operation_canceled));
-            }
-            registry.MaybeErase(connect_id, shared_from_this());
-            return mapped;
-        }
-
-        /**
-         * 尚未完成：交还责任；超时/取消/上下文失效都要求中断真实尝试。
-         */
-        abandon(true);
-        return mapped;
     }
-}
-
-std::uint64_t ConnectRegistry::NextIdLocked(const EngineControl::Guard&)
-{
-    return next_connect_id.fetch_add(1, std::memory_order_relaxed);
-}
-
-void ConnectRegistry::RestrictCapacityLocked(const EngineControl::Guard&, std::size_t limit)
-{
-    connect_limit = limit == 0 ? 1 : limit;
-}
-
-void ConnectRegistry::RequestCancelRetry()
-{
-    cancel_retry_needed.store(true);
-}
-
-bool ConnectRegistry::TakeCancelRetry()
-{
-    return cancel_retry_needed.exchange(false);
-}
-
-std::shared_ptr<ConnectOp> ConnectRegistry::Find(std::uint64_t id)
-{
-    std::lock_guard<std::mutex> lock(connect_mutex);
-    const auto it = connects.find(id);
-    return it == connects.end() ? nullptr : it->second;
-}
-
-void ConnectRegistry::MaybeErase(std::uint64_t id, const std::shared_ptr<ConnectOp>& op)
-{
-    if (!op->Removable())
-        return;
-    std::lock_guard<std::mutex> lock(connect_mutex);
-    const auto it = connects.find(id);
-    if (it != connects.end() && it->second == op)
-        connects.erase(it);
-}
-
-void ConnectRegistry::Seal()
-{
-    std::lock_guard<std::mutex> lock(connect_mutex);
-    for (auto& entry : connects) {
-        if (entry.second->Seal())
-            entry.second->Notify();
-    }
-}
-
-void ConnectRegistry::SettleReclaim()
-{
-    std::lock_guard<std::mutex> lock(connect_mutex);
-    for (auto it = connects.begin(); it != connects.end();) {
-        const bool removable = it->second->SettleReclaim();
-        it = removable ? connects.erase(it) : std::next(it);
-    }
-}
-
-std::error_code ConnectRegistry::Insert(
-    std::uint64_t id,
-    const std::shared_ptr<Reactor>& reactor,
-    const std::shared_ptr<ReclaimRecord>& reclaim,
-    bool awaitable,
-    const std::shared_ptr<TestHooks>& hooks)
-{
-    std::lock_guard<std::mutex> lock(connect_mutex);
-    for (auto it = connects.begin(); it != connects.end();) {
-        if (it->second->Removable())
-            it = connects.erase(it);
-        else
-            ++it;
-    }
-    if (connects.size() >= connect_limit)
-        return std::make_error_code(std::errc::no_buffer_space);
-    connects[id] = std::make_shared<ConnectOp>(reactor, reclaim, awaitable, hooks);
-    return {};
-}
-
-void ConnectRegistry::RollbackPost(std::uint64_t id)
-{
-    std::lock_guard<std::mutex> lock(connect_mutex);
-    const auto it = connects.find(id);
-    if (it != connects.end())
-        it->second->DetachAfterPostFailure();
-}
-
-bool ConnectRegistry::Complete(std::uint64_t id, Connection connection, std::error_code error, bool raw)
-{
-    auto op = Find(id);
-    if (!op) {
-        if (connection.Valid())
-            (void)connection.Close({}, std::make_error_code(std::errc::operation_canceled));
-        return false;
-    }
-    const bool delivered = op->Complete(std::move(connection), error, raw);
-    MaybeErase(id, op);
-    return delivered;
-}
-
-void ConnectRegistry::AuthorizeDelivery(std::uint64_t id)
-{
-    if (auto op = Find(id))
-        op->AuthorizeDelivery();
-}
-
-bool ConnectRegistry::CancelRequested(std::uint64_t id)
-{
-    auto op = Find(id);
-    return op && op->CancelRequested();
-}
-
-std::error_code ConnectRegistry::Wait(
-    EngineImpl& engine,
-    std::uint64_t id,
-    Connection& out,
-    const bbt::coroutine::WaitOptions& options)
-{
-    auto op = Find(id);
-    if (!op)
-        return std::make_error_code(std::errc::invalid_argument);
-    return op->Wait(*this, engine, id, out, options);
-}
-
-EngineTestSnapshot ConnectRegistry::InspectForTest()
-{
-    EngineTestSnapshot snapshot;
-    std::lock_guard<std::mutex> lock(connect_mutex);
-    snapshot.m_connects = connects.size();
-    for (auto& entry : connects)
-        if (!entry.second->InspectForTest().m_done)
-            ++snapshot.m_pendingConnects;
-    return snapshot;
-}
-
-ConnectTestSnapshot ConnectRegistry::InspectConnectForTest(std::uint64_t id)
-{
-    auto op = Find(id);
-    return op ? op->InspectForTest() : ConnectTestSnapshot{};
-}
-
-std::size_t ConnectRegistry::OccupyWaitersForTest(
-    std::uint64_t id,
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep)
-{
-    auto op = Find(id);
-    return op ? op->OccupyWaitersForTest(keep) : 0;
 }
 
 AcceptQueue::AcceptQueue(EngineImpl& engine)
@@ -1371,9 +1060,22 @@ EngineImpl::EngineImpl(std::shared_ptr<RawHandler> raw_handler)
 
 void EngineImpl::SealService()
 {
-    control.PublishSeal();
+    {
+        auto guard = control.Acquire();
+        control.PublishSeal();
+    }
     accepts.Seal();
-    connects.Seal();
+    for (std::size_t index = 0;; ++index) {
+        std::shared_ptr<Reactor> reactor;
+        {
+            auto guard = control.Acquire();
+            reactor = owners.AtLocked(guard, index);
+        }
+        if (!reactor) {
+            break;
+        }
+        reactor->SealConnectWaiters();
+    }
     accepts.Notify();
 }
 
@@ -1462,12 +1164,6 @@ bool EngineImpl::AcceptingStopped() const noexcept
         return false;
     }
     return accepts.StopRequested() && accepts.Stopped();
-}
-
-bool EngineImpl::IsAcceptHandoffConfigured() const noexcept
-{
-    auto guard = control.Acquire();
-    return accepts.EnabledLocked(guard);
 }
 
 EnginePhase EngineImpl::Phase() const noexcept
@@ -1695,7 +1391,6 @@ std::error_code EngineImpl::ReclaimNative()
         }
         reactor->ReleaseDriver();
     }
-    SettleAbandonedConnectReclaim();
     if (accepts.StopRequested()) {
         MarkAcceptStopDone();
     }
@@ -1980,17 +1675,6 @@ std::error_code EngineImpl::RunImpl(const EngineConfig& config)
         if (main_reactor && accepts.StopRequested()) {
             TryPostAcceptStop(main_reactor);
         }
-        if (connects.TakeCancelRetry()) {
-
-            /**
-             * 一次性取消投递失败后的持久重试：控制循环补交，不等网络无限终态。
-             */
-            for (auto& reactor : reactors) {
-                if (!reactor->TryPostInternal([reactor] { reactor->CancelAllRequestedOnOwner(); })) {
-                    connects.RequestCancelRetry();
-                }
-            }
-        }
         std::vector<DriverSlot> current;
         {
             auto guard = control.Acquire();
@@ -2169,16 +1853,6 @@ std::error_code EngineImpl::CoWaitAccepted(Connection& out, const bbt::coroutine
     return accepts.WaitAccepted(out, options);
 }
 
-std::error_code EngineImpl::CoWaitConnect(
-    std::uint64_t connect_id,
-    Connection& out,
-    const bbt::coroutine::WaitOptions& options)
-{
-    if (handler)
-        return std::make_error_code(std::errc::operation_not_supported);
-    return connects.Wait(*this, connect_id, out, options);
-}
-
 void EngineImpl::ResumeAcceptIfFree()
 {
     std::shared_ptr<Reactor> main;
@@ -2230,76 +1904,51 @@ void EngineImpl::TryPostAcceptStop(const std::shared_ptr<Reactor>& main)
 
 std::error_code EngineImpl::StartConnect(
     const Address& address,
-    std::uint64_t& out_connect_id,
+    std::shared_ptr<ConnectOp>& out,
     bool awaitable,
     const std::shared_ptr<ReclaimRecord>& reclaim)
 {
-    auto impl = shared_from_this();
-
-    /**
-     * awaitable=true 是 CoDial 的提交步骤：要求无 raw handler（raw 配置下
-     * OnConnect 是唯一交付，Co 不得提交一个无法领取的 op）。
-     * awaitable=false 是公共 raw 提交：要求有 handler。
-     */
     if (awaitable == (handler != nullptr)) {
         return std::make_error_code(std::errc::operation_not_supported);
     }
-    std::uint64_t id = 0;
     {
         auto guard = control.Acquire();
         if (control.PhaseLocked(guard) != EnginePhase::Running || IsSealed()) {
             return std::make_error_code(std::errc::operation_canceled);
         }
-        if (!owners.HasSubsLocked(guard)) {
-            return std::make_error_code(std::errc::operation_not_supported);
-        }
-        id = connects.NextIdLocked(guard);
     }
     auto reactor = PickSub(address);
     if (!reactor) {
         return std::make_error_code(std::errc::operation_not_supported);
     }
-    if (const auto error = connects.Insert(id, reactor, reclaim, awaitable, test_hooks))
-        return error;
-
-    /**
-     * 私有 test：一次性"零接纳"投递失败注入。与真实失败走同一段回滚（清
-     * receiver 意图、ResolveConnect 取消、清表项、out_id 不变、零回调），
-     * 不构造假网络响应；未武装时行为与产品完全一致。
-     */
-    const bool force_post_failure = TakeFault(FaultPoint::ConnectPost);
-    if (force_post_failure || !reactor->TryPost([impl, reactor, address, id, reclaim] {
-            reactor->BeginConnectOnOwner(address, id, reclaim);
-        })) {
+    std::shared_ptr<ConnectOp> op;
+    {
+        auto guard = control.Acquire();
+        if (IsSealed()) {
+            return std::make_error_code(std::errc::operation_canceled);
+        }
+        if (connect_count.load() >= connect_limit) {
+            return std::make_error_code(std::errc::no_buffer_space);
+        }
+        op = std::make_shared<ConnectOp>(next_connect_id++, reactor, reclaim, awaitable, test_hooks);
 
         /**
-         * 投递失败回滚：owner 从未执行，本次从未创建 fd，责任即时收口。
+         * 先登记再提交。封口必须看见已接纳但尚未执行到 owner 的操作。
          */
+        reactor->TrackConnect(op);
+        connect_count.fetch_add(1);
+    }
+
+    auto impl = shared_from_this();
+    if (TakeFault(FaultPoint::ConnectPost)
+        || !reactor->TryPost([impl, reactor, address, op] { reactor->BeginConnectOnOwner(address, op); })) {
         MarkReclaimReleased(reclaim);
-        connects.RollbackPost(id);
-        ResolveConnect(id, Connection(), std::make_error_code(std::errc::operation_canceled));
+        reactor->RemoveConnect(op->Id());
         return std::make_error_code(std::errc::operation_canceled);
     }
-    {
-
-        /**
-         * 私有 test 屏障：已成功 TryPost（owner 可能立即完成并回调）、尚未写
-         * out_connect_id。不持任何 impl 锁，owner 线程可自由推进。
-         */
-        InvokeHook(HookPoint::AfterConnectPostBeforeOutput);
-    }
-    out_connect_id = id;
+    InvokeHook(HookPoint::AfterConnectPostBeforeOutput);
+    out = std::move(op);
     return {};
-}
-
-std::error_code StartConnectImpl(
-    const std::shared_ptr<EngineImpl>& impl,
-    const Address& address,
-    std::uint64_t& out_connect_id,
-    bool awaitable,
-    const std::shared_ptr<ReclaimRecord>& reclaim)
-{
-    return impl->StartConnect(address, out_connect_id, awaitable, reclaim);
 }
 
 // clang-format off

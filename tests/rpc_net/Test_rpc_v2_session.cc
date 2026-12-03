@@ -12,7 +12,6 @@
 #include <bbt/infra/rpc/Stats.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
-#include <bbt/infra/rpc/detail/RpcChannel.hpp>
 #include <bbt/infra/rpc/detail/SessionTestAccess.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
@@ -1251,51 +1250,6 @@ public:
 };
 
 /**
- * 让脚本化连接经新的无状态 Channel 接缝进入握手：只转发字节与物理关闭，
- * 不改变 fake 的脚本/读写计数语义，也不在测试里复制协议状态。
- */
-class ScriptedChannel final : public rpc::detail::ICoChannel {
-public:
-    explicit ScriptedChannel(ScriptedCoConnection& conn) noexcept
-        : m_conn(conn)
-    {
-    }
-
-    ~ScriptedChannel() override = default;
-    ScriptedChannel(const ScriptedChannel&) = delete;
-    ScriptedChannel& operator=(const ScriptedChannel&) = delete;
-
-    using rpc::detail::ICoChannel::ReadBytes;
-
-    std::error_code ReadBytes(net::Buffer& out, const bbt::coroutine::WaitOptions& options = {}) override
-    {
-        return m_conn.Read(out, options);
-    }
-
-    std::error_code TryReadBytes(net::Buffer& out) override { return m_conn.TryRead(out); }
-
-    std::error_code WriteBytes(std::string bytes) override { return m_conn.AsyncWrite(std::move(bytes)); }
-
-    std::tuple<std::size_t, std::error_code> WriteBytes(
-        std::string bytes,
-        const bbt::coroutine::WaitOptions& options) override
-    {
-        return m_conn.Write(std::move(bytes), options);
-    }
-
-    void RequestClose(std::error_code reason = {}) override { (void)m_conn.Close({}, reason); }
-
-    bool IsClosed() const override { return false; }
-
-    bool IsReleased() const override { return false; }
-
-    bool Valid() const override { return true; }
-
-private:
-    ScriptedCoConnection& m_conn;
-};
-
-/**
  * 单次移交形态的 owning Buffer：一段装整批字节（BufferTestAccess 接缝）。
  */
 net::Buffer OneShotBuffer(const std::string& bytes)
@@ -1338,11 +1292,10 @@ void HandshakeCoalescedBigPinned()
      * 第二帧输入不能预编，只能「先读回写再投递」，而投递天然单批。
      */
     rpc::SessionFrameDecoder decoder(8 * 1024 * 1024);
-    ScriptedChannel channel(conn);
     auto future = SubmitCo([&]() -> bbt::infra::result<std::uint64_t> {
         std::string peer_identity;
-        return rpc::detail::InboundHandshakeOnChannel(
-            channel, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
+        return rpc::detail::InboundHandshakeOnConnection(
+            conn, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
     });
 
     /**
@@ -1463,15 +1416,14 @@ void HandshakeStashTailPreserved()
     conn.Enqueue(OneShotBuffer(batch));
 
     rpc::SessionFrameDecoder decoder(8 * 1024 * 1024);
-    ScriptedChannel channel(conn);
     auto future = SubmitCo([&]() -> bbt::infra::result<std::uint64_t> {
         std::string peer_identity;
 
         /**
          * proposal=11 / nonce=0x1234
          */
-        return rpc::detail::InboundHandshakeOnChannel(
-            channel, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
+        return rpc::detail::InboundHandshakeOnConnection(
+            conn, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
     });
     const auto result = Get(future);
     CHECK(result && result.value() == 11);

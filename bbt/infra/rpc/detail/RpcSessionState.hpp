@@ -25,16 +25,16 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
-#include <bbt/infra/net/ReclaimReceipt.hpp>
 #include <bbt/infra/net/IAcceptor.hpp>
+#include <bbt/infra/net/ICoConnection.hpp>
 #include <bbt/infra/net/ISource.hpp>
+#include <bbt/infra/net/ReclaimReceipt.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/CoRpcServer.hpp>
 #include <bbt/infra/rpc/Hooks.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/rpc/SessionCodec.hpp>
 #include <bbt/infra/rpc/Stats.hpp>
-#include <bbt/infra/rpc/detail/RpcChannel.hpp>
 #include <bbt/infra/rpc/detail/Tcp.hpp>
 
 namespace bbt::infra::rpc {
@@ -111,7 +111,7 @@ struct HookGate {
     const SessionOwnerState* owner{nullptr};
     const ServerState* server{nullptr};
     const SessionCore* session{nullptr};
-    const detail::ICoChannel* channel{nullptr};
+    const net::ICoConnection* connection{nullptr};
     bbt::coroutine::Deadline deadline{bbt::coroutine::Deadline::max()};
 };
 
@@ -235,8 +235,7 @@ public:
     /* 入站接纳侧 */
     std::weak_ptr<ServerState> server;
 
-    /* 无状态字节转发：Read/Write/物理关闭 */
-    std::shared_ptr<detail::ConnectionChannel> channel;
+    std::shared_ptr<net::ICoConnection> connection;
     std::string peer_identity;
 
     bool outbound{false};
@@ -623,9 +622,9 @@ result<void> DispatchAdmission(const std::shared_ptr<ServerState>& server, Admis
 
 /**
  * @brief 入站 link 的握手与安装。
- * AcceptLoop 每接纳一条连接起一个本任务；channel 寿命随任务持有。
+ * AcceptLoop 每接纳一条连接起一个本任务；任务持有连接直到安装或退出。
  */
-void ServeInbound(std::shared_ptr<ServerState> server, detail::ConnectionChannel channel);
+void ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<net::ICoConnection> connection);
 
 // clang-format off
 }

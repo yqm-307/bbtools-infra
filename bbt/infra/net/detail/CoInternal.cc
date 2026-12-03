@@ -5,6 +5,7 @@
 #include <bbt/coroutine/coroutine.hpp>
 
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/detail/EngineState.hpp>
 #include <bbt/infra/net/detail/ReclaimRecord.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
@@ -84,10 +85,12 @@ std::error_code CoAccess::SubmitConnect(
     std::uint64_t& out_connect_id,
     const std::shared_ptr<ReclaimRecord>& reclaim)
 {
-    if (reclaim) {
-        return engine.CoSubmitConnect(address, out_connect_id, reclaim);
+    std::shared_ptr<ConnectOp> op;
+    if (auto error = engine.m_impl->StartConnect(address, op, true, reclaim)) {
+        return error;
     }
-    return engine.CoSubmitConnect(address, out_connect_id);
+    out_connect_id = op->Id();
+    return {};
 }
 
 ReclaimReceipt CoAccess::MakeReceipt(std::shared_ptr<ReclaimRecord> record)
@@ -101,7 +104,11 @@ std::error_code CoAccess::WaitConnect(
     Connection& out,
     const bbt::coroutine::WaitOptions& options)
 {
-    return engine.CoWaitConnect(connect_id, out, options);
+    if (engine.m_impl->Handler()) {
+        return std::make_error_code(std::errc::operation_not_supported);
+    }
+    auto op = engine.m_impl->FindConnectForTest(connect_id);
+    return op ? op->Wait(out, options, true) : std::make_error_code(std::errc::invalid_argument);
 }
 
 std::error_code CoAccess::WaitAccepted(Engine& engine, Connection& out, const bbt::coroutine::WaitOptions& options)

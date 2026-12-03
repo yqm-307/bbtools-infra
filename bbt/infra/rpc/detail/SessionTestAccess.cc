@@ -32,7 +32,7 @@ std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForPeer(
     const auto it = owner->by_identity.find(peer);
     if (it != owner->by_identity.end()) {
         if (auto session = it->second.lock()) {
-            return LinkReleaseProbe(session->channel->Connection());
+            return LinkReleaseProbe(session->connection);
         }
     }
     return std::nullopt;

@@ -49,8 +49,8 @@ std::error_code WaitStatusError(bbt::coroutine::WaitStatus status);
 
 /**
  * Engine 私有 Co 步骤与连接内部状态的门面；owning 读取将非等待移交和
- * 协程等待分开，两者不各自构造 Buffer。两段式建连（提交 → 领取）
- * 在此收口，公共面只留 Engine::CoDial/CoAccept。
+ * 协程等待分开，两者不各自构造 Buffer。按 ID 提交与领取只供测试控制先后顺序，
+ * 产品 CoDial 直接等待已接纳的操作。
  */
 struct CoAccess {
 
@@ -63,8 +63,7 @@ struct CoAccess {
 
     /**
      * 提交：只用于无 handler 的 Engine（否则 operation_not_supported 且零提交）。
-     * reclaim 非空时为带句柄 CoDial 的本次责任记录；同时是 ReclaimReceipt 的
-     * 唯一内部构造入口。
+     * reclaim 非空时由 Reactor 在 fd 物理回收后结算。
      */
     static std::error_code SubmitConnect(
         Engine& engine,
