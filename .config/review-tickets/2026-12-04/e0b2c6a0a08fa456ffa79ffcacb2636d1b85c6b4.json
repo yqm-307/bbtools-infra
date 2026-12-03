@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "commit": "e0b2c6a0a08fa456ffa79ffcacb2636d1b85c6b4",
+  "base": "c36dd31028a055ebf68bbe1ac8bf0401f90445d3",
+  "result": "pass",
+  "reviewer": "Hermes builtin:reviewer（gpt-6.2-astra）",
+  "summary": "独立核对文档 CI、两级固定子模块、只读权限和新旧检查入口兼容性，未发现阻塞项。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "检查完整提交差异、固定的 pub 和 toolkit 以及 docs-check 的触发和权限。GitHub 托管 runner 结果以 PR 为准。",
+      "evidence": {
+        "reviewer": "Hermes builtin:reviewer（gpt-6.2-astra）",
+        "scope": "c36dd31028a055ebf68bbe1ac8bf0401f90445d3..e0b2c6a0a08fa456ffa79ffcacb2636d1b85c6b4，完整差异仅含 CI workflow 与 pub gitlink"
+      }
+    }
+  ]
+}
