@@ -1390,15 +1390,35 @@ static void ConnectRawCompletionCleanup()
     auto listener = MakeListener(address);
 
     struct RawConnect : RawHandler {
+        Engine* engine = nullptr;
+        Address address;
         std::atomic<int> connects{0};
         std::atomic<int> close{0};
         std::atomic<int> completed{0};
+        std::atomic<int> second_submit_error{-1};
+        std::atomic<std::uint64_t> second_submit_id{0};
+        std::atomic<std::uint64_t> first_success_op{0};
+        std::atomic<std::uint64_t> second_success_op{0};
 
         void OnConnect(Connection connection, std::error_code error, std::uint64_t operation) override
         {
-            (void)operation;
             if (!error && connection.Valid()) {
-                connects.fetch_add(1);
+                if (connects.fetch_add(1) == 0) {
+                    first_success_op.store(operation);
+
+                    /*
+                     * 额度须在回调进入前归还：限 1 下回调内只提交这一次，
+                     * 未归还会被 no_buffer_space 当场拒绝。
+                     */
+                    std::uint64_t second = 0;
+                    const auto submit = engine->AsyncConnect(address, second);
+                    second_submit_error.store(submit.value());
+                    if (!submit) {
+                        second_submit_id.store(second);
+                    }
+                } else {
+                    second_success_op.store(operation);
+                }
                 (void)connection.Close();
             }
             completed.fetch_add(1);
@@ -1409,20 +1429,32 @@ static void ConnectRawCompletionCleanup()
 
     auto handler = std::make_shared<RawConnect>();
     Engine client(handler);
+    handler->engine = &client;
+    handler->address = address;
     EngineTestAccess::ClearConnectInjection(client);
     EngineRunner runner(client, ClientConfig());
     CHECK(WaitUntil([&] { return client.Phase() == EnginePhase::Running; }, 3000ms));
+    EngineTestAccess::SetConnectLimit(client, 1);
     std::uint64_t id = 0;
 
     /**
      * raw-only
      */
     CHECK(!client.AsyncConnect(address, id));
-    CHECK(WaitUntil([&] { return handler->completed.load() == 1; }, 3000ms));
-    CHECK(handler->connects.load() == 1);
+    CHECK(WaitUntil([&] { return handler->completed.load() >= 1; }, 3000ms));
+    CHECK(handler->connects.load() >= 1);
+
+    /**
+     * 回调内提交结果就是根因观测点：未先归还额度时此处立即失败，不靠超时。
+     */
+    CHECK(handler->second_submit_error.load() == 0);
+    CHECK(WaitUntil([&] { return handler->completed.load() == 2; }, 3000ms));
+    CHECK(handler->connects.load() == 2);
+    CHECK(handler->first_success_op.load() == id);
+    CHECK(handler->second_success_op.load() == handler->second_submit_id.load());
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 0; }, 2000ms));
     runner.CloseAndJoin();
-    std::cout << "connect_raw_completion_cleanup table=0\n";
+    std::cout << "connect_raw_completion_cleanup nested_submit=accepted table=0\n";
 }
 
 static void LbLeastConnections()

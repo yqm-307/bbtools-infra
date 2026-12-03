@@ -124,7 +124,7 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
                 [weak, conn = accepted.connection] {
                     if (auto server = weak.lock()) {
                         try {
-                            detail::ServeInbound(server, detail::ConnectionChannel{conn});
+                            detail::ServeInbound(server, conn);
                         } catch (...) {
 
                             /**

@@ -20,7 +20,10 @@
 
 namespace bbt::infra::net {
 class IAcceptor;
+class ICoConnection;
+// clang-format off
 }
+// clang-format on
 
 namespace bbt::infra::rpc {
 
@@ -30,8 +33,6 @@ class SessionOwnerState;
 class ServerState;
 
 namespace detail {
-
-class ICoChannel;
 
 /**
  * @brief admission 不透明实现的构造/收口入口。
@@ -60,15 +61,13 @@ public:
 };
 
 /**
- * @brief 在一个注入的 `ICoChannel` 上跑一次入站握手。
+ * @brief 在借用的连接上跑一次 RPC 握手。
  *
- * 握手步骤的正式入口：只依赖 `ICoChannel`，伪 channel 与真实 `ConnectionChannel`
- * 走同一条代码路径（生产 ServeInbound 也调它）。调用方须在受管协程内调用
- * （内部会 Read/Write 挂起），并自己持有 channel 的寿命——本函数不接管、
- * 不关闭连接。返回选定的 epoch，`out_decoder` 收编握手后同批余帧。
+ * 调用方须在受管协程内保持连接存活，并负责关闭。返回选定的 epoch，
+ * `out_decoder` 保留握手后同批余帧。
  */
-result<std::uint64_t> InboundHandshakeOnChannel(
-    detail::ICoChannel& channel,
+result<std::uint64_t> InboundHandshakeOnConnection(
+    net::ICoConnection& connection,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,
@@ -76,8 +75,8 @@ result<std::uint64_t> InboundHandshakeOnChannel(
     SessionFrameDecoder& out_decoder,
     bbt::coroutine::Deadline deadline);
 
-result<std::uint64_t> OutboundHandshakeOnChannel(
-    detail::ICoChannel& channel,
+result<std::uint64_t> OutboundHandshakeOnConnection(
+    net::ICoConnection& connection,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,

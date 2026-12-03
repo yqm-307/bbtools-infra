@@ -128,7 +128,7 @@ void SessionOwnerState::ReapReleasedLocked()
         link_leases.end());
     for (auto it = by_identity.begin(); it != by_identity.end();) {
         auto session = it->second.lock();
-        if (!session || (session->responsibilities.load() == 0 && session->channel->IsReleased())) {
+        if (!session || (session->responsibilities.load() == 0 && session->connection->IsReleased())) {
             it = by_identity.erase(it);
         } else {
             ++it;
@@ -136,7 +136,7 @@ void SessionOwnerState::ReapReleasedLocked()
     }
     for (auto it = by_endpoint.begin(); it != by_endpoint.end();) {
         auto session = it->second.lock();
-        if (!session || (session->responsibilities.load() == 0 && session->channel->IsReleased())) {
+        if (!session || (session->responsibilities.load() == 0 && session->connection->IsReleased())) {
             it = by_endpoint.erase(it);
         } else {
             ++it;
