@@ -19,7 +19,7 @@ result<Document> RunDatabaseCommand(
     Document command,
     const CallOptions& call)
 {
-    if (mongo_detail::IsEmptyBson(command) || command.bytes.size() > kMongoLimitsMaxInputDocBytes)
+    if (mongo_detail::IsEmptyBson(command) || command.Bytes().size() > kMongoLimitsMaxInputDocBytes)
         return result<Document>::err(MakeError(ErrorCode::InvalidArgument, "mongo: invalid command size"));
     auto reply = runtime->Submit({database, {}}, MongoOp::Kind::RunCommand, std::move(command), {}, call);
     if (!reply)
@@ -76,7 +76,7 @@ bbt_co_async(result<ListCollectionNamesResult>) Database::ListCollectionNames(co
         std::vector<std::string> names;
         names.reserve(reply.value().docs.size());
         for (const auto& item : reply.value().docs) {
-            auto name = item.GetString("name");
+            auto name = item.Get<std::string>("name");
             if (!name)
                 return result<ListCollectionNamesResult>::err(
                     MakeError(ErrorCode::ProtocolError, "mongo listCollections: missing name"));

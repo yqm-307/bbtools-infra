@@ -48,16 +48,17 @@ constexpr int kMongocErrorTransactionInvalidState = 53;
 
 result<bsoncxx::v1::document::view> ViewOf(const mongo::Document& doc, const char* what)
 {
-    if (doc.bytes.empty())
+    if (doc.Bytes().empty())
         return result<bsoncxx::v1::document::view>::err(InvalidArg(std::string("mongo: empty ") + what + " document"));
 
     /**
      * libbson 全结构校验（长度、元素边界、终止符），不是仅看首部长度。
      */
-    if (!bsoncxx::validate(doc.bytes.data(), doc.bytes.size()))
+    if (!bsoncxx::validate(doc.Bytes().data(), doc.Bytes().size()))
         return result<bsoncxx::v1::document::view>::err(InvalidArg(std::string("mongo: malformed BSON in ") + what));
     try {
-        return result<bsoncxx::v1::document::view>::ok(bsoncxx::v1::document::view{doc.bytes.data(), doc.bytes.size()});
+        return result<bsoncxx::v1::document::view>::ok(
+            bsoncxx::v1::document::view{doc.Bytes().data(), doc.Bytes().size()});
     } catch (const bsoncxx::v1::exception&) {
         return result<bsoncxx::v1::document::view>::err(InvalidArg(std::string("mongo: invalid BSON view in ") + what));
     }
@@ -67,20 +68,20 @@ mongo::Document DocOf(bsoncxx::v1::document::view v)
 {
     mongo::Document out;
     if (v.data() != nullptr && v.length() > 0)
-        out.bytes.assign(v.data(), v.data() + v.length());
+        out.MutableBytes().assign(v.data(), v.data() + v.length());
     return out;
 }
 
 bool IsEmptyBson(const mongo::Document& doc) noexcept
 {
-    if (doc.bytes.empty())
+    if (doc.Bytes().empty())
         return true;
 
     /**
      * 结构良构的空文档恰好 5 字节：int32 总长 + 终止符。
      */
-    if (doc.bytes.size() == 5 && doc.bytes[0] == 5 && doc.bytes[1] == 0 && doc.bytes[2] == 0 && doc.bytes[3] == 0
-        && doc.bytes[4] == 0)
+    if (doc.Bytes().size() == 5 && doc.Bytes()[0] == 5 && doc.Bytes()[1] == 0 && doc.Bytes()[2] == 0
+        && doc.Bytes()[3] == 0 && doc.Bytes()[4] == 0)
         return true;
     return false;
 }

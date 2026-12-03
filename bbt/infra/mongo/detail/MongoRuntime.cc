@@ -245,7 +245,7 @@ result<void> MongoRuntime::Start()
     {
         std::lock_guard<std::mutex> lifecycle(m_lifecycle_mtx);
         const int state = m_state.load();
-        if (state == kClosingOrClosed)
+        if (state == kClosing || state == kClosed)
             return result<void>::err(MakeError(ErrorCode::Closed, "mongo runtime is closing or closed"));
         if (state != kCreated)
             return result<void>::err(
@@ -284,7 +284,8 @@ result<void> MongoRuntime::Start()
         }
     }
     if (spawn_failed) {
-        RequestClose(MakeError(ErrorCode::Closed, "mongo runtime closed by owner"));
+        BeginClose(MakeError(ErrorCode::Closed, "mongo runtime closed by owner"));
+        RequestFinalization();
 
         /**
          * 保留宿主 Start 失败返回时已归还 lease 的约定；协程域交给 finalizer。
@@ -314,7 +315,7 @@ result<void> MongoRuntime::Start()
 result<void> MongoRuntime::CheckHandleAdmission() const
 {
     const int state = m_state.load();
-    if (!m_close.IsOpen() || state == kClosingOrClosed)
+    if (state == kClosing || state == kClosed)
         return result<void>::err(MakeError(ErrorCode::Closed, "mongo runtime is closing or closed"));
     if (state != kRunning)
         return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "mongo runtime not started"));
@@ -342,7 +343,7 @@ result<MongoOpOutcome> MongoRuntime::Submit(
     std::vector<mongo::Document> docs)
 {
     auto op = std::make_shared<MongoOp>(shared_from_this(), std::move(target), kind, std::move(doc), std::move(update));
-    op->docs = std::move(docs);
+    op->m_docs = std::move(docs);
     return Submit(op, options);
 }
 
@@ -354,8 +355,8 @@ result<MongoOpOutcome> MongoRuntime::SubmitBulkWrite(
 {
     auto op = std::make_shared<MongoOp>(
         shared_from_this(), std::move(target), MongoOp::Kind::BulkWrite, mongo::Document{}, mongo::Document{});
-    op->write_models = std::move(models);
-    op->bulk_options = options;
+    op->m_write_models = std::move(models);
+    op->m_bulk_options = options;
     return Submit(op, call);
 }
 
@@ -368,17 +369,17 @@ result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
     if (cursor->closed.load())
         return result<mongo::CursorBatch>::err(MakeError(ErrorCode::Closed, "mongo cursor is closed"));
     auto op = std::make_shared<MongoOp>(shared_from_this(), cursor->target, kind, mongo::Document{}, mongo::Document{});
-    op->cursor = cursor;
-    op->cursor_batch_size = batch_size;
+    op->m_cursor = cursor;
+    op->m_cursor_batch_size = batch_size;
     if (kind == MongoOp::Kind::CursorNext)
-        op->worker_affinity = cursor->worker_affinity;
+        op->m_worker_affinity = cursor->worker_affinity;
     auto outcome = Submit(op, options);
     if (!outcome)
         return result<mongo::CursorBatch>::err(std::move(outcome).error());
     auto out = std::move(outcome).value();
     return result<mongo::CursorBatch>::ok(
         {std::move(out.docs),
-         op->cursor_exhausted,
+         op->m_cursor_exhausted,
          std::move(out.raw_reply).value_or(mongo::Document{}),
          std::move(out.raw_replies)});
 }
@@ -393,7 +394,7 @@ result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, 
     if (!sig)
         return result<MongoOpOutcome>::err(
             MakeError(ErrorCode::RuntimeUnavailable, "mongo: coroutine waiter unavailable"));
-    op->sig = sig;
+    op->m_sig = sig;
 
     bbt::coroutine::WaitOptions wait;
     wait.deadline = options.deadline;
@@ -406,7 +407,7 @@ result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, 
     bool dispatched = false;
     const auto status = sig->WaitWithCallback(wait, [&]() -> bool {
         if (!m_waiters.Register(sig) || !RegisterOp(op)) {
-            op->phase.store(MongoOp::Phase::kDone);
+            op->m_phase.store(MongoOp::Phase::kDone);
             op->Finish(result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo runtime closed")));
             return true;
         }
@@ -421,7 +422,7 @@ result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, 
             std::lock_guard<std::mutex> lk(m_queue_mtx);
             if (!m_queue_stopping && m_queue.size() < m_config.max_queue) {
                 m_queue.push_back(op);
-                if (op->worker_affinity)
+                if (op->m_worker_affinity)
                     m_queue_cv.notify_all();
                 else
                     m_queue_cv.notify_one();
@@ -433,7 +434,7 @@ result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, 
             }
         }
         if (fail) {
-            op->phase.store(MongoOp::Phase::kDone);
+            op->m_phase.store(MongoOp::Phase::kDone);
 
             /**
              * Finish 内部 MaybeUnregister→UnregisterOp 取 m_ops_mtx，
@@ -450,8 +451,8 @@ result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, 
     m_waiters.Unregister(sig.get());
 
     if (status == bbt::coroutine::WaitStatus::Completed) {
-        if (op->outcome)
-            return std::move(*op->outcome);
+        if (op->m_outcome)
+            return std::move(*op->m_outcome);
         return result<MongoOpOutcome>::err(
             MakeError(ErrorCode::InternalError, "internal: mongo op completed without outcome"));
     }
@@ -462,7 +463,7 @@ result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, 
      * 物理收口，迟到 driver 结果只消费不交付（Finish CAS 保证唯一终态）。
      */
     if (!dispatched)
-        op->phase.store(MongoOp::Phase::kDone);
+        op->m_phase.store(MongoOp::Phase::kDone);
     const auto wait_err = WaitStatusToError(status);
     op->Finish(result<MongoOpOutcome>::err(wait_err));
     return result<MongoOpOutcome>::err(wait_err);
@@ -491,7 +492,7 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
     WorkerSessions sessions;
     WorkerStreams streams;
     const auto eligible = [worker_index](const auto& op) {
-        return !op->worker_affinity || *op->worker_affinity == worker_index;
+        return !op->m_worker_affinity || *op->m_worker_affinity == worker_index;
     };
     const auto closed = [](const auto& pinned) {
         return pinned->closed.load();
@@ -563,22 +564,22 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
          * 二次检查覆盖取出后到标记 kRunning 之间的竞争。
          */
         if (op->IsFinishing()) {
-            op->phase.store(MongoOp::Phase::kDone);
+            op->m_phase.store(MongoOp::Phase::kDone);
             op->MaybeUnregister();
             continue;
         }
-        op->phase.store(MongoOp::Phase::kRunning);
+        op->m_phase.store(MongoOp::Phase::kRunning);
         if (op->IsFinishing()) {
-            op->phase.store(MongoOp::Phase::kDone);
+            op->m_phase.store(MongoOp::Phase::kDone);
             op->MaybeUnregister();
             continue;
         }
         auto r = RunDriverCall(*op, cursors, sessions, streams);
-        if (op->cursor && op->cursor->lease && (!r || op->cursor_exhausted)) {
+        if (op->m_cursor && op->m_cursor->lease && (!r || op->m_cursor_exhausted)) {
             if (!r)
-                op->cursor->closed.store(true);
-            ReleaseCursor(*op->cursor);
-            cursors.remove(op->cursor);
+                op->m_cursor->closed.store(true);
+            ReleaseCursor(*op->m_cursor);
+            cursors.remove(op->m_cursor);
         }
 
         /**
@@ -586,18 +587,18 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
          * 事务标签）不释放，是否重试由调用方依标签决策。stream 任一失败即
          * driver 侧不可恢复（try_next 抛出后状态为 is_dead），封口并释放。
          */
-        if (op->session && op->session->lease
-            && (op->session->closed.load() || (op->kind == MongoOp::Kind::SessionCreate && !r))) {
-            op->session->closed.store(true);
-            ReleaseSession(*op->session);
-            sessions.remove(op->session);
+        if (op->m_session && op->m_session->lease
+            && (op->m_session->closed.load() || (op->m_kind == MongoOp::Kind::SessionCreate && !r))) {
+            op->m_session->closed.store(true);
+            ReleaseSession(*op->m_session);
+            sessions.remove(op->m_session);
         }
-        if (op->stream && op->stream->lease && (!r || op->stream->closed.load())) {
-            op->stream->closed.store(true);
-            ReleaseStream(*op->stream);
-            streams.remove(op->stream);
+        if (op->m_stream && op->m_stream->lease && (!r || op->m_stream->closed.load())) {
+            op->m_stream->closed.store(true);
+            ReleaseStream(*op->m_stream);
+            streams.remove(op->m_stream);
         }
-        op->phase.store(MongoOp::Phase::kDone);
+        op->m_phase.store(MongoOp::Phase::kDone);
         Publish(std::move(op), std::move(r));
     }
 
@@ -667,15 +668,15 @@ result<MongoOpOutcome> MongoRuntime::SubmitSession(
     if (!session || session->closed.load())
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo session is closed"));
     auto op = std::make_shared<MongoOp>(shared_from_this(), std::move(target), kind, std::move(doc), mongo::Document{});
-    op->session = session;
-    op->transaction_options = std::move(options);
+    op->m_session = session;
+    op->m_transaction_options = std::move(options);
 
     /**
      * 创建 op 无亲和（任一 worker 接纳并固定 session）；后续 op 固定回
      * 创建 worker——driver session 与 lease 只在那个 worker 上访问。
      */
     if (kind != MongoOp::Kind::SessionCreate)
-        op->worker_affinity = session->worker_affinity;
+        op->m_worker_affinity = session->worker_affinity;
     return Submit(op, call);
 }
 
@@ -687,9 +688,9 @@ result<MongoOpOutcome> MongoRuntime::SubmitStream(
     if (!stream || stream->closed.load())
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo change stream is closed"));
     auto op = std::make_shared<MongoOp>(shared_from_this(), stream->target, kind, mongo::Document{}, mongo::Document{});
-    op->stream = stream;
+    op->m_stream = stream;
     if (kind != MongoOp::Kind::StreamCreate)
-        op->worker_affinity = stream->worker_affinity;
+        op->m_worker_affinity = stream->worker_affinity;
     return Submit(op, call);
 }
 
@@ -748,18 +749,18 @@ result<void> MongoRuntime::WaitStreamReleased(const MongoChangeStreamState& stre
 result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& cursors)
 {
     constexpr std::size_t default_batch_size = 64;
-    auto& state = *op.cursor;
+    auto& state = *op.m_cursor;
     if (state.closed.load())
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo cursor is closed"));
 
     MongoOpOutcome out;
-    if (op.kind == MongoOp::Kind::CursorCreate) {
+    if (op.m_kind == MongoOp::Kind::CursorCreate) {
         MongoReplyCapture capture{MongoReplyCapture::Kind::Cursor};
 
         /**
          * 先登记，保证创建失败或调用方取消时仍由本 worker 释放资源。
          */
-        cursors.push_front(op.cursor);
+        cursors.push_front(op.m_cursor);
         state.worker_affinity = g_worker_index;
         if (state.aggregate) {
             mongocxx::v1::pipeline pipeline;
@@ -780,13 +781,13 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
                 options.bypass_document_validation(*aggregate.bypass_document_validation);
             if (aggregate.comment)
                 options.comment(bsoncxx::v1::types::value{bsoncxx::v1::types::b_string{*aggregate.comment}});
-            if (!aggregate.collation.bytes.empty()) {
+            if (!aggregate.collation.Bytes().empty()) {
                 auto view = ViewOf(aggregate.collation, "aggregation collation");
                 if (!view)
                     return result<MongoOpOutcome>::err(std::move(view).error());
                 options.collation(bsoncxx::v1::document::value{view.value()});
             }
-            if (!aggregate.let.bytes.empty()) {
+            if (!aggregate.let.Bytes().empty()) {
                 auto view = ViewOf(aggregate.let, "aggregation let");
                 if (!view)
                     return result<MongoOpOutcome>::err(std::move(view).error());
@@ -801,11 +802,11 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
                 options.hint(mongocxx::v1::hint{bsoncxx::v1::document::value{view.value()}});
             }
             state.lease.emplace(m_pool->pool.acquire());
-            auto coll = (**state.lease)[op.target.database].collection(op.target.collection);
+            auto coll = (**state.lease)[op.m_target.database].collection(op.m_target.collection);
             state.cursor = std::make_unique<mongocxx::v1::cursor>(coll.aggregate(pipeline, options));
         } else {
             bsoncxx::v1::document::view filter;
-            if (!state.filter.bytes.empty()) {
+            if (!state.filter.Bytes().empty()) {
                 auto view = ViewOf(state.filter, "filter");
                 if (!view)
                     return result<MongoOpOutcome>::err(std::move(view).error());
@@ -818,20 +819,20 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
                 options.skip(static_cast<std::int64_t>(state.find_options.skip));
             options.max_time(m_config.socket_timeout);
             options.batch_size(default_batch_size);
-            if (!state.find_options.sort.bytes.empty()) {
+            if (!state.find_options.sort.Bytes().empty()) {
                 auto view = ViewOf(state.find_options.sort, "sort");
                 if (!view)
                     return result<MongoOpOutcome>::err(std::move(view).error());
                 options.sort(bsoncxx::v1::document::value{view.value()});
             }
-            if (!state.find_options.projection.bytes.empty()) {
+            if (!state.find_options.projection.Bytes().empty()) {
                 auto view = ViewOf(state.find_options.projection, "projection");
                 if (!view)
                     return result<MongoOpOutcome>::err(std::move(view).error());
                 options.projection(bsoncxx::v1::document::value{view.value()});
             }
             state.lease.emplace(m_pool->pool.acquire());
-            auto coll = (**state.lease)[op.target.database].collection(op.target.collection);
+            auto coll = (**state.lease)[op.m_target.database].collection(op.m_target.collection);
             state.cursor = std::make_unique<mongocxx::v1::cursor>(coll.find(filter, options));
         }
         state.position.emplace(state.cursor->begin());
@@ -843,7 +844,7 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
         if (!state.exhausted) {
             auto& position = *state.position;
             const auto end = state.cursor->end();
-            const auto batch_size = op.cursor_batch_size ? op.cursor_batch_size : default_batch_size;
+            const auto batch_size = op.m_cursor_batch_size ? op.m_cursor_batch_size : default_batch_size;
             std::size_t bytes = 0;
             while (position != end && out.docs.size() < batch_size) {
                 const auto doc = *position;
@@ -870,7 +871,7 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
     }
     if (state.position)
         state.exhausted = *state.position == state.cursor->end();
-    op.cursor_exhausted = state.exhausted;
+    op.m_cursor_exhausted = state.exhausted;
     return result<MongoOpOutcome>::ok(std::move(out));
 }
 
@@ -902,22 +903,22 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
          */
         bsoncxx::v1::document::view empty_doc_v{};
         bsoncxx::v1::document::view doc_v{};
-        if (op.kind != MongoOp::Kind::InsertMany && op.kind != MongoOp::Kind::BulkWrite
-            && op.kind != MongoOp::Kind::ListCollections && op.kind != MongoOp::Kind::ListIndexes && !op.cursor
-            && !op.session && !op.stream) {
-            const bool empty_ok = op.kind == MongoOp::Kind::CountDocuments;
-            if (empty_ok && op.doc.bytes.empty()) {
+        if (op.m_kind != MongoOp::Kind::InsertMany && op.m_kind != MongoOp::Kind::BulkWrite
+            && op.m_kind != MongoOp::Kind::ListCollections && op.m_kind != MongoOp::Kind::ListIndexes && !op.m_cursor
+            && !op.m_session && !op.m_stream) {
+            const bool empty_ok = op.m_kind == MongoOp::Kind::CountDocuments;
+            if (empty_ok && op.m_doc.Bytes().empty()) {
                 doc_v = empty_doc_v;
             } else {
-                auto dv = ViewOf(op.doc, op.kind == MongoOp::Kind::InsertOne ? "document" : "filter");
+                auto dv = ViewOf(op.m_doc, op.m_kind == MongoOp::Kind::InsertOne ? "document" : "filter");
                 if (!dv)
                     return result<MongoOpOutcome>::err(std::move(dv).error());
                 doc_v = dv.value();
             }
         }
         bsoncxx::v1::document::view upd_v;
-        if (op.kind == MongoOp::Kind::UpdateOne || op.kind == MongoOp::Kind::UpdateMany) {
-            auto uv = ViewOf(op.update, "update");
+        if (op.m_kind == MongoOp::Kind::UpdateOne || op.m_kind == MongoOp::Kind::UpdateMany) {
+            auto uv = ViewOf(op.m_update, "update");
             if (!uv)
                 return result<MongoOpOutcome>::err(std::move(uv).error());
             upd_v = uv.value();
@@ -927,9 +928,9 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
          * InsertMany 的文档视图列表：接纳侧已挡空/越界，这里做最终良构校验。
          */
         std::vector<bsoncxx::v1::document::view> insert_docs;
-        if (op.kind == MongoOp::Kind::InsertMany) {
-            insert_docs.reserve(op.docs.size());
-            for (const auto& d : op.docs) {
+        if (op.m_kind == MongoOp::Kind::InsertMany) {
+            insert_docs.reserve(op.m_docs.size());
+            for (const auto& d : op.m_docs) {
                 auto dv = ViewOf(d, "document");
                 if (!dv)
                     return result<MongoOpOutcome>::err(std::move(dv).error());
@@ -950,7 +951,7 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
          * acquire 由 waitQueueTimeoutMS 保底，不会无限等待。目标集合
          * 由发起句柄携带——同 worker 可为不同集合服务，不新建线程。
          */
-        const auto& target = op.target;
+        const auto& target = op.m_target;
 #ifdef BBT_INFRA_STRINGENT_DEBUG
         bool acquired = false;
 
@@ -973,11 +974,11 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
          * acquire / use / release 的真实顺序与语义不受观测影响：
          * 观测包裹仅在宏内，Release 下不存在 evidence/guard 等对象。
          */
-        if (op.cursor)
+        if (op.m_cursor)
             return RunCursorCall(op, cursors);
-        if (op.session)
+        if (op.m_session)
             return RunSessionCall(op, *this, m_pool->pool, sessions, g_worker_index);
-        if (op.stream)
+        if (op.m_stream)
             return RunStreamCall(op, *this, m_pool->pool, streams, g_worker_index);
 
         auto entry = m_pool->pool.acquire();
@@ -991,16 +992,17 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
 #ifdef BBT_INFRA_STRINGENT_DEBUG
         evidence.use_thread = std::this_thread::get_id();
 #endif
-        if (op.kind == MongoOp::Kind::RunCommand) {
+        if (op.m_kind == MongoOp::Kind::RunCommand) {
             out.raw_reply = DocOf(db.run_command(doc_v).view());
             return result<MongoOpOutcome>::ok(std::move(out));
         }
-        if (op.kind == MongoOp::Kind::ListCollections || op.kind == MongoOp::Kind::ListIndexes) {
+        if (op.m_kind == MongoOp::Kind::ListCollections || op.m_kind == MongoOp::Kind::ListIndexes) {
             MongoReplyCapture capture{
-                op.kind == MongoOp::Kind::ListCollections ? MongoReplyCapture::Kind::ListCollections
-                                                          : MongoReplyCapture::Kind::ListIndexes};
-            auto cursor = op.kind == MongoOp::Kind::ListCollections ? db.list_collections()
-                                                                    : db.collection(target.collection).indexes().list();
+                op.m_kind == MongoOp::Kind::ListCollections ? MongoReplyCapture::Kind::ListCollections
+                                                            : MongoReplyCapture::Kind::ListIndexes};
+            auto cursor = op.m_kind == MongoOp::Kind::ListCollections
+                              ? db.list_collections()
+                              : db.collection(target.collection).indexes().list();
             std::size_t bytes = 0;
             for (const auto& item : cursor) {
                 if (item.length() > mongo::kMongoLimitsMaxFindResultBytes - bytes)
@@ -1015,7 +1017,7 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
             return result<MongoOpOutcome>::ok(std::move(out));
         }
         auto coll = db.collection(target.collection);
-        switch (op.kind) {
+        switch (op.m_kind) {
         case MongoOp::Kind::BulkWrite: {
             MongoReplyCapture capture{MongoReplyCapture::Kind::BulkWrite};
             auto written = RunBulkWrite(coll, op);
@@ -1139,17 +1141,17 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
             auto payload = DocOf(view).ToRawErrorPayload();
             if (payload)
                 error.raw_payload = std::move(payload).value();
-            if (op.kind == MongoOp::Kind::BulkWrite)
+            if (op.m_kind == MongoOp::Kind::BulkWrite)
                 AddBulkErrorDetails(error, view, op);
-            if (op.session)
+            if (op.m_session)
                 AddTransactionErrorDetails(error, view);
         }
         return result<MongoOpOutcome>::err(std::move(error));
     } catch (const mongocxx::v1::server_error& e) {
         auto error = ClassifyDriverError(e, "mongo: driver call failed");
-        if (op.kind == MongoOp::Kind::BulkWrite)
+        if (op.m_kind == MongoOp::Kind::BulkWrite)
             AddBulkErrorDetails(error, e.raw(), op);
-        if (op.session)
+        if (op.m_session)
             AddTransactionErrorDetails(error, e.raw());
         return result<MongoOpOutcome>::err(std::move(error));
     } catch (const mongocxx::v1::exception& e) {
@@ -1187,25 +1189,7 @@ void MongoRuntime::Publish(const std::shared_ptr<MongoOp>& op, result<MongoOpOut
 /**
  * 关闭链路
  */
-void MongoRuntime::Close() noexcept
-{
-    RequestClose(MakeError(ErrorCode::Closed, "mongo runtime closed by owner"));
-
-    /**
-     * 物理收口只在 finalizer 线程执行（RequestClose 已向 Start 时前置创建的
-     * finalizer 投递请求）。本线程只按执行域决定是否等它完成：native 宿主等真实
-     * 物理落定（在途 driver 返回 + op 清空 + worker 全退 + join + lease 归还）后
-     * 返回；受管协程与 Processer 上的非协程域立即返回，绝不把 pthread join 落在
-     * Co worker 上。不用有界窗口冒充物理释放：driver 同步调用自身的超时才是其
-     * 返回上界。
-     */
-    if (bbt::infra::detail::CurrentCloseWaitDomain() == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-        auto stopped = WaitPhysicalClose(bbt::coroutine::Deadline::max());
-        (void)stopped;
-    }
-}
-
-void MongoRuntime::RequestClose(Error reason) noexcept
+void MongoRuntime::BeginClose(Error reason) noexcept
 {
     {
         std::lock_guard<std::mutex> lock(m_publish_mtx);
@@ -1221,13 +1205,17 @@ void MongoRuntime::RequestClose(Error reason) noexcept
     bool first = false;
     {
         std::lock_guard<std::mutex> lk(m_lifecycle_mtx);
-        first = m_close.BeginClose();
+        const auto state = m_state.load();
+        first = state != kClosing && state != kClosed;
         if (first)
-            m_state.store(kClosingOrClosed);
+            m_state.store(kClosing);
     }
     if (first)
         Teardown();
+}
 
+void MongoRuntime::RequestFinalization() noexcept
+{
     /**
      * 前置 finalizer 由 Start 成功时创建：这里只投递收口请求，绝不在调用线程
      * 临时建线程。没有 finalizer 上下文 ⇒ 从未成功启动（无 worker/在途
@@ -1252,29 +1240,16 @@ result<void> MongoRuntime::Close(const CloseOptions& options)
     auto valid = bbt::infra::detail::ValidateCloseOptions(options);
     if (!valid)
         return valid;
-    const bool waits = options.mode == CloseMode::Graceful || options.wait_release;
+    if (options.mode != CloseMode::Immediate)
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo runtime supports Immediate close only"));
+    const bool waits = options.wait_release;
     const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
     if (waits && domain == bbt::infra::detail::CloseWaitDomain::Invalid)
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "mongo: Close requires coroutine or native host"));
 
-    RequestClose(bbt::infra::detail::SettleCloseError(options.reason, "mongo runtime closed by owner"));
-    if (options.mode == CloseMode::Graceful) {
-
-        /**
-         * 等封口及所有在册 op 真正发布，包括被其他线程抢先认领的结果。
-         * 已进入 driver 的调用属物理责任，不计入本等待。
-         */
-        auto published = WaitCloseProgress(
-            m_publish_mtx,
-            m_publish_cv,
-            m_publish_waiters,
-            options.deadline,
-            "mongo: graceful close deadline expired",
-            [this] { return AllOpsPublished(); });
-        if (!published)
-            return published;
-    }
+    BeginClose(bbt::infra::detail::SettleCloseError(options.reason, "mongo runtime closed by owner"));
+    RequestFinalization();
     if (!options.wait_release)
         return result<void>::ok();
 
@@ -1298,13 +1273,13 @@ result<void> MongoRuntime::WaitPhysicalClose(bbt::coroutine::Deadline deadline)
          * 从未成功启动（无 worker/在途 driver）：封口时已同步完成幂等收口，
          * 这里只确认终态；未封口属调用方前置条件错误。
          */
-        if (!m_close.IsClosed())
+        if (m_state.load() != kClosed)
             return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "mongo: finalizer not prepared"));
         return result<void>::ok();
     }
     return WaitCloseProgress(
         m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: physical stop deadline expired", [this] {
-            return m_close.IsClosed();
+            return m_state.load() == kClosed;
         });
 }
 
@@ -1415,21 +1390,6 @@ MongoRuntime::FinalizerReclaimForTest MongoRuntime::ObservedFinalizerReclaimForT
     return out;
 }
 
-result<void> MongoRuntime::WaitStopped(bbt::coroutine::Deadline deadline)
-{
-    if (m_close.IsOpen())
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "mongo: Close or RequestClose before WaitStopped"));
-
-    /**
-     * join 只在 finalizer 线程执行：本调用只做有界 native 等待，不自己 join。
-     * 协程域没有可用的等待面（会挡住 driver 完成回投），改用 Close(wait_release=true)。
-     */
-    if (bbt::infra::detail::CurrentCloseWaitDomain() != bbt::infra::detail::CloseWaitDomain::NativeHost)
-        return result<void>::err(MakeError(ErrorCode::InvalidContext, "mongo: WaitStopped requires native host"));
-    return WaitPhysicalClose(deadline);
-}
-
 void MongoRuntime::WakePublishWaiters() noexcept
 {
     std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
@@ -1440,18 +1400,6 @@ void MongoRuntime::WakePublishWaiters() noexcept
     m_publish_cv.notify_all();
     for (auto& waiter : woken)
         waiter->Notify();
-}
-
-bool MongoRuntime::AllOpsPublished() const noexcept
-{
-    std::lock_guard<std::mutex> lk(m_ops_mtx);
-    if (!m_io_dead)
-        return false;
-    for (const auto& op : m_ops) {
-        if (!op->IsPublished())
-            return false;
-    }
-    return true;
 }
 
 void MongoRuntime::JoinWorkers() noexcept
@@ -1508,7 +1456,7 @@ void MongoRuntime::Teardown() noexcept
      * ——op、client lease 与 payload 保活到 driver 调用返回。
      */
     for (auto& op : queued) {
-        op->phase.store(MongoOp::Phase::kDone);
+        op->m_phase.store(MongoOp::Phase::kDone);
         op->Finish(result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo runtime closed")));
     }
     for (auto& op : snapshot)
@@ -1545,11 +1493,7 @@ void MongoRuntime::FinalizeOnce() noexcept
      * 封口：保证在册/排队 op 被终态收口（幂等；Close 已封口则不重复动作，
      * Start 失败/析构路径也从这里补齐）。关闭态先于排空发布，避免新提交。
      */
-    m_close.BeginClose();
-    {
-        std::lock_guard<std::mutex> lk(m_lifecycle_mtx);
-        m_state.store(kClosingOrClosed);
-    }
+    BeginClose(MakeError(ErrorCode::Closed, "mongo runtime closed by owner"));
     Teardown();
 
     /**
@@ -1573,16 +1517,16 @@ void MongoRuntime::FinalizeOnce() noexcept
     {
         std::lock_guard<std::mutex> lk(m_lifecycle_mtx);
         m_pool.reset();
+        m_state.store(kClosed);
     }
 
     /**
      * 终态发布：join 与 lease 归还之后才 Closed。
      */
-    m_close.MarkClosed();
     m_finalized.store(true, std::memory_order_release);
 
     /**
-     * 物理回收完成即关闭进度事件：唤醒 Close(wait_release=true)/WaitStopped 的等待者。
+     * 物理回收完成即关闭进度事件：唤醒 Close(wait_release=true) 的等待者。
      */
     WakePublishWaiters();
 }
@@ -1592,55 +1536,6 @@ void MongoRuntime::FinalizeOnce() noexcept
 // clang-format on
 
 namespace bbt::infra::mongo_detail {
-
-MongoOp::MongoOp(std::shared_ptr<MongoRuntime> rt, MongoTarget ns, Kind k, mongo::Document d, mongo::Document u)
-    : runtime(std::move(rt))
-    , target(std::move(ns))
-    , kind(k)
-    , doc(std::move(d))
-    , update(std::move(u))
-{
-}
-
-void MongoOp::Finish(result<MongoOpOutcome> r) noexcept
-{
-    if (TryClaimPublication()) {
-        PublishOutcome(std::move(r));
-        return;
-    }
-    MaybeUnregister();
-}
-
-void MongoOp::MaybeUnregister()
-{
-
-    /**
-     * 两条路径先推进各自的原子状态再检查，至少一方看到两者均已落定。
-     */
-    if (IsPublished() && phase.load() == Phase::kDone)
-        runtime->UnregisterOp(shared_from_this());
-}
-
-bool MongoOp::TryClaimPublication() noexcept
-{
-    auto expected = Publication::kPending;
-    return m_publication.compare_exchange_strong(expected, Publication::kPublishing);
-}
-
-void MongoOp::PublishOutcome(result<MongoOpOutcome> r) noexcept
-{
-    outcome = std::move(r);
-
-    /**
-     * 结果先落地、再唤醒：等待者恢复后直接读 outcome，不依赖载荷。
-     * Notify 跨线程安全；等待者尚未 park 时走 CoPollEvent PENDING 兑现。
-     */
-    sig->Notify();
-    m_publication.store(Publication::kPublished);
-    MaybeUnregister();
-    if (!runtime->m_close.IsOpen())
-        runtime->WakePublishWaiters();
-}
 
 MongoRuntime::MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info)
     : m_config(std::move(config))
@@ -1690,7 +1585,7 @@ std::size_t MongoRuntime::DriverCallsInFlightForTest() const noexcept
     std::lock_guard<std::mutex> lk(m_ops_mtx);
     std::size_t n = 0;
     for (const auto& op : m_ops)
-        if (op->phase.load() == MongoOp::Phase::kRunning)
+        if (op->m_phase.load() == MongoOp::Phase::kRunning)
             ++n;
     return n;
 }

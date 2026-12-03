@@ -37,7 +37,7 @@ void AddBulkErrorDetails(Error& error, bsoncxx::v1::document::view raw, const Mo
         if (value)
             error.details.emplace_back(key, std::to_string(*value));
     };
-    set("requested_count", op.write_models.size());
+    set("requested_count", op.WriteModels().size());
     set("inserted_count", ReadCount(raw["nInserted"]));
     set("matched_count", ReadCount(raw["nMatched"]));
     set("modified_count", ReadCount(raw["nModified"]));
@@ -55,13 +55,13 @@ void AddBulkErrorDetails(Error& error, bsoncxx::v1::document::view raw, const Mo
         }
     }
     set("failed_index", first);
-    if (op.bulk_options.ordered && first) {
+    if (op.BulkOptions().ordered && first) {
 
         /**
          * 有序写在首个写错误停止；不能把修改的文档数当作已完成的操作数。
          */
         set("completed_count", first);
-    } else if (std::all_of(op.write_models.begin(), op.write_models.end(), [](const auto& model) {
+    } else if (std::all_of(op.WriteModels().begin(), op.WriteModels().end(), [](const auto& model) {
                    return model.kind == mongo::WriteModel::Kind::InsertOne;
                })) {
         set("completed_count", ReadCount(raw["nInserted"]));
@@ -74,13 +74,13 @@ result<MongoOpOutcome> RunBulkWrite(mongocxx::v1::collection& coll, const MongoO
     using Kind = mongo::WriteModel::Kind;
     using Value = bsoncxx::v1::document::value;
     Bulk::options options;
-    options.ordered(op.bulk_options.ordered);
-    if (op.bulk_options.bypass_document_validation)
-        options.bypass_document_validation(*op.bulk_options.bypass_document_validation);
+    options.ordered(op.BulkOptions().ordered);
+    if (op.BulkOptions().bypass_document_validation)
+        options.bypass_document_validation(*op.BulkOptions().bypass_document_validation);
     auto bulk = coll.create_bulk_write(options);
     MongoOpOutcome out;
-    for (std::size_t i = 0; i < op.write_models.size(); ++i) {
-        const auto& model = op.write_models[i];
+    for (std::size_t i = 0; i < op.WriteModels().size(); ++i) {
+        const auto& model = op.WriteModels()[i];
         if (model.kind == Kind::InsertOne) {
             auto view = ViewOf(model.document, "bulk insert document");
             if (!view)

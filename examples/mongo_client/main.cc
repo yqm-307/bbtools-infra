@@ -133,7 +133,7 @@ void Crud(const std::shared_ptr<mongo::Collection>& coll, const std::string& id)
         RequireOk(batch, "NextBatch");
         std::size_t traversed = 0;
         for (const auto& document : batch.value()) {
-            Require(!document.bytes.empty(), "NextBatch: BSON document is empty");
+            Require(!document.Bytes().empty(), "NextBatch: BSON document is empty");
             ++traversed;
         }
         Require(traversed == 1 && batch.value().exhausted, "NextBatch: expected exactly one match");
@@ -143,15 +143,15 @@ void Crud(const std::shared_ptr<mongo::Collection>& coll, const std::string& id)
         /**
          * 读取只经公开面：类型化 getter + Extended JSON（无 bsoncxx 类型）。
          */
-        const auto n = got.GetInt64("n");
-        const auto ratio = got.GetDouble("ratio");
-        const auto ok = got.GetBool("ok");
-        const auto tag = got.GetString("tag");
+        const auto n = got.Get<std::int64_t>("n");
+        const auto ratio = got.Get<double>("ratio");
+        const auto ok = got.Get<bool>("ok");
+        const auto tag = got.Get<std::string>("tag");
         const auto json = got.ToJson();
-        RequireOk(n, "GetInt64(n)");
-        RequireOk(ratio, "GetDouble(ratio)");
-        RequireOk(ok, "GetBool(ok)");
-        RequireOk(tag, "GetString(tag)");
+        RequireOk(n, "Get<std::int64_t>(n)");
+        RequireOk(ratio, "Get<double>(ratio)");
+        RequireOk(ok, "Get<bool>(ok)");
+        RequireOk(tag, "Get<std::string>(tag)");
         RequireOk(json, "ToJson");
         Require(got.Has("_id"), "Has(_id)");
 
@@ -263,7 +263,7 @@ void SessionAndStream(
         auto change = bbt_co_await stream->Next(Budget(10000));
         RequireOk(change, "ChangeStream::Next");
         Require(change.value().event.has_value(), "ChangeStream::Next: 无事件");
-        const auto type = change.value().event->GetString("operationType");
+        const auto type = change.value().event->Get<std::string>("operationType");
         RequireOk(type, "event operationType");
         Require(type.value() == "insert", "operationType != insert");
         Require(change.value().resume_token.has_value(), "resume token 缺失");

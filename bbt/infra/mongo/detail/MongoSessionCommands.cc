@@ -145,19 +145,19 @@ result<mongocxx::v1::change_stream::options> BuildChangeStreamOptions(const mong
         out.full_document(*options.full_document);
     if (options.full_document_before_change)
         out.full_document_before_change(*options.full_document_before_change);
-    if (!options.resume_after.bytes.empty()) {
+    if (!options.resume_after.Bytes().empty()) {
         auto value = make_value(options.resume_after, "change stream resume_after");
         if (!value)
             return result<mongocxx::v1::change_stream::options>::err(std::move(value).error());
         out.resume_after(std::move(value).value());
     }
-    if (!options.start_after.bytes.empty()) {
+    if (!options.start_after.Bytes().empty()) {
         auto value = make_value(options.start_after, "change stream start_after");
         if (!value)
             return result<mongocxx::v1::change_stream::options>::err(std::move(value).error());
         out.start_after(std::move(value).value());
     }
-    if (!options.collation.bytes.empty()) {
+    if (!options.collation.Bytes().empty()) {
         auto value = make_value(options.collation, "change stream collation");
         if (!value)
             return result<mongocxx::v1::change_stream::options>::err(std::move(value).error());
@@ -173,16 +173,16 @@ result<MongoOpOutcome> RunSessionCall(
     WorkerSessions& sessions,
     std::size_t worker_index)
 {
-    auto& state = *op.session;
+    auto& state = *op.GetSession();
     MongoOpOutcome out;
-    if (op.kind == MongoOp::Kind::SessionCreate) {
+    if (op.GetKind() == MongoOp::Kind::SessionCreate) {
         if (state.closed.load())
             return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo session is closed"));
 
         /**
          * 先登记，保证创建失败或调用方取消时仍由本 worker 释放资源。
          */
-        sessions.push_front(op.session);
+        sessions.push_front(op.GetSession());
         state.worker_affinity = worker_index;
         mongocxx::v1::client_session::options opts;
         if (state.options.causal_consistency)
@@ -206,23 +206,23 @@ result<MongoOpOutcome> RunSessionCall(
     if (!state.session)
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::InternalError, "mongo session is not created"));
 
-    switch (op.kind) {
+    switch (op.GetKind()) {
     case MongoOp::Kind::SessionStartTransaction: {
 
         /**
          * 覆盖规则合成：StartTransaction 显式字段 > session 默认事务 > client 默认。
          */
         const auto resolved = ResolveConcernPrecedence(
-            op.transaction_options.concerns,
+            op.GetTransactionOptions().concerns,
             ResolveConcernPrecedence(state.options.default_transaction, runtime.Config().concerns));
-        state.session->start_transaction(BuildTransactionOptions(op.transaction_options, resolved));
+        state.session->start_transaction(BuildTransactionOptions(op.GetTransactionOptions(), resolved));
         return result<MongoOpOutcome>::ok(std::move(out));
     }
     case MongoOp::Kind::SessionRunCommand: {
-        auto view = ViewOf(op.doc, "command");
+        auto view = ViewOf(op.GetDocument(), "command");
         if (!view)
             return result<MongoOpOutcome>::err(std::move(view).error());
-        auto reply = (*state.lease)[op.target.database].run_command(*state.session, view.value());
+        auto reply = (*state.lease)[op.GetTarget().database].run_command(*state.session, view.value());
         out.raw_reply = DocOf(reply.view());
         return result<MongoOpOutcome>::ok(std::move(out));
     }
@@ -248,16 +248,16 @@ result<MongoOpOutcome> RunStreamCall(
     std::size_t worker_index)
 {
     (void)runtime;
-    auto& state = *op.stream;
+    auto& state = *op.GetStream();
     MongoOpOutcome out;
-    if (op.kind == MongoOp::Kind::StreamCreate) {
+    if (op.GetKind() == MongoOp::Kind::StreamCreate) {
         if (state.closed.load())
             return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo change stream is closed"));
 
         /**
          * 先登记，保证创建失败或调用方取消时仍由本 worker 释放资源。
          */
-        streams.push_front(op.stream);
+        streams.push_front(op.GetStream());
         state.worker_affinity = worker_index;
         mongocxx::v1::pipeline pipeline;
         for (const auto& stage : state.options.pipeline) {
@@ -270,7 +270,7 @@ result<MongoOpOutcome> RunStreamCall(
         if (!opts)
             return result<MongoOpOutcome>::err(std::move(opts).error());
         state.lease.emplace(pool.acquire());
-        const auto& target = op.target;
+        const auto& target = op.GetTarget();
         const auto& driver_opts = opts.value();
         if (target.database.empty()) {
             state.stream = std::make_unique<mongocxx::v1::change_stream>((*state.lease)->watch(pipeline, driver_opts));

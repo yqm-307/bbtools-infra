@@ -89,27 +89,7 @@ struct ConcernOptions {
  * @brief 校验单层 concern 配置的内部一致性。
  * @return majority 与 nodes 同给、tag 名/值为空或 max_staleness 越界返回 InvalidArgument。
  */
-inline result<void> ValidateConcernOptions(const ConcernOptions& options)
-{
-    if (options.write_concern) {
-        const auto& wc = *options.write_concern;
-        if (wc.majority && wc.nodes)
-            return result<void>::err(MakeError(
-                ErrorCode::InvalidArgument, "mongo write concern: nodes and majority are mutually exclusive"));
-    }
-    if (options.read_preference) {
-        const auto& rp = *options.read_preference;
-        for (const auto& tag : rp.tags) {
-            if (tag.name.empty() || tag.value.empty())
-                return result<void>::err(
-                    MakeError(ErrorCode::InvalidArgument, "mongo read preference: tag name and value must be set"));
-        }
-        if (rp.max_staleness && *rp.max_staleness < std::chrono::seconds{90})
-            return result<void>::err(
-                MakeError(ErrorCode::InvalidArgument, "mongo read preference: max_staleness must be >= 90s"));
-    }
-    return result<void>::ok();
-}
+result<void> ValidateConcernOptions(const ConcernOptions& options);
 
 /**
  * @brief 逐字段合成两层覆盖：内层显式给出的字段胜出，其余取外层。
@@ -118,17 +98,7 @@ inline result<void> ValidateConcernOptions(const ConcernOptions& options)
  * 由本函数从内到外逐层调用实现；两层都显式给出同一字段时取内层，两层都空
  * 时保持为空（继续继承）。
  */
-inline ConcernOptions ResolveConcernPrecedence(const ConcernOptions& inner, const ConcernOptions& outer)
-{
-    ConcernOptions out = outer;
-    if (inner.read_concern)
-        out.read_concern = inner.read_concern;
-    if (inner.write_concern)
-        out.write_concern = inner.write_concern;
-    if (inner.read_preference)
-        out.read_preference = inner.read_preference;
-    return out;
-}
+ConcernOptions ResolveConcernPrecedence(const ConcernOptions& inner, const ConcernOptions& outer);
 
 // clang-format off
 }

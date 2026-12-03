@@ -102,6 +102,14 @@ struct MongoOpPublicationTest {
     static bool Claim(MongoOp& op) { return op.TryClaimPublication(); }
 
     static void Publish(MongoOp& op) { op.PublishOutcome(result<MongoOpOutcome>::ok(MongoOpOutcome{})); }
+
+    static void SetSignal(MongoOp& op, bbt::coroutine::sync::CoWaiter::SPtr sig) { op.m_sig = std::move(sig); }
+
+    static void SetDone(MongoOp& op) { op.m_phase.store(MongoOp::Phase::kDone); }
+
+    static bool HasOutcome(const MongoOp& op) { return op.m_outcome.has_value(); }
+
+    static bool HasSuccessfulOutcome(const MongoOp& op) { return op.m_outcome && *op.m_outcome; }
 };
 
 // clang-format off
@@ -1028,7 +1036,7 @@ BOOST_AUTO_TEST_CASE(t_worker_spawn_failure_finalizes)
         /**
          * 收口幂等：重复 Close 不重复 join/reset，终态不回退。
          */
-        (void)rt->Close();
+        (void)rt->Close(CloseOptions::Immediate());
         BOOST_CHECK(rt->IsClosed());
         BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
 
@@ -1043,7 +1051,10 @@ BOOST_AUTO_TEST_CASE(t_worker_spawn_failure_finalizes)
     /**
      * 释放预热 lease：同一 finalizer 收口，线程回基线。
      */
-    (void)warm->Close();
+    CloseOptions warm_release = CloseOptions::Immediate();
+    warm_release.wait_release = true;
+    warm_release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    BOOST_REQUIRE(warm->Close(warm_release));
     BOOST_CHECK(warm->IsClosed());
     BOOST_CHECK(WaitUntil([&] { return ThreadCount() <= base_threads; }, 5000));
 }
@@ -1117,7 +1128,7 @@ BOOST_AUTO_TEST_CASE(t_finalizer_spawn_failure_bounded)
             {},
             std::chrono::steady_clock::now() + std::chrono::milliseconds{1000}});
     BOOST_REQUIRE(stopped);
-    (void)rt->Close();
+    (void)rt->Close(CloseOptions::Immediate());
     BOOST_CHECK(rt->IsClosed());
 
     /**
@@ -1202,11 +1213,11 @@ BOOST_AUTO_TEST_CASE(t_raw_reply_capture_owns_bytes_and_restores_scope)
     }
     Capture::Record("listIndexes", raw);
     Capture::Record("getMore", raw);
-    source.bytes.assign(source.bytes.size(), 0xff);
+    source.MutableBytes().assign(source.MutableBytes().size(), 0xff);
     const auto replies = listing.Take();
     BOOST_REQUIRE_EQUAL(replies.size(), 2u);
     for (const auto& reply : replies)
-        BOOST_CHECK(reply.bytes == EmptyDoc().bytes);
+        BOOST_CHECK(reply.Bytes() == EmptyDoc().Bytes());
 }
 
 BOOST_AUTO_TEST_CASE(t_dp_param_validation)
@@ -1264,40 +1275,40 @@ BOOST_AUTO_TEST_CASE(t_dp_param_validation)
         // clang-format on
         const std::size_t len = 4 + 1 + 4 + 4 + pad + 1 + 1;
         Document d;
-        d.bytes.resize(len);
-        d.bytes[0] = static_cast<std::uint8_t>(len & 0xff);
-        d.bytes[1] = static_cast<std::uint8_t>((len >> 8) & 0xff);
-        d.bytes[2] = static_cast<std::uint8_t>((len >> 16) & 0xff);
-        d.bytes[3] = static_cast<std::uint8_t>((len >> 24) & 0xff);
+        d.MutableBytes().resize(len);
+        d.MutableBytes()[0] = static_cast<std::uint8_t>(len & 0xff);
+        d.MutableBytes()[1] = static_cast<std::uint8_t>((len >> 8) & 0xff);
+        d.MutableBytes()[2] = static_cast<std::uint8_t>((len >> 16) & 0xff);
+        d.MutableBytes()[3] = static_cast<std::uint8_t>((len >> 24) & 0xff);
 
         /**
          * string
          */
-        d.bytes[4] = 0x02;
-        d.bytes[5] = 'p';
-        d.bytes[6] = 'a';
-        d.bytes[7] = 'd';
-        d.bytes[8] = 0x00;
+        d.MutableBytes()[4] = 0x02;
+        d.MutableBytes()[5] = 'p';
+        d.MutableBytes()[6] = 'a';
+        d.MutableBytes()[7] = 'd';
+        d.MutableBytes()[8] = 0x00;
 
         /**
          * 含串 NUL
          */
         const std::uint32_t slen = static_cast<std::uint32_t>(pad + 1);
-        d.bytes[9] = static_cast<std::uint8_t>(slen & 0xff);
-        d.bytes[10] = static_cast<std::uint8_t>((slen >> 8) & 0xff);
-        d.bytes[11] = static_cast<std::uint8_t>((slen >> 16) & 0xff);
-        d.bytes[12] = static_cast<std::uint8_t>((slen >> 24) & 0xff);
-        std::memset(d.bytes.data() + 13, 'x', pad);
+        d.MutableBytes()[9] = static_cast<std::uint8_t>(slen & 0xff);
+        d.MutableBytes()[10] = static_cast<std::uint8_t>((slen >> 8) & 0xff);
+        d.MutableBytes()[11] = static_cast<std::uint8_t>((slen >> 16) & 0xff);
+        d.MutableBytes()[12] = static_cast<std::uint8_t>((slen >> 24) & 0xff);
+        std::memset(d.MutableBytes().data() + 13, 'x', pad);
 
         /**
          * 串 NUL
          */
-        d.bytes[13 + pad] = 0x00;
+        d.MutableBytes()[13 + pad] = 0x00;
 
         /**
          * 文档终止符
          */
-        d.bytes[len - 1] = 0x00;
+        d.MutableBytes()[len - 1] = 0x00;
         return d;
     };
 
@@ -1719,11 +1730,10 @@ BOOST_AUTO_TEST_CASE(t_dp_owner_close_drains_inflight)
  * CloseOptions 分层关闭（T5/D10 adapters）
  *
  * 三条终态在本节点分别取证：
- * - 逻辑封口：Close/RequestClose 后新命令 Closed、IsClosed()/CloseReason() 可读；
- * - 已提交 op 发布结果（Graceful 的责任面）：op 立刻拿到 Closed；
- * - 物理回收（WaitStopped）：worker 全退 + join + lease 归还后才 IsClosed()。
- * 关键不变量：Graceful 不把「driver 还在原生 worker 上跑」当成未完成，也绝不
- * 用有界窗口冒充物理释放；Co 域不得做 pthread join。
+ * - 逻辑封口：Close 后新命令 Closed、IsClosed()/CloseReason() 可读；
+ * - 物理回收：Close(wait_release=true) 等 worker 全退 + join + lease 归还后才 IsClosed()。
+ * 关键不变量：Immediate 不把「driver 还在原生 worker 上跑」当成已物理收口，
+ * 也绝不用有界窗口冒充物理释放；Co 域不得做 pthread join。
  *
  * 本组用例自足启动运行时：既可在整件顺序执行时复用 t_setup_scheduler，
  * 也可被 `--run_test` 单独选中（不依赖用例顺序）。
@@ -1738,130 +1748,21 @@ static void EnsureCloseOptionsRuntime()
     g_scheduler->Start(SCHE_START_OPT_SCHE_THREAD);
 }
 
-BOOST_AUTO_TEST_CASE(t_graceful_waits_for_claimed_mongo_outcome)
+BOOST_AUTO_TEST_CASE(t_owner_rejects_graceful_close_without_side_effect)
 {
     EnsureCloseOptionsRuntime();
-    auto db = NewOwner(MakeRtCfg(1, 4, 1500));
-    auto rt = RuntimeOf(db);
-    auto op = std::make_shared<mongo_detail::MongoOp>(
-        rt, mongo_detail::MongoTarget{}, mongo_detail::MongoOp::Kind::FindOne, EmptyDoc(), Document{});
-    op->sig = bbt::coroutine::sync::CoWaiter::Create();
-    BOOST_REQUIRE(op->sig);
-
-    /**
-     * 停在完成者认领结果之后、真正发布之前；后端可以先退出。
-     */
-    BOOST_REQUIRE(mongo_detail::MongoOpPublicationTest::Claim(*op));
-    BOOST_REQUIRE(rt->RegisterOp(op));
-    op->phase.store(mongo_detail::MongoOp::Phase::kDone);
-    op->MaybeUnregister();
-    const auto before =
-        db->Close(CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{50}));
-    BOOST_CHECK(!before);
-    if (!before)
-        BOOST_CHECK(before.error().code == ErrorCode::TimedOut);
-    BOOST_CHECK(!op->outcome);
-    BOOST_CHECK(!op->IsPublished());
+    auto db = NewOwner(MakeRtCfg(1, 2, 1500));
+    auto before = db->Close(CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{1}));
+    BOOST_REQUIRE(!before);
+    BOOST_CHECK(before.error().code == ErrorCode::InvalidArgument);
     BOOST_CHECK(!db->IsClosed());
 
-    mongo_detail::MongoOpPublicationTest::Publish(*op);
-    BOOST_REQUIRE(op->outcome && *op->outcome);
-    BOOST_CHECK(op->IsPublished());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    BOOST_CHECK(db->Close(CloseOptions::Graceful(deadline)));
-    BOOST_REQUIRE(rt->WaitStopped(deadline));
+    CloseOptions release = CloseOptions::Immediate();
+    release.wait_release = true;
+    release.deadline = deadline;
+    BOOST_REQUIRE(db->Close(release));
     BOOST_CHECK(db->IsClosed());
-    BOOST_CHECK_EQUAL(rt->QueuedOpsForTest(), 0);
-    BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
-}
-
-BOOST_AUTO_TEST_CASE(t_owner_close_options_graceful_then_physical)
-{
-    EnsureCloseOptionsRuntime();
-    BOOST_REQUIRE(g_scheduler->IsInitialized());
-
-    /**
-     * server selection 上界 1500ms：driver 调用在途窗口足以覆盖 Graceful 判定，
-     * 又能在 WaitStopped 期限内真实返回。
-     */
-    auto db = NewOwner(MakeRtCfg(1, 4, 1500));
-    auto rt = RuntimeOf(db);
-    auto h = GetCollection(db, "bbt_ut", "close_options");
-    BOOST_REQUIRE(h);
-    auto coll = h.value();
-
-    mongo::FindOptions fo;
-    fo.limit = 1;
-    std::optional<result<std::vector<Document>>> out;
-    std::atomic_bool out_ready{false};
-    bool succ = false;
-    bbtco_noexcept(&succ) [&]() {
-        out.emplace(bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt(40000)));
-        out_ready.store(true, std::memory_order_release);
-    };
-    BOOST_REQUIRE(succ);
-    BOOST_REQUIRE(WaitUntil([&] { return rt->DriverCallsInFlightForTest() == 1; }, 10000));
-
-    /*
-     * Co 域 Close(Graceful)：等「已提交 op 发布结果」，不等 driver 物理返回。
-     * 完成标志用 release/acquire 发布：测试线程只在 acquire 到 ready 后读 optional
-     * 与耗时，避免协程写、测试线程读的无同步竞争。
-     */
-    std::optional<result<void>> graceful;
-    std::atomic_bool graceful_ready{false};
-    std::atomic<long long> graceful_ms{0};
-    bool close_task = false;
-    bbtco_noexcept(&close_task) [&]() {
-        const auto begin = std::chrono::steady_clock::now();
-        graceful.emplace(
-            db->Close(CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{1000})));
-        graceful_ms.store(
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
-        graceful_ready.store(true, std::memory_order_release);
-    };
-    BOOST_REQUIRE(close_task);
-    BOOST_REQUIRE(WaitUntil([&] { return graceful_ready.load(std::memory_order_acquire); }, 10000));
-    BOOST_REQUIRE(*graceful);
-
-    /**
-     * 不随 driver 的 1500ms 上界增长
-     */
-    BOOST_CHECK_LE(graceful_ms.load(), 900);
-
-    /**
-     * 已提交 op 立刻拿到唯一终态 Closed（逻辑责任已结清）。
-     */
-    BOOST_REQUIRE(WaitUntil([&] { return out_ready.load(std::memory_order_acquire); }, 10000));
-    BOOST_REQUIRE(!*out);
-    BOOST_CHECK(out->error().code == ErrorCode::Closed);
-
-    /**
-     * 首因固定：之后再关闭不覆盖。
-     */
-    const auto reason = db->CloseReason();
-    BOOST_REQUIRE(reason.has_value());
-    BOOST_CHECK(static_cast<bool>(db->Close(CloseOptions::Immediate())));
-
-    /**
-     * 物理回收尚未发生：driver 仍在原生 worker 上，IsClosed 仍为假。
-     */
-    BOOST_CHECK(!db->IsClosed());
-    BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 1);
-
-    /**
-     * native 宿主 WaitStopped 才是物理凭据：driver 返回 + worker 全退 + join。
-     */
-    auto stopped = db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{8000}});
-    BOOST_REQUIRE(stopped);
-    BOOST_CHECK(db->IsClosed());
-    BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
-    BOOST_CHECK_EQUAL(rt->DriverCallsInFlightForTest(), 0);
-    BOOST_CHECK(db->CloseReason()->code == reason->code);
 }
 
 BOOST_AUTO_TEST_CASE(t_owner_close_immediate_keeps_driver_thread)
@@ -2179,7 +2080,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_options_rejected_without_side_effects)
     BOOST_REQUIRE(still);
 
     /**
-     * 合法 Immediate 仍然封口并交后台 finalizer；物理凭据由 WaitStopped 兑现。
+     * 合法 Immediate 仍然封口并交后台 finalizer；物理凭据由 wait_release 兑现。
      */
     BOOST_REQUIRE(db->Close(CloseOptions::Immediate()));
     BOOST_CHECK(db->CloseReason().has_value());
@@ -3278,7 +3179,10 @@ BOOST_AUTO_TEST_CASE(t_pool_acquire_failure_gates_start)
     auto retry = rt->Start();
     BOOST_REQUIRE(retry);
     BOOST_CHECK(rt->IsRunning());
-    (void)rt->Close();
+    CloseOptions release = CloseOptions::Immediate();
+    release.wait_release = true;
+    release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    BOOST_REQUIRE(rt->Close(release));
     BOOST_CHECK(rt->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
     fills.clear();
@@ -3302,11 +3206,11 @@ BOOST_AUTO_TEST_CASE(t_bson_from_json_canonical_roundtrip)
     BOOST_CHECK(d.Has("_id"));
     BOOST_CHECK(d.Has("n"));
     BOOST_CHECK(!d.Has("missing"));
-    BOOST_CHECK(d.GetString("_id") && d.GetString("_id").value() == "demo-1");
-    BOOST_CHECK(d.GetString("tag") && d.GetString("tag").value() == "t");
-    BOOST_CHECK(d.GetInt64("n") && d.GetInt64("n").value() == 7);
-    BOOST_CHECK(d.GetDouble("ratio") && d.GetDouble("ratio").value() == 1.5);
-    BOOST_CHECK(d.GetBool("ok") && d.GetBool("ok").value());
+    BOOST_CHECK(d.Get<std::string>("_id") && d.Get<std::string>("_id").value() == "demo-1");
+    BOOST_CHECK(d.Get<std::string>("tag") && d.Get<std::string>("tag").value() == "t");
+    BOOST_CHECK(d.Get<std::int64_t>("n") && d.Get<std::int64_t>("n").value() == 7);
+    BOOST_CHECK(d.Get<double>("ratio") && d.Get<double>("ratio").value() == 1.5);
+    BOOST_CHECK(d.Get<bool>("ok") && d.Get<bool>("ok").value());
 
     /**
      * 默认 canonical
@@ -3322,9 +3226,9 @@ BOOST_AUTO_TEST_CASE(t_bson_from_json_canonical_roundtrip)
      */
     auto again = Document::FromJson(json.value());
     BOOST_REQUIRE(again);
-    BOOST_CHECK(again.value().GetInt64("n") && again.value().GetInt64("n").value() == 7);
-    BOOST_CHECK(again.value().GetDouble("ratio") && again.value().GetDouble("ratio").value() == 1.5);
-    BOOST_CHECK(again.value().GetString("tag") && again.value().GetString("tag").value() == "t");
+    BOOST_CHECK(again.value().Get<std::int64_t>("n") && again.value().Get<std::int64_t>("n").value() == 7);
+    BOOST_CHECK(again.value().Get<double>("ratio") && again.value().Get<double>("ratio").value() == 1.5);
+    BOOST_CHECK(again.value().Get<std::string>("tag") && again.value().Get<std::string>("tag").value() == "t");
 
     /**
      * relaxed 也保留值（数值类型见 t_bson_numeric_fidelity）。
@@ -3351,13 +3255,13 @@ BOOST_AUTO_TEST_CASE(t_bson_numeric_fidelity)
     auto i32_relaxed = i32.value().ToJson(mongo::MongoJsonMode::k_relaxed);
     BOOST_REQUIRE(i32_relaxed);
     BOOST_CHECK(i32_relaxed.value().find("$numberInt") == std::string::npos);
-    BOOST_CHECK(i32.value().GetInt64("v") && i32.value().GetInt64("v").value() == 7);
+    BOOST_CHECK(i32.value().Get<std::int64_t>("v") && i32.value().Get<std::int64_t>("v").value() == 7);
 
     /**
      * 只接受 double，不把 int 隐式当 double。
      */
-    BOOST_CHECK(!i32.value().GetDouble("v"));
-    BOOST_CHECK(i32.value().GetDouble("v").error().code == ErrorCode::TypeMismatch);
+    BOOST_CHECK(!i32.value().Get<double>("v"));
+    BOOST_CHECK(i32.value().Get<double>("v").error().code == ErrorCode::TypeMismatch);
 
     /**
      * 2) 需要 int64 必须写 $numberLong；canonical 保持 $numberLong。
@@ -3367,7 +3271,7 @@ BOOST_AUTO_TEST_CASE(t_bson_numeric_fidelity)
     auto i64_canon = i64.value().ToJson();
     BOOST_REQUIRE(i64_canon);
     BOOST_CHECK(i64_canon.value().find("$numberLong") != std::string::npos);
-    BOOST_CHECK(i64.value().GetInt64("v") && i64.value().GetInt64("v").value() == 7);
+    BOOST_CHECK(i64.value().Get<std::int64_t>("v") && i64.value().Get<std::int64_t>("v").value() == 7);
 
     /**
      * 3) $numberLong + relaxed 往返 → 回环后变成 int32（relaxed 输出裸 7）。
@@ -3380,28 +3284,29 @@ BOOST_AUTO_TEST_CASE(t_bson_numeric_fidelity)
     auto degraded_canon = degraded.value().ToJson();
     BOOST_REQUIRE(degraded_canon);
     BOOST_CHECK(degraded_canon.value().find("$numberInt") != std::string::npos);
-    BOOST_CHECK(degraded.value().GetInt64("v") && degraded.value().GetInt64("v").value() == 7);
+    BOOST_CHECK(degraded.value().Get<std::int64_t>("v") && degraded.value().Get<std::int64_t>("v").value() == 7);
 
     /**
      * 4) int64 值域：超出 int32 的值经 canonical 往返仍是同一个 int64。
      */
     auto wide = Document::FromJson(R"({"v":{"$numberLong":"2147483648"}})");
     BOOST_REQUIRE(wide);
-    BOOST_CHECK(wide.value().GetInt64("v") && wide.value().GetInt64("v").value() == 2147483648LL);
+    BOOST_CHECK(wide.value().Get<std::int64_t>("v") && wide.value().Get<std::int64_t>("v").value() == 2147483648LL);
     auto wide_json = wide.value().ToJson();
     BOOST_REQUIRE(wide_json);
     auto wide_again = Document::FromJson(wide_json.value());
     BOOST_REQUIRE(wide_again);
-    BOOST_CHECK(wide_again.value().GetInt64("v") && wide_again.value().GetInt64("v").value() == 2147483648LL);
+    BOOST_CHECK(
+        wide_again.value().Get<std::int64_t>("v") && wide_again.value().Get<std::int64_t>("v").value() == 2147483648LL);
 
     /**
      * 5) double 字面量保留 double：canonical 出 $numberDouble，relaxed 不塌成整数。
      */
     auto dbl = Document::FromJson(R"({"v":7.0})");
     BOOST_REQUIRE(dbl);
-    BOOST_CHECK(dbl.value().GetDouble("v") && dbl.value().GetDouble("v").value() == 7.0);
-    BOOST_CHECK(!dbl.value().GetInt64("v"));
-    BOOST_CHECK(dbl.value().GetInt64("v").error().code == ErrorCode::TypeMismatch);
+    BOOST_CHECK(dbl.value().Get<double>("v") && dbl.value().Get<double>("v").value() == 7.0);
+    BOOST_CHECK(!dbl.value().Get<std::int64_t>("v"));
+    BOOST_CHECK(dbl.value().Get<std::int64_t>("v").error().code == ErrorCode::TypeMismatch);
     auto dbl_canon = dbl.value().ToJson();
     BOOST_REQUIRE(dbl_canon);
     BOOST_CHECK(dbl_canon.value().find("$numberDouble") != std::string::npos);
@@ -3472,7 +3377,7 @@ BOOST_AUTO_TEST_CASE(t_bson_invalid_json)
         R"({"s":"a}b{ c \" }"})"
         "  \r\n");
     BOOST_REQUIRE(spaced);
-    BOOST_CHECK(spaced.value().GetString("s").value() == "a}b{ c \" }");
+    BOOST_CHECK(spaced.value().Get<std::string>("s").value() == "a}b{ c \" }");
 }
 
 BOOST_AUTO_TEST_CASE(t_bson_missing_field_not_found)
@@ -3481,10 +3386,10 @@ BOOST_AUTO_TEST_CASE(t_bson_missing_field_not_found)
     BOOST_REQUIRE(doc);
     const auto& d = doc.value();
     BOOST_CHECK(!d.Has("b"));
-    BOOST_CHECK(d.GetString("b").error().code == ErrorCode::NotFound);
-    BOOST_CHECK(d.GetInt64("b").error().code == ErrorCode::NotFound);
-    BOOST_CHECK(d.GetDouble("b").error().code == ErrorCode::NotFound);
-    BOOST_CHECK(d.GetBool("b").error().code == ErrorCode::NotFound);
+    BOOST_CHECK(d.Get<std::string>("b").error().code == ErrorCode::NotFound);
+    BOOST_CHECK(d.Get<std::int64_t>("b").error().code == ErrorCode::NotFound);
+    BOOST_CHECK(d.Get<double>("b").error().code == ErrorCode::NotFound);
+    BOOST_CHECK(d.Get<bool>("b").error().code == ErrorCode::NotFound);
 }
 
 BOOST_AUTO_TEST_CASE(t_bson_type_mismatch)
@@ -3494,22 +3399,22 @@ BOOST_AUTO_TEST_CASE(t_bson_type_mismatch)
     const auto& d = doc.value();
 
     /**
-     * 每个 getter 只接受自己的类型（GetInt64 另接受 int32/int64）。
+     * 每个 `Get<T>` 只接受自己的类型（`std::int64_t` 另接受 int32/int64）。
      */
-    BOOST_CHECK(d.GetInt64("s").error().code == ErrorCode::TypeMismatch);
-    BOOST_CHECK(d.GetDouble("i").error().code == ErrorCode::TypeMismatch);
-    BOOST_CHECK(d.GetInt64("d").error().code == ErrorCode::TypeMismatch);
-    BOOST_CHECK(d.GetBool("i").error().code == ErrorCode::TypeMismatch);
-    BOOST_CHECK(d.GetString("b").error().code == ErrorCode::TypeMismatch);
-    BOOST_CHECK(d.GetString("i").error().code == ErrorCode::TypeMismatch);
+    BOOST_CHECK(d.Get<std::int64_t>("s").error().code == ErrorCode::TypeMismatch);
+    BOOST_CHECK(d.Get<double>("i").error().code == ErrorCode::TypeMismatch);
+    BOOST_CHECK(d.Get<std::int64_t>("d").error().code == ErrorCode::TypeMismatch);
+    BOOST_CHECK(d.Get<bool>("i").error().code == ErrorCode::TypeMismatch);
+    BOOST_CHECK(d.Get<std::string>("b").error().code == ErrorCode::TypeMismatch);
+    BOOST_CHECK(d.Get<std::string>("i").error().code == ErrorCode::TypeMismatch);
 
     /**
      * 正向对照：同字段用正确 getter 读取成功。
      */
-    BOOST_CHECK(d.GetString("s") && d.GetString("s").value() == "x");
-    BOOST_CHECK(d.GetInt64("i") && d.GetInt64("i").value() == 1);
-    BOOST_CHECK(d.GetDouble("d") && d.GetDouble("d").value() == 1.5);
-    BOOST_CHECK(d.GetBool("b") && d.GetBool("b").value());
+    BOOST_CHECK(d.Get<std::string>("s") && d.Get<std::string>("s").value() == "x");
+    BOOST_CHECK(d.Get<std::int64_t>("i") && d.Get<std::int64_t>("i").value() == 1);
+    BOOST_CHECK(d.Get<double>("d") && d.Get<double>("d").value() == 1.5);
+    BOOST_CHECK(d.Get<bool>("b") && d.Get<bool>("b").value());
 }
 
 BOOST_AUTO_TEST_CASE(t_bson_empty_document)
@@ -3521,8 +3426,8 @@ BOOST_AUTO_TEST_CASE(t_bson_empty_document)
     const Document empty{};
     BOOST_CHECK(!empty.Has("a"));
     BOOST_CHECK(empty.ToJson().error().code == ErrorCode::InvalidArgument);
-    BOOST_CHECK(empty.GetString("a").error().code == ErrorCode::InvalidArgument);
-    BOOST_CHECK(empty.GetInt64("a").error().code == ErrorCode::InvalidArgument);
+    BOOST_CHECK(empty.Get<std::string>("a").error().code == ErrorCode::InvalidArgument);
+    BOOST_CHECK(empty.Get<std::int64_t>("a").error().code == ErrorCode::InvalidArgument);
 
     /**
      * 手写最小良构文档 {} 仍可用（bytes 是唯一真源）：无字段但可序列化。
@@ -3531,14 +3436,14 @@ BOOST_AUTO_TEST_CASE(t_bson_empty_document)
     auto json = empty_doc.ToJson();
     BOOST_REQUIRE(json);
     BOOST_CHECK(!empty_doc.Has("a"));
-    BOOST_CHECK(empty_doc.GetInt64("a").error().code == ErrorCode::NotFound);
+    BOOST_CHECK(empty_doc.Get<std::int64_t>("a").error().code == ErrorCode::NotFound);
 
     /**
      * 不良构字节（声明长度超出缓冲）→ InvalidArgument，不冒充 NotFound。
      */
     const Document bad{{0x10, 0x00, 0x00, 0x00, 0x00}};
     BOOST_CHECK(bad.ToJson().error().code == ErrorCode::InvalidArgument);
-    BOOST_CHECK(bad.GetInt64("a").error().code == ErrorCode::InvalidArgument);
+    BOOST_CHECK(bad.Get<std::int64_t>("a").error().code == ErrorCode::InvalidArgument);
     BOOST_CHECK(!bad.Has("a"));
 }
 
@@ -3621,7 +3526,7 @@ BOOST_AUTO_TEST_CASE(t_bson_raw_error_snapshot_lifetime)
         BOOST_REQUIRE(payload);
         error.raw_payload = std::move(payload).value();
         auto failed = bbt::infra::result<void>::err(error);
-        source.value().bytes.clear();
+        source.value().MutableBytes().clear();
         return failed.error();
     }();
 
@@ -3629,13 +3534,13 @@ BOOST_AUTO_TEST_CASE(t_bson_raw_error_snapshot_lifetime)
     BOOST_CHECK(copied.details.empty());
     auto doc = mongo::Document::FromRawError(copied);
     BOOST_REQUIRE(doc);
-    BOOST_CHECK_EQUAL(doc.value().GetInt64("code").value(), 11000);
-    doc.value().bytes.clear();
+    BOOST_CHECK_EQUAL(doc.value().Get<std::int64_t>("code").value(), 11000);
+    doc.value().MutableBytes().clear();
     auto fresh = mongo::Document::FromRawError(copied);
     BOOST_REQUIRE(fresh);
     BOOST_CHECK(fresh.value().Get("writeErrors").value().Type() == mongo::BsonType::k_array);
 
-    copied.raw_payload = std::make_shared<const bbt::infra::RawErrorPayload>("other", fresh.value().bytes);
+    copied.raw_payload = std::make_shared<const bbt::infra::RawErrorPayload>("other", fresh.value().Bytes());
     BOOST_CHECK(mongo::Document::FromRawError(copied).error().code == ErrorCode::TypeMismatch);
     copied.raw_payload.reset();
     BOOST_CHECK(mongo::Document::FromRawError(copied).error().code == ErrorCode::NotFound);

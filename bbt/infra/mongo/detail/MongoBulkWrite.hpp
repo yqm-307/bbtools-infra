@@ -8,7 +8,7 @@
 
 namespace bbt::infra::mongo_detail {
 
-struct MongoOp;
+class MongoOp;
 result<MongoOpOutcome> RunBulkWrite(mongocxx::v1::collection& coll, const MongoOp& op);
 void AddBulkErrorDetails(Error& error, bsoncxx::v1::document::view raw, const MongoOp& op);
 

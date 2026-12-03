@@ -38,7 +38,7 @@ result<void> Close(const CloseOptions& options = {});
 | consul::Client | Graceful 等在途请求发布结果；Immediate 中断专属 HTTP，迟到成功不交付 | 专属 HTTP Client 连接退役；Co/native |
 | MCP HTTP transport | 委托 http::Server | 同 HTTP Server，不关闭共享 Engine |
 | MCP stdio transport | 已接纳请求写终态、输出队列及 writer 当前帧均结算 | reader/writer 退出、sink 卸载、O_NONBLOCK 还原；Co/native |
-| mongo::MongoClient | 已提交 op 发布逻辑终态 | infra 原有 native finalizer 完成 worker 退出、join、lease 归还；Co/native 等信号，不在 Co worker join |
+| mongo::MongoClient | 不提供独立的 Graceful 阶段 | `Immediate` 封口；`wait_release=true` 等 native finalizer 完成 worker 退出、join、lease 归还；Co/native 等信号，不在 Co worker join |
 | net::Connection / ICoConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 wait_release，等待限 Co；非等待任意线程 |
 | net::Engine | 无业务 drain，不支持 Graceful | Close 只支持 Immediate、不等待。Run 返回后以 Stopped 确认回收，仍为 Closing 则按[宿主契约](native-lifecycle-seam-contract.md#4-关闭与回收)重试 |
 

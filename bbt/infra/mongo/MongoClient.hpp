@@ -26,7 +26,7 @@ namespace bbt::infra::mongo {
  * @brief 一个客户端拥有一个执行域，所有库和集合句柄共享其接纳与关闭状态。
  *
  * Create 只校验配置；Start 成功后才接受新句柄。句柄保活客户端，显式 Close
- * 封口整个层级。析构只封口，不等待物理回收。
+ * 封口整个层级。析构只执行 Immediate 关闭，不等待物理回收。
  */
 class MongoClient final : public std::enable_shared_from_this<MongoClient> {
 public:

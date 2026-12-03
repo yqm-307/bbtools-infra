@@ -23,9 +23,9 @@ bool ValidName(const std::string& name)
 
 result<void> AppendDocument(document& dst, const char* key, const mongo::Document& src)
 {
-    if (src.bytes.empty())
+    if (src.Bytes().empty())
         return result<void>::ok();
-    if (src.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
+    if (src.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo: option BSON exceeds limit"));
     auto view = ViewOf(src, key);
     if (!view)
@@ -54,15 +54,15 @@ result<void> ValidateBulk(const std::vector<mongo::WriteModel>& models)
         }
         const bool insert = model.kind == Kind::InsertOne;
         const bool erase = model.kind == Kind::DeleteOne || model.kind == Kind::DeleteMany;
-        if ((!insert && model.filter.bytes.empty()) || (!erase && model.document.bytes.empty())
-            || (insert && !model.filter.bytes.empty()) || (erase && !model.document.bytes.empty())
+        if ((!insert && model.filter.Bytes().empty()) || (!erase && model.document.Bytes().empty())
+            || (insert && !model.filter.Bytes().empty()) || (erase && !model.document.Bytes().empty())
             || ((insert || erase) && model.upsert)
             || ((model.kind == Kind::UpdateMany || model.kind == Kind::DeleteMany) && IsEmptyBson(model.filter)))
             return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo BulkWrite: invalid model arguments"));
         for (const auto* input : {&model.filter, &model.document}) {
-            if (input->bytes.size() > mongo::kMongoLimitsMaxInsertTotalBytes - bytes)
+            if (input->Bytes().size() > mongo::kMongoLimitsMaxInsertTotalBytes - bytes)
                 return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo BulkWrite: BSON exceeds limit"));
-            bytes += input->bytes.size();
+            bytes += input->Bytes().size();
         }
     }
     return result<void>::ok();
@@ -77,7 +77,7 @@ result<MongoOpOutcome> MongoCollImpl::SubmitCommand(
     mongo::Document command,
     const CallOptions& call)
 {
-    if (command.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
+    if (command.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::InvalidArgument, "mongo: command BSON exceeds limit"));
     if (!Accepting())
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
@@ -110,7 +110,7 @@ bbt_co_async(result<mongo::DistinctResult>) MongoCollImpl::Distinct(
                 return result<mongo::DistinctResult>::err(std::move(reply).error());
             mongo::DistinctResult out;
             out.raw_reply = std::move(reply.value().raw_reply).value();
-            const bsoncxx::v1::document::view raw{out.raw_reply.bytes.data(), out.raw_reply.bytes.size()};
+            const bsoncxx::v1::document::view raw{out.raw_reply.Bytes().data(), out.raw_reply.Bytes().size()};
             const auto values = raw["values"];
             if (!values || values.type_id() != bsoncxx::v1::types::id::k_array)
                 return result<mongo::DistinctResult>::err(
@@ -154,7 +154,7 @@ bbt_co_async(result<mongo::CreateIndexResult>)
     MongoCollImpl::CreateIndex(const mongo::IndexModel& model, const CallOptions& call)
 {
     return bbt_co_bind([self = shared_from_this(), model, call]() -> result<mongo::CreateIndexResult> {
-        if (IsEmptyBson(model.keys) || model.keys.bytes.size() > mongo::kMongoLimitsMaxInputDocBytes)
+        if (IsEmptyBson(model.keys) || model.keys.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
             return result<mongo::CreateIndexResult>::err(
                 MakeError(ErrorCode::InvalidArgument, "mongo: invalid index key pattern"));
         auto keys = ViewOf(model.keys, "index keys");
@@ -225,7 +225,7 @@ bbt_co_async(result<mongo::ListIndexesResult>) MongoCollImpl::ListIndexes(const 
             return result<mongo::ListIndexesResult>::err(std::move(reply).error());
         std::vector<mongo::IndexInfo> indexes;
         for (auto& spec : reply.value().docs) {
-            auto name = spec.GetString("name");
+            auto name = spec.Get<std::string>("name");
             if (!name)
                 return result<mongo::ListIndexesResult>::err(
                     MakeError(ErrorCode::ProtocolError, "mongo listIndexes: missing name"));

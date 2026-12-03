@@ -11,12 +11,14 @@
  *     int64 输出成裸数字、回环后按 int32 解析（类型信息丢失），故不作为默认。
  *
  * 读取边界：只支持**顶层**字段，不支持嵌套路径与数组下标、索引、无 _id 特殊化。
- * GetInt64 是唯一放宽的 getter（int32/int64 统一读成 int64）；GetDouble/GetBool/GetString
- * 只接受同名 BSON 类型，避免隐式截断。
+ * `Document::Get<T>` 是字段读取的统一入口。支持 `std::string`、`std::int64_t`、
+ * `double` 与 `bool`。其中 `std::int64_t` 接受 BSON int32/int64，其余类型只接受
+ * 同名 BSON 类型，避免隐式截断。
  */
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -80,15 +82,32 @@ class Bson;
  * @brief 一份完整 BSON 文档的 owning 字节载体（首部 int32 长度 + 元素序列 + 结尾
  * 0x00），二进制安全。
  *
- * 聚合初始化 `Document{{...}}` 仍可直接写字节；合法性（结构良构）在提交/读取时校验，
- * 非法输入返回 InvalidArgument。
+ * `Document{{...}}` 仍可直接构造字节；合法性（结构良构）在提交/读取时校验，非法输入返回
+ * InvalidArgument。字节通过 `Bytes()` 读取，通过 `MutableBytes()` 在构造和测试接缝修改。
  */
-struct Document {
+class Document {
+public:
+    Document() = default;
+
+    explicit Document(std::vector<std::uint8_t> bytes)
+        : m_bytes(std::move(bytes))
+    {
+    }
+
+    Document(std::initializer_list<std::uint8_t> bytes)
+        : m_bytes(bytes)
+    {
+    }
 
     /**
-     * @brief 完整 BSON 字节，唯一真源。
+     * @brief 读取完整 BSON 字节；调用者不能修改文档内容。
      */
-    std::vector<std::uint8_t> bytes;
+    const std::vector<std::uint8_t>& Bytes() const noexcept { return m_bytes; }
+
+    /**
+     * @brief 修改完整 BSON 字节；修改后由提交/读取边界重新校验。
+     */
+    std::vector<std::uint8_t>& MutableBytes() noexcept { return m_bytes; }
 
     /**
      * @brief JSON（含 Extended JSON）→ 完整 BSON。
@@ -137,27 +156,29 @@ struct Document {
     result<Bson> Get(std::string_view field) const;
 
     /**
-     * @brief 顶层字段读取：字段缺失 → NotFound；类型不符 → TypeMismatch；
-     * bytes 非法 → InvalidArgument。GetInt64 接受 int32/int64，其余 getter
-     * 只接受同名类型。
+     * @brief 读取顶层字段并转换为受支持的 owning 类型。
+     *
+     * 字段缺失返回 NotFound，类型不符返回 TypeMismatch，bytes 非法返回
+     * InvalidArgument。支持 `std::string`、`std::int64_t`、`double` 与 `bool`。
      */
-    result<std::string> GetString(std::string_view field) const;
+    template <class T> result<T> Get(std::string_view field) const
+    {
+        static_assert(sizeof(T) == 0, "Document::Get<T> does not support this type");
+    }
 
-    /**
-     * @brief 读取顶层 int32/int64 字段，统一以 int64 返回。
-     */
-    result<std::int64_t> GetInt64(std::string_view field) const;
+private:
+    friend struct mongo_detail::BsonAccess;
 
-    /**
-     * @brief 读取顶层 double 字段，只接受 BSON double。
-     */
-    result<double> GetDouble(std::string_view field) const;
-
-    /**
-     * @brief 读取顶层 bool 字段，只接受 BSON bool。
-     */
-    result<bool> GetBool(std::string_view field) const;
+    std::vector<std::uint8_t> m_bytes;
 };
+
+template <> result<std::string> Document::Get<std::string>(std::string_view field) const;
+
+template <> result<std::int64_t> Document::Get<std::int64_t>(std::string_view field) const;
+
+template <> result<double> Document::Get<double>(std::string_view field) const;
+
+template <> result<bool> Document::Get<bool>(std::string_view field) const;
 
 /**
  * @brief 拥有任意单个 BSON 值，包括数组、文档及 BSON 专用标量。

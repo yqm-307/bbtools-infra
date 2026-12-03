@@ -111,7 +111,7 @@ Error FieldTypeMismatch(std::string_view field, const char* expected)
 }
 
 /**
- * 顶层字段定位：bytes 非法 → InvalidArgument；缺失 → NotFound。
+ * 顶层字段定位：Bytes() 非法 → InvalidArgument；缺失 → NotFound。
  */
 result<bsoncxx::v_noabi::document::element> FindField(const Document& doc, std::string_view field)
 {
@@ -205,7 +205,7 @@ result<std::shared_ptr<const RawErrorPayload>> Document::ToRawErrorPayload() con
     if (!view)
         return result<std::shared_ptr<const RawErrorPayload>>::err(std::move(view).error());
     return result<std::shared_ptr<const RawErrorPayload>>::ok(
-        std::make_shared<const RawErrorPayload>(kRawBsonFormat, bytes));
+        std::make_shared<const RawErrorPayload>(kRawBsonFormat, Bytes()));
 }
 
 result<Bson> Document::Get(std::string_view field) const
@@ -271,7 +271,7 @@ bool Document::Has(std::string_view field) const
     return static_cast<bool>(bsoncxx::document::view{view.value()}[field]);
 }
 
-result<std::string> Document::GetString(std::string_view field) const
+template <> result<std::string> Document::Get<std::string>(std::string_view field) const
 {
     auto element = FindField(*this, field);
     if (!element)
@@ -282,7 +282,7 @@ result<std::string> Document::GetString(std::string_view field) const
     return result<std::string>::ok(std::string(value.data(), value.size()));
 }
 
-result<std::int64_t> Document::GetInt64(std::string_view field) const
+template <> result<std::int64_t> Document::Get<std::int64_t>(std::string_view field) const
 {
     auto element = FindField(*this, field);
     if (!element)
@@ -301,7 +301,7 @@ result<std::int64_t> Document::GetInt64(std::string_view field) const
     }
 }
 
-result<double> Document::GetDouble(std::string_view field) const
+template <> result<double> Document::Get<double>(std::string_view field) const
 {
     auto element = FindField(*this, field);
     if (!element)
@@ -311,7 +311,7 @@ result<double> Document::GetDouble(std::string_view field) const
     return result<double>::ok(element.value().get_double().value);
 }
 
-result<bool> Document::GetBool(std::string_view field) const
+template <> result<bool> Document::Get<bool>(std::string_view field) const
 {
     auto element = FindField(*this, field);
     if (!element)

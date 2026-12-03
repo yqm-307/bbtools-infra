@@ -107,7 +107,7 @@ Document JsonDoc(const char* json)
 
 bool HasFieldString(const Document& doc, const char* field, const char* expected)
 {
-    auto value = doc.GetString(field);
+    auto value = doc.Get<std::string>(field);
     return value && value.value() == expected;
 }
 
@@ -356,10 +356,10 @@ BOOST_AUTO_TEST_CASE(t_transaction_commit_abort_labels)
 
         auto raw = Document::FromRawError(error);
         BOOST_REQUIRE(raw);
-        auto raw_code = raw.value().GetInt64("code");
+        auto raw_code = raw.value().Get<std::int64_t>("code");
         BOOST_REQUIRE(raw_code);
         BOOST_CHECK_EQUAL(raw_code.value(), timeout ? 50 : 251);
-        auto errmsg = raw.value().GetString("errmsg");
+        auto errmsg = raw.value().Get<std::string>("errmsg");
         BOOST_REQUIRE(errmsg);
         BOOST_CHECK(!errmsg.value().empty());
         auto raw_labels = raw.value().Get("errorLabels");

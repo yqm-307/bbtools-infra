@@ -150,7 +150,7 @@ mongo::Document JsonDoc(const std::string& j)
     auto v = bsoncxx::from_json(j);
     auto vw = v.view();
     mongo::Document d;
-    d.bytes.assign(vw.data(), vw.data() + vw.length());
+    d.MutableBytes().assign(vw.data(), vw.data() + vw.length());
     return d;
 }
 
@@ -159,7 +159,7 @@ mongo::Document JsonDoc(const std::string& j)
  */
 std::optional<std::string> FieldString(const mongo::Document& d, const char* key)
 {
-    bsoncxx::document::view v{d.bytes.data(), d.bytes.size()};
+    bsoncxx::document::view v{d.Bytes().data(), d.Bytes().size()};
     const auto e = v[key];
     if (!e || e.type() != bsoncxx::type::k_string)
         return std::nullopt;
@@ -738,13 +738,13 @@ BOOST_AUTO_TEST_CASE(t_public_bson_api_live)
         state->found.emplace(found);
         if (found && found.value()) {
             const auto& got = *found.value();
-            if (auto n = got.GetInt64("n"); n)
+            if (auto n = got.Get<std::int64_t>("n"); n)
                 state->n = n.value();
-            if (auto ratio = got.GetDouble("ratio"); ratio)
+            if (auto ratio = got.Get<double>("ratio"); ratio)
                 state->ratio = ratio.value();
-            if (auto ok = got.GetBool("ok"); ok)
+            if (auto ok = got.Get<bool>("ok"); ok)
                 state->ok = ok.value();
-            if (auto tag = got.GetString("tag"); tag)
+            if (auto tag = got.Get<std::string>("tag"); tag)
                 state->tag = tag.value();
             if (auto json = got.ToJson(); json)
                 state->json = json.value();
@@ -846,8 +846,8 @@ BOOST_AUTO_TEST_CASE(t_owning_raw_replies_live)
     BOOST_REQUIRE_MESSAGE(replies->error.empty(), replies->error);
 
     const auto view = [](const mongo::Document& doc) {
-        BOOST_REQUIRE(!doc.bytes.empty());
-        const bsoncxx::document::view raw{doc.bytes.data(), doc.bytes.size()};
+        BOOST_REQUIRE(!doc.Bytes().empty());
+        const bsoncxx::document::view raw{doc.Bytes().data(), doc.Bytes().size()};
         BOOST_REQUIRE(raw["ok"]);
         BOOST_CHECK_EQUAL(raw["ok"].get_double().value, 1.0);
         return raw;
@@ -881,12 +881,12 @@ BOOST_AUTO_TEST_CASE(t_owning_raw_replies_live)
     BOOST_CHECK_NE(first["id"].get_int64().value, 0);
     BOOST_CHECK_EQUAL(std::distance(first_batch.begin(), first_batch.end()), 3);
     BOOST_REQUIRE_EQUAL(replies->buffered.documents.size(), 1u);
-    BOOST_CHECK(replies->buffered.raw_reply.bytes.empty());
+    BOOST_CHECK(replies->buffered.raw_reply.Bytes().empty());
     BOOST_REQUIRE_EQUAL(replies->last.documents.size(), 3u);
     BOOST_CHECK(replies->last.exhausted);
     const auto last = envelope(replies->last.raw_reply, "nextBatch");
     BOOST_CHECK_EQUAL(last["id"].get_int64().value, 0);
-    BOOST_CHECK(replies->exhausted.raw_reply.bytes.empty());
+    BOOST_CHECK(replies->exhausted.raw_reply.Bytes().empty());
     BOOST_CHECK(replies->empty.exhausted && replies->empty.documents.empty());
     const auto empty = envelope(replies->empty.raw_reply, "firstBatch")["firstBatch"].get_array().value;
     BOOST_CHECK(empty.begin() == empty.end());

@@ -66,7 +66,7 @@ struct MongoOpOutcome {
 };
 
 /**
- * Document.bytes → bsoncxx 只读视图：空字节或结构不良构 →
+ * Document::Bytes() → bsoncxx 只读视图：空字节或结构不良构 →
  * InvalidArgument（完整校验经 libbson validate，不止长度一致性）。
  * 视图仅借用入参字节不拷贝；调用方保证 view 使用期内 bytes 存活。
  */

@@ -49,7 +49,7 @@ bbt_co_async(
         [client = m_client, runtime = m_runtime, state = m_state, database = std::move(database), command, call]()
             -> result<Document> {
             (void)client;
-            if (mongo_detail::IsEmptyBson(command) || command.bytes.size() > kMongoLimitsMaxInputDocBytes)
+            if (mongo_detail::IsEmptyBson(command) || command.Bytes().size() > kMongoLimitsMaxInputDocBytes)
                 return result<Document>::err(MakeError(ErrorCode::InvalidArgument, "mongo: invalid command size"));
             if (database.empty() || database.find('\0') != std::string::npos)
                 return result<Document>::err(MakeError(ErrorCode::InvalidArgument, "invalid mongo database name"));

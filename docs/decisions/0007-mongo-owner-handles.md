@@ -9,9 +9,9 @@
 
 ### 修订记录（2026-10-01：进程寿命运行时 + 同步 Close）
 
-本文原依赖 `RequestClose`/`WaitClosed`/`CompletionSignal` 的表述已被 infra 的**同步 `Close()`**
-与 coroutine **进程寿命运行时**（候选 HEAD `03430a5`）取代：句柄关闭是接纳门禁（`Close()` 后
-新命令 → `Closed`）；owner 同步 `Close()` 返回即 ops 清空且 worker 全退；等待经
+本文原依赖 `RequestClose`/`WaitClosed`/`CompletionSignal` 的表述已被 infra 的**单一 `Close(options)`**
+与 coroutine **进程寿命运行时**取代：句柄关闭是接纳门禁（`Close()` 后新命令 → `Closed`）；
+`Close(wait_release=true)` 才等待 ops 清空、worker 全退与 lease 归还；等待经
 `CoWaiter::WaitWithCallback` + `WaitOptions`（结果放 operation state），不再有 `CompletionSignal`。
 本文资源归属结论（owner 集中预算、句柄轻量、公共面不泄漏 mongocxx/线程）**继续有效**。superseded by
 [0002 修订记录](0002-co-network-contract.md)。
@@ -37,8 +37,8 @@ mongocxx 同步 driver + 有界 worker bridge 形态。
 3. **每项 operation 仍在同一 worker 上 acquire/use/release**
    pooled client；driver 同步调用不可强杀，deadline/cancel/close
    只发布一次逻辑终态，op、client lease 与 payload 保活到物理
-   收口；owner 同步 `Close()` 返回即 ops 清空且 worker 全退，不提前
-   宣告物理完成。
+   收口；owner 的 Immediate `Close()` 只保证封口，`wait_release=true` 才确认
+   ops 清空、worker 全退与 lease 归还。
 4. **（已取代）旧契约 `bbt::infra::CoMongoCli` 保留兼容已删除，不再存在。原决策（仅作历史）**：内部实现为
    「独占 owner + 单个集合句柄」，公开 API 与命令语义不变；不
    新增能力，需要多集合共享执行资源的新代码用 `mongo::CoMongoDb`
@@ -86,7 +86,7 @@ worker 组、`max_queue` 背压、deadline/取消与 Close 收口语义**一行�
    消费，故接受，消费方需重新编译。
 2. **BSON 构造/读取只做薄封装**。构造 = `MongoDocument::FromJson(std::string_view)`
    （底层 `bsoncxx::from_json`，不自写编码器）；读取 = `ToJson(MongoJsonMode)`
-   （`bsoncxx::to_json`，默认 canonical）+ `Has` 与 `GetString/GetInt64/GetDouble/GetBool`
+   （`bsoncxx::to_json`，默认 canonical）+ `Has` 与 `Get<T>`（支持 `std::string`、`std::int64_t`、`double` 与 `bool`）
    四个**顶层**字段 getter。公开头不出现任何 `bsoncxx::` 类型。明确 ceiling：无嵌套路径、
    无数组索引、无 `_id` 特殊化；后续按真实需求扩。`FromJson` 只接纳**一份完整对象**：
    libbson 的 JSON 前端只消费第一份文档、静默忽略其后内容，故解析成功后还要核对整段输入
@@ -119,8 +119,9 @@ worker 组、`max_queue` 背压、deadline/取消与 Close 收口语义**一行�
    不再返回 `InvalidContext` 而是抛异常；漏写 `bbt_co_await`、直接持有返回值的调用不会被
    静态拦住（函数体照常执行），因此这不是协程外调用的完整静态强制。legacy `CoMongoCli` 仍是
    `InvalidContext`。`CoMongoColl::Close()` 的验收边界
-   不变：仍为句柄接纳门禁，不等待 owner drain；owner `Close()` 仍阻塞到真实物理落定
-   （在途 driver 返回 + ops 清空 + worker 全退 + lease 归还），不是固定 5 秒窗口。
+   不变：仍为句柄接纳门禁，不等待 owner drain；owner `Close(Immediate)` 只完成逻辑封口，
+   `Close(wait_release=true)` 才在有限 deadline 内等待真实物理落定（在途 driver 返回 +
+   ops 清空 + worker 全退 + lease 归还），不是固定 5 秒窗口。
 
 验证锚点（本轮实测，构建目录与日志在仓外私有 scratch）：
 
@@ -242,24 +243,24 @@ WaitUntil ok==2）未消除，非本增量引入，本轮单次全过不构成�
 本增量只改 owner 的关闭/保活/回收链：mongocxx 同步 driver、有界 worker、队列、错误映射与
 `Submit` 的等待范式一行未改；不新增公共生命周期类型、通用回收器或第二套关闭入口。
 
-1. **`wait_release` 在 owner 落地**：`Close(CloseOptions)` 先做值校验（`Graceful` 或
-   `wait_release=true` 且无有限绝对期限 → `InvalidArgument`，零副作用），再封口；
-   `wait_release=true` 在模式工作完成后用**同一绝对 `deadline`** 等真实物理回收
+1. **`wait_release` 在 owner 落地**：`Close(CloseOptions)` 先做值校验（Mongo 只支持
+   `Immediate`，`wait_release=true` 且无有限绝对期限 → `InvalidArgument`，零副作用），再封口；
+   `wait_release=true` 用**同一绝对 `deadline`** 等真实物理回收
    （worker 退出 + `JoinWorkers()` + pool lease 归还），到期 `TimedOut` 保留 worker 与
    在途 driver 责任，不自动升级、不续预算。
 2. **join 只在 finalizer 线程**：唯一配对 finalizer 的 native 线程在 `Start` 成功发布前
    创建（前置准备），成功启动的 owner 从启动当刻起就有确定回收责任；封口
-   （`Close`/`RequestClose`/Start 失败）只向它投递请求，**不在关闭路径临时建线程**。
+   （`Close`/Start 失败）只向它投递请求，**不在关闭路径临时建线程**。
    它完成排空等待、join、lease 归还与 `MarkClosed`，被唤醒的
-   `Close(wait_release=true)`/`WaitStopped` 只观察该事实。受管协程按 50ms 分片挂起
+   `Close(wait_release=true)` 只观察该事实。受管协程按 50ms 分片挂起
    等待，native 宿主用条件变量有界等待，两者都不自己 join；native 等待严格受同一
    deadline 约束，不回落「本线程 Finalize」。
 3. **最后引用与析构不在 Co worker 上 join**：`MongoRuntime` 只经 `MongoRuntime::Create`
    构造（自定义删除器）。引用归零时若 finalizer 未完成，删除器只置「收口后 delete」
    请求并把 delete 责任交给 finalizer 线程（不新建线程、不 join）；从未成功启动的
    owner 没有 worker/在途 driver，删除器直接释放，析构线程补做同一幂等封口也是有界的。
-   `Close()`（无参，`ICoCloseable`）在 native 宿主等收口、在受管协程只封口后返回——
-   需要物理凭据的协程调用方改用 `Close(Immediate + wait_release=true)`。
+   `Close()` 默认只封口并立即返回；需要物理凭据的调用方使用
+   `Close(Immediate + wait_release=true)`。
 4. **组件层一致**：`CoMongoDb::Close(CloseOptions)` 先校验再置位自身接纳门禁（F6），
    本层只在物理收口落定后发布 Closed；`CoMongoColl::Close()` 仍是接纳门禁，不等待 owner。
 
@@ -267,7 +268,7 @@ WaitUntil ok==2）未消除，非本增量引入，本轮单次全过不构成�
 `t_owner_wait_release_co_suspends_until_physical`（driver 在途握手 → Co
 `Close(Immediate + wait_release)` 挂起期间同一调度器其它协程持续推进 → 返回即 worker 全退、
 `IsClosed()` 为真）、`t_owner_wait_release_timeout_keeps_worker`（300ms 期限对 1500ms driver：
-`TimedOut` + worker 责任保留 + 后续 native `WaitStopped` 兑现）、
+`TimedOut` + worker 责任保留 + 后续 `Close(wait_release=true)` 兑现）、
 `t_owner_close_options_rejected_without_side_effects`（两种无期限组合零副作用，接纳面仍可用）、
 `t_owner_release_last_ref_in_coroutine_no_join`（Co worker 上丢弃 owner 对象即刻返回、当刻 worker
 仍在、后台仍完成回收）、`t_owner_runtime_last_ref_reclaimed`（不保留任何 runtime/handle 强引用：
