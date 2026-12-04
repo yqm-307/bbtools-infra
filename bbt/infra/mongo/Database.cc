@@ -48,60 +48,60 @@ result<Document> RunCollectionCommand(
 
 bbt_co_async(result<Document>) Database::RunCommand(const Document& command, const CallOptions& call)
 {
-    return bbt_co_bind([client = m_client, database = m_name, command, call]() mutable {
-        return RunDatabaseCommand(client->m_runtime, database, std::move(command), call);
-    });
+    const auto client = m_client;
+    const auto database = m_name;
+    bbt_co_return RunDatabaseCommand(client->m_runtime, database, command, call);
 }
 
 bbt_co_async(result<Document>) Database::CreateCollection(std::string name, const CallOptions& call)
 {
-    return bbt_co_bind([client = m_client, database = m_name, name = std::move(name), call] {
-        return RunCollectionCommand(client->m_runtime, database, "create", name, call);
-    });
+    const auto client = m_client;
+    const auto database = m_name;
+    bbt_co_return RunCollectionCommand(client->m_runtime, database, "create", name, call);
 }
 
 bbt_co_async(result<Document>) Database::DropCollection(std::string name, const CallOptions& call)
 {
-    return bbt_co_bind([client = m_client, database = m_name, name = std::move(name), call] {
-        return RunCollectionCommand(client->m_runtime, database, "drop", name, call);
-    });
+    const auto client = m_client;
+    const auto database = m_name;
+    bbt_co_return RunCollectionCommand(client->m_runtime, database, "drop", name, call);
 }
 
 bbt_co_async(result<ListCollectionNamesResult>) Database::ListCollectionNames(const CallOptions& call)
 {
-    return bbt_co_bind([client = m_client, database = m_name, call]() -> result<ListCollectionNamesResult> {
-        auto reply = client->m_runtime->Submit({database, {}}, MongoOp::Kind::ListCollections, {}, {}, call);
-        if (!reply)
-            return result<ListCollectionNamesResult>::err(std::move(reply).error());
-        std::vector<std::string> names;
-        names.reserve(reply.value().docs.size());
-        for (const auto& item : reply.value().docs) {
-            auto name = item.Get<std::string>("name");
-            if (!name)
-                return result<ListCollectionNamesResult>::err(
-                    MakeError(ErrorCode::ProtocolError, "mongo listCollections: missing name"));
-            names.push_back(std::move(name).value());
-        }
-        return result<ListCollectionNamesResult>::ok({std::move(names), std::move(reply.value().raw_replies)});
-    });
+    const auto client = m_client;
+    const auto database = m_name;
+    auto reply = client->m_runtime->Submit({database, {}}, MongoOp::Kind::ListCollections, {}, {}, call);
+    if (!reply)
+        bbt_co_return result<ListCollectionNamesResult>::err(std::move(reply).error());
+    std::vector<std::string> names;
+    names.reserve(reply.value().docs.size());
+    for (const auto& item : reply.value().docs) {
+        auto name = item.Get<std::string>("name");
+        if (!name)
+            bbt_co_return result<ListCollectionNamesResult>::err(
+                MakeError(ErrorCode::ProtocolError, "mongo listCollections: missing name"));
+        names.push_back(std::move(name).value());
+    }
+    bbt_co_return result<ListCollectionNamesResult>::ok({std::move(names), std::move(reply.value().raw_replies)});
 }
 
 bbt_co_async(
     result<std::shared_ptr<ChangeStream>>) Database::Watch(const ChangeStreamOptions& options, const CallOptions& call)
 {
-    return bbt_co_bind([client = m_client, database = m_name, options, call] {
-        auto ready = client->m_runtime->CheckHandleAdmission();
-        if (!ready)
-            return result<std::shared_ptr<ChangeStream>>::err(std::move(ready).error());
-        auto state = std::make_shared<mongo_detail::MongoChangeStreamState>();
-        state->target = mongo_detail::MongoTarget{database, {}};
-        state->options = options;
-        auto outcome = client->m_runtime->SubmitStream(state, MongoOp::Kind::StreamCreate, call);
-        if (!outcome)
-            return result<std::shared_ptr<ChangeStream>>::err(std::move(outcome).error());
-        return result<std::shared_ptr<ChangeStream>>::ok(
-            std::shared_ptr<ChangeStream>(new ChangeStream(client, client->m_runtime, std::move(state))));
-    });
+    const auto client = m_client;
+    const auto database = m_name;
+    auto ready = client->m_runtime->CheckHandleAdmission();
+    if (!ready)
+        bbt_co_return result<std::shared_ptr<ChangeStream>>::err(std::move(ready).error());
+    auto state = std::make_shared<mongo_detail::MongoChangeStreamState>();
+    state->target = mongo_detail::MongoTarget{database, {}};
+    state->options = options;
+    auto outcome = client->m_runtime->SubmitStream(state, MongoOp::Kind::StreamCreate, call);
+    if (!outcome)
+        bbt_co_return result<std::shared_ptr<ChangeStream>>::err(std::move(outcome).error());
+    bbt_co_return result<std::shared_ptr<ChangeStream>>::ok(
+        std::shared_ptr<ChangeStream>(new ChangeStream(client, client->m_runtime, std::move(state))));
 }
 
 // clang-format off

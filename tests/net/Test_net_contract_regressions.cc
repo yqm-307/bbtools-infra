@@ -1390,16 +1390,65 @@ static void ConnectRawCompletionCleanup()
     auto listener = MakeListener(address);
 
     struct RawConnect : RawHandler {
+        Engine* engine = nullptr;
+        Address address;
         std::atomic<int> connects{0};
         std::atomic<int> close{0};
         std::atomic<int> completed{0};
+        std::atomic<int> second_submit_error{-1};
+        std::atomic<std::uint64_t> second_submit_id{0};
+        std::atomic<std::uint64_t> first_success_op{0};
+        std::atomic<std::uint64_t> second_success_op{0};
+        std::atomic<bool> failure_phase{false};
+        std::atomic<int> fails{0};
+        std::atomic<int> fail_error_value{0};
+        std::atomic<std::uint64_t> fail_op{0};
+        std::atomic<std::size_t> fail_table_size_in_cb{0};
+        std::atomic<int> fail_nested_error{-1};
+        std::atomic<std::uint64_t> fail_nested_id{0};
+        std::atomic<std::uint64_t> fail_nested_success_op{0};
 
         void OnConnect(Connection connection, std::error_code error, std::uint64_t operation) override
         {
-            (void)operation;
             if (!error && connection.Valid()) {
-                connects.fetch_add(1);
+                if (failure_phase.load()) {
+                    fail_nested_success_op.store(operation);
+                } else if (connects.fetch_add(1) == 0) {
+                    first_success_op.store(operation);
+
+                    /*
+                     * 额度须在回调进入前归还：限 1 下回调内只提交这一次，
+                     * 未归还会被 no_buffer_space 当场拒绝。
+                     */
+                    std::uint64_t second = 0;
+                    const auto submit = engine->AsyncConnect(address, second);
+                    second_submit_error.store(submit.value());
+                    if (!submit) {
+                        second_submit_id.store(second);
+                    }
+                } else {
+                    second_success_op.store(operation);
+                }
                 (void)connection.Close();
+            } else if (error) {
+                fail_error_value.store(error.value());
+                fail_op.store(operation);
+
+                /**
+                 * 进入失败回调时须已归还本次额度，回调才能立即重拨。
+                 */
+                fail_table_size_in_cb.store(EngineTestAccess::ConnectTableSize(*engine));
+                std::uint64_t nested = 0;
+                const auto submit = engine->AsyncConnect(address, nested);
+                fail_nested_error.store(submit.value());
+                if (!submit) {
+                    fail_nested_id.store(nested);
+                }
+
+                /**
+                 * 主线程观察到 fails 后即可读取失败回调的全部结果。
+                 */
+                fails.fetch_add(1);
             }
             completed.fetch_add(1);
         }
@@ -1409,20 +1458,59 @@ static void ConnectRawCompletionCleanup()
 
     auto handler = std::make_shared<RawConnect>();
     Engine client(handler);
+    handler->engine = &client;
+    handler->address = address;
     EngineTestAccess::ClearConnectInjection(client);
     EngineRunner runner(client, ClientConfig());
     CHECK(WaitUntil([&] { return client.Phase() == EnginePhase::Running; }, 3000ms));
+    EngineTestAccess::SetConnectLimit(client, 1);
     std::uint64_t id = 0;
 
     /**
      * raw-only
      */
     CHECK(!client.AsyncConnect(address, id));
-    CHECK(WaitUntil([&] { return handler->completed.load() == 1; }, 3000ms));
-    CHECK(handler->connects.load() == 1);
+    CHECK(WaitUntil([&] { return handler->completed.load() >= 1; }, 3000ms));
+    CHECK(handler->connects.load() >= 1);
+
+    /**
+     * 回调内提交结果就是根因观测点：未先归还额度时此处立即失败，不靠超时。
+     */
+    CHECK(handler->second_submit_error.load() == 0);
+    CHECK(WaitUntil([&] { return handler->completed.load() == 2; }, 3000ms));
+    CHECK(handler->connects.load() == 2);
+    CHECK(handler->first_success_op.load() == id);
+    CHECK(handler->second_success_op.load() == handler->second_submit_id.load());
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 0; }, 2000ms));
+
+    /**
+     * 失败路径同一回归：bound-not-listening loopback 确定性 ECONNREFUSED。
+     * 限 1 下失败回调内重提必须已被接纳、失败与重提成功两次都交付、表归零。
+     */
+    handler->failure_phase.store(true);
+    std::error_code refused_error;
+    NativeSocket refused_holder = NativeSocket::Open(AddressFamily::IPv4, SocketType::Stream, refused_error);
+    CHECK(!refused_error);
+    CHECK(!refused_holder.Bind(Loopback(0)));
+    Address refused = refused_holder.LocalAddress(refused_error);
+    CHECK(!refused_error);
+    std::uint64_t fail_id = 0;
+    CHECK(!client.AsyncConnect(refused, fail_id));
+    CHECK(WaitUntil([&] { return handler->fails.load() == 1; }, 3000ms));
+    CHECK(handler->fail_error_value.load() != 0);
+    CHECK(handler->fail_op.load() == fail_id);
+    CHECK(handler->fail_table_size_in_cb.load() == 0);
+    CHECK(handler->fail_nested_error.load() == 0);
+    CHECK(WaitUntil([&] { return handler->completed.load() == 4; }, 3000ms));
+    CHECK(handler->fail_nested_success_op.load() == handler->fail_nested_id.load());
+    CHECK(handler->fail_nested_id.load() != 0);
+    CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 0; }, 2000ms));
+    CHECK(WaitUntil([&] { return handler->close.load() == 3; }, 3000ms));
+    CHECK(WaitUntil([&] { return client.CountConnections() == 0; }, 2000ms));
+    CHECK(EngineTestAccess::FirstConnectionFd(client) == -1);
+    (void)refused_holder.Close();
     runner.CloseAndJoin();
-    std::cout << "connect_raw_completion_cleanup table=0\n";
+    std::cout << "connect_raw_completion_cleanup nested_submit=accepted table=0 fail_redial=accepted\n";
 }
 
 static void LbLeastConnections()

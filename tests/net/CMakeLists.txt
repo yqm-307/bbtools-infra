@@ -7,6 +7,22 @@
 #   label  smoke（快速冒烟）/ unit（模块内行为与边界）/
 #          integration（构建/消费面门禁）/ perf（基准 harness 冒烟）
 
+find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL)
+add_library(bbt_infra_tls_test_support INTERFACE)
+target_link_libraries(bbt_infra_tls_test_support INTERFACE bbt::infra_net OpenSSL::SSL)
+target_include_directories(bbt_infra_tls_test_support INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(Test_net_tls Test_net_tls.cc)
+target_link_libraries(Test_net_tls PRIVATE bbt_infra_tls_test_support)
+target_compile_options(Test_net_tls PRIVATE -Wall -Wextra -Wpedantic)
+target_link_options(Test_net_tls PRIVATE -Wl,--wrap=sendmsg -Wl,--wrap=SSL_do_handshake -Wl,--wrap=SSL_write)
+foreach(_case roundtrip hostname trust key client_key mtls_roundtrip mtls_untrusted mtls_missing
+        handshake_timeout handshake_cancel bad_peer_then_good peer_alert
+        pressure_timeout pressure_cancel zero_timeout zero_cancel zero_failure partial deferred release_fence)
+    add_test(NAME net.tls.${_case} COMMAND Test_net_tls ${_case})
+    set_tests_properties(net.tls.${_case} PROPERTIES TIMEOUT 20 LABELS "unit")
+endforeach()
+
 # 纯逻辑/值层：net.buffer / net.options / net.load_balancing。
 add_executable(Test_net_primitives Test_net_primitives.cc)
 target_link_libraries(Test_net_primitives PRIVATE bbt::infra_net Boost::headers)
@@ -203,6 +219,15 @@ foreach(_case receipt_invalid_default codial_success_close_released
     add_test(NAME net.reclaim_${_case} COMMAND Test_net_reclaim_receipt ${_case})
     set_tests_properties(net.reclaim_${_case} PROPERTIES TIMEOUT 60
         LABELS "unit"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
+endforeach()
+
+add_executable(Test_net_tcp_roles Test_net_tcp_roles.cc)
+target_link_libraries(Test_net_tcp_roles PRIVATE bbt::infra_net)
+target_compile_options(Test_net_tcp_roles PRIVATE -Wall -Wextra -Wpedantic)
+foreach(_case stop_accepting wait_failures)
+    add_test(NAME net.tcp_roles_${_case} COMMAND Test_net_tcp_roles ${_case})
+    set_tests_properties(net.tcp_roles_${_case} PROPERTIES TIMEOUT 30 LABELS "unit"
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
 endforeach()
 

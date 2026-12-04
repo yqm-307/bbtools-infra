@@ -40,9 +40,9 @@ cmake --build <私有 build 目录> --parallel 2 --target \
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/consul/Client.hpp>
 
-// HTTP Client 由应用装配（Engine 可共享），专属本对象：Consul Client 负责关它。
+// HTTP Client 由应用装配专属 source，Consul Client 负责关闭它。
 bbt::infra::http::ClientOptions http_options;   // base_url 可空：本模块用绝对 URL
-auto http = bbt::infra::http::Client::Create(engine, http_options);
+auto http = bbt::infra::http::Client::Create(source, http_options);
 
 bbt::infra::consul::Options options;
 options.agent_url = "http://127.0.0.1:8500";    // 仅 http + 数值 loopback
@@ -109,7 +109,7 @@ header 直接返回 `ProtocolError`。
 
 取消域：等待被 `RequestCancel` 打断时，统一分片等待把 `Cancelled` 如实映射为 `Close` 的错误
 返回（不空转重试、不伪造进度），封口保留、在途责任保留，由后续 `Close(wait_release=true)` 收口。因此
-`Close` 必须在该 Client 的调度器/Engine 仍能推进在途操作时调用（框架在 handlers drain 后、
+`Close` 必须在该 Client 使用的 source 仍能推进在途操作时调用（框架在 handlers drain 后、
 网络关闭前调用）。Graceful 保留已登记操作各自的结果；Immediate 主动中断专属 HTTP 交换并
 拒绝交付迟到成功。任一非等待关闭的返回都不等于底层责任已经物理回收。
 

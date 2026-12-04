@@ -32,7 +32,7 @@ std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForPeer(
     const auto it = owner->by_identity.find(peer);
     if (it != owner->by_identity.end()) {
         if (auto session = it->second.lock()) {
-            return LinkReleaseProbe(session->channel->Raw());
+            return LinkReleaseProbe(session->connection);
         }
     }
     return std::nullopt;
@@ -64,7 +64,7 @@ std::vector<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForHandshakes(co
         std::lock_guard<std::mutex> lock(server->mu);
         for (const auto& entry : server->handshakes) {
             const auto& conn = entry.second.conn;
-            if (conn.Valid()) {
+            if (conn) {
                 probes.push_back(LinkReleaseProbe(conn));
             }
         }

@@ -2,12 +2,13 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <bbt/infra/net/Connection.hpp>
+#include <bbt/infra/net/ICoConnection.hpp>
 #include <bbt/infra/net/ReclaimReceipt.hpp>
 
 namespace bbt::infra::rpc {
@@ -28,17 +29,17 @@ public:
     // 从此 owner 当前绑定的 server 捕获尚未移交给 link 的握手连接。
     static std::vector<LinkReleaseProbe> ForHandshakes(const CoRpcClient& client);
 
-    std::uint64_t Id() const noexcept { return m_conn.Id(); }
+    const net::ICoConnection* Identity() const noexcept { return m_conn.get(); }
 
-    bool Released() const noexcept { return m_conn.Released(); }
+    bool Released() const { return m_conn->IsReleased(); }
 
 private:
-    explicit LinkReleaseProbe(const net::Connection& conn)
+    explicit LinkReleaseProbe(const std::shared_ptr<net::ICoConnection>& conn)
         : m_conn(conn)
     {
     }
 
-    net::Connection m_conn;
+    std::shared_ptr<net::ICoConnection> m_conn;
 };
 
 // The snapshot includes outstanding writes on retired links still held by tasks.

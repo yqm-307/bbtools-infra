@@ -13,8 +13,7 @@ CoRpcClient / CoRpcServer                   客户端负责 Call/Send 与共享�
        ├─ detail/RpcInbound.cc        帧分发、入站接纳与路由
        │    └─ detail/AdmissionImpl.cc    接纳 FIFO、lease 与回复凭据
        ├─ SessionCodec.hpp           profile 2 帧值、字节规则与增量 decoder
-       └─ detail/RpcChannel.hpp      ICoChannel 字节通道；当前实现为 TcpChannel
-            └─ detail/Tcp.hpp        数值 endpoint 解析与写终态结算
+       └─ detail/Tcp.hpp             数值 endpoint 解析与写终态结算
 
 codec/PositionalCodec.hpp                   payload 位置参数 codec，不被会话层依赖，由调用方在 payload 外使用
 ```
@@ -28,7 +27,7 @@ codec/PositionalCodec.hpp                   payload 位置参数 codec，不被�
 | 单 link 的收发缓存、拆包 decoder、pending、lane 顺序、关闭状态 | `SessionCore` | 每条 link 一份 |
 | 连接复用台账（epoch、identity → session）、自动尝试 ID 计数 | `SessionOwnerState`，由 owner（`CoRpcClient`）持有 | 自动 ID 使用固定大小计数，不记录已用 ID |
 | listener、入站握手、admission 队列、路由台账 | `ServerState`，由 `CoRpcServer` 持有 | |
-| 字节读写与物理关闭标志 | `ICoChannel` 实现（`TcpChannel`） | 不解析帧、不关联请求 |
+| 字节读写与物理回收 | 角色交付的 `net::ICoConnection` | 握手借用，会话持有；不解析帧、不关联请求 |
 | 帧编解码 | `SessionCodec.hpp` | 帧值与字节规则不持有连接状态；握手通过后将本连接的 `SessionFrameDecoder` 交给 reader |
 
 `AdmissionQueue` 只接纳 Call 和 Send；Response 与 SendAccepted 不进入该 FIFO，直接结算当前 link 的关联表。
@@ -53,7 +52,7 @@ codec/PositionalCodec.hpp                   payload 位置参数 codec，不被�
 
 客户端与服务端均通过 `Close(const CloseOptions&)` 关闭。模式、首因、绝对期限与物理回收遵循[统一关闭契约](close-options-contract.md)。
 
-RPC 服务端排空已接纳的请求、回复、lease 与写责任。Graceful 到期时返回 `TimedOut` 并保留在途责任。`wait_release` 在同一期限内等待本对象责任退出及真实 `Released`，不等待共享 Engine 退出。执行域和调用示例见 [RPC 指南](../guides/rpc-net.md)。
+RPC 服务端排空已接纳的请求、回复、lease 与写责任。Graceful 到期时返回 `TimedOut` 并保留在途责任。`wait_release` 在同一期限内等待本对象责任退出及真实 `Released`，不等待 source/acceptor 背后的共享网络执行域退出。执行域和调用示例见 [RPC 指南](../guides/rpc-net.md)。
 
 - 会话 owner 在拨号前占 `MaxSessions`，成功安装后由 link 租约接管；被替换的 link 只退出路由索引，仍占额度直到收口。未安装的出站连接及已提交但未交付的拨号由原占位保留回收凭据；未回收的同地址拨号不新建。
 - 服务端从 `CoAccept` 成功交付起负责入站连接。握手安装时同一事务将连接交给会话 owner 并登记服务端 link 租约，握手任务仍须退出；未安装的连接由握手台账保留到释放。服务端 `MaxConnections` 覆盖握手和入站 link 退役期；超额或封口竞态下，至多额外保留一条已交付、待拒绝连接，未释放前不再领取新的连接。未交付的 accept 仍由 net 负责。
@@ -84,7 +83,7 @@ RPC 服务端排空已接纳的请求、回复、lease 与写责任。Graceful �
 
 以下曾在设计中出现，当前代码与测试中**不存在**：
 
-- **HTTP Channel**：RPC 只经 `TcpChannel` 承载；core 不链接 `bbt::infra_http_net`。
+- **HTTP 承载**：RPC 使用连接角色交付的 TCP 或 TLS 字节流；core 不链接 `bbt::infra_http_net`。
 - **`codec_id`**：线上不声明 codec，编码方式由两端本地决定。
 - **`magic`**：帧首没有 magic 字节，线上只有 u32be 长度前缀与 `profile_version`。
 - **`checksum`**：wire 中没有 checksum 字段，也没有帧尾完整性校验。

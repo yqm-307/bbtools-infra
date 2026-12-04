@@ -26,27 +26,27 @@ ChangeStream::~ChangeStream()
 
 bbt_co_async(result<ChangeEvent>) ChangeStream::Next(const CallOptions& call)
 {
-    return bbt_co_bind([client = m_client, runtime = m_runtime, state = m_state, call] {
-        (void)client;
-        auto outcome = runtime->SubmitStream(state, mongo_detail::MongoOp::Kind::StreamNext, call);
-        if (!outcome) {
-            if (outcome.error().code == ErrorCode::TimedOut || outcome.error().code == ErrorCode::Cancelled) {
+    const auto client = m_client;
+    const auto runtime = m_runtime;
+    const auto state = m_state;
+    auto outcome = runtime->SubmitStream(state, mongo_detail::MongoOp::Kind::StreamNext, call);
+    if (!outcome) {
+        if (outcome.error().code == ErrorCode::TimedOut || outcome.error().code == ErrorCode::Cancelled) {
 
-                /**
-                 * driver 可能已消费未交付的事件；封口防止后续读取静默跳过。
-                 */
-                runtime->RequestStreamClose(*state);
-            }
-            return result<ChangeEvent>::err(std::move(outcome).error());
+            /**
+             * driver 可能已消费未交付的事件；封口防止后续读取静默跳过。
+             */
+            runtime->RequestStreamClose(*state);
         }
-        auto& value = outcome.value();
-        ChangeEvent event;
-        if (value.doc)
-            event.event = std::move(*value.doc);
-        if (value.resume_token)
-            event.resume_token = std::move(*value.resume_token);
-        return result<ChangeEvent>::ok(std::move(event));
-    });
+        bbt_co_return result<ChangeEvent>::err(std::move(outcome).error());
+    }
+    auto& value = outcome.value();
+    ChangeEvent event;
+    if (value.doc)
+        event.event = std::move(*value.doc);
+    if (value.resume_token)
+        event.resume_token = std::move(*value.resume_token);
+    bbt_co_return result<ChangeEvent>::ok(std::move(event));
 }
 
 result<void> ChangeStream::Close(const CloseOptions& options)

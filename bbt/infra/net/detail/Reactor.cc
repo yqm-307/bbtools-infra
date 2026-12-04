@@ -388,13 +388,7 @@ void Reactor::DoAccept(const std::shared_ptr<Listener>& listener, std::shared_pt
         return;
     }
     if (!target->TryPost([target, handle = std::move(handle), reservation]() mutable {
-            // clang-format off
-
-            /**
-             * is_connect=
-             */
-            // clang-format on
-            target->AdoptFdOnOwner(std::move(handle), false, 0, reservation);
+            target->AdoptFdOnOwner(std::move(handle), {}, reservation);
         })) {
         m_impl->RecordError(std::make_error_code(std::errc::not_enough_memory));
 
@@ -416,76 +410,17 @@ void Reactor::RecordAcceptError(std::error_code error)
 
 void Reactor::AdoptFdOnOwner(
     FdHandle fd,
-    bool is_connect,
-    std::uint64_t connect_id,
-    std::shared_ptr<HandoffReservation> reservation,
-    bool delayed_delivery,
-    const std::shared_ptr<ReclaimRecord>& reclaim)
+    const std::shared_ptr<ConnectOp>& op,
+    const std::shared_ptr<HandoffReservation>& reservation)
 {
-    if (m_sealed.load() || m_impl->IsSealed() || fd.Get() < 0) {
-        if (is_connect) {
-            const auto error = std::make_error_code(std::errc::operation_canceled);
-
-            /**
-             * 真实 close 点：显式关闭（原路径依赖 FdHandle 析构的隐式关闭），
-             * 之后才允许把本次责任标记为释放。
-             */
+    if (m_sealed.load() || m_impl->IsSealed() || fd.Get() < 0 || (op && op->m_cancel_requested.load())) {
+        if (op) {
             (void)fd.Close();
-            MarkReclaimReleased(reclaim);
-            if (m_impl->Handler()) {
-                SafeHandler(
-                    [this, connect_id, error] { m_impl->Handler()->OnConnect(Connection(), error, connect_id); });
-            }
-            m_impl->ResolveConnect(connect_id, Connection(), error);
-            FinishConnectCallback();
+            FailConnectOnOwner(op, std::make_error_code(std::errc::operation_canceled));
         } else {
             ResumeMainAccept();
         }
-
-        /**
-         * fd 已显式关闭或从未持有；reservation 析构释放
-         */
         return;
-    }
-    if (is_connect && !delayed_delivery) {
-        const auto delay_ms = m_impl->DelayCount(DelayPoint::ConnectDelivery);
-        if (delay_ms > 0) {
-
-            /**
-             * 私有 test seam：延后「已完成 connect 的交付」，用于确定性
-             * timeout/adopt 竞态；fd 由 holder RAII 覆盖关闭竞争，记录随
-             * holder 同行，取消/失败关闭 fd 后仍可标记释放（不依赖 op 查表）。
-             */
-            auto holder = std::make_shared<FdHandle>(std::move(fd));
-            m_delivery_fds.push_back(holder);
-            auto timer = std::make_shared<asio::steady_timer>(Ctx(), std::chrono::milliseconds(delay_ms));
-            auto self = shared_from_this();
-            timer->async_wait([self, timer, holder, connect_id, reclaim](const boost::system::error_code& error) {
-                auto& held = self->m_delivery_fds;
-                held.erase(std::remove(held.begin(), held.end(), holder), held.end());
-                if (error) {
-
-                    /**
-                     * 交付等待被撤销：真实 close 点（holder 显式关闭）后收口。
-                     */
-                    (void)holder->Close();
-                    MarkReclaimReleased(reclaim);
-                    return;
-                }
-                self->AdoptFdOnOwner(
-                    FdHandle(std::move(*holder)),
-                    true,
-                    connect_id,
-                    nullptr,
-
-                    /**
-                     * delayed_delivery=
-                     */
-                    true,
-                    reclaim);
-            });
-            return;
-        }
     }
     TcpWait descriptor(Ctx());
     boost::system::error_code boost_error;
@@ -498,15 +433,8 @@ void Reactor::AdoptFdOnOwner(
          */
         ::close(adopted_fd);
         m_impl->RecordError(FromBoost(boost_error));
-        if (is_connect) {
-            MarkReclaimReleased(reclaim);
-            if (m_impl->Handler()) {
-                SafeHandler([this, connect_id, boost_error] {
-                    m_impl->Handler()->OnConnect(Connection(), FromBoost(boost_error), connect_id);
-                });
-            }
-            m_impl->ResolveConnect(connect_id, Connection(), FromBoost(boost_error));
-            FinishConnectCallback();
+        if (op) {
+            FailConnectOnOwner(op, FromBoost(boost_error));
         }
         return;
     }
@@ -519,15 +447,8 @@ void Reactor::AdoptFdOnOwner(
          */
         descriptor.close(close_ignored);
         m_impl->RecordError(FromBoost(boost_error));
-        if (is_connect) {
-            MarkReclaimReleased(reclaim);
-            if (m_impl->Handler()) {
-                SafeHandler([this, connect_id, boost_error] {
-                    m_impl->Handler()->OnConnect(Connection(), FromBoost(boost_error), connect_id);
-                });
-            }
-            m_impl->ResolveConnect(connect_id, Connection(), FromBoost(boost_error));
-            FinishConnectCallback();
+        if (op) {
+            FailConnectOnOwner(op, FromBoost(boost_error));
         }
         return;
     }
@@ -540,7 +461,7 @@ void Reactor::AdoptFdOnOwner(
      * 责任转交：带句柄 CoDial 的记录原样随连接转入 owner 责任（不提前标释放）；
      * accept/raw 连接另建活跃记录供 Connection::Released() 观察。
      */
-    auto owner_record = reclaim ? reclaim : std::make_shared<ReclaimRecord>(false);
+    auto owner_record = op && op->m_reclaim ? op->m_reclaim : std::make_shared<ReclaimRecord>(false);
     auto state = std::make_shared<ConnectionState>(
         id,
         m_impl->Options().max_inbound_bytes,
@@ -558,38 +479,31 @@ void Reactor::AdoptFdOnOwner(
     m_impl->AddConnection();
     Connection connection(state);
 
-    if (is_connect) {
-        m_impl->AuthorizeConnect(connect_id);
-
-        /**
-         * 开始授权点：紧邻交付的同一原子检查（构造窗口内封口不启动成功回调）。
-         */
+    if (op) {
+        op->AuthorizeDelivery();
         InvokePreAuthBarrier();
         if (m_impl->IsSealed()) {
             const auto canceled = std::make_error_code(std::errc::operation_canceled);
-            if (m_impl->Handler()) {
-                SafeHandler(
-                    [this, connect_id, canceled] { m_impl->Handler()->OnConnect(Connection(), canceled, connect_id); });
-            }
-            m_impl->ResolveConnect(connect_id, Connection(), canceled);
             core->CancelControl();
-            FinishConnectCallback();
+            FailConnectOnOwner(op, canceled);
             return;
         }
         InvokePostAuthBarrier();
-        if (!m_impl->ResolveConnect(connect_id, connection, {})) {
-
-            /**
-             * 等待者已放弃且无 raw 接收者：owner 回收未交付 fd，不回调。
-             */
+        auto handler = m_impl->Handler();
+        if (!op->Complete(connection, {}, handler != nullptr)) {
             core->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
-            FinishConnectCallback();
+            FinishConnectCallback(op);
             return;
         }
-        if (m_impl->Handler()) {
-            SafeHandler([this, connection, connect_id] { m_impl->Handler()->OnConnect(connection, {}, connect_id); });
+        if (handler) {
+
+            /**
+             * 回调可提交下一次拨号，须先归还额度。关停仍等本次回调退出。
+             */
+            RemoveConnect(op->Id());
+            SafeHandler([&] { handler->OnConnect(connection, {}, op->Id()); });
         }
-        FinishConnectCallback();
+        FinishConnectCallback(op);
     } else {
 
         /**
@@ -621,118 +535,41 @@ void Reactor::AdoptFdOnOwner(
         }
     }
     core->StartOwner();
-    if (!is_connect) {
+    if (!op) {
         ResumeMainAccept();
     }
 }
 
-void Reactor::BeginConnectOnOwner(
-    const Address& address,
-    std::uint64_t connect_id,
-    const std::shared_ptr<ReclaimRecord>& reclaim)
+void Reactor::BeginConnectOnOwner(const Address& address, const std::shared_ptr<ConnectOp>& op)
 {
-    if (m_sealed.load() || m_impl->IsSealed()) {
-
-        /**
-         * 尚未创建任何 fd：本次责任即时收口。
-         */
-        MarkReclaimReleased(reclaim);
-        if (m_impl->Handler()) {
-            SafeHandler([this, connect_id] {
-                m_impl->Handler()->OnConnect(
-                    Connection(), std::make_error_code(std::errc::operation_canceled), connect_id);
-            });
-        }
-        m_impl->ResolveConnect(connect_id, Connection(), std::make_error_code(std::errc::operation_canceled));
-        return;
-    }
-    const auto start_delay = m_impl->DelayCount(DelayPoint::ConnectStart);
-    if (start_delay > 0) {
-
-        /**
-         * 私有 test 屏障：占位 pending（尚未建 socket），取消/封口可及时撤销。
-         */
-        auto pending = std::make_shared<ConnectPending>();
-        pending->connect_id = connect_id;
-        auto timer = std::make_shared<asio::steady_timer>(Ctx(), std::chrono::milliseconds(start_delay));
-        pending->start_timer = timer;
-        m_pending_connects.push_back(pending);
-        auto self = shared_from_this();
-        ++m_pending_connect_callbacks;
-        timer->async_wait([self, pending, connect_id, address, reclaim](const boost::system::error_code& error) {
-            auto& list = self->m_pending_connects;
-            list.erase(std::remove(list.begin(), list.end(), pending), list.end());
-            if (error && error != asio::error::operation_aborted) {
-                const auto from_boost = FromBoost(error);
-
-                /**
-                 * 定时器真实失败：未创建 fd，责任即时收口。
-                 */
-                MarkReclaimReleased(reclaim);
-                if (self->m_impl->Handler()) {
-                    self->SafeHandler([self, connect_id, from_boost] {
-                        self->m_impl->Handler()->OnConnect(Connection(), from_boost, connect_id);
-                    });
-                }
-                self->m_impl->ResolveConnect(connect_id, Connection(), from_boost);
-                self->FinishConnectCallback();
-                return;
-            }
-            if (self->m_sealed.load() || self->m_impl->IsSealed() || pending->canceled) {
-                const auto canceled = std::make_error_code(std::errc::operation_canceled);
-
-                /**
-                 * 占位被取消/封口：未创建 fd，责任即时收口。
-                 */
-                MarkReclaimReleased(reclaim);
-                if (self->m_impl->Handler()) {
-                    self->SafeHandler([self, connect_id, canceled] {
-                        self->m_impl->Handler()->OnConnect(Connection(), canceled, connect_id);
-                    });
-                }
-                self->m_impl->ResolveConnect(connect_id, Connection(), canceled);
-                self->FinishConnectCallback();
-                return;
-            }
-            self->StartConnectSocketOnOwner(address, connect_id, reclaim);
-        });
-        return;
-    }
     ++m_pending_connect_callbacks;
-    StartConnectSocketOnOwner(address, connect_id, reclaim);
+    if (m_impl->IsSealed() || op->m_cancel_requested.load()) {
+        FailConnectOnOwner(op, std::make_error_code(std::errc::operation_canceled));
+        return;
+    }
+    const auto delay = m_impl->DelayCount(DelayPoint::ConnectStart);
+    if (delay <= 0) {
+        StartConnectSocketOnOwner(address, op);
+        return;
+    }
+    op->m_timer = std::make_unique<asio::steady_timer>(Ctx(), std::chrono::milliseconds(delay));
+    op->m_timer->async_wait([self = shared_from_this(), address, op](const boost::system::error_code& error) {
+        op->m_timer.reset();
+        if (error == asio::error::operation_aborted) {
+            self->FailConnectOnOwner(op, std::make_error_code(std::errc::operation_canceled));
+        } else if (error) {
+            self->FailConnectOnOwner(op, FromBoost(error));
+        } else {
+            self->StartConnectSocketOnOwner(address, op);
+        }
+    });
 }
 
-void Reactor::StartConnectSocketOnOwner(
-    const Address& address,
-    std::uint64_t connect_id,
-    const std::shared_ptr<ReclaimRecord>& reclaim)
+void Reactor::StartConnectSocketOnOwner(const Address& address, const std::shared_ptr<ConnectOp>& op)
 {
-
-    /**
-     * 测试：已在起点、尚未做最终封口检查
-     */
     InvokeConnectStartBarrier();
-    if (m_sealed.load() || m_impl->IsSealed()) {
-
-        /**
-         * 未创建 fd：责任即时收口。
-         */
-        MarkReclaimReleased(reclaim);
-        if (m_impl->Handler()) {
-            SafeHandler([this, connect_id] {
-                m_impl->Handler()->OnConnect(
-                    Connection(), std::make_error_code(std::errc::operation_canceled), connect_id);
-            });
-        }
-        m_impl->ResolveConnect(connect_id, Connection(), std::make_error_code(std::errc::operation_canceled));
-
-        /**
-         * 两个调用方（定时器路径与直通路径）都已先占用一次 pending connect
-         * 回调预算；本路径从未登记 pending 描述符，seal 只能等预算归零，
-         * 因此必须在此归还，否则 SealServiceOnOwner 永久 defer、Run 收口
-         * 无限等待。
-         */
-        FinishConnectCallback();
+    if (m_impl->IsSealed() || op->m_cancel_requested.load()) {
+        FailConnectOnOwner(op, std::make_error_code(std::errc::operation_canceled));
         return;
     }
     std::error_code error;
@@ -742,161 +579,95 @@ void Reactor::StartConnectSocketOnOwner(
     }
     if (!error) {
         error = socket.Connect(address);
-        if (error && error.value() != EINPROGRESS && error.value() != EWOULDBLOCK) {
-
-            /**
-         * fallthrough: close and report
-         */
-        } else {
+        if (error.value() == EINPROGRESS || error.value() == EWOULDBLOCK) {
             error.clear();
         }
     }
     if (error) {
-
-        /**
-         * 真实 close 点：显式关闭已打开的 socket（原路径依赖析构隐式关闭），
-         * 之后才把本次责任标记为释放。
-         */
         (void)socket.Close();
-        MarkReclaimReleased(reclaim);
-        if (m_impl->Handler()) {
-            SafeHandler([this, connect_id, error] { m_impl->Handler()->OnConnect(Connection(), error, connect_id); });
-        }
-        m_impl->ResolveConnect(connect_id, Connection(), error);
-        FinishConnectCallback();
+        FailConnectOnOwner(op, error);
         return;
     }
-    const int fd = socket.Release();
-    auto descriptor = std::make_shared<TcpWait>(Ctx());
+
+    auto descriptor = std::make_unique<TcpWait>(Ctx());
     boost::system::error_code boost_error;
-    descriptor->assign(fd, boost_error);
+    descriptor->assign(socket.Fd(), boost_error);
     if (boost_error) {
-
-        /**
-         * assign 失败：descriptor 未取得所有权，此处是真实 close 点
-         */
-        ::close(fd);
-        MarkReclaimReleased(reclaim);
-        if (m_impl->Handler()) {
-            SafeHandler([this, connect_id, boost_error] {
-                m_impl->Handler()->OnConnect(Connection(), FromBoost(boost_error), connect_id);
-            });
-        }
-        m_impl->ResolveConnect(connect_id, Connection(), FromBoost(boost_error));
-        FinishConnectCallback();
+        (void)socket.Close();
+        FailConnectOnOwner(op, FromBoost(boost_error));
         return;
     }
+    (void)socket.Release();
     descriptor->non_blocking(true, boost_error);
-    auto pending = std::make_shared<ConnectPending>();
-    pending->desc = descriptor;
-    pending->connect_id = connect_id;
-    m_pending_connects.push_back(pending);
-    auto self = shared_from_this();
+    op->m_descriptor = std::move(descriptor);
     try {
-        descriptor->async_wait(
-            TcpWait::wait_write,
-            [self, descriptor, pending, connect_id, reclaim](const boost::system::error_code& wait_error) {
-                // clang-format off
-
-                /**
-                 * 从 pending 列表移除。
-                 */
-                // clang-format on
-                auto& list = self->m_pending_connects;
-                list.erase(std::remove(list.begin(), list.end(), pending), list.end());
-                if (pending->canceled) {
-
-                    /**
-                     * 真实 close 点：取消后不再使用该描述符，显式关闭并收口记录
-                     * （不把 released 留给捕获析构的隐式时序）。
-                     */
-                    boost::system::error_code close_ignored;
-                    descriptor->close(close_ignored);
-                    MarkReclaimReleased(reclaim);
-                    if (self->m_impl->Handler()) {
-                        self->SafeHandler([self, connect_id] {
-                            self->m_impl->Handler()->OnConnect(
-                                Connection(), std::make_error_code(std::errc::operation_canceled), connect_id);
-                        });
+        op->m_descriptor->async_wait(
+            TcpWait::wait_write, [self = shared_from_this(), op](const boost::system::error_code& wait_error) {
+                auto descriptor = std::move(op->m_descriptor);
+                std::error_code error = FromBoost(wait_error);
+                if (self->m_impl->IsSealed() || op->m_cancel_requested.load()) {
+                    error = std::make_error_code(std::errc::operation_canceled);
+                } else if (!error) {
+                    const int socket_error = GetSocketError(descriptor->native_handle());
+                    if (socket_error) {
+                        error = {socket_error, std::system_category()};
                     }
-                    self->m_impl->ResolveConnect(
-                        connect_id, Connection(), std::make_error_code(std::errc::operation_canceled));
-                    self->FinishConnectCallback();
+                }
+                if (error) {
+                    boost::system::error_code ignored;
+                    descriptor->close(ignored);
+                    self->FailConnectOnOwner(op, error);
                     return;
                 }
-                if (wait_error) {
-                    const auto error = FromBoost(wait_error);
-
-                    /**
-                     * 真实 close 点：等待失败，显式关闭并收口记录。
-                     */
-                    boost::system::error_code close_ignored;
-                    descriptor->close(close_ignored);
-                    MarkReclaimReleased(reclaim);
-                    if (self->m_impl->Handler()) {
-                        self->SafeHandler([self, connect_id, error] {
-                            self->m_impl->Handler()->OnConnect(Connection(), error, connect_id);
-                        });
-                    }
-                    self->m_impl->ResolveConnect(connect_id, Connection(), error);
-                    self->FinishConnectCallback();
-                    return;
-                }
-                const int socket_error = GetSocketError(descriptor->native_handle());
-                if (socket_error != 0) {
-                    const auto error = std::error_code(socket_error, std::system_category());
-
-                    /**
-                     * 真实 close 点：SO_ERROR 失败（如拒连），显式关闭并收口记录。
-                     */
-                    boost::system::error_code close_ignored;
-                    descriptor->close(close_ignored);
-                    MarkReclaimReleased(reclaim);
-                    if (self->m_impl->Handler()) {
-                        self->SafeHandler([self, connect_id, error] {
-                            self->m_impl->Handler()->OnConnect(Connection(), error, connect_id);
-                        });
-                    }
-                    self->m_impl->ResolveConnect(connect_id, Connection(), error);
-                    self->FinishConnectCallback();
-                    return;
-                }
-                const int connected_fd = descriptor->release();
-
-                /**
-                 * fd 转交成功：记录随 fd 进入 AdoptFdOnOwner，不在此标释放。
-                 */
-                self->AdoptFdOnOwner(
-                    FdHandle(connected_fd),
-
-                    /**
-                     * is_connect=
-                     */
-                    true,
-                    connect_id,
-                    nullptr,
-
-                    /**
-                     * delayed_delivery=
-                     */
-                    false,
-                    reclaim);
+                self->DeliverConnectOnOwner(FdHandle(descriptor->release()), op);
             });
     } catch (...) {
+        op->m_descriptor.reset();
+        FailConnectOnOwner(op, std::make_error_code(std::errc::not_enough_memory));
+    }
+}
+
+void Reactor::DeliverConnectOnOwner(FdHandle fd, const std::shared_ptr<ConnectOp>& op)
+{
+    const auto delay = m_impl->DelayCount(DelayPoint::ConnectDelivery);
+    if (delay <= 0) {
+        AdoptFdOnOwner(std::move(fd), op);
+        return;
+    }
+
+    /**
+     * 测试在 TCP 已建立后的交付窗口观察超时与物理回收的先后。
+     */
+    op->m_delivery_fd = std::move(fd);
+    op->m_timer = std::make_unique<asio::steady_timer>(Ctx(), std::chrono::milliseconds(delay));
+    op->m_timer->async_wait([self = shared_from_this(), op](const boost::system::error_code& error) {
+        op->m_timer.reset();
+        if (error) {
+            (void)op->m_delivery_fd.Close();
+            const auto cause = error == asio::error::operation_aborted
+                                   ? std::make_error_code(std::errc::operation_canceled)
+                                   : FromBoost(error);
+            self->FailConnectOnOwner(op, cause);
+            return;
+        }
+        self->AdoptFdOnOwner(std::move(op->m_delivery_fd), op);
+    });
+}
+
+void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::error_code error)
+{
+    MarkReclaimReleased(op->m_reclaim);
+    auto handler = m_impl->Handler();
+    if (handler) {
 
         /**
-         * 真实 close 点：等待未建立，显式关闭并收口记录（原路径由 finalize 兜底）。
+         * 失败回调也可立即重拨。先归还额度，关停仍等本次回调退出。
          */
-        boost::system::error_code close_ignored;
-        descriptor->close(close_ignored);
-        MarkReclaimReleased(reclaim);
-        FinishConnectCallback();
-        const auto error = std::make_error_code(std::errc::not_enough_memory);
-        if (m_impl->Handler()) {
-            SafeHandler([this, connect_id, error] { m_impl->Handler()->OnConnect(Connection(), error, connect_id); });
-        }
-        m_impl->ResolveConnect(connect_id, Connection(), error);
+        RemoveConnect(op->Id());
+        SafeHandler([&] { handler->OnConnect(Connection(), error, op->Id()); });
     }
+    (void)op->Complete({}, error, handler != nullptr);
+    FinishConnectCallback(op);
 }
 
 void Reactor::MarkDirty(const std::weak_ptr<ConnCore>& weakCore)
@@ -947,6 +718,14 @@ void Reactor::PumpOwner()
 {
     if (!m_installed.load()) {
         return;
+    }
+    if (m_connect_cancel_pending.exchange(false)) {
+        std::lock_guard<std::mutex> lock(m_connect_mutex);
+        for (const auto& entry : m_connects) {
+            if (entry.second->m_cancel_requested.load()) {
+                CancelConnectOnOwner(*entry.second);
+            }
+        }
     }
     const auto begin = std::chrono::steady_clock::now();
     std::size_t pumped = 0;
@@ -1045,11 +824,13 @@ void Reactor::RemoveConn(const std::shared_ptr<ConnCore>& core)
     m_impl->RemoveConnection();
 }
 
-void Reactor::FinishConnectCallback()
+void Reactor::FinishConnectCallback(const std::shared_ptr<ConnectOp>& op)
 {
-    if (m_pending_connect_callbacks == 0) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(op->m_mutex);
+        op->m_owner_finished = true;
     }
+    RetireConnect(*op);
     --m_pending_connect_callbacks;
     if (m_pending_connect_callbacks == 0 && m_on_pending_zero) {
         auto done = std::move(m_on_pending_zero);
@@ -1099,10 +880,10 @@ bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
         listener->desc.cancel(ignored);
         listener->desc.close(ignored);
     }
-    for (auto& pending : m_pending_connects) {
-        pending->canceled = true;
-        if (pending->desc) {
-            pending->desc->cancel(ignored);
+    {
+        std::lock_guard<std::mutex> lock(m_connect_mutex);
+        for (const auto& entry : m_connects) {
+            CancelConnectOnOwner(*entry.second);
         }
     }
 
@@ -1184,24 +965,22 @@ std::error_code Reactor::FinalizeControl()
     m_listeners.clear();
 
     /**
-     * 解绑只保证 owner 不再执行，不保证异步回调捕获已析构。
-     * 先关闭那些仍可能被回调强引用的真实资源，再清容器及发布回执。
+     * 已解绑的回调可能仍持有 ConnectOp。回收 fd 后才能发布释放回执。
      */
-    for (auto& pending : m_pending_connects) {
-        pending->canceled = true;
-
-        /**
-         * start_timer 此时尚无 fd；owner 已解绑，不靠其取消或析构证明回收。
-         */
-        if (pending->desc) {
-            pending->desc->close(ignored);
-        }
+    decltype(m_connects) connects;
+    {
+        std::lock_guard<std::mutex> lock(m_connect_mutex);
+        connects.swap(m_connects);
+        m_impl->ReleaseConnects(connects.size());
     }
-    m_pending_connects.clear();
-    for (auto& holder : m_delivery_fds) {
-        (void)holder->Close();
+    for (const auto& entry : connects) {
+        auto& op = *entry.second;
+        op.m_timer.reset();
+        op.m_descriptor.reset();
+        (void)op.m_delivery_fd.Close();
+        MarkReclaimReleased(op.m_reclaim);
+        op.Seal(true);
     }
-    m_delivery_fds.clear();
     // 同步解绑后由控制域独占收口。每条连接实际关闭后才移除登记。
     for (;;) {
         std::shared_ptr<ConnCore> core;
@@ -1236,36 +1015,97 @@ void Reactor::ReleaseDriver()
     m_driver.reset();
 }
 
-void Reactor::CancelConnectOnOwner(std::uint64_t connect_id)
+void Reactor::TrackConnect(const std::shared_ptr<ConnectOp>& op)
 {
-    for (auto& pending : m_pending_connects) {
-        if (pending->connect_id == connect_id) {
-            pending->canceled = true;
-            if (pending->start_timer) {
-                pending->start_timer->cancel();
-            }
-            if (pending->desc) {
-                boost::system::error_code ignored;
-                pending->desc->cancel(ignored);
-            }
-            return;
-        }
+    std::lock_guard<std::mutex> lock(m_connect_mutex);
+    m_connects.emplace(op->Id(), op);
+}
+
+void Reactor::RemoveConnect(std::uint64_t id)
+{
+    std::lock_guard<std::mutex> lock(m_connect_mutex);
+    if (m_connects.erase(id)) {
+        m_impl->ReleaseConnects(1);
     }
 }
 
-void Reactor::CancelAllRequestedOnOwner()
+void Reactor::RetireConnect(ConnectOp& op)
 {
-    for (auto& pending : m_pending_connects) {
-        if (!m_impl->ConnectCancelRequested(pending->connect_id)) {
-            continue;
+    {
+        std::lock_guard<std::mutex> lock(op.m_mutex);
+        if (!op.m_owner_finished || op.m_receive_pending) {
+            return;
         }
-        pending->canceled = true;
-        if (pending->start_timer) {
-            pending->start_timer->cancel();
+    }
+    RemoveConnect(op.Id());
+}
+
+void Reactor::SealConnectWaiters()
+{
+
+    /* 封口后不会新增操作。按 ID 逐条取引用，允许 waiter 归还额度，也不持锁通知。 */
+    std::uint64_t id = 0;
+    for (;;) {
+        std::shared_ptr<ConnectOp> op;
+        {
+            std::lock_guard<std::mutex> lock(m_connect_mutex);
+            const auto next = m_connects.upper_bound(id);
+            if (next == m_connects.end()) {
+                return;
+            }
+            id = next->first;
+            op = next->second;
         }
-        if (pending->desc) {
-            boost::system::error_code ignored;
-            pending->desc->cancel(ignored);
+        op->Seal();
+    }
+}
+
+void Reactor::RequestConnectCancel(const std::shared_ptr<ConnectOp>& op)
+{
+    auto self = shared_from_this();
+    if (!(m_wakeHooks && m_wakeHooks->TakeFault(FaultPoint::CancelPost))
+        && TryPost([self, op] { self->CancelConnectOnOwner(*op); })) {
+        return;
+    }
+
+    /**
+     * 即使取消命令投递失败，owner 的下一轮 tick 也能看到持久取消请求。
+     */
+    m_connect_cancel_pending.store(true);
+    std::lock_guard<std::mutex> lock(m_driver_mutex);
+    if (m_driver) {
+        m_driver->Wake();
+    }
+}
+
+void Reactor::CancelConnectOnOwner(ConnectOp& op)
+{
+    boost::system::error_code ignored;
+    if (op.m_timer && op.m_delivery_fd.Get() < 0) {
+
+        /**
+         * 只撤销拨号起点的测试计时器。交付计时器保留 fd，供故障测试验证解绑后的物理回收。
+         */
+        op.m_timer.reset();
+    }
+    if (op.m_descriptor) {
+        op.m_descriptor->cancel(ignored);
+    }
+}
+
+std::shared_ptr<ConnectOp> Reactor::FindConnectForTest(std::uint64_t id)
+{
+    std::lock_guard<std::mutex> lock(m_connect_mutex);
+    const auto it = m_connects.find(id);
+    return it == m_connects.end() ? nullptr : it->second;
+}
+
+void Reactor::InspectConnectsForTest(EngineTestSnapshot& snapshot)
+{
+    std::lock_guard<std::mutex> lock(m_connect_mutex);
+    for (const auto& entry : m_connects) {
+        if (!entry.second->InspectForTest().m_done) {
+            ++snapshot.m_pendingConnects;
         }
     }
 }

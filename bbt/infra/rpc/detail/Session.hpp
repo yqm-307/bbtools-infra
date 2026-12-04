@@ -19,8 +19,11 @@
 #include <bbt/infra/rpc/Options.hpp>
 
 namespace bbt::infra::net {
-class Engine;
+class IAcceptor;
+class ICoConnection;
+// clang-format off
 }
+// clang-format on
 
 namespace bbt::infra::rpc {
 
@@ -30,8 +33,6 @@ class SessionOwnerState;
 class ServerState;
 
 namespace detail {
-
-class ICoChannel;
 
 /**
  * @brief admission 不透明实现的构造/收口入口。
@@ -60,15 +61,13 @@ public:
 };
 
 /**
- * @brief 在一个注入的 `ICoChannel` 上跑一次入站握手。
+ * @brief 在借用的连接上跑一次 RPC 握手。
  *
- * 握手步骤的正式入口：只依赖 `ICoChannel`，伪 channel 与真实 `TcpChannel`
- * 走同一条代码路径（生产 ServeInbound 也调它）。调用方须在受管协程内调用
- * （内部会 Read/Write 挂起），并自己持有 channel 的寿命——本函数不接管、
- * 不关闭连接。返回选定的 epoch，`out_decoder` 收编握手后同批余帧。
+ * 调用方须在受管协程内保持连接存活，并负责关闭。返回选定的 epoch，
+ * `out_decoder` 保留握手后同批余帧。
  */
-result<std::uint64_t> InboundHandshakeOnChannel(
-    detail::ICoChannel& channel,
+result<std::uint64_t> InboundHandshakeOnConnection(
+    net::ICoConnection& connection,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,
@@ -76,8 +75,8 @@ result<std::uint64_t> InboundHandshakeOnChannel(
     SessionFrameDecoder& out_decoder,
     bbt::coroutine::Deadline deadline);
 
-result<std::uint64_t> OutboundHandshakeOnChannel(
-    detail::ICoChannel& channel,
+result<std::uint64_t> OutboundHandshakeOnConnection(
+    net::ICoConnection& connection,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,
@@ -88,7 +87,7 @@ result<std::uint64_t> OutboundHandshakeOnChannel(
 /**
  * @brief owner 逻辑封口：幂等、不可重开，发布首个关闭原因。
  *
- * 立即拒绝新 Call/Send，对在途 link RequestClose 并结算全部未终结调用
+ * 立即拒绝新 Call/Send，发起在途 link 关闭并结算全部未终结调用
  * （「失败在途」恰好一次，Draining 下同样执行，与 Graceful 不共用位）；
  * 已提交但无可信终态的调用结算为 OutcomeUnknown。不等待在途调用：
  * 等待顺序与业务任务停止由用户控制。关闭原因不在内部出口附加，统一由
@@ -134,7 +133,7 @@ void SessionOwnerEndOperation(const std::shared_ptr<SessionOwnerState>& owner) n
 /**
  * @brief Server 生命周期入口（实现唯一在 detail/Session.cc）。
  *
- * Seal 是立即逻辑封口并发布原因，不等待（RequestClose）。Close 与
+ * Seal 是立即逻辑封口并发布原因，不等待物理收口。Close 与
  * SessionOwnerClose 同构：Immediate 立即 Seal；Graceful 先 StopAccepting +
  * Draining 拒新并发布首因，等 `DrainedLocked()` 逻辑排空（admission、队列和
  * 已登记 link 的写责任归零）后 Seal；到期返回 TimedOut 并保留责任。
@@ -152,12 +151,12 @@ result<void> ServerWaitStopped(const std::shared_ptr<ServerState>& state, bbt::c
 /**
  * @brief Server 入站状态装配（实现唯一在 detail/Session.cc）。
  *
- * 校验 options、Engine Idle、accept-handoff 容量，构造 ServerState 并把
+ * 校验 options、接纳角色域身份，构造 ServerState 并把
  * 完成握手的入站 link 挂回同一 session_owner（inbound_server）。CoRpcServer
  * 的公共 Create 负责从 CoRpcClient 取 owner 并做 CoObject 包装。
  */
 result<std::shared_ptr<ServerState>> ServerCreate(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     const std::shared_ptr<SessionOwnerState>& owner,
     AdmissionHandler admission_handler,
     ServerOptions options);

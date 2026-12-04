@@ -13,6 +13,7 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/http/Router.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -154,7 +155,9 @@ struct ServerHost {
 
     explicit ServerHost(http::ServerHandler handler)
     {
-        auto made = http::Server::Create(engine, std::move(handler));
+        auto acceptor = std::make_shared<net::TcpServer>(engine);
+        BOOST_REQUIRE(!acceptor->EnableAcceptHandoff(16));
+        auto made = http::Server::Create(acceptor, std::move(handler));
         BOOST_REQUIRE(made);
         server = std::move(made).value();
         BOOST_REQUIRE(engine->Phase() == net::EnginePhase::Idle);

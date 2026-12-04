@@ -9,7 +9,8 @@
 - `RawHandler`：原始短回调 `OnAccept/OnConnect/OnRead/OnWrite/OnClose` 在 owner
   非业务协程边界执行，必须短、非阻塞、不可挂起。
 - `ICoConnection.hpp`/`CoTcpConnection.hpp`：协程消费面是 `ICoConnection` 成员接口——
-  `Engine::CoAccept`/`Engine::CoDial` 返回 `ConnectionResult`（`connection` 为 `CoTcpConnection`），
+  `Engine::CoAccept`/`Engine::CoDial` 返回低层 `Engine::TcpResult`（`connection` 为 `CoTcpConnection`）。
+  协议消费者通过 `TcpClient`/`TcpServer` 的 `ISource`/`IAcceptor` 接收通用 `ConnectionResult`，
   成员 `Read`/`Write`/`AsyncWrite`/`RequestClose`/`WaitClosed`/`Status` 只复用同一 raw 能力与既有
   `CoWaiter`，不建第二收包内核、不等业务回包、不自动重连/重发。
 

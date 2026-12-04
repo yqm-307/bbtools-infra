@@ -139,40 +139,24 @@ std::error_code Engine::AsyncConnect(const Address& address, std::uint64_t& out_
      * OnConnect 是唯一交付：成功或失败恰一次，operation 等于本次
      * out_connect_id；拒绝路径不改 out_connect_id，也不产生本次回调。
      */
-    return StartConnectImpl(m_impl, address, out_connect_id, false);
-}
-
-std::error_code Engine::CoSubmitConnect(const Address& address, std::uint64_t& out_connect_id)
-{
-
-    /**
-     * CoDial 的提交步骤：登记接收意图，完成早到也保留结果供领取。
-     */
-    return StartConnectImpl(m_impl, address, out_connect_id, true);
-}
-
-std::error_code Engine::CoSubmitConnect(
-    const Address& address,
-    std::uint64_t& out_connect_id,
-    const std::shared_ptr<ReclaimRecord>& reclaim)
-{
-
-    /**
-     * 带责任记录的提交：记录随 post 捕获流经 owner 各真实 close/转交点。
-     */
-    return StartConnectImpl(m_impl, address, out_connect_id, true, reclaim);
+    std::shared_ptr<ConnectOp> op;
+    if (auto error = m_impl->StartConnect(address, op, false)) {
+        return error;
+    }
+    out_connect_id = op->Id();
+    return {};
 }
 
 /**
  * ---- Co 成员入口（docs/decisions/0012-icoconn-member-interface.md）：薄转发到既有私有步骤，不新增第二路径。----
  * 判定优先级依次为门禁、终态、配置。
- * 成员形态返回 ConnectionResult{error, conn, reclaim}：失败不覆盖 conn，
+ * 成员形态返回 TcpResult{error, conn, reclaim}：失败不覆盖 conn，
  * reclaim 按提交阶段描述本次 socket 责任（提交前拒绝=无效，提交接纳后=
  * 有效且 Released() 与连接同终态）。
  */
-ConnectionResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
+Engine::TcpResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
 {
-    ConnectionResult result;
+    TcpResult result;
 
     /**
      * 门禁先于一切状态判定：非法域即使
@@ -199,9 +183,9 @@ ConnectionResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
     return result;
 }
 
-ConnectionResult Engine::CoDial(const Address& address, const bbt::coroutine::WaitOptions& options)
+Engine::TcpResult Engine::CoDial(const Address& address, const bbt::coroutine::WaitOptions& options)
 {
-    ConnectionResult result;
+    TcpResult result;
 
     /**
      * gate 先于提交：非法域不创建责任记录、
@@ -217,8 +201,8 @@ ConnectionResult Engine::CoDial(const Address& address, const bbt::coroutine::Wa
      * 记录都随提交流经 owner 各真实 close 点，描述本次物理 socket 责任。
      */
     auto record = std::make_shared<ReclaimRecord>(false);
-    std::uint64_t id = 0;
-    if (const auto error = CoSubmitConnect(address, id, record)) {
+    std::shared_ptr<ConnectOp> op;
+    if (const auto error = m_impl->StartConnect(address, op, true, record)) {
         record->ConfirmReleased();
         result.error = error;
 
@@ -230,7 +214,7 @@ ConnectionResult Engine::CoDial(const Address& address, const bbt::coroutine::Wa
     }
     m_impl->InvokeHook(HookPoint::AfterDialSubmitBeforeAttach);
     Connection conn;
-    result.error = CoWaitConnect(id, conn, options);
+    result.error = op->Wait(conn, options);
     result.reclaim = CoAccess::MakeReceipt(std::move(record));
     if (!result.error) {
         result.connection = CoTcpConnection(std::move(conn));
@@ -241,18 +225,6 @@ ConnectionResult Engine::CoDial(const Address& address, const bbt::coroutine::Wa
 result<void> Engine::CoWaitRunning(const bbt::coroutine::WaitOptions& options)
 {
     return m_impl->CoWaitRunning(options);
-}
-
-/**
- * CoDial 的领取步骤（内部）：成功才写 out；任何未交付失败都归还 claim 并让
- * owner 回收 fd。有 handler 的 Engine 在写任何等待/取消状态之前拒绝。
- */
-std::error_code Engine::CoWaitConnect(
-    std::uint64_t connect_id,
-    Connection& out,
-    const bbt::coroutine::WaitOptions& options)
-{
-    return m_impl->CoWaitConnect(connect_id, out, options);
 }
 
 std::error_code Engine::CoWaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options)

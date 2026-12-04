@@ -18,7 +18,6 @@
 
 #include <bbt/coroutine/syntax/SyntaxMacro.hpp>
 #include <bbt/infra/detail/CloseWait.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
 
 namespace bbt::infra::rpc {
 
@@ -26,18 +25,18 @@ using namespace std::chrono_literals;
 
 namespace {
 
-void FinishInbound(ServerState& server, std::uint64_t id)
+void FinishInbound(ServerState& server, const net::ICoConnection* connection)
 {
-    net::Connection abandoned;
+    std::shared_ptr<net::ICoConnection> abandoned;
     {
         std::lock_guard<std::mutex> lock(server.mu);
-        abandoned = server.handshakes.at(id).conn;
+        abandoned = server.handshakes.at(connection).conn;
     }
-    if (abandoned.Valid()) {
-        (void)abandoned.Close();
+    if (abandoned) {
+        (void)abandoned->Close();
     }
     std::lock_guard<std::mutex> lock(server.mu);
-    server.handshakes.at(id).finished = true;
+    server.handshakes.at(connection).finished = true;
     server.ReapReleasedLocked();
     server.close_signal->Notify();
 }
@@ -59,20 +58,26 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
                 return;
             }
             server->ReapReleasedLocked();
-            reject_pending = server->rejected_accept.Valid();
+            reject_pending = static_cast<bool>(server->rejected_accept);
         }
         if (reject_pending) {
             bbtco_sleep(10);
             continue;
         }
-        auto accepted = server->engine->CoAccept({RpcClock::now() + 50ms});
-        if (accepted.error == std::errc::timed_out) {
-            continue;
-        }
+        auto accepted = server->acceptor->Accept();
         if (accepted.error) {
 
+            /**
+             * TLS 对端握手失败只消耗当前已接纳连接。有效回收凭据说明
+             * listener 仍正常工作，下一轮必须继续接纳新对端。
+             */
+            if (accepted.reclaim.Valid()
+                && (accepted.error == std::errc::protocol_error || accepted.error == std::errc::timed_out)) {
+                continue;
+            }
+
             /*
-             * RequestStopAccepting/Seal 会取消在途 CoAccept：这是正常封口路径，
+             * StopAccepting/Seal 会取消在途 Accept：这是正常封口路径，
              * 保留调用方已发布的关闭原因。
              */
             bool sealed = false;
@@ -88,7 +93,7 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
             exit_loop();
             return;
         }
-        const auto conn_id = accepted.connection.Raw().Id();
+        const auto* connection = accepted.connection.get();
         bool reject;
         {
             std::lock_guard<std::mutex> lock(server->mu);
@@ -97,17 +102,17 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
                      || server->links.size() + server->handshakes.size() >= server->options.MaxConnections();
             if (!reject) {
                 try {
-                    server->handshakes.emplace(conn_id, ServerState::Handshake{accepted.connection.Raw()});
+                    server->handshakes.emplace(connection, ServerState::Handshake{accepted.connection});
                 } catch (...) {
                     reject = true;
                 }
             }
             if (reject) {
-                server->rejected_accept = accepted.connection.Raw();
+                server->rejected_accept = accepted.connection;
             }
         }
         if (reject) {
-            (void)accepted.connection.Close();
+            (void)accepted.connection->Close();
             continue;
         }
         bool registered = false;
@@ -116,19 +121,19 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
             // NOLINTNEXTLINE(coroutine-sugar) -- inbound task needs the explicit 128 KiB stack
             g_scheduler->RegistCoroutineTask(
                 128 * 1024,
-                [weak, conn = accepted.connection, conn_id]() mutable {
+                [weak, conn = accepted.connection] {
                     if (auto server = weak.lock()) {
                         try {
-                            detail::ServeInbound(server, detail::TcpChannel{conn});
+                            detail::ServeInbound(server, conn);
                         } catch (...) {
 
                             /**
                              * 与握手拒绝共用同一退役路径，不越过 scheduler 边界。
                              */
                         }
-                        FinishInbound(*server, conn_id);
+                        FinishInbound(*server, conn.get());
                     } else {
-                        (void)conn.Close();
+                        (void)conn->Close();
                     }
                 },
                 registered);
@@ -139,7 +144,7 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
              */
         }
         if (!registered) {
-            FinishInbound(*server, conn_id);
+            FinishInbound(*server, connection);
         }
         bbtco_yield;
     }
@@ -152,7 +157,7 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
 void detail::SessionOwnerSeal(const std::shared_ptr<SessionOwnerState>& owner, Error reason) noexcept
 {
     std::vector<std::shared_ptr<SessionCore>> sessions;
-    std::vector<net::Connection> handshakes;
+    std::vector<std::shared_ptr<net::ICoConnection>> handshakes;
     std::vector<std::shared_ptr<SessionOwnerState::Establishing::Completion>> completions;
     {
         std::lock_guard<std::mutex> lock(owner->mu);
@@ -172,15 +177,14 @@ void detail::SessionOwnerSeal(const std::shared_ptr<SessionOwnerState>& owner, E
             }
 
             /**
-             * 建立中出站握手 conn 同受关闭责任：RequestClose 让握手尽快
-             * 失败退出，不等调用 deadline（物理关闭责任）。
+             * 主动关闭建立中的出站连接，让握手尽快失败退出。
              */
             for (auto& [key, est] : owner->establishing) {
                 (void)key;
                 if (auto completion = est->completion.lock()) {
                     completions.push_back(std::move(completion));
                 }
-                if (est->conn.Valid()) {
+                if (est->conn) {
                     handshakes.push_back(est->conn);
                 }
             }
@@ -199,7 +203,7 @@ void detail::SessionOwnerSeal(const std::shared_ptr<SessionOwnerState>& owner, E
         session->Kill({});
     }
     for (auto& conn : handshakes) {
-        (void)conn.Close({}, std::make_error_code(std::errc::connection_aborted));
+        (void)conn->Close({}, std::make_error_code(std::errc::connection_aborted));
     }
 }
 
@@ -383,35 +387,27 @@ result<void> WaitServerReleased(const std::shared_ptr<ServerState>& state, bbt::
 // clang-format on
 
 result<std::shared_ptr<ServerState>> detail::ServerCreate(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     const std::shared_ptr<SessionOwnerState>& owner,
     AdmissionHandler admission_handler,
     ServerOptions options)
 {
     using R = result<std::shared_ptr<ServerState>>;
-    if (!engine || !owner || !admission_handler) {
-        return R::err(Err(ErrorCode::InvalidArgument, "engine/session_owner/handler required"));
+    if (!acceptor || !owner || !admission_handler) {
+        return R::err(Err(ErrorCode::InvalidArgument, "acceptor/session_owner/handler required"));
     }
     if (auto valid = options.Validate(); !valid) {
         return R::err(valid.error());
     }
 
     /**
-     * shared-Engine 装配边界：accept/收口与 owner 出站拨号、台账、关闭必须
-     * 由同一宿主推进；跨 Engine 注入的 owner 拒绝在 accept-handoff 之前。
+     * 接纳和出站连接必须由同一执行域推进；角色配置归宿主。
      */
-    if (engine.get() != owner->engine.get()) {
-        return R::err(Err(ErrorCode::InvalidArgument, "server and session_owner must share the same net::Engine"));
-    }
-    if (engine->Phase() != net::EnginePhase::Idle) {
-        return R::err(Err(ErrorCode::InvalidContext, "engine must be Idle at Create"));
-    }
-    if (auto handoff = engine->EnableAcceptHandoff(options.MaxConnections() < 64 ? options.MaxConnections() : 64);
-        handoff) {
-        return R::err(Err(ErrorCode::RuntimeUnavailable, "accept handoff setup failed"));
+    if (!acceptor->GetDomain().SameDomain(owner->source->GetDomain())) {
+        return R::err(Err(ErrorCode::InvalidArgument, "acceptor and session_owner source must share a domain"));
     }
     auto state = std::make_shared<ServerState>();
-    state->engine = std::move(engine);
+    state->acceptor = std::move(acceptor);
     state->owner = owner;
     state->framework_handler = std::move(admission_handler);
     state->options = options;
@@ -453,10 +449,6 @@ result<void> detail::ServerStart(const std::shared_ptr<ServerState>& state)
              */
             return ErrV(ErrorCode::InvalidContext, "server start already in progress");
         }
-        if (state->engine->Phase() != net::EnginePhase::Running) {
-            return ErrV(ErrorCode::InvalidContext, "engine must be Running with listener");
-        }
-
         /**
          * 只在本临界区认领启动权：AdmissionQueue::Create 与两次协程任务
          * 注册都可能因栈池未命中在 Co 域挂起，不能持 state->mu 完成（Close/
@@ -561,7 +553,7 @@ void detail::ServerStopAccepting(const std::shared_ptr<ServerState>& state) noex
         queue = state->queue;
         state->close_signal->Notify();
     }
-    state->engine->RequestStopAccepting();
+    state->acceptor->StopAccepting();
     if (queue) {
         (void)queue->Close();
     }
@@ -570,7 +562,7 @@ void detail::ServerStopAccepting(const std::shared_ptr<ServerState>& state) noex
 void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason) noexcept
 {
     std::vector<std::shared_ptr<SessionCore>> links;
-    std::vector<net::Connection> handshakes;
+    std::vector<std::shared_ptr<net::ICoConnection>> handshakes;
     std::shared_ptr<AdmissionQueue> queue;
     {
         std::lock_guard<std::mutex> lock(state->mu);
@@ -591,17 +583,17 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
 
         for (const auto& [id, handshake] : state->handshakes) {
             (void)id;
-            if (handshake.conn.Valid()) {
+            if (handshake.conn) {
                 handshakes.push_back(handshake.conn);
             }
         }
-        if (state->rejected_accept.Valid()) {
+        if (state->rejected_accept) {
             handshakes.push_back(state->rejected_accept);
         }
         state->close_signal->Notify();
     }
     SessionHookAccess::NotifyClosing(*state->owner->hooks, state.get());
-    state->engine->RequestStopAccepting();
+    state->acceptor->StopAccepting();
     if (queue) {
         (void)queue->Close();
     }
@@ -609,7 +601,7 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
         session->Kill({});
     }
     for (auto& conn : handshakes) {
-        (void)conn.Close({}, std::make_error_code(std::errc::connection_aborted));
+        (void)conn->Close({}, std::make_error_code(std::errc::connection_aborted));
     }
 }
 

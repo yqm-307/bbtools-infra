@@ -12,12 +12,12 @@
 #include <bbt/infra/rpc/Stats.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
-#include <bbt/infra/rpc/detail/RpcChannel.hpp>
 #include <bbt/infra/rpc/detail/SessionTestAccess.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/Error.hpp>
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <vector>
@@ -113,10 +113,11 @@ enum class StartMode {
     Native,
     Co,
     Deferred,
+    DeferredWithoutHandoff,
 };
 
 struct AppHost {
-    std::shared_ptr<net::Engine> engine{net::Engine::Create(std::shared_ptr<net::RawHandler>{})};
+    std::shared_ptr<net::Engine> engine;
     std::shared_ptr<rpc::CoRpcClient> client;
     std::shared_ptr<rpc::CoRpcServer> server;
     net::Address address;
@@ -140,9 +141,15 @@ struct AppHost {
         StartMode start_mode = StartMode::Native,
         std::function<void(net::Engine&)> before_run = {})
     {
+        const bool enable_handoff = start_mode != StartMode::DeferredWithoutHandoff;
+
+        /**
+         * 无 handoff 时用 raw handler 保证 Engine 仍能绑定 listener。
+         */
+        engine = net::Engine::Create(enable_handoff ? nullptr : std::make_shared<net::RawHandler>());
         rpc::ClientOptions co = client_options;
         co.SetLocalIdentity(identity).SetTrustedNetworkPlaintext(true);
-        auto made_client = rpc::CoRpcClient::Create(engine, co);
+        auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(engine), co);
         CHECK(made_client);
         client = std::move(made_client).value();
 
@@ -167,7 +174,11 @@ struct AppHost {
         std::error_code error;
         so.SetListenAddress(net::Address::Ip("127.0.0.1", 0, error));
         CHECK(!error);
-        auto made = rpc::CoRpcServer::Create(engine, client, handler, so);
+        auto acceptor = std::make_shared<net::TcpServer>(engine);
+        if (enable_handoff) {
+            CHECK(!acceptor->EnableAcceptHandoff(std::min<std::size_t>(so.MaxConnections(), 64)));
+        }
+        auto made = rpc::CoRpcServer::Create(acceptor, client, handler, so);
         CHECK(made);
         server = std::move(made).value();
 
@@ -185,7 +196,7 @@ struct AppHost {
             if (run_error) {
                 throw std::runtime_error("engine run failed: " + run_error.message());
             }
-            if (start_mode != StartMode::Deferred) {
+            if (start_mode == StartMode::Native || start_mode == StartMode::Co) {
 
                 /**
                  * Co 模式的 Start 不建任何 native 桥：受管协程直接调用产品
@@ -344,10 +355,8 @@ void RegisteredRoute()
     AppHost server("route-server");
     std::atomic<bool> entered{false};
     rpc::CoRpcServer::RpcHandler handler = [&entered](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        return bbt_co_bind([&entered, request = std::move(request)]() mutable -> result<rpc::Response> {
-            entered.store(true);
-            return result<rpc::Response>::ok(Echo(request));
-        });
+        entered.store(true);
+        bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     rpc::CoRpcServer::RouteOptions limit;
     limit.burst_tokens = 1;
@@ -650,7 +659,7 @@ void CloseNegativeTimeout()
 }
 
 /**
- * CoRpcServer::Create 要求注入的 session_owner 与 Server 使用同一 net::Engine。
+ * CoRpcServer::Create 要求注入的 source 与 acceptor 有效且同域。
  */
 void ServerCrossEngine()
 {
@@ -658,7 +667,7 @@ void ServerCrossEngine()
     auto engine_b = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
     rpc::ClientOptions co;
     co.SetLocalIdentity("cross-a").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(engine_a, co);
+    auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(engine_a), co);
     CHECK(made_client);
     auto client = std::move(made_client).value();
     rpc::AdmissionHandler handler = [](rpc::AdmissionItem&&) {
@@ -669,11 +678,11 @@ void ServerCrossEngine()
     rpc::ServerOptions so;
     so.SetListenAddress(net::Address::Ip("127.0.0.1", 0, error));
     CHECK(!error);
-    auto wrong = rpc::CoRpcServer::Create(engine_b, client, handler, so);
+    auto wrong = rpc::CoRpcServer::Create(std::make_shared<net::TcpServer>(engine_b), client, handler, so);
     CHECK(!wrong);
     CHECK(wrong.error().code == ErrorCode::InvalidArgument);
 
-    auto same = rpc::CoRpcServer::Create(engine_a, client, handler, so);
+    auto same = rpc::CoRpcServer::Create(std::make_shared<net::TcpServer>(engine_a), client, handler, so);
     CHECK(same);
 
     /**
@@ -1239,51 +1248,6 @@ public:
 };
 
 /**
- * 让脚本化连接经新的无状态 Channel 接缝进入握手：只转发字节与物理关闭，
- * 不改变 fake 的脚本/读写计数语义，也不在测试里复制协议状态。
- */
-class ScriptedChannel final : public rpc::detail::ICoChannel {
-public:
-    explicit ScriptedChannel(ScriptedCoConnection& conn) noexcept
-        : m_conn(conn)
-    {
-    }
-
-    ~ScriptedChannel() override = default;
-    ScriptedChannel(const ScriptedChannel&) = delete;
-    ScriptedChannel& operator=(const ScriptedChannel&) = delete;
-
-    using rpc::detail::ICoChannel::ReadBytes;
-
-    std::error_code ReadBytes(net::Buffer& out, const bbt::coroutine::WaitOptions& options = {}) override
-    {
-        return m_conn.Read(out, options);
-    }
-
-    std::error_code TryReadBytes(net::Buffer& out) override { return m_conn.TryRead(out); }
-
-    std::error_code WriteBytes(std::string bytes) override { return m_conn.AsyncWrite(std::move(bytes)); }
-
-    std::tuple<std::size_t, std::error_code> WriteBytes(
-        std::string bytes,
-        const bbt::coroutine::WaitOptions& options) override
-    {
-        return m_conn.Write(std::move(bytes), options);
-    }
-
-    void RequestClose(std::error_code reason = {}) override { (void)m_conn.Close({}, reason); }
-
-    bool IsClosed() const override { return false; }
-
-    bool IsReleased() const override { return false; }
-
-    bool Valid() const override { return true; }
-
-private:
-    ScriptedCoConnection& m_conn;
-};
-
-/**
  * 单次移交形态的 owning Buffer：一段装整批字节（BufferTestAccess 接缝）。
  */
 net::Buffer OneShotBuffer(const std::string& bytes)
@@ -1326,11 +1290,10 @@ void HandshakeCoalescedBigPinned()
      * 第二帧输入不能预编，只能「先读回写再投递」，而投递天然单批。
      */
     rpc::SessionFrameDecoder decoder(8 * 1024 * 1024);
-    ScriptedChannel channel(conn);
     auto future = SubmitCo([&]() -> bbt::infra::result<std::uint64_t> {
         std::string peer_identity;
-        return rpc::detail::InboundHandshakeOnChannel(
-            channel, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
+        return rpc::detail::InboundHandshakeOnConnection(
+            conn, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
     });
 
     /**
@@ -1451,15 +1414,14 @@ void HandshakeStashTailPreserved()
     conn.Enqueue(OneShotBuffer(batch));
 
     rpc::SessionFrameDecoder decoder(8 * 1024 * 1024);
-    ScriptedChannel channel(conn);
     auto future = SubmitCo([&]() -> bbt::infra::result<std::uint64_t> {
         std::string peer_identity;
 
         /**
          * proposal=11 / nonce=0x1234
          */
-        return rpc::detail::InboundHandshakeOnChannel(
-            channel, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
+        return rpc::detail::InboundHandshakeOnConnection(
+            conn, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
     });
     const auto result = Get(future);
     CHECK(result && result.value() == 11);
@@ -2854,7 +2816,7 @@ struct BareListen {
 /**
  * 20. 拨号前额度检查：MaxSessions=1 + 第一条建立中被握手起点 Pause 钉住
  *     （其 reserved 占位在册、握手未推进）时，对「不同 endpoint」的第二
- *     GetSession 必须在 CoDial/新握手之前 Overloaded——对端裸 listen 的
+ *     GetSession 必须在 Connect/新握手之前 Overloaded——对端裸 listen 的
  *     accept 观察证明没有第二条物理连接越过上限。
  */
 void QuotaEstablishDial()
@@ -2997,12 +2959,12 @@ void NeverStartedDrainClose()
     auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
     rpc::ClientOptions co;
     co.SetLocalIdentity("never-started").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(engine, co);
+    auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(engine), co);
     CHECK(made_client);
     auto client = std::move(made_client).value();
     std::error_code addr_error;
     auto made_server = rpc::CoRpcServer::Create(
-        engine,
+        std::make_shared<net::TcpServer>(engine),
         client,
         [](rpc::AdmissionItem&&) { return bbt::infra::result<void>::ok(); },
         rpc::ServerOptions{}.SetListenAddress(net::Address::Ip("127.0.0.1", 0, addr_error)));
@@ -3203,7 +3165,7 @@ void QueueFullDrainStatsConcurrent()
         } else if (r.error().code == ErrorCode::OutcomeUnknown || r.error().code == ErrorCode::Closed) {
 
             /**
-             * owner 封口（Close/Shutdown）令 CoAccept 返回 canceled 后
+             * owner 封口（Close/Shutdown）令 Accept 返回 canceled 后
              * Seal——既有 link 收口是并发关闭的合法终态。
              */
             ++other;
@@ -3932,23 +3894,18 @@ void CloseSelfWait()
     std::atomic<bool> close_rejected{false};
     std::atomic<bool> wait_rejected{false};
     rpc::CoRpcServer::RpcHandler handler = [&](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        return bbt_co_bind(
-            [&entered, &close_rejected, &wait_rejected, server_ptr, request = std::move(request)]() mutable
-                -> result<rpc::Response> {
-                entered.store(true);
-                auto closed = bbt_co_await server_ptr->Close(
-                    bbt::infra::CloseOptions::Graceful(
-                        std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
-                close_rejected.store(!closed && closed.error().code == ErrorCode::InvalidContext);
-                auto waited = bbt_co_await server_ptr->Close(
-                    bbt::infra::CloseOptions{
-                        bbt::infra::CloseMode::Immediate,
-                        true,
-                        {},
-                        std::chrono::steady_clock::now() + std::chrono::milliseconds(200)});
-                wait_rejected.store(!waited && waited.error().code == ErrorCode::InvalidContext);
-                return result<rpc::Response>::ok(Echo(request));
-            });
+        entered.store(true);
+        auto closed = bbt_co_await server_ptr->Close(
+            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
+        close_rejected.store(!closed && closed.error().code == ErrorCode::InvalidContext);
+        auto waited = bbt_co_await server_ptr->Close(
+            bbt::infra::CloseOptions{
+                bbt::infra::CloseMode::Immediate,
+                true,
+                {},
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(200)});
+        wait_rejected.store(!waited && waited.error().code == ErrorCode::InvalidContext);
+        bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
 
@@ -3967,12 +3924,26 @@ void CloseSelfWait()
  * loopback Call 证明 accept/admission/路由已起服，再统一关闭；重复 Start
  * 幂等，封口后 Start 返回 Closed。
  */
+void StartWithoutAcceptHandoff()
+{
+    AppHost host("no-handoff", {}, {}, StartMode::DeferredWithoutHandoff);
+    std::vector<net::Address> addresses;
+    CHECK(!host.engine->LocalAddresses(addresses) && addresses.size() == 1 && addresses.front().Port() != 0);
+    const auto started = CallCo([&] { return host.server->Start(); });
+    CHECK(started);
+    CHECK(WaitUntil([&] { return host.server->IsClosed(); }));
+}
+
+/**
+ * loopback Call 证明 accept/admission/路由已起服，再统一关闭；重复 Start
+ * 幂等，封口后 Start 返回 Closed。
+ */
 void CoStartRoundtrip()
 {
     AppHost server("co-start-server", {}, {}, StartMode::Co);
     AppHost client("co-start-client");
     rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        return bbt_co_bind([=]() -> result<rpc::Response> { return result<rpc::Response>::ok(Echo(request)); });
+        bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
 
@@ -4058,7 +4029,7 @@ void CoStartRegistrationFailureRollback()
 
     AppHost client("co-rollback-client");
     rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        return bbt_co_bind([=]() -> result<rpc::Response> { return result<rpc::Response>::ok(Echo(request)); });
+        bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
     const auto retried = CallCo([&] { return server.server->Start(); });
@@ -4335,7 +4306,7 @@ void HeldReleaseOutboundOldLink()
     /** 旧探针：正常成功往返后，同一本地 client/peer 可取到非零 id 的旧连接探针。 */
     auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*b.client, "host-a");
     CHECK(old_probe.has_value());
-    CHECK(old_probe->Id() != 0);
+    CHECK(old_probe->Identity() != nullptr);
 
     /** engine 一次性屏障：fixture 已运行后安装，拦截旧连接 ShutdownOwner 关 backend 前。 */
     net::EngineTestAccess::SetShutdownBarrierOnce(*b.engine, [&] {
@@ -4362,7 +4333,7 @@ void HeldReleaseOutboundOldLink()
     CHECK(WaitUntil(
         [&] {
             const auto p = rpc::detail::LinkReleaseProbe::ForPeer(*b.client, "host-a");
-            return p.has_value() && p->Id() != 0 && p->Id() != old_probe->Id();
+            return p.has_value() && p->Identity() != nullptr && p->Identity() != old_probe->Identity();
         },
         5s));
     CHECK(!old_probe->Released()); // 屏障扣住期：探针锚定的旧连接未释放
@@ -4482,7 +4453,7 @@ void AutoIdRedialAfterRetirement()
     CHECK(a.client->Stats().links == 1);
     auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "rechain-b");
     CHECK(old_probe.has_value());
-    CHECK(old_probe->Id() != 0);
+    CHECK(old_probe->Identity() != nullptr);
 
     /** 2. 旧链自动 Send（空 message_id = 自动取号）：对端读到 attempt ID 前缀与显式 AR 标志。 */
     auto first =
@@ -4515,7 +4486,11 @@ void AutoIdRedialAfterRetirement()
     CHECK(WaitUntil(
         [&] {
             const auto p = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "rechain-b");
-            return p.has_value() && p->Id() != 0 && p->Id() != old_probe->Id(); // 路由赢家已切到新链
+
+            /**
+             * 路由赢家已切到新链。
+             */
+            return p.has_value() && p->Identity() != nullptr && p->Identity() != old_probe->Identity();
         },
         3s));
     SendSendAccepted(b, second_frame.message_id, epoch2);
@@ -4612,7 +4587,7 @@ void UninstalledInboundReclaim()
     /** 未安装凭据：尚未移交 link 的握手连接逐条探针（本用例恰好一条）。 */
     auto handshakes = rpc::detail::LinkReleaseProbe::ForHandshakes(*b.client);
     CHECK(handshakes.size() == 1);
-    CHECK(handshakes[0].Id() != 0);
+    CHECK(handshakes[0].Identity() != nullptr);
     CHECK(!handshakes[0].Released());
     CHECK(rpc::detail::ServerLedgerForTest(*b.server).handshakes == 1);
 
@@ -4721,7 +4696,7 @@ void UninstalledInboundPublishReclaim()
     CHECK(rpc::detail::ServerLedgerForTest(*b.server).handshakes == 1);
     auto handshakes = rpc::detail::LinkReleaseProbe::ForHandshakes(*b.client);
     CHECK(handshakes.size() == 1);
-    CHECK(handshakes[0].Id() != 0);
+    CHECK(handshakes[0].Identity() != nullptr);
     CHECK(!handshakes[0].Released());
 
     /** engine 一次性屏障：fixture 已运行后安装。 */
@@ -4795,7 +4770,7 @@ void OutboundElectionLoserReclaim()
     CHECK(a.client->Stats().links == 1);
     auto winner = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "app-b");
     CHECK(winner.has_value());
-    CHECK(winner->Id() != 0);
+    CHECK(winner->Identity() != nullptr);
     CHECK(!winner->Released());
 
     /** 2. 对端安装前挂点：新出站握手完成后、对端落败处置前停住，固定握手成功窗口。 */
@@ -4833,7 +4808,7 @@ void OutboundElectionLoserReclaim()
     CHECK(a.client->Stats().links == 1);
     auto winner_still = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "app-b");
     CHECK(winner_still.has_value());
-    CHECK(winner_still->Id() == winner->Id());
+    CHECK(winner_still->Identity() == winner->Identity());
     CHECK(!winner_still->Released());
 
     /** 6. 按目标凭据两次 Close：两次返回点分别采样同一凭据。 */
@@ -4899,7 +4874,7 @@ void OwnerLifetimeAfterDefaultClose()
     net::EngineTestAccess::SetShutdownBarrierOnce(*a_engine, [] {});
     rpc::ClientOptions a_client_options;
     a_client_options.SetLocalIdentity("zz-owner-life").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(a_engine, a_client_options);
+    auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(a_engine), a_client_options);
     CHECK(made_client);
     auto a_client = std::move(made_client).value();
     rpc::AdmissionHandler a_handler = [](rpc::AdmissionItem&& item) -> bbt::infra::result<void> {
@@ -4918,7 +4893,9 @@ void OwnerLifetimeAfterDefaultClose()
     std::error_code address_error;
     a_server_options.SetListenAddress(net::Address::Ip("127.0.0.1", 0, address_error));
     CHECK(!address_error);
-    auto made_server = rpc::CoRpcServer::Create(a_engine, a_client, a_handler, a_server_options);
+    auto acceptor = std::make_shared<net::TcpServer>(a_engine);
+    CHECK(!acceptor->EnableAcceptHandoff(std::min<std::size_t>(a_server_options.MaxConnections(), 64)));
+    auto made_server = rpc::CoRpcServer::Create(acceptor, a_client, a_handler, a_server_options);
     CHECK(made_server);
     auto a_server = std::move(made_server).value();
 
@@ -4988,7 +4965,7 @@ void OwnerLifetimeAfterDefaultClose()
         winner = rpc::detail::LinkReleaseProbe::ForPeer(*a_client, "app-b");
         return winner.has_value();
     }));
-    CHECK(winner->Id() != 0);
+    CHECK(winner->Identity() != nullptr);
     CHECK(!winner->Released());
     CHECK(Get(boot));
 
@@ -5014,7 +4991,7 @@ void OwnerLifetimeAfterDefaultClose()
     CHECK(!receipt->Released());
     auto winner_still = rpc::detail::LinkReleaseProbe::ForPeer(*a_client, "app-b");
     CHECK(winner_still.has_value());
-    CHECK(winner_still->Id() == winner->Id());
+    CHECK(winner_still->Identity() == winner->Identity());
 
     /** 默认 CloseOptions（Immediate、wait_release=false）关闭全部业务句柄。 */
     CHECK(CloseClient(a_client, {}));
@@ -5263,7 +5240,7 @@ std::shared_ptr<RawTcpPeer> SwapWinnerByRealDialIn(
     CHECK(WaitUntil(
         [&] {
             const auto winner = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, peer_identity);
-            return winner.has_value() && winner->Id() != 0 && winner->Id() != old_probe.Id();
+            return winner.has_value() && winner->Identity() != nullptr && winner->Identity() != old_probe.Identity();
         },
         5s));
     CHECK(WaitUntil([&] { return old_probe.Released(); }, 5s));
@@ -5283,7 +5260,7 @@ void PrivateAttemptCallAutoSwap()
     BootOldChainWithOwnerHandshake(a, peer, "peer-b", "zz-op-a");
     const auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "peer-b");
     CHECK(old_probe.has_value());
-    CHECK(old_probe->Id() != 0);
+    CHECK(old_probe->Identity() != nullptr);
 
     /** 2. 注册屏障后启动唯一目标 Call；armed 窗口内无其他取号方。 */
     const auto barrier = ArmAttemptIdBarrierOnce();
@@ -5347,7 +5324,7 @@ void PrivateAttemptSendAutoSwap()
     BootOldChainWithOwnerHandshake(a, peer, "peer-b", "zz-op-a");
     const auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "peer-b");
     CHECK(old_probe.has_value());
-    CHECK(old_probe->Id() != 0);
+    CHECK(old_probe->Identity() != nullptr);
 
     const auto barrier = ArmAttemptIdBarrierOnce();
     std::future<result<void>> op;
@@ -5407,7 +5384,7 @@ void PrivateAttemptExplicitTicketSwap()
     BootOldChainWithOwnerHandshake(a, peer, "peer-b", "zz-op-a");
     const auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "peer-b");
     CHECK(old_probe.has_value());
-    CHECK(old_probe->Id() != 0);
+    CHECK(old_probe->Identity() != nullptr);
 
     const std::string ticket("~bbt-rpc:100");
     const auto barrier = ArmAttemptIdBarrierOnce();
@@ -5787,6 +5764,8 @@ int RunCase(const std::string& mode)
         CloseSelfWait();
     } else if (mode == "v2s_co_start_roundtrip") {
         CoStartRoundtrip();
+    } else if (mode == "v2s_start_without_accept_handoff") {
+        StartWithoutAcceptHandoff();
     } else if (mode == "v2s_co_start_close_race") {
         CoStartCloseRace();
     } else if (mode == "v2s_co_start_registration_rollback") {

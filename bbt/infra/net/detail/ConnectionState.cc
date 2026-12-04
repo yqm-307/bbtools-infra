@@ -48,8 +48,9 @@ std::error_code ConnectionState::Read(Buffer& out, const bbt::coroutine::WaitOpt
 }
 
 std::tuple<std::size_t, std::error_code> ConnectionState::Write(
-    std::string data,
-    const bbt::coroutine::WaitOptions& options)
+    std::string_view data,
+    const bbt::coroutine::WaitOptions& options,
+    bool tls_record)
 {
     const auto wanted = data.size();
     const auto no_buffer = std::make_error_code(std::errc::no_buffer_space);
@@ -57,10 +58,10 @@ std::tuple<std::size_t, std::error_code> ConnectionState::Write(
     WriteWait result;
     std::uint64_t id = 0;
     for (;;) {
-        const auto error = SubmitWrite(data, id, &result);
+        const auto error = SubmitWrite(data, id, &result, tls_record);
         if (!error)
             break;
-        if (error != no_buffer && error != settling)
+        if (tls_record || (error != no_buffer && error != settling))
             return {0, error};
         if (wanted > MaxOutboundBytes())
             return {0, no_buffer};
@@ -296,7 +297,11 @@ std::error_code ConnectionState::AcceptFire(std::string_view data)
     return SubmitWrite(data, id);
 }
 
-std::error_code ConnectionState::SubmitWrite(std::string_view data, std::uint64_t& out_id, WriteWait* waiter)
+std::error_code ConnectionState::SubmitWrite(
+    std::string_view data,
+    std::uint64_t& out_id,
+    WriteWait* waiter,
+    bool tls_record)
 {
     if (m_service_sealed && m_service_sealed->load(std::memory_order_acquire)) {
         return make_error_code(NetErrc::Closed);
@@ -308,7 +313,9 @@ std::error_code ConnectionState::SubmitWrite(std::string_view data, std::uint64_
     if (m_acceptance == AcceptanceState::Settling) {
         return make_error_code(NetErrc::WriteSettling);
     }
-    if (m_writeIntervals.size() + PendingCountLocked() >= m_max_ops
+    if (tls_record != m_tls_transport)
+        return std::make_error_code(std::errc::operation_not_supported);
+    if ((tls_record && !m_writeIntervals.empty()) || m_writeIntervals.size() + PendingCountLocked() >= m_max_ops
         || data.size() > m_outbound_max - (m_queue.TotalBytes() - m_queue.RevokedBytes())) {
         return std::make_error_code(std::errc::no_buffer_space);
     }
@@ -325,7 +332,7 @@ std::error_code ConnectionState::SubmitWrite(std::string_view data, std::uint64_
     } catch (const std::bad_alloc&) {
         return std::make_error_code(std::errc::not_enough_memory);
     }
-    WriteEntry entry{m_next_op++, begin, end, 0, waiter};
+    WriteEntry entry{m_next_op++, begin, end, 0, waiter, tls_record};
     out_id = entry.id;
     if (waiter)
         *waiter = {};
@@ -366,6 +373,8 @@ std::tuple<std::size_t, std::error_code> ConnectionState::CancelWrite(
              * 没有在途发送。撤销槽在接纳时预留，撤销与解绑不分配也不抛。
              */
             m_queue.RevokeStreamRange(entry->begin + entry->sent, entry->end);
+            if (entry->tls_record)
+                RequestCloseLocked(error);
             CompleteLocked(*entry, error);
             m_writeIntervals.erase(entry);
         }
@@ -436,6 +445,65 @@ bool ConnectionState::CanAcceptWrite(std::size_t bytes)
            && bytes <= m_outbound_max - (m_queue.TotalBytes() - m_queue.RevokedBytes());
 }
 
+std::error_code ConnectionState::BindTlsTransport()
+{
+    WriteGuard lock(*this);
+    if (m_tls_transport || !m_writeIntervals.empty())
+        return std::make_error_code(std::errc::device_or_resource_busy);
+    if (m_close_requested || m_acceptance != AcceptanceState::Open)
+        return m_close_reason ? m_close_reason : make_error_code(NetErrc::Closed);
+
+    /**
+     * The TLS write gate is now the only producer. Capacity cannot be taken between admission and encryption.
+     */
+    m_tls_transport = true;
+    return {};
+}
+
+std::error_code ConnectionState::TlsAdmission(std::size_t bytes)
+{
+    WriteGuard lock(*this);
+    if (m_close_requested || m_acceptance == AcceptanceState::Closed
+        || (m_service_sealed && m_service_sealed->load(std::memory_order_acquire)))
+        return m_close_reason ? m_close_reason : make_error_code(NetErrc::Closed);
+    if (!m_writeIntervals.empty() || (bytes != 0 && PendingCountLocked() >= m_max_ops) || bytes > m_outbound_max)
+        return std::make_error_code(std::errc::no_buffer_space);
+    return {};
+}
+
+std::error_code ConnectionState::WaitTlsAdmission(std::size_t bytes, const bbt::coroutine::WaitOptions& options)
+{
+    const auto pressure = std::make_error_code(std::errc::no_buffer_space);
+    for (;;) {
+        if (const auto error = TlsAdmission(bytes); error != pressure || bytes > MaxOutboundBytes())
+            return error;
+        const auto wait = WaitChange(
+            m_waiters,
+            WaitLane::Write,
+            options,
+            [&] { return TlsAdmission(bytes) != pressure; },
+            m_testHooks,
+            [&] {
+                if (m_testHooks)
+                    m_testHooks->Invoke(HookPoint::AfterWriteRegistered);
+            });
+        if (wait.problem != WaitProblem::None)
+            return pressure;
+        if (const auto error = WaitStatusError(wait.status))
+            return error;
+    }
+}
+
+void ConnectionState::RequestCloseLocked(std::error_code reason)
+{
+    if (!m_close_requested) {
+        m_close_requested = true;
+        m_close_reason = reason;
+    }
+    if (m_acceptance == AcceptanceState::Open)
+        m_acceptance = AcceptanceState::Settling;
+}
+
 void ConnectionState::RequestClose(std::error_code reason)
 {
     {
@@ -447,17 +515,7 @@ void ConnectionState::RequestClose(std::error_code reason)
              */
             return;
         }
-        if (!m_close_requested) {
-
-            /**
-             * 首次请求：即使 reason 默认 {} 也固定为首请求 reason，后续不覆盖。
-             */
-            m_close_requested = true;
-            m_close_reason = reason;
-        }
-        if (m_acceptance == AcceptanceState::Open) {
-            m_acceptance = AcceptanceState::Settling;
-        }
+        RequestCloseLocked(reason);
     }
 
     /**
@@ -643,6 +701,8 @@ void ConnectionState::FailCurrentLocked(std::error_code error)
     while (!m_writeIntervals.empty()) {
         auto& entry = m_writeIntervals.front();
         m_last_error_op = entry.id;
+        if (entry.tls_record)
+            RequestCloseLocked(error);
         CompleteLocked(entry, error);
         m_writeIntervals.pop_front();
     }

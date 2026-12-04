@@ -47,6 +47,7 @@ public:
 private:
     friend class Connection;
     friend class ReceiveRing;
+    friend class CoTlsConnection;
 
     ReadView(ReadStatus status, std::string_view bytes, std::error_code error)
         : m_status(status)

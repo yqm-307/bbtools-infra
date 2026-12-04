@@ -88,7 +88,7 @@ struct CoRedisPool::State {
         bool in_queue{false};
     };
 
-    const std::shared_ptr<net::Engine> engine;
+    const std::shared_ptr<net::ISource> source;
     const net::Address address;
     const PoolOptions options;
 
@@ -133,8 +133,8 @@ struct CoRedisPool::State {
     std::size_t borrowed{0};
     std::unordered_map<bbt::coroutine::detail::CoroutineId, std::uint32_t> borrowers;
 
-    State(std::shared_ptr<net::Engine> e, net::Address a, PoolOptions opt)
-        : engine(std::move(e))
+    State(std::shared_ptr<net::ISource> src, net::Address a, PoolOptions opt)
+        : source(std::move(src))
         , address(std::move(a))
         , options(opt)
     {
@@ -256,12 +256,11 @@ struct CoRedisPool::State {
 };
 
 /**
- * 测试探针薄入口：直接复用 Acquire 的 async 操作，不包第二层操作包装
- * ——pool 不可复制，也无须为转发再造操作体。
+ * 测试探针只保存池状态和选项，消费时才尝试借连接。
  */
 bbt_co_async(result<CoRedisPool::Borrow>) PoolTestAccess::Take(CoRedisPool& pool, const CallOptions& options)
 {
-    return CoRedisPool::Acquire(pool.state_, options);
+    return bbt_co_bind([state = pool.state_, options] { return bbt_co_await CoRedisPool::Acquire(state, options); });
 }
 
 std::size_t PoolTestAccess::Queued(const CoRedisPool& pool)
@@ -364,20 +363,20 @@ CoRedisPool::~CoRedisPool() noexcept
 }
 
 result<std::shared_ptr<CoRedisPool>> CoRedisPool::Create(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::ISource> source,
     net::Address address,
     PoolOptions options)
 {
-    if (!engine || !address.Valid()
+    if (!source || !address.Valid()
         || (address.Family() != net::AddressFamily::IPv4 && address.Family() != net::AddressFamily::IPv6)) {
         return result<std::shared_ptr<CoRedisPool>>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis pool: Engine and IP address required"));
+            MakeError(ErrorCode::InvalidArgument, "redis pool: source and IP address required"));
     }
     if (options.connections == 0) {
         return result<std::shared_ptr<CoRedisPool>>::err(
             MakeError(ErrorCode::InvalidArgument, "redis pool: connections must be greater than zero"));
     }
-    auto state = std::make_shared<State>(std::move(engine), std::move(address), options);
+    auto state = std::make_shared<State>(std::move(source), std::move(address), options);
     return result<std::shared_ptr<CoRedisPool>>::ok(std::shared_ptr<CoRedisPool>(new CoRedisPool(std::move(state))));
 }
 
@@ -464,7 +463,7 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
              * 每条连接（含修复/重建）都用池配置的握手走三参 Create；
              * 握手配置非法或握手失败时下方 rollback 统一归还预算。
              */
-            auto created = CoRedisCli::Create(state->engine, state->address, state->options.handshake);
+            auto created = CoRedisCli::Create(state->source, state->address, state->options.handshake);
             if (!created) {
                 for (auto& item : established) {
                     (void)item->Close();
@@ -682,7 +681,8 @@ result<void> CoRedisPool::Close(const CloseOptions& options)
 
 bbt_co_async(result<void>) CoRedisPool::_WaitReleased(bbt::coroutine::Deadline deadline)
 {
-    return bbt_co_bind([state = state_, deadline] { return WaitStoppedOn(state, deadline); });
+    const auto state = state_;
+    bbt_co_return WaitStoppedOn(state, deadline);
 }
 
 result<void> CoRedisPool::WaitStoppedOn(const std::shared_ptr<State>& state, bbt::coroutine::Deadline deadline)
@@ -738,178 +738,186 @@ bool CoRedisPool::IsClosed() const noexcept
  */
 
 bbt_co_async(result<CoRedisPool::Borrow>)
-    CoRedisPool::Acquire(const std::shared_ptr<State>& state, const CallOptions& options)
+    CoRedisPool::Acquire(const std::shared_ptr<State>& owner, const CallOptions& call_options)
 {
-    return bbt_co_bind([state, options]() -> result<CoRedisPool::Borrow> {
-        if (bbt::coroutine::GetLocalCoroutineId() == 0) {
-            return result<Borrow>::err(ContextError());
+    const auto state = owner;
+    const auto options = call_options;
+    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+        bbt_co_return result<Borrow>::err(ContextError());
+    }
+    std::shared_ptr<CoRedisCli> taken;
+    std::size_t index = 0;
+    {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        if (state->closed) {
+            bbt_co_return result<Borrow>::err(ClosedError());
         }
-        std::shared_ptr<CoRedisCli> taken;
-        std::size_t index = 0;
+        if (!state->ready) {
+            bbt_co_return result<Borrow>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis pool: not connected"));
+        }
+        if (state->TryTakeLocked(taken, index)) {
+            const auto id = bbt::coroutine::GetLocalCoroutineId();
+            ++state->borrowers[id];
+            auto acquired = result<Borrow>::ok(Borrow(state, std::move(taken), index, id));
+
+            /**
+             * 返回包装可能分配失败；Borrow 析构归还时会再取池锁。
+             */
+            lock.unlock();
+            bbt_co_return std::move(acquired);
+        }
+        if (!state->AdmitLocked()) {
+            bbt_co_return result<Borrow>::err(OverloadedError());
+        }
+    }
+    auto waiter = std::make_shared<State::Waiter>();
+    waiter->gate = bbt::coroutine::sync::CoWaiter::Create();
+    if (!waiter->gate) {
+        bbt_co_return result<Borrow>::err(MakeError(ErrorCode::InternalError, "redis pool: waiter allocation failed"));
+    }
+
+    /**
+     * 所有退出路径（包括登记失败、回调异常）统一出账并归还已交接的槽。
+     */
+    struct Cleanup {
+        std::shared_ptr<State> state;
+        std::shared_ptr<State::Waiter> waiter;
+
+        ~Cleanup()
         {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->closed) {
-                return result<Borrow>::err(ClosedError());
-            }
-            if (!state->ready) {
-                return result<Borrow>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis pool: not connected"));
-            }
-            if (state->TryTakeLocked(taken, index)) {
-                const auto id = bbt::coroutine::GetLocalCoroutineId();
-                ++state->borrowers[id];
-                return result<Borrow>::ok(Borrow(state, std::move(taken), index, id));
-            }
-            if (!state->AdmitLocked()) {
-                return result<Borrow>::err(OverloadedError());
-            }
-        }
-        auto waiter = std::make_shared<State::Waiter>();
-        waiter->gate = bbt::coroutine::sync::CoWaiter::Create();
-        if (!waiter->gate) {
-            return result<Borrow>::err(MakeError(ErrorCode::InternalError, "redis pool: waiter allocation failed"));
-        }
-
-        /**
-         * 所有退出路径（包括登记失败、回调异常）统一出账并归还已交接的槽。
-         */
-        struct Cleanup {
-            std::shared_ptr<State> state;
-            std::shared_ptr<State::Waiter> waiter;
-
-            ~Cleanup()
+            std::shared_ptr<CoRedisCli> discard;
             {
-                std::shared_ptr<CoRedisCli> discard;
-                {
-                    std::lock_guard<std::mutex> lock(state->mutex);
-                    state->DequeueLocked(waiter);
-                    if (waiter->handed) {
-                        auto orphan = std::move(waiter->handed);
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->DequeueLocked(waiter);
+                if (waiter->handed) {
+                    auto orphan = std::move(waiter->handed);
 
-                        /**
-                         * 只有 Discarded 才在锁外物理关闭
-                         */
-                        discard = orphan;
-                        const auto result = state->RequeueLocked(std::move(orphan), waiter->handed_index);
-                        if (result == State::RequeueResult::Handed) {
+                    /**
+                     * 只有 Discarded 才在锁外物理关闭
+                     */
+                    discard = orphan;
+                    const auto result = state->RequeueLocked(std::move(orphan), waiter->handed_index);
+                    if (result == State::RequeueResult::Handed) {
+                        discard.reset();
+                    } else {
+                        state->SettleBorrowLocked();
+                        if (result == State::RequeueResult::Idle) {
+
+                            /**
+                             * 已回空闲队列，连接仍由池持有
+                             */
                             discard.reset();
-                        } else {
-                            state->SettleBorrowLocked();
-                            if (result == State::RequeueResult::Idle) {
-
-                                /**
-                                 * 已回空闲队列，连接仍由池持有
-                                 */
-                                discard.reset();
-                            }
                         }
                     }
                 }
-                if (discard) {
-                    (void)discard->Close();
-                }
             }
-        } cleanup{state, waiter};
-
-        bool overloaded = false;
-        std::exception_ptr registration_error;
-        if (state->wait_hook) {
-            state->wait_hook(0);
-        }
-
-        /**
-         * CoWaiter 已登记后才复查/入队；锁内发布状态后 Notify 不会丢失。
-         */
-        const auto status = waiter->gate->WaitWithCallback({options.deadline}, [&] {
-            try {
-                {
-                    std::lock_guard<std::mutex> lock(state->mutex);
-                    if (state->closed) {
-                        waiter->gate->Notify();
-                    } else if (state->TryTakeLocked(waiter->handed, waiter->handed_index)) {
-                        waiter->gate->Notify();
-                    } else if (!state->AdmitLocked()) {
-                        overloaded = true;
-                        waiter->gate->Notify();
-                    } else {
-                        state->waiters.push_back(waiter);
-                        waiter->in_queue = true;
-                    }
-                }
-                if (state->wait_hook) {
-                    state->wait_hook(1);
-                }
-            } catch (...) {
-
-                /**
-                 * on_registered 在调度器栈执行，异常不能穿过 runtime 回调边界。
-                 */
-                registration_error = std::current_exception();
-                waiter->gate->Notify();
+            if (discard) {
+                (void)discard->Close();
             }
-            return true;
-        });
-        if (registration_error) {
-            std::rethrow_exception(registration_error);
         }
-        if (state->wait_hook) {
-            state->wait_hook(2);
-        }
-        bool closed_now = false;
-        std::shared_ptr<CoRedisCli> discard;
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->DequeueLocked(waiter);
-            if (state->closed) {
-                closed_now = true;
-            } else if (overloaded) {
+    } cleanup{state, waiter};
 
-                /**
-                 * 下面统一返回 Overloaded。
-                 */
-            } else if (status == bbt::coroutine::WaitStatus::Completed && waiter->handed) {
-                const auto id = bbt::coroutine::GetLocalCoroutineId();
-                ++state->borrowers[id];
-                return result<Borrow>::ok(Borrow(state, std::move(waiter->handed), waiter->handed_index, id));
-            } else if (waiter->handed) {
+    bool overloaded = false;
+    std::exception_ptr registration_error;
+    if (state->wait_hook) {
+        state->wait_hook(0);
+    }
 
-                /**
-                 * 首胜不是本等待者（取消/超时赢），handoff 连接转交回池给下一
-                 * 等待者或空闲队列；未被接手时锁外物理关闭。
-                 */
-                auto orphan = std::move(waiter->handed);
-                discard = orphan;
-                const auto result = state->RequeueLocked(std::move(orphan), waiter->handed_index);
-                if (result == State::RequeueResult::Handed) {
-                    discard.reset();
+    /**
+     * CoWaiter 已登记后才复查/入队；锁内发布状态后 Notify 不会丢失。
+     */
+    const auto status = waiter->gate->WaitWithCallback({options.deadline}, [&] {
+        try {
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->closed) {
+                    waiter->gate->Notify();
+                } else if (state->TryTakeLocked(waiter->handed, waiter->handed_index)) {
+                    waiter->gate->Notify();
+                } else if (!state->AdmitLocked()) {
+                    overloaded = true;
+                    waiter->gate->Notify();
                 } else {
-                    state->SettleBorrowLocked();
-                    if (result == State::RequeueResult::Idle) {
+                    state->waiters.push_back(waiter);
+                    waiter->in_queue = true;
+                }
+            }
+            if (state->wait_hook) {
+                state->wait_hook(1);
+            }
+        } catch (...) {
 
-                        /**
-                         * 已回空闲队列，连接仍由池持有
-                         */
-                        discard.reset();
-                    }
+            /**
+             * on_registered 在调度器栈执行，异常不能穿过 runtime 回调边界。
+             */
+            registration_error = std::current_exception();
+            waiter->gate->Notify();
+        }
+        return true;
+    });
+    if (registration_error) {
+        std::rethrow_exception(registration_error);
+    }
+    if (state->wait_hook) {
+        state->wait_hook(2);
+    }
+    bool closed_now = false;
+    std::shared_ptr<CoRedisCli> discard;
+    {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->DequeueLocked(waiter);
+        if (state->closed) {
+            closed_now = true;
+        } else if (overloaded) {
+
+            /**
+             * 下面统一返回 Overloaded。
+             */
+        } else if (status == bbt::coroutine::WaitStatus::Completed && waiter->handed) {
+            const auto id = bbt::coroutine::GetLocalCoroutineId();
+            ++state->borrowers[id];
+            auto acquired = result<Borrow>::ok(Borrow(state, std::move(waiter->handed), waiter->handed_index, id));
+            lock.unlock();
+            bbt_co_return std::move(acquired);
+        } else if (waiter->handed) {
+
+            /*
+             * 首胜不是本等待者（取消/超时赢），handoff 连接转交回池给下一
+             * 等待者或空闲队列；未被接手时锁外物理关闭。
+             */
+            auto orphan = std::move(waiter->handed);
+            discard = orphan;
+            const auto result = state->RequeueLocked(std::move(orphan), waiter->handed_index);
+            if (result == State::RequeueResult::Handed) {
+                discard.reset();
+            } else {
+                state->SettleBorrowLocked();
+                if (result == State::RequeueResult::Idle) {
+
+                    /**
+                     * 已回空闲队列，连接仍由池持有
+                     */
+                    discard.reset();
                 }
             }
         }
-        if (discard) {
-            (void)discard->Close();
-        }
-        if (closed_now) {
-            return result<Borrow>::err(ClosedError());
-        }
-        if (overloaded) {
-            return result<Borrow>::err(OverloadedError());
-        }
-        if (status == bbt::coroutine::WaitStatus::Cancelled) {
-            return result<Borrow>::err(MakeError(ErrorCode::Cancelled, "redis pool: acquire cancelled"));
-        }
-        if (status == bbt::coroutine::WaitStatus::TimedOut) {
-            return result<Borrow>::err(MakeError(ErrorCode::TimedOut, "redis pool: acquire timeout"));
-        }
-        return result<Borrow>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis pool: wait registration failed"));
-    });
+    }
+    if (discard) {
+        (void)discard->Close();
+    }
+    if (closed_now) {
+        bbt_co_return result<Borrow>::err(ClosedError());
+    }
+    if (overloaded) {
+        bbt_co_return result<Borrow>::err(OverloadedError());
+    }
+    if (status == bbt::coroutine::WaitStatus::Cancelled) {
+        bbt_co_return result<Borrow>::err(MakeError(ErrorCode::Cancelled, "redis pool: acquire cancelled"));
+    }
+    if (status == bbt::coroutine::WaitStatus::TimedOut) {
+        bbt_co_return result<Borrow>::err(MakeError(ErrorCode::TimedOut, "redis pool: acquire timeout"));
+    }
+    bbt_co_return result<Borrow>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis pool: wait registration failed"));
 }
 
 bbt_co_async(result<void>) CoRedisPool::Ping(const CallOptions& options)

@@ -176,7 +176,7 @@ result<void> SessionHookAccess::PauseUntil(
         if (gate.session && gate.session->dead.load()) {
             return "hook pause: session closed";
         }
-        if (gate.channel && gate.channel->IsClosed()) {
+        if (gate.connection && gate.connection->IsClosed()) {
             return "hook pause: connection closed";
         }
         return nullptr;
@@ -201,7 +201,7 @@ result<void> SessionHookAccess::PauseUntil(
             return ErrV(ErrorCode::TimedOut, "hook pause: operation deadline");
         }
         auto deadline = std::min(gate.deadline, expires);
-        if (gate.channel && !gate.session) {
+        if (gate.connection && !gate.session) {
             deadline = std::min(deadline, now + SessionHooks::kHandshakeProgressSlice);
         }
         const auto status = waiter.WaitWithCallback({deadline}, [&] {

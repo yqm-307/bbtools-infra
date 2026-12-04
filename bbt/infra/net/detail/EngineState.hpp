@@ -26,7 +26,6 @@ namespace bbt::infra::net {
 class Reactor;
 class ConnCore;
 struct Listener;
-struct ConnectPending;
 struct EngineImpl;
 class HandoffReservation;
 
@@ -43,15 +42,7 @@ struct Listener {
     std::atomic<bool> armed{false};
 };
 
-struct ConnectPending {
-    std::shared_ptr<TcpWait> desc;
-    std::shared_ptr<asio::steady_timer> start_timer;
-    std::uint64_t connect_id{0};
-    bool canceled{false};
-};
-
 class AcceptQueue;
-class ConnectRegistry;
 
 class HandoffReservation {
 public:
@@ -166,7 +157,6 @@ public:
     std::vector<std::shared_ptr<Reactor>> SnapshotLocked(const EngineControl::Guard&) const;
     std::shared_ptr<Reactor> MainLocked(const EngineControl::Guard&) const;
     std::shared_ptr<Reactor> AtLocked(const EngineControl::Guard&, std::size_t index) const;
-    bool HasSubsLocked(const EngineControl::Guard&) const;
     std::vector<std::shared_ptr<Reactor>> SubsLocked(const EngineControl::Guard&) const;
     void ClearLocked(const EngineControl::Guard&);
     std::shared_ptr<Reactor> Select(
@@ -186,98 +176,45 @@ private:
 class ConnectOp : public std::enable_shared_from_this<ConnectOp> {
 public:
     ConnectOp(
-        std::shared_ptr<Reactor> owner,
+        std::uint64_t id,
+        std::weak_ptr<Reactor> owner,
         std::shared_ptr<ReclaimRecord> record,
         bool awaitable,
         const std::shared_ptr<TestHooks>& hooks);
-    bool Removable();
-    void DetachAfterPostFailure();
-    bool Seal();
-    void Notify();
-    void AuthorizeDelivery();
-    bool CancelRequested() const;
-    bool SettleReclaim();
+
+    std::uint64_t Id() const noexcept { return m_id; }
+
     ConnectTestSnapshot InspectForTest();
     std::size_t OccupyWaitersForTest(std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep);
-    bool Complete(Connection connection, std::error_code result_error, bool raw);
-    std::error_code Wait(
-        ConnectRegistry& registry,
-        EngineImpl& engine,
-        std::uint64_t connect_id,
-        Connection& out,
-        const bbt::coroutine::WaitOptions& options);
+    std::error_code Wait(Connection& out, const bbt::coroutine::WaitOptions& options, bool allow_retry = false);
 
 private:
+    friend class Reactor;
+    void Seal(bool owner_stopped = false);
+    void AuthorizeDelivery();
+    bool Complete(Connection connection, std::error_code result_error, bool raw);
+
+    const std::uint64_t m_id;
+    const std::weak_ptr<Reactor> m_reactor;
+    const std::shared_ptr<TestHooks> m_testHooks;
+
     std::mutex m_mutex;
     bool m_done{false};
-    bool m_abandoned{false};
-    bool m_waiter_attached{false};
-
-    /**
-     * raw handler 已真实交付（不得再由 WaitConnect 领取）
-     */
-    bool m_raw_delivered{false};
-
-    /**
-     * 每个 op 只允许一个 WaitConnect 接收者
-     */
+    bool m_receive_pending;
     bool m_receiver_claimed{false};
-    std::atomic<bool> m_cancel_requested{false};
-
-    /**
-     * owner 已进入授权交付段（seal 不得抢先终态）
-     */
     bool m_owner_delivering{false};
-    std::shared_ptr<Reactor> m_reactor;
-
-    /**
-     * 控制域兜底句柄：主标记沿 owner 捕获链在各真实 close 点置位；此处
-     * 副本仅供 Run 收口/析构兜底在 owner 链路未执行时补标记（幂等）。
-     */
-    std::shared_ptr<ReclaimRecord> m_reclaim;
+    bool m_owner_finished{false};
     Connection m_connection;
     std::error_code m_error;
     WaitSet m_hub;
-    std::shared_ptr<TestHooks> m_testHooks;
-};
 
-class ConnectRegistry {
-public:
-    std::uint64_t NextIdLocked(const EngineControl::Guard&);
-    void RestrictCapacityLocked(const EngineControl::Guard&, std::size_t limit);
-    void RequestCancelRetry();
-    bool TakeCancelRetry();
-    void MaybeErase(std::uint64_t id, const std::shared_ptr<ConnectOp>& op);
-    void Seal();
-    void SettleReclaim();
-    std::error_code Insert(
-        std::uint64_t id,
-        const std::shared_ptr<Reactor>& reactor,
-        const std::shared_ptr<ReclaimRecord>& reclaim,
-        bool awaitable,
-        const std::shared_ptr<TestHooks>& hooks);
-    void RollbackPost(std::uint64_t id);
-    bool Complete(std::uint64_t id, Connection connection, std::error_code error, bool raw);
-    void AuthorizeDelivery(std::uint64_t id);
-    bool CancelRequested(std::uint64_t id);
-    std::error_code Wait(
-        EngineImpl& engine,
-        std::uint64_t id,
-        Connection& out,
-        const bbt::coroutine::WaitOptions& options);
-    EngineTestSnapshot InspectForTest();
-    ConnectTestSnapshot InspectConnectForTest(std::uint64_t id);
-    std::size_t OccupyWaitersForTest(
-        std::uint64_t id,
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep);
+    std::atomic<bool> m_cancel_requested{false};
 
-private:
-    std::shared_ptr<ConnectOp> Find(std::uint64_t id);
-    std::atomic<std::uint64_t> next_connect_id{1};
-    std::size_t connect_limit{1024};
-    std::atomic<bool> cancel_retry_needed{false};
-    std::mutex connect_mutex;
-    std::unordered_map<std::uint64_t, std::shared_ptr<ConnectOp>> connects;
+    /* 仅 owner 访问，driver 解绑后由控制域接手。成功接管 fd 时将回执交给 ConnCore。 */
+    std::shared_ptr<ReclaimRecord> m_reclaim;
+    std::unique_ptr<TcpWait> m_descriptor;
+    std::unique_ptr<asio::steady_timer> m_timer;
+    FdHandle m_delivery_fd;
 };
 
 class AcceptQueue {
@@ -337,13 +274,9 @@ public:
         std::vector<std::uint64_t>& sub_owners) const;
     result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& options);
     std::error_code CoWaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options);
-    std::error_code CoWaitConnect(
-        std::uint64_t connect_id,
-        Connection& out,
-        const bbt::coroutine::WaitOptions& options);
     std::error_code StartConnect(
         const Address& address,
-        std::uint64_t& out_connect_id,
+        std::shared_ptr<ConnectOp>& out,
         bool awaitable,
         const std::shared_ptr<ReclaimRecord>& reclaim = {});
 
@@ -369,9 +302,7 @@ public:
 
     bool AuthorizeAccept() { return accepts.AuthorizeDelivery(); }
 
-    void AuthorizeConnect(std::uint64_t id) { connects.AuthorizeDelivery(id); }
-
-    bool ConnectCancelRequested(std::uint64_t id) { return connects.CancelRequested(id); }
+    void ReleaseConnects(std::size_t count) { connect_count.fetch_sub(count); }
 
     std::shared_ptr<Reactor> MainReactor();
     void ResumeAcceptIfFree();
@@ -386,13 +317,6 @@ public:
     {
         return accepts.CommitHandoff(std::move(connection), reservation);
     }
-
-    bool ResolveConnect(std::uint64_t id, Connection connection, std::error_code error)
-    {
-        return connects.Complete(id, std::move(connection), error, handler != nullptr);
-    }
-
-    void SettleAbandonedConnectReclaim() { connects.SettleReclaim(); }
 
     void RecordError(std::error_code error) { control.RecordError(error); }
 
@@ -409,8 +333,6 @@ public:
     bool IsSealed() const { return control.IsSealed(); }
 
     void NotifyPhaseWaiters() { control.NotifyPhaseWaiters(); }
-
-    int TakeConnectWaitStatus() { return test_hooks ? test_hooks->TakeConnectWaitStatus() : -1; }
 
     void InvokeHook(HookPoint point) const;
 
@@ -433,15 +355,21 @@ private:
     DriverBindings bindings;
     ReactorSet owners;
     AcceptQueue accepts;
-    ConnectRegistry connects;
+
+    /* 准入在 control 锁下串行，全局只记数量。释放额度由所属 Reactor 负责。 */
+    std::size_t connect_limit{1024};
+    std::uint64_t next_connect_id{1};
+    std::atomic<std::size_t> connect_count{0};
     std::atomic<std::uint64_t> next_conn_id{1};
     std::atomic<std::size_t> conn_count{0};
     NormalizedOptions options;
     std::shared_ptr<TestHooks> test_hooks;
     friend class Engine;
+    friend struct CoAccess;
     friend class EngineTestAccess;
     std::error_code InjectDriverFailureForTest();
     void RestrictConnectCapacityForTest(std::size_t limit);
+    std::shared_ptr<ConnectOp> FindConnectForTest(std::uint64_t id);
     struct EngineTestSnapshot InspectForTest();
     bool RemoveConnForTest(std::uint64_t id);
     struct ConnectTestSnapshot InspectConnectForTest(std::uint64_t id);
@@ -455,13 +383,6 @@ private:
     void OverrideWaitOnceForTest(int status);
     void ClearConnectInjectionForTest();
 };
-
-std::error_code StartConnectImpl(
-    const std::shared_ptr<EngineImpl>& impl,
-    const Address& address,
-    std::uint64_t& out_connect_id,
-    bool awaitable,
-    const std::shared_ptr<ReclaimRecord>& reclaim = {});
 
 Error WaitRunningError(const std::error_code& error);
 

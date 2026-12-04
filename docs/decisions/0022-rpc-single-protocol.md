@@ -2,6 +2,8 @@
 
 > 后续取代关系（2026-11-08）：V2-only 方向保留；RPC 入口命名、codec 布局和关闭接口以 [RPC 分层现状](../architecture/rpc-layered-protocol.md) 与 [现行指南](../guides/rpc-net.md) 为准。原文保留 codec 能力不等于保留旧路径兼容壳，旧头和原生命周期签名只记录迁移历史。
 
+> 传输实现取代关系：§5 中私有 `TcpSettleWrite` 的职责已并入 `WriteFrameBytes`。RPC 握手和会话直接通过 `net::ICoConnection` 写入，并按实际写入字节与错误结算。
+
 - 状态：**已授权实施**。用户批准「两仓仅保留 RPC V2、删除 V1 与 LegacyHeaders」的不兼容收敛；本文冻结唯一旧→新消费映射，实施节点按本文实现，不另选架构、不再询问。
 - 适用：`bbtools-infra` 的 `bbt/infra/rpc` 公共面，以及 `bbt-framework` 的 RPC 消费链（`CoApp`/`InfraHttpHost`/`InboundDispatcher`/`ICoService`）。
 - 取代：`0002` 的 `RpcAddress`/`RpcEnvelope`/`RpcHandler` 段、`0009` 全篇、`0020` 的迁移方向与 `Channel` 目标抽象。
@@ -29,11 +31,11 @@
 | `Request` | 值层：service/method/request_id/message_id/两个 schema/payload/metadata/traffic/reply/ordering_key/sequence/`Context()` | 不做校验、不持会话；`Context` 无公共 setter |
 | `Response`（含 `FromRequest`） | 值层回复与五字段关联初值 | 不校验关联相等，不持 socket |
 | `TrafficClass`/`ReplyMode`/`Metadata`/`RequestContext` | wire 枚举与入站上下文（deadline/peer_identity/peer_principal） | System traffic 由 infra 内部生成 |
-| `Client::Create(std::shared_ptr<net::Engine>, ClientOptions)` | 会话 owner：一条双向 link 的 Call/Send、握手/epoch、lane 记账、`Stats()`/`Hooks()` | 不启动 Engine、不建线程、不监听 |
+| `Client::Create(std::shared_ptr<net::ISource>, ClientOptions)` | 会话 owner：一条双向 link 的 Call/Send、握手/epoch、lane 记账、`Stats()`/`Hooks()` | 不启动 Engine、不建线程、不监听 |
 | `Client::Call(std::string_view target, Request, const bbt::infra::CallOptions&)` | 出站 Call（`Reply()==Required`，Service/Actor），`result<Response>` | 不做业务重试/降级 |
 | `Client::Send(std::string_view target, Request, const SendOptions&)` | 出站单向 Send（`Reply()==None`），可选远端接纳确认 | 不把 SendAccepted 当业务结果 |
 | `Client::Close/IsClosed/CloseReason/Shutdown` | 逻辑封口与 owner 排空；已提交无回复 = `OutcomeUnknown` | 不承诺连接物理 Released |
-| `Server::Create(engine, std::shared_ptr<Client> session_owner, AdmissionHandler, ServerOptions)` | 双向会话入站：握手、单 FIFO admission、五字段校验、错误终态 | 不建第二份 session registry；不持有业务调度 |
+| `Server::Create(std::shared_ptr<net::IAcceptor>, std::shared_ptr<Client> session_owner, AdmissionHandler, ServerOptions)` | 双向会话入站：握手、单 FIFO admission、五字段校验、错误终态 | 不建第二份 session registry；不持有业务调度 |
 | `Server::RegisterRpc/UnregisterRpc`（可选） | `service/method` 路由 + 每路由令牌桶；只接 `ReplyMode::Required` | 未注册路由回落 admission；Send 永不进注册路由 |
 | `Server::Start/StopAccepting/Drain/WaitStopped/Shutdown/Close/IsClosed/CloseReason/LocalAddress/Stats` | 监听与关闭排序工具 | 不强制多阶段关闭协议；不替业务停止任务 |
 | `AdmissionItem`/`AdmissionHandler`/`ReplyCompletion`/`AdmissionLease` | 一次入站帧的责任链：同步接纳 → 业务终态一次 → lease 一次 | 接纳回调不得挂起、不得跑业务 |
@@ -50,12 +52,12 @@
 | `bbt::infra::RpcAddress{transport,endpoint}` | `std::string target`（`"tcp://host:port"`） | transport 固定 tcp；endpoint 由 infra 解析 |
 | `bbt::infra::RpcHandler(ctx, env)` | `rpc::AdmissionHandler(AdmissionItem&&)` | 入站改为「同步接纳 + 业务协程结算」；`Request::Context()` 取代 `IncomingCallContext` |
 | `bbt::infra::CallOptions`（RPC 用） | 同类型（仅 `deadline`）用于 `Call` | Send 用 `rpc::SendOptions`（deadline + 远端确认） |
-| `Client::Create(std::shared_ptr<IRpcTransport>)` | `Client::Create(std::shared_ptr<net::Engine>, ClientOptions)` | 无 transport seam |
+| `Client::Create(std::shared_ptr<IRpcTransport>)` | `Client::Create(std::shared_ptr<net::ISource>, ClientOptions)` | 无 transport seam |
 | `Client::Create(std::shared_ptr<http::Client>)` | 同上 | HTTP RPC 删除 |
 | `Client::Call(const RpcAddress&, RpcEnvelope, CallOptions)` | `Client::Call(target, Request, CallOptions)` | 五字段关联由 infra 校验，失败 `ProtocolError` |
 | — | `Client::Send(target, Request, SendOptions)` | 新增能力；framework `CoTell` 消费 |
-| `Server::Create(IRpcInboundTransport, RpcHandler)` | `Server::Create(engine, session_owner, AdmissionHandler, ServerOptions)` | 无 inbound transport seam |
-| `Server::Create(engine, RpcHandler[, http::ServerOptions])` | 同上 | HTTP 入站 RPC 删除 |
+| `Server::Create(IRpcInboundTransport, RpcHandler)` | `Server::Create(acceptor, session_owner, AdmissionHandler, ServerOptions)` | 无 inbound transport seam |
+| `Server::Create(engine, RpcHandler[, http::ServerOptions])` | `Server::Create(acceptor, session_owner, AdmissionHandler, ServerOptions)` | HTTP 入站 RPC 删除 |
 | `RpcWire`/`ParseRpcWire*`/`MakeRpcWire*` | `SessionCodec`（profile 2） | 字节规则不合并、不复用字段号 |
 | `HttpRpcTransport`/`HttpRpcInboundTransport` | — | 删除；HTTP 仅保留通用 `bbt::infra::http` |
 | `TcpRpcTransport`/`TcpRpcInboundTransport` | 会话内建 TCP link | 旧「一连接一请求」adapter 删除 |
@@ -72,7 +74,7 @@ framework 不注册 `Server::RegisterRpc`：其 service/method 表带 actor key 
 
 | 职责 | 唯一入口 | 必须保持的不变量 |
 |---|---|---|
-| 装配 | 一个 `net::Engine` + `Client::Create(engine, ClientOptions)` + `Server::Create(engine, 同一 client, admission, ServerOptions)` | Engine 必须 Idle；`Server::Start` 需 Engine Running 且 scheduler 已启动 |
+| 装配 | 一个 `net::ISource`、一个 `net::IAcceptor` + `Client::Create(source, ClientOptions)` + `Server::Create(acceptor, 同一 client, admission, ServerOptions)` | 角色背后的 Engine 必须按网络角色契约装配并运行；`Server::Start` 需 acceptor 执行域与 scheduler 已启动 |
 | 本端身份 | `ClientOptions::SetLocalIdentity`（framework `CoAppOptions::local_identity`） | 非空 ≤256 UTF-8；同 identity 自连被拒；identity 字典序小者定 epoch |
 | 明文模式 | `ClientOptions::SetTrustedNetworkPlaintext(true)` | 未启用且无 verifier → `UnsupportedRoute`；`peer_principal` 恒空 |
 | 监听 | `ServerOptions::SetListenAddress(net::Address)`、`Server::LocalAddress()` | 动态端口经 `LocalAddress()` 回填 `bound_endpoint()` |
@@ -88,7 +90,7 @@ framework 不注册 `Server::RegisterRpc`：其 service/method 表带 actor key 
 | 取消 | 协程 `RequestCancel` → `Cancelled`；提交后保留 `request_phase` | 不新增业务取消令牌 |
 | 排序 | framework `OrderedIngress` + `fw.*` 元数据 | **不填** V2 `OrderingKey`/`Sequence`（`sequence=0` 即 infra 不启用顺序检查），避免与业务有序票据双重语义 |
 | 限流 | 入站 `ServiceOptions::max_inflight`；出站 `RpcPolicy` | 每路由令牌桶归 infra 且 framework 不使用（无注册路由） |
-| 关闭 | `StopAccepting` → 业务在途归零 → `Shutdown`/`Drain` → `Close(reason)` → `WaitStopped` → Engine `RequestClose` | `Close` 只封口；物理回收另证；不提前关共享 Engine |
+| 关闭 | `StopAccepting` → 业务在途归零 → `Shutdown`/`Drain` → `Close(reason)` → `WaitStopped` → 应用根收口网络执行域 | `Close` 只封口；物理回收另证；协议组件不关闭 source/acceptor 背后的共享网络执行域 |
 | 观测 | `ClientStats`/`ServerStats`（owner 汇总） | 不发明逐 peer 枚举 |
 
 metadata 约束（`SessionCodec::ValidateMetadata`）：只允许 `fw.`/`route.`/`trace.` 前缀，≤32 项，键 ≤64 字节、值 ≤256 字节、无重复键。framework 的 `fw.trace_id`、`fw.producer_id`、`fw.producer_epoch`、`fw.sequence`、`fw.receiver_epoch` 与 `route.*` 全部落在白名单内，字节格式不变。

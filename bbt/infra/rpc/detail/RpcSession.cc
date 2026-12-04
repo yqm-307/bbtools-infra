@@ -271,7 +271,9 @@ void SessionCore::WriterLoop()
              * 任何用户代码。失败（期限/取消/封口/注入）都是提交前确定失败。
              */
             const auto gate = detail::RunHookCheckpoint(
-                *owner->hooks, HookPoint::BeforeWrite, HookGate{owner.get(), nullptr, this, channel.get(), deadline});
+                *owner->hooks,
+                HookPoint::BeforeWrite,
+                HookGate{owner.get(), nullptr, this, connection.get(), deadline});
             if (item.pending) {
                 bool withdrawn;
                 {
@@ -290,9 +292,8 @@ void SessionCore::WriterLoop()
                 failure = gate.error();
             } else {
                 write_attempted = true;
-                const auto total = item.bytes.size();
-                const auto report = channel->WriteBytes(std::move(item.bytes), {deadline});
-                const auto settled = detail::TcpSettleWrite(report, total, "frame write failed");
+                const auto settled =
+                    detail::WriteFrameBytes(*connection, std::move(item.bytes), deadline, "frame write failed");
                 if (!settled) {
                     failure = settled.error();
                 }
@@ -378,8 +379,8 @@ void SessionCore::Kill(std::error_code reason)
     if (out_signal) {
         out_signal->Notify();
     }
-    if (channel->Raw().Valid()) {
-        channel->RequestClose(reason == std::error_code{} ? std::make_error_code(std::errc::io_error) : reason);
+    if (connection) {
+        (void)connection->Close({}, reason == std::error_code{} ? std::make_error_code(std::errc::io_error) : reason);
     }
 
     /**
@@ -499,7 +500,7 @@ void SessionCore::ReaderLoop()
                 return;
             }
         }
-        auto [read_data, read_error] = channel->ReadBytes({RpcClock::time_point::max()});
+        auto [read_data, read_error] = connection->Read({RpcClock::time_point::max()});
         if (!read_error) {
             for (const auto& seg : read_data.Segments()) {
                 const auto fed = decoder.Feed(reinterpret_cast<const std::uint8_t*>(seg.data), seg.size);

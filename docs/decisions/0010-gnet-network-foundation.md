@@ -2,6 +2,10 @@
 
 **状态：已合入主线**（R2 底座 PR #84，合入提交 `99d0821a0175c43d9ec2fff78de1f90af068f92b`；`ICoConnection` 成员接口收口 PR #104）。下表为核心契约，当前实现覆盖 TCP server/client 的 raw 与 Co 两条入口；HTTP/RPC/Redis/Mongo/config 消费者迁移、高层 UDP、Reactor 级 Release/sanitizer/长时压力仍未做。当前执行模型及生命周期真源见 [网络执行域设计](../architecture/gnet-network-execution.md)。文末逐符号表保留为迁移分析记录，不再以 gnet 签名强制约束新 API，也不作为交付状态来源（交付状态以 README 与本文「当前实现落点」为准）。
 
+> 协议连接角色和协议层 `ConnectionResult` 已由 [ADR 0025](0025-tcp-role-layer.md) 修订。本文中的 `Engine::CoAccept`/`Engine::CoDial` 是低层入口，返回 `Engine::TcpResult`。
+
+> 拨号内部实现以[网络执行域设计](../architecture/gnet-network-execution.md)为准。迁移表里的 `CoWaitConnect` 是历史私有入口，现由 `CoDial` 提交并等待同一个拨号操作对象。
+
 ## 当前范围与版本
 
 - 本次固定源码依据：设计期 infra `2cb3ebf60a101bb9cbf93f065db4d41e2130d3cd`；coroutine driver PR #396 的 merge commit `1e9f0e8c25de85dde003def65bb58b90bdac0e0b`。设计最初读取的 PR head `8d7b4383c8631f4dccad74df088abe54ca000b87` 与合并提交分开记录。
@@ -18,7 +22,7 @@
 | driver / owner | 自有 Asio context，各 Reactor 自动绑定一个空闲已登记 P 槽；槽不足回滚，不抢占、扩 worker、缩数量或回退网络线程 |
 | 布局 | 普通 server 一个 main + N 个 sub，N 是 sub 数，启动报告全部槽需求；client-only 无 accept main；P 仍可执行业务协程，连接 owner 固定 |
 | 原始回调 | OnAccept/OnConnect/OnRead/OnWrite/OnClose 在 owner 的非业务协程边界短、非阻塞、不可挂起地运行；同连接不重入，不锁内/递归调用用户代码 |
-| 同步接口 | `Engine::CoAccept`/`Engine::CoDial` 交付 `CoTcpConnection`，协程读写为 `ICoConnection` 成员（`Read`/`Write`/`AsyncWrite`/`WaitClosed`/`Status`），复用同一异步能力和既有 CoWaiter/Chan；不自动为每条连接建业务协程，不建第二收包内核 |
+| 同步接口 | `Engine::CoAccept`/`Engine::CoDial` 交付低层 `Engine::TcpResult`（其中为 `CoTcpConnection`），协程读写为 `ICoConnection` 成员；协议层由 `TcpClient`/`TcpServer` 转为角色 `ConnectionResult`；不自动为每条连接建业务协程，不建第二收包内核 |
 | 接收真源 | 并发安全接收 ring 保持 TCP 顺序及未消费数据；OnRead 只是可合并通知，EOF/错误持久可查询，不作为业务包边界 |
 | 读取与 view | TryRead 原子复制/消费；竞争 Busy、空且无终态 WouldBlock，均零消费；组合 Peek/Consume 在短保护内，不跨挂起/外借 view；保护释放持久通知、登记后复查，不阻塞 P |
 | 缓冲寿命 | 显式连接关闭/Engine 收口后已收数据仍可读；Conn/ring/操作结果独立于 socket/context 存活，无强环、UAF 或虚假 drain |
@@ -39,7 +43,7 @@
 - 公共头：`<bbt/infra/net/Engine.hpp>`（`Engine`/`EngineConfig`/`RuntimeProgress`/`EnginePhase`）、`RawHandler.hpp`、`Connection.hpp`、`ICoConnection.hpp`、`CoTcpConnection.hpp`、`ConnectionResult.hpp`、`Buffer.hpp`、`WriteOperation.hpp`、`Types.hpp`、`ReadView.hpp`、`Options.hpp`、`LoadBalancing.hpp`、`Address.hpp`、`NativeSocket.hpp`、`Error.hpp`、`ICoObject.hpp`/`CoObject.hpp`/`Annotations.hpp`；内部部件在 `detail/`（`ReactorDriver`、`DriverBinder`、`ReceiveRing`、`OutboundQueue`、`EventRingBuffer`、`WakeHub`、`ConnectionState`、`OptionsNormalize`、`TestAccess`、`EngineTestAccess`），不进公共自检。高层 UDP 只有 `<bbt/infra/net/Udp.hpp>` 的编译拒绝入口。
 - 目标：`bbt::infra_net`（STATIC），依赖 `bbt_coroutine` 与 Boost 头，不引入新第三方依赖。
 - 测试面：`tests/net/` 的 `Test_net_foundation`/`Test_net_primitives`/`Test_net_allocation`/`Test_net_reactor_driver`/`Test_net_tcp`/`Test_net_contract_regressions`/`Test_net_freeze_contract`/`Test_net_ico_write_close`/`Test_net_accept_stop`/`Test_net_reclaim_receipt`/`net_foundation_consumer` 与 `example_co_net_service_roundtrip`，由 `scripts/ci/check_network_tests.py` 强制「注册集 = 实跑集、零跳过」。
-- 协程消费面收口为 `ICoConnection`/`CoTcpConnection` 成员接口（[PR #104](https://github.com/yqm-307/bbtools-infra/pull/104) 合入）：`Engine::CoAccept`/`Engine::CoDial` 返回 `ConnectionResult{error, connection, reclaim}`，`connection` 为 `CoTcpConnection`（实现 `ICoConnection`）；成员 `Read` 复制到调用方 `Buffer` 后消费 ring，`View` 提供短时只读借用，`Write` 返回 `WriteReport{wait_error,outcome,operation}`，`AsyncWrite` 返回接纳错误码，另有 `RequestClose`/`WaitClosed`/`Status`（`ConnectionStatus` 聚合）与非虚投影 `Valid`/`IsClosed`/`IsReleased`。`CoRead`/`CoWrite`/`CoAccept`/`CoDial` 自由函数与 `Engine::WaitConnect`/`WaitAccepted`/`AsyncConnectAwaitable` 公共入口已删除（两段式收为 `CoDial` 内部细节）。
+- 协程消费面收口为 `ICoConnection`/`CoTcpConnection` 成员接口（[PR #104](https://github.com/yqm-307/bbtools-infra/pull/104) 合入）：低层 `Engine::CoAccept`/`Engine::CoDial` 返回 `Engine::TcpResult`，其中为 `CoTcpConnection`（实现 `ICoConnection`）；角色层再返回通用 `ConnectionResult`。成员 `Read` 复制到调用方 `Buffer` 后消费 ring，`View` 提供短时只读借用，`Write` 返回 `WriteReport{wait_error,outcome,operation}`，`AsyncWrite` 返回接纳错误码，另有 `RequestClose`/`WaitClosed`/`Status`（`ConnectionStatus` 聚合）与非虚投影 `Valid`/`IsClosed`/`IsReleased`。`CoRead`/`CoWrite`/`CoAccept`/`CoDial` 自由函数与 `Engine::WaitConnect`/`WaitAccepted`/`AsyncConnectAwaitable` 公共入口已删除（两段式收为 `CoDial` 内部细节）。
 - 更早的 `Client`/`EventHandler`/`Action`/`Engine::Stop`/`CloseMode` 与旧 `CoTcpConnection`/`ICoConnection` 已删除，不保留兼容壳；生命周期入口只有 `Run` 与 `RequestClose`（其余是观测、建连与 Run 前配置入口）。
 - 未交付：HTTP/RPC/Redis/Mongo/config 消费者迁移、TLS、ReusePort 跨 loop 验收、非 Linux 平台、Release/sanitizer/长时压力、Engine 级 graceful drain。
 
@@ -63,7 +67,7 @@
 | `Options.hpp` | `Options` 的 13 个字段（清单见下节「值层与并发接缝的现行口径」第一条）；仅值语义 |
 | `ICoConnection.hpp` | `ConnectionStatus`、`ICoConnection`（`Read`/`TryRead`/`View`/`AsyncWrite`/`Write`/`RequestClose`/`WaitClosed`/`Status` + 非虚 `Valid`/`IsClosed`/`IsReleased`）；PR #104 落地后替代原自由函数 `CoRead`/`CoWrite`/`CoAccept`/`CoDial` |
 | `CoTcpConnection.hpp` | `CoTcpConnection`（`ICoConnection` 的 TCP 值包装；`Raw()` 返回底层 `Connection`） |
-| `ConnectionResult.hpp` | `ConnectionResult{error, connection, reclaim}`：`Engine::CoAccept`/`Engine::CoDial` 的返回包 |
+| `ConnectionResult.hpp` | 角色层 `ConnectionResult{error, std::shared_ptr<ICoConnection>, reclaim}`；低层 `Engine::CoAccept`/`Engine::CoDial` 使用 `Engine::TcpResult` |
 | `Buffer.hpp` | `Buffer`：owning 已取走字节（`Size`/`SegmentCount`/`Segment`/`MutableData`/`CopyTo`），可跨协程移交 |
 | `WriteOperation.hpp` | `WriteOperation`（`Valid`/`Id`/`Query`/`Wait`）、`WriteReport{wait_error, outcome, operation}` |
 | `Error.hpp` | `NetErrc`（Eof/WouldBlock/Busy/WriteSettling/Rejected/Closed）、`NetErrorCategory`、`make_error_code`、`is_error_code_enum` 特化 |
