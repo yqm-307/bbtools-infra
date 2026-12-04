@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "commit": "adfecf9e31f4f6adec324e2b89f4a9e8059d7f84",
+  "base": "9d343908d6ef7574831ed8b395cc1e524fb5018e",
+  "result": "pass",
+  "reviewer": "review-gate Pi contract/lifecycle/behavior 三车道（deepseek-flash，medium）",
+  "summary": "推送范围 9d343908d6ef7574831ed8b395cc1e524fb5018e..adfecf9e31f4f6adec324e2b89f4a9e8059d7f84 使用 review-gate 合成基线树 071f9a455f17d28aedefb0ce0eaaf8f4e3dbd107 审查了 29 个变更路径。三条车道均为 pass，无 P0/P1，保留一条 P3 作为合并清单中的普通记录。pub gitlink 已固定到合并的 bbtools-pub PR #34 提交 6ae8e153988c9af4fb7cafe2992125c74397aaf3。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "三条 Pi 车道完成只读审查并返回 pass，未发现 P0/P1。覆盖材料、审查结论和保留的 P3 已写入本票据，JEV 只在本地门禁中按固定中文量表评分。",
+      "evidence": {
+        "reviewer": "review-gate Pi contract/lifecycle/behavior 三车道；模型 deepseek-flash；thinking medium",
+        "scope": "review-gate 合成基线树 071f9a455f17d28aedefb0ce0eaaf8f4e3dbd107..adfecf9e31f4f6adec324e2b89f4a9e8059d7f84；29 个变更路径；diff_sha256 4a3d129cc0c5125d06125a7c3cfa498401c69dec4f03015ed85ee095a8e3b6ed；contract、lifecycle、behavior 均 pass；review-findings 为 1 条 P3；本地 smoke 23/23、focused 124/124、net.connect_raw_completion_cleanup 1/1 通过"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-502",
+        "priority": "P3",
+        "path": "bbt/infra/net/detail/Reactor.cc",
+        "line": 606,
+        "summary": "拨号描述符完成回调对 move 出的 descriptor 无空值检查，而 FinalizeControl 会在解绑后把同一 ConnectOp::m_descriptor 置空；若该回调在置空后仍执行会空指针解引用，并二次进入 FailConnectOnOwner 造成 m_pending_connect_callbacks（size_t）下溢，使后续 seal 的 pending==0 等待条件不再成立。"
+      }
+    ]
+  }
+}
