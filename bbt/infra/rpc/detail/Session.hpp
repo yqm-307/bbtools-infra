@@ -87,7 +87,7 @@ result<std::uint64_t> OutboundHandshakeOnConnection(
 /**
  * @brief owner 逻辑封口：幂等、不可重开，发布首个关闭原因。
  *
- * 立即拒绝新 Call/Send，对在途 link RequestClose 并结算全部未终结调用
+ * 立即拒绝新 Call/Send，发起在途 link 关闭并结算全部未终结调用
  * （「失败在途」恰好一次，Draining 下同样执行，与 Graceful 不共用位）；
  * 已提交但无可信终态的调用结算为 OutcomeUnknown。不等待在途调用：
  * 等待顺序与业务任务停止由用户控制。关闭原因不在内部出口附加，统一由
@@ -133,7 +133,7 @@ void SessionOwnerEndOperation(const std::shared_ptr<SessionOwnerState>& owner) n
 /**
  * @brief Server 生命周期入口（实现唯一在 detail/Session.cc）。
  *
- * Seal 是立即逻辑封口并发布原因，不等待（RequestClose）。Close 与
+ * Seal 是立即逻辑封口并发布原因，不等待物理收口。Close 与
  * SessionOwnerClose 同构：Immediate 立即 Seal；Graceful 先 StopAccepting +
  * Draining 拒新并发布首因，等 `DrainedLocked()` 逻辑排空（admission、队列和
  * 已登记 link 的写责任归零）后 Seal；到期返回 TimedOut 并保留责任。

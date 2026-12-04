@@ -177,8 +177,7 @@ void detail::SessionOwnerSeal(const std::shared_ptr<SessionOwnerState>& owner, E
             }
 
             /**
-             * 建立中出站握手 conn 同受关闭责任：RequestClose 让握手尽快
-             * 失败退出，不等调用 deadline（物理关闭责任）。
+             * 主动关闭建立中的出站连接，让握手尽快失败退出。
              */
             for (auto& [key, est] : owner->establishing) {
                 (void)key;
