@@ -242,13 +242,10 @@ bbt_co_async(result<Http11Connection::ExchangeResult>) Http11Connection::Exchang
     const std::string& serialized,
     const PhaseDeadlines& deadlines)
 {
-    return bbt_co_bind([this, request = request, serialized = serialized, deadlines]() -> result<ExchangeResult> {
-        if (auto written = WriteRequest(serialized, StageDeadline(deadlines.write_timeout, deadlines.total));
-            !written) {
-            return R::err(std::move(written.error()));
-        }
-        return ReadResponse(request, deadlines);
-    });
+    if (auto written = WriteRequest(serialized, StageDeadline(deadlines.write_timeout, deadlines.total)); !written) {
+        bbt_co_return R::err(std::move(written.error()));
+    }
+    bbt_co_return ReadResponse(request, deadlines);
 }
 
 // clang-format off

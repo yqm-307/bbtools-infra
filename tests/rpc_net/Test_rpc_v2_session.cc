@@ -355,10 +355,8 @@ void RegisteredRoute()
     AppHost server("route-server");
     std::atomic<bool> entered{false};
     rpc::CoRpcServer::RpcHandler handler = [&entered](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        return bbt_co_bind([&entered, request = std::move(request)]() mutable -> result<rpc::Response> {
-            entered.store(true);
-            return result<rpc::Response>::ok(Echo(request));
-        });
+        entered.store(true);
+        bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     rpc::CoRpcServer::RouteOptions limit;
     limit.burst_tokens = 1;
@@ -3896,23 +3894,18 @@ void CloseSelfWait()
     std::atomic<bool> close_rejected{false};
     std::atomic<bool> wait_rejected{false};
     rpc::CoRpcServer::RpcHandler handler = [&](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        return bbt_co_bind(
-            [&entered, &close_rejected, &wait_rejected, server_ptr, request = std::move(request)]() mutable
-                -> result<rpc::Response> {
-                entered.store(true);
-                auto closed = bbt_co_await server_ptr->Close(
-                    bbt::infra::CloseOptions::Graceful(
-                        std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
-                close_rejected.store(!closed && closed.error().code == ErrorCode::InvalidContext);
-                auto waited = bbt_co_await server_ptr->Close(
-                    bbt::infra::CloseOptions{
-                        bbt::infra::CloseMode::Immediate,
-                        true,
-                        {},
-                        std::chrono::steady_clock::now() + std::chrono::milliseconds(200)});
-                wait_rejected.store(!waited && waited.error().code == ErrorCode::InvalidContext);
-                return result<rpc::Response>::ok(Echo(request));
-            });
+        entered.store(true);
+        auto closed = bbt_co_await server_ptr->Close(
+            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
+        close_rejected.store(!closed && closed.error().code == ErrorCode::InvalidContext);
+        auto waited = bbt_co_await server_ptr->Close(
+            bbt::infra::CloseOptions{
+                bbt::infra::CloseMode::Immediate,
+                true,
+                {},
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(200)});
+        wait_rejected.store(!waited && waited.error().code == ErrorCode::InvalidContext);
+        bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
 
@@ -3950,7 +3943,7 @@ void CoStartRoundtrip()
     AppHost server("co-start-server", {}, {}, StartMode::Co);
     AppHost client("co-start-client");
     rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        return bbt_co_bind([=]() -> result<rpc::Response> { return result<rpc::Response>::ok(Echo(request)); });
+        bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
 
@@ -4036,7 +4029,7 @@ void CoStartRegistrationFailureRollback()
 
     AppHost client("co-rollback-client");
     rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        return bbt_co_bind([=]() -> result<rpc::Response> { return result<rpc::Response>::ok(Echo(request)); });
+        bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
     const auto retried = CallCo([&] { return server.server->Start(); });

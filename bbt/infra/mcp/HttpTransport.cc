@@ -306,20 +306,18 @@ public:
 
     bbt_co_async(result<StreamStart>) Start(const bbt::coroutine::WaitOptions& options) override
     {
-        return bbt_co_bind([this, options]() -> result<StreamStart> {
-            auto chunk = NextChunk(options);
-            if (!chunk) {
-                auto error = std::move(chunk).error();
-                CloseStream(error.code);
-                return result<StreamStart>::err(std::move(error));
-            }
-            return result<StreamStart>::ok(MakeSseStart(std::move(chunk).value().value_or(std::string{})));
-        });
+        auto chunk = NextChunk(options);
+        if (!chunk) {
+            auto error = std::move(chunk).error();
+            CloseStream(error.code);
+            bbt_co_return result<StreamStart>::err(std::move(error));
+        }
+        bbt_co_return result<StreamStart>::ok(MakeSseStart(std::move(chunk).value().value_or(std::string{})));
     }
 
     bbt_co_async(result<std::optional<std::string>>) Next(const bbt::coroutine::WaitOptions& options) override
     {
-        return bbt_co_bind([this, options] { return NextChunk(options); });
+        bbt_co_return NextChunk(options);
     }
 
     /**

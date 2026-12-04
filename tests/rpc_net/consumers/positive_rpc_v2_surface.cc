@@ -36,9 +36,8 @@ bbt::infra::result<void> Admit(bbt::infra::rpc::AdmissionItem&& item)
 bbt::infra::rpc::CoRpcServer::RpcHandler Route()
 {
     return [](bbt::infra::rpc::Request request) -> bbt_co_async(bbt::infra::result<bbt::infra::rpc::Response>) {
-        return bbt_co_bind([=]() -> bbt::infra::result<bbt::infra::rpc::Response> {
-            return bbt::infra::result<bbt::infra::rpc::Response>::ok(bbt::infra::rpc::Response::FromRequest(request));
-        });
+        bbt_co_return bbt::infra::result<bbt::infra::rpc::Response>::ok(
+            bbt::infra::rpc::Response::FromRequest(request));
     };
 }
 

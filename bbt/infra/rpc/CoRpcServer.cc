@@ -89,7 +89,9 @@ result<void> CoRpcServer::Start()
 
 bbt_co_async(result<void>) CoRpcServer::Close(const CloseOptions& options)
 {
-    return bbt_co_bind([state = m_state, options]() -> result<void> { return detail::ServerClose(state, options); });
+    const auto state = m_state;
+    const auto close_options = options;
+    bbt_co_return detail::ServerClose(state, close_options);
 }
 
 result<void> CoRpcServer::CloseImmediate(const CloseOptions& options)
