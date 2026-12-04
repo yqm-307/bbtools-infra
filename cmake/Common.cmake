@@ -50,7 +50,7 @@ add_library(bbt_infra_common STATIC
     "${PROJECT_SOURCE_DIR}/bbt/infra/Result.cc"
     "${PROJECT_SOURCE_DIR}/bbt/infra/Codec.cc"
     "${PROJECT_SOURCE_DIR}/bbt/infra/NetworkTypes.cc"
-    "${PROJECT_SOURCE_DIR}/bbt/infra/CoMongoCli.cc"
+
     "${PROJECT_SOURCE_DIR}/bbt/infra/rpc/codec/PositionalCodec.cc")
 add_library(bbt::infra_common ALIAS bbt_infra_common)
 target_include_directories(bbt_infra_common PUBLIC

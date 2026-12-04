@@ -1,0 +1,60 @@
+name: lint
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpp_lint:
+    name: "C++ lint coverage"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: "拉取代码库与固定版 pub"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: "扫描 C++ 结构候选并验证覆盖"
+        run: |
+          set +e
+          python3 -I third-party/bbtools-pub/tools/lint/lint.py \
+            --root . --config .config/lint.toml --format json > lint-report.json
+          status=$?
+          set -e
+          python3 - lint-report.json "$status" <<'PY'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          status = int(sys.argv[2])
+          coverage = report["coverage"]
+          files = coverage["files_scanned"]
+          partial = coverage["partial_files"]
+          if report.get("schema_version") != 1 or not isinstance(files, int) or files <= 0:
+              raise SystemExit("invalid lint coverage report")
+          if not isinstance(partial, list) or not isinstance(report.get("findings"), list):
+              raise SystemExit("invalid lint coverage fields")
+          if status not in (0, 2):
+              raise SystemExit(f"lint failed with status {status}")
+          gaps = set()
+          for finding in report["findings"]:
+              if not isinstance(finding, dict):
+                  raise SystemExit("invalid lint finding")
+              if finding.get("rule") == "T000":
+                  message = finding.get("message", "")
+                  if not message.startswith("incomplete: "):
+                      raise SystemExit("T000 reported an input error")
+                  gaps.add(finding.get("file"))
+          if set(partial) != gaps or (status == 2) != bool(gaps):
+              raise SystemExit("lint coverage and exit status do not match")
+          if partial:
+              print(f"::warning::lint coverage incomplete: {len(partial)} of {files} C++ files")
+          print(f"lint coverage: files={files}, partial={len(partial)}, findings={len(report['findings'])}")
+          PY

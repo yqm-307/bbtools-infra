@@ -40,6 +40,7 @@
 - 名称是否表达调用者的角色和动作；`Request`/`Response` 用于请求与回复，`Envelope` 只保留给确有 wire framing 语义的对象，Mailbox/调度/业务上下文是否错误地下沉到了 infra。
 - Server 是否只承担它拥有的监听和注册职责，Client 是否只承担调用职责；停止、排空、等待执行和业务回收是否被错误地塞进底层公共 API。
 - 上层是否只依赖 Channel 或等价的稳定通信抽象，而不需要知道 TCP、HTTP、连接池或长连接的具体实现；异步回调的对象寿命、关闭和取消责任是否明确写在契约中。
+- `bbt_co_async` 实现是否默认采用函数体内的顺序写法（直接 `bbt_co_await`，以 `bbt_co_return` 或 `bbt_co_return_void` 返回）；使用 `bbt_co_bind` 必须能指出惰性执行、保存后再消费或 detached 提交中的具体需求。没有这种需求时，`bbt_co_bind` 属于应改进的可读性问题。保留 `bbt_co_bind` 时还要核对捕获对象、参数副本和 owner 是否覆盖首个挂起点到最终交付的完整寿命，并确认调用时机没有被无意延后。
 
 RPC 的现行面见 [ADR 0022](../decisions/0022-rpc-single-protocol.md)与 [RPC net 文档](rpc-net.md)：V1 wire、旧 adapter 与 `Channel` 目标抽象已按该记录删除/取代。文档不得再用目标接口描述现状。
 

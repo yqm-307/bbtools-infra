@@ -3882,9 +3882,18 @@ static void RequestCloseWriteReadiness()
              * 内部状态断言经 TestAccess：公共句柄不再暴露 State。
              */
             const auto state = ConnectionTestAccess::Inspect(connection);
-            write_checked.store(
-                result.error.value() == EPIPE && result.sent == 0 && state.identity != 0 && state.close_requested
-                && !state.can_accept_one && connection.AsyncWrite("must-reject") == make_error_code(NetErrc::Closed));
+            const auto rejected = connection.AsyncWrite("must-reject");
+            const bool checked = result.error.value() == EPIPE && result.sent == 0 && state.identity != 0
+                                 && state.close_requested && !state.can_accept_one
+                                 && rejected == make_error_code(NetErrc::Closed);
+            if (!checked) {
+                std::cerr << "request_close_write_readiness details error=" << result.error.value()
+                          << " sent=" << result.sent << " identity=" << state.identity
+                          << " close_requested=" << state.close_requested << " can_accept_one=" << state.can_accept_one
+                          << " rejected=" << rejected.value()
+                          << " expected=" << make_error_code(NetErrc::Closed).value() << '\n';
+            }
+            write_checked.store(checked);
             writes.fetch_add(1);
         }
 
