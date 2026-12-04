@@ -156,6 +156,7 @@ EngineTestSnapshot EngineImpl::InspectForTest()
     {
         auto guard = control.Acquire();
         owners = this->owners.SnapshotLocked(guard);
+        snapshot.m_connects = connect_count.load();
     }
     for (auto& owner : owners) {
         owner->InspectConnectsForTest(snapshot);

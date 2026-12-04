@@ -2,6 +2,8 @@
 
 > 后续取代关系（2026-11-08）：V2-only 方向保留；RPC 入口命名、codec 布局和关闭接口以 [RPC 分层现状](../architecture/rpc-layered-protocol.md) 与 [现行指南](../guides/rpc-net.md) 为准。原文保留 codec 能力不等于保留旧路径兼容壳，旧头和原生命周期签名只记录迁移历史。
 
+> 传输实现取代关系：§5 中私有 `TcpSettleWrite` 的职责已并入 `WriteFrameBytes`。RPC 握手和会话直接通过 `net::ICoConnection` 写入，并按实际写入字节与错误结算。
+
 - 状态：**已授权实施**。用户批准「两仓仅保留 RPC V2、删除 V1 与 LegacyHeaders」的不兼容收敛；本文冻结唯一旧→新消费映射，实施节点按本文实现，不另选架构、不再询问。
 - 适用：`bbtools-infra` 的 `bbt/infra/rpc` 公共面，以及 `bbt-framework` 的 RPC 消费链（`CoApp`/`InfraHttpHost`/`InboundDispatcher`/`ICoService`）。
 - 取代：`0002` 的 `RpcAddress`/`RpcEnvelope`/`RpcHandler` 段、`0009` 全篇、`0020` 的迁移方向与 `Channel` 目标抽象。

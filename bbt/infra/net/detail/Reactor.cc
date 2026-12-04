@@ -659,6 +659,11 @@ void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::erro
     MarkReclaimReleased(op->m_reclaim);
     auto handler = m_impl->Handler();
     if (handler) {
+
+        /**
+         * 失败回调也可立即重拨。先归还额度，关停仍等本次回调退出。
+         */
+        RemoveConnect(op->Id());
         SafeHandler([&] { handler->OnConnect(Connection(), error, op->Id()); });
     }
     (void)op->Complete({}, error, handler != nullptr);
@@ -1098,7 +1103,6 @@ std::shared_ptr<ConnectOp> Reactor::FindConnectForTest(std::uint64_t id)
 void Reactor::InspectConnectsForTest(EngineTestSnapshot& snapshot)
 {
     std::lock_guard<std::mutex> lock(m_connect_mutex);
-    snapshot.m_connects += m_connects.size();
     for (const auto& entry : m_connects) {
         if (!entry.second->InspectForTest().m_done) {
             ++snapshot.m_pendingConnects;
