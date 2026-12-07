@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-07",
+  "commit": "913a1169b69d1582765887f7a47d248e4d0918c5",
+  "base": "0423c2ad649c607dbe17a4416bc467d89a70fcbe",
+  "result": "pass",
+  "reviewer": "Hermes reviewer (sa-0-1780fa9a)",
+  "summary": "TCP owner 唤醒重构与解绑测试经独立审查，未发现阻断交错。审查后仅调整格式与注释。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "成员锁内核对 state 身份并登记，driver 锁串行化通知与释放。正式测试在登记前暂停 Wake 并验证 core 与 context 的回收顺序。",
+      "evidence": {
+        "reviewer": "Hermes reviewer (sa-0-1780fa9a)",
+        "scope": "ConnCore、ConnectionState、OwnerWake、Reactor 与 Test_net_s5_reactor：同号不同 state、迟到 Wake、descriptor/context 析构顺序及解绑屏障；不覆盖同一工作树的其他未提交候选。"
+      }
+    }
+  ]
+}
