@@ -1,4 +1,5 @@
-/** @file Test_net_s5_reactor.cc
+/**
+ * @file Test_net_s5_reactor.cc
  * S5 Reactor 确定性交错测试：成员锁合一、OwnerWake 弱绑定、CloseStage 收口。
  *
  * 不依赖 sleep 证明竞态：端到端用例的全部交错由 EngineTestAccess 的一次性
@@ -9,8 +10,9 @@
  *   s5_wake_late_window        OwnerWake 取得 shared 后、登记前连接被驱逐，晚
  *                              Wake 不重复入链、不访问已拆对象
  *   s5_wake_reactor_destroyed  Reactor 先销毁：残留 state 调 Wake 安静返回
- *   s5_wake_driver_unbound     driver 解绑：跨域 Wake 的临时弱租约提升失败，
- *                              不登记、不唤醒、不崩溃
+ *   s5_wake_driver_unbound     driver 解绑：租约已过期则 Wake 在登记前早退，
+ *                              不登记、不唤醒、不崩溃；解绑窗口内 core 先于
+ *                              driver 析构，且均在放行在途 Wake 前完成
  *   s5_shutdownowner_stages    ShutdownOwner 分段推进到 Finished、OnClose 恰
  *                              一、幂等；OnClose 抛出仍收口；CancelControl 不
  *                              回调且 owner 路径短路
@@ -443,16 +445,17 @@ static void S5WakeReactorDestroyed()
     CHECK(fx2.reactor->DirtyCount() == 0);
 }
 
-/** driver 解绑与弱租约过期。
+/**
+ * driver 解绑与弱租约过期。
  *
  * 在线正例与过期负例共用同一已装配夹具：先装 AfterDirtyWeakLock 证明同一
  * 钩子槽可命中（hookEntered、DirtyCount==0、WakeCount()==0）；再在同一夹具
  * 上重新装钩子、释放全部 driver 强引用后 Wake，断言 !hookEntered——早退在
- * 租约检查处（MarkDirty(weak) 取不到 contextLease 即返回），而非查表处。
+ * 租约检查处（MarkDirty 发现 contextLease 已过期即返回），而非查表处。
  * (b) 动态子例：descriptor 直接在 make 处以临时量构造（不留 moved-from 源
  *     对象），AfterDirtyWeakLock 扣住 Wake，释放 core/driver 强引用并解绑，
- *     仅 weak 观察；core deleter 记录删除 core 时 driver 未过期；放行、join
- *     后断言两者都过期。
+ *     仅 weak 观察；core 析构时 driver/context 仍有效，且 core 与 driver 均
+ *     在放行在途 Wake 前析构；放行、join 后断言两者都过期。
  * (c) 旧对照：解绑后外部仍持 driver，Wake 后旧 driver WakeCount 仍为 0。
  *
  * 直构，同步断言，不睡眠。
@@ -475,22 +478,18 @@ static void S5WakeDriverUnbound()
         std::atomic<bool> hookEnteredAfterRelease{false};
         fx.reactor->ArmHookForTest(HookPoint::AfterDirtyWeakLock, [&] { hookEnteredAfterRelease = true; }, true);
         std::weak_ptr<ReactorDriver> lease = fx.driver;
-        fx.driver.reset();               // 释放夹具最后持有的强引用
-        fx.reactor->ReleaseDriver();     // 释放 Reactor 副本
-        CHECK(lease.lock() == nullptr);  // 租约已过期；不保留 driver 强引用做观测
+        fx.driver.reset();
+        fx.reactor->ReleaseDriver();
+        CHECK(lease.lock() == nullptr);
 
-        fx.state->WakeOwner();           // contextLease.lock() 失败，早退，不登记、不唤醒
+        fx.state->WakeOwner();
         CHECK(!hookEnteredAfterRelease); // 未到登记前钩子：早退在租约检查处，而非查表处
         CHECK(fx.reactor->DirtyCount() == 0);
     }
 
-    // (b) 动态子例：AfterDirtyWeakLock 扣住 Wake，WaitUntil(hookEntered2)
-    // 之后、放行之前，依次 core2.reset()、driver2.reset()、
-    // reactor2->ReleaseDriver()：此时除被扣住的 Wake 外无人强持 driver，
-    // 仅 weakDriver2 观察（!weakDriver2.expired() 证明在途 Wake 在撑着它）。
-    // 放行、join 后断言 driverAliveAtCoreDelete==true 且两者都过期。
-    // descriptor 直接在 make 处以临时量构造，不留 moved-from 源对象：
-    // 临时量在完整表达式末析构，driver context 仍 alive。
+    /**
+     * descriptor 用临时量构造，避免移动后的源对象晚于 driver context 析构。
+     */
     {
         auto h2 = std::make_shared<CountingHandler>();
         auto impl2 = std::make_shared<EngineImpl>(h2);
@@ -532,13 +531,15 @@ static void S5WakeDriverUnbound()
             WakeThreadGuard threadGuard{wakeThread2, mtx, release2, cv};
             CHECK(WaitUntil([&] { return hookEntered2.load(); }, 10000ms));
 
-            // 扣住期间：先释放核心，再释放 driver 并解绑。此时 MarkDirty
-            // 内的 contextLease 仍由在途 Wake 持有，weakDriver2 未过期；
-            // core 的真正析构在钩子返回后，deleter 此时应记录 driver 未过期。
+            /**
+             * 在放行前观察回收顺序，避免把 Wake 返回后才释放资源误判为通过。
+             */
             core2.reset();
+            CHECK(driverAliveAtCoreDelete.load());
+            CHECK(weakCore2.expired());
             driver2.reset();
             reactor2->ReleaseDriver();
-            CHECK(!weakDriver2.expired()); // 在途 Wake 仍持 driver
+            CHECK(weakDriver2.expired());
 
             // 放行、join
             {

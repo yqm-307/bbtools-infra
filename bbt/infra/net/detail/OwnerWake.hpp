@@ -1,29 +1,33 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace bbt::infra::net {
 
 class ConnectionState;
-class ConnCore;
 class Reactor;
 
 /**
- * 连接发布前绑定一次。残留的连接句柄只借弱引用请求 owner 推进。
+ * 随连接状态生存；残留句柄仅借 Reactor 请求推进，不保活 I/O 后端。
  */
 class OwnerWake {
 public:
+    OwnerWake(const ConnectionState& state, std::optional<std::weak_ptr<Reactor>> reactor)
+        : m_state(state)
+        , m_reactor(std::move(reactor))
+    {
+    }
+
     void Wake() const;
 
-    bool Attached() const noexcept { return m_attached; }
+    bool Attached() const noexcept { return m_reactor.has_value(); }
 
 private:
     friend class ConnectionState;
-    void _Attach(std::weak_ptr<Reactor> reactor, std::weak_ptr<ConnCore> core);
-
-    std::weak_ptr<Reactor> m_reactor;
-    std::weak_ptr<ConnCore> m_core;
-    bool m_attached{false};
+    const ConnectionState& m_state;
+    std::optional<std::weak_ptr<Reactor>> m_reactor;
 };
 
 // clang-format off

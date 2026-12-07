@@ -61,8 +61,7 @@ public:
     std::shared_ptr<ConnectOp> FindConnectForTest(std::uint64_t id);
     void InspectConnectsForTest(EngineTestSnapshot& snapshot);
 
-    void MarkDirty(const std::shared_ptr<ConnCore>& core);
-    void MarkDirty(const std::weak_ptr<ConnCore>& core);
+    void MarkDirty(const ConnectionState& state);
 
     void ArmHookForTest(HookPoint point, std::function<void()> hook, bool once);
 

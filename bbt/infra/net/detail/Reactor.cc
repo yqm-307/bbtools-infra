@@ -469,9 +469,9 @@ void Reactor::AdoptFdOnOwner(
         m_impl->Options().max_pending_events,
         m_impl->SealToken(),
         std::move(owner_record),
-        m_impl->Hooks());
+        m_impl->Hooks(),
+        weak_from_this());
     auto core = std::make_shared<ConnCore>(state, std::move(descriptor), this, m_impl->Handler());
-    state->AttachOwner(weak_from_this(), core);
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
         m_conns.emplace(id, DispatchEntry{core});
@@ -670,32 +670,24 @@ void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::erro
     FinishConnectCallback(op);
 }
 
-void Reactor::MarkDirty(const std::weak_ptr<ConnCore>& weakCore)
-{
-    // core 的 descriptor 析构需要 context。先取得它，并让它晚于临时 core 释放。
-    const auto contextLease = m_contextLease.lock();
-    if (!contextLease) {
-        return;
-    }
-    if (const auto core = weakCore.lock()) {
-        MarkDirty(core);
-    }
-}
-
-void Reactor::MarkDirty(const std::shared_ptr<ConnCore>& core)
+void Reactor::MarkDirty(const ConnectionState& state)
 {
     // 业务线程持有的 Reactor 可能比 EngineImpl 活得更久。
-    if (!core || m_sealed.load() || m_serviceSeal->load(std::memory_order_acquire)) {
+    if (m_contextLease.expired() || m_sealed.load() || m_serviceSeal->load(std::memory_order_acquire)) {
         return;
     }
     if (m_wakeHooks) {
         m_wakeHooks->InvokeOwner(HookPoint::AfterDirtyWeakLock, m_index);
     }
-    const auto id = core->Identity();
+    const auto id = state.Id();
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
         const auto it = m_conns.find(id);
-        if (m_sealed.load() || it == m_conns.end() || it->second.core != core || it->second.queued) {
+
+        /**
+         * ID 用于定位；在成员锁内核对仍存活的 state，拒绝旧句柄命中复用的 ID。
+         */
+        if (m_sealed.load() || it == m_conns.end() || !it->second.core->OwnsState(state) || it->second.queued) {
             return;
         }
         if (m_dirtyTail != 0) {

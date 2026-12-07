@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -44,6 +45,8 @@
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
 namespace bbt::infra::net {
+
+class ConnCore;
 
 /**
  * 协程调用栈上的等待结果；所有访问通过 ConnectionState 在写锁内完成。
@@ -84,7 +87,8 @@ public:
         std::size_t max_ops,
         std::shared_ptr<std::atomic<bool>> service_sealed,
         std::shared_ptr<ReclaimRecord> owner_released = {},
-        std::shared_ptr<TestHooks> hooks = std::make_shared<TestHooks>());
+        std::shared_ptr<TestHooks> hooks = std::make_shared<TestHooks>(),
+        std::optional<std::weak_ptr<Reactor>> owner = std::nullopt);
 
     /**
      * ---- 物理回收观察 ----
@@ -104,7 +108,11 @@ public:
 
     std::uint64_t Id() const noexcept { return m_id; }
 
-    void AttachOwner(std::weak_ptr<Reactor> reactor, std::weak_ptr<ConnCore> core);
+    /**
+     * @brief 仅兼容发布前装配的 detail 测试夹具；生产连接在构造时确定 owner。
+     */
+    void AttachOwner(std::weak_ptr<Reactor> reactor, const std::weak_ptr<ConnCore>&);
+
     ReadResult TryRead(std::string& out);
     std::error_code TryRead(Buffer& out);
     ReadView View();

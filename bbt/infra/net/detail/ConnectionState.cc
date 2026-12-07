@@ -1,6 +1,7 @@
 #include <bbt/infra/net/detail/ConnectionState.hpp>
 
 #include <pthread.h>
+#include <stdexcept>
 #include <bbt/infra/net/detail/CoInternal.hpp>
 
 namespace bbt::infra::net {
@@ -22,9 +23,11 @@ bool ConnectionState::ExerciseReadContentionForTest(const std::function<void()>&
     return ring.ExerciseReadContentionForTest(during);
 }
 
-void ConnectionState::AttachOwner(std::weak_ptr<Reactor> reactor, std::weak_ptr<ConnCore> core)
+void ConnectionState::AttachOwner(std::weak_ptr<Reactor> reactor, const std::weak_ptr<ConnCore>&)
 {
-    m_ownerWake._Attach(std::move(reactor), std::move(core));
+    if (m_ownerWake.Attached())
+        throw std::logic_error("owner wake already attached");
+    m_ownerWake.m_reactor.emplace(std::move(reactor));
 }
 
 ReadResult ConnectionState::TryRead(std::string& out)
@@ -220,8 +223,10 @@ ConnectionState::ConnectionState(
     std::size_t max_ops,
     std::shared_ptr<std::atomic<bool>> service_sealed,
     std::shared_ptr<ReclaimRecord> owner_released,
-    std::shared_ptr<TestHooks> hooks)
+    std::shared_ptr<TestHooks> hooks,
+    std::optional<std::weak_ptr<Reactor>> owner)
     : m_id(id)
+    , m_ownerWake(*this, std::move(owner))
     , ring(inbound_max, m_waiters, hooks, &m_ownerWake)
     , m_queue(std::min<std::size_t>(outbound_max, 64 * 1024), outbound_max, max_ops)
     , m_outbound_max(outbound_max)

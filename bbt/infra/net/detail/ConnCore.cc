@@ -531,7 +531,7 @@ void ConnCore::PumpWritesOwner()
         /**
          * 预算耗尽但连接仍可写：重新入 dirty，下一轮继续，不睡死。
          */
-        m_owner->MarkDirty(shared_from_this());
+        m_owner->MarkDirty(*m_state);
     }
 }
 

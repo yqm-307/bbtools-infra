@@ -26,6 +26,8 @@ public:
 
     std::uint64_t Identity() const noexcept;
 
+    bool OwnsState(const ConnectionState& state) const noexcept { return m_state.get() == &state; }
+
     std::size_t RecvHold() const;
 
     // 仅供 owner 独占、未启动的直构夹具一次性注入非空尾字节，至多一个读块。
