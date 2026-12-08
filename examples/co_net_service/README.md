@@ -1,47 +1,28 @@
-# co_net_service — R2 协程网络用法示例
+# TCP 回显：Engine 服务端与 NativeSocket 客户端
 
-用 R2 公开 API 做真实 TCP 回环，只链接 `bbt::infra_net` 与 bbtools-coroutine：
+示例在 `bbtco_main()` 中通过 `EnableAcceptHandoff` 配置服务端并发布 Engine。原生主线程在 host hook 中调用 `Run`；主协程用 `CoWaitRunning` 等监听就绪，再取 `127.0.0.1` 上内核分配的端口。不需要外部服务。
 
-- `Engine`：构造时传入 `std::shared_ptr<RawHandler>`，`Run(const EngineConfig&)` 占调用它的
-  宿主 native 控制线程；每个 Reactor（server 为 1 main + N sub，client-only 无 main）自动绑定
-  一个空闲已登记 Processer driver 槽，由该 P 的 `OnTick/Wait` 推进自有 Asio context，不新建
-  网络 I/O 线程。
-- `RawHandler`：原始短回调 `OnAccept/OnConnect/OnRead/OnWrite/OnClose` 在 owner
-  非业务协程边界执行，必须短、非阻塞、不可挂起。
-- `ICoConnection.hpp`/`CoTcpConnection.hpp`：协程消费面是 `ICoConnection` 成员接口——
-  `Engine::CoAccept`/`Engine::CoDial` 返回 `ConnectionResult`（`connection` 为 `CoTcpConnection`），
-  成员 `Read`/`Write`/`AsyncWrite`/`RequestClose`/`WaitClosed`/`Status` 只复用同一 raw 能力与既有
-  `CoWaiter`，不建第二收包内核、不等业务回包、不自动重连/重发。
+1. `NativeSocket` 非阻塞拨号。连接进行中时，`CoWaiter` 等 fd 可写，再用 `PendingError()` 检查结果；客户端发送 `hello`。
+2. `CoAccept` 返回 `TcpConnectionHandle`。服务端用 `CoRead` 收满 5 字节，`CoWrite` 回显。客户端保持打开且不再发送数据。`conn.Raw()->TryRead()` 若遇到接收锁竞争会返回 `Busy`；主协程让出执行权，在同一截止时间内重试。取得锁后才用空 Buffer 和 `WouldBlock` 确认读空。
+3. 服务端 `conn.Close()` 发起关闭；客户端收满回显并关闭 socket。主协程结束后，宿主通过 `OnMainTaskDone` 请求关闭 Engine，检查 `Run` 返回、`Stopped` 和连接数为 0。
 
-本示例流程：`Engine` server（`EnableAcceptHandoff`）→ 协程 `engine.CoAccept` 取连接 →
-`conn.Read` 收到 `hello` → `conn.Write` 原样回显 → 读空后 `connection.TryRead()` 必须返回
-空 Buffer 与 `WouldBlock`→ `conn.RequestClose`；client 用 `NativeSocket` 直连服务端
-实际绑定地址（请求 port 0，由内核分配真实端口）。
+`CoRead` 返回 `(Buffer, error_code)`，调用方拥有读出的数据；`CoWrite` 返回 `(已发送字节数, error_code)`。两者都在受管协程内直接调用，不返回待执行的 async 对象。
 
-本示例消费的语义中，两条容易写错的：
-- `Write` 返回 `(n, err)`：n 为交给内核的前缀，err 为空且 n 等于数据长度时完成；超时/取消撤销未发部分。
-- `Read`/`TryRead` 的成功结果持有独立 owning Buffer；连接关闭不使其数据失效，持有数据不阻碍 socket 物理回收。失败零消费，出参重载保持已有 Buffer。
-
-构建与运行（network-only，独立构建目录）：
+## 构建与运行
 
 ```sh
 cmake -S <repo> -B build-r2 -G Ninja -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBBT_INFRA_NETWORK_ONLY=ON \
   -DBBT_COROUTINE_SOURCE_DIR=<bbtools-coroutine 固定源码树> -DBUILD_TESTING=ON
-cmake --build build-r2 --target Example_co_net_service --parallel 3
+flock /tmp/bbt-build.lock cmake --build build-r2 --target Example_co_net_service --parallel 2
 ./build-r2/examples/co_net_service/Example_co_net_service
-ctest --test-dir build-r2 -R '^example_co_net_service_roundtrip$' --output-on-failure
+ctest --test-dir build-r2 -j1 --no-tests=error -R '^example_co_net_service_roundtrip$' --output-on-failure
 ```
 
-预期可观察输出（按当前源码）：`co_net_service echo=ok owning_wouldblock_after_drain=ok failures=0`；失败时进程非零退出。
+业务检查成功时输出：
 
-runtime 无 Stop/优雅停机，示例业务收口后以 `std::_Exit` 结束进程，不展开栈；这不是
-runtime 资源回收证据。
+```text
+co_net_service echo=ok owning_wouldblock_after_drain=ok failures=0
+```
 
-> 示例源码只 include 公共头、只链接 `bbt::infra_net`。公共 API 收口已由
-> PR 合入（新增
-> `Types.hpp`/`ReadView.hpp`/`ICoConnection.hpp`/`CoTcpConnection.hpp`，删除
-> `Connection::State()`、公开 `WaitConnect`/`WaitAccepted`/`AsyncConnectAwaitable`
-> 与 `CoRead`/`CoWrite`/`CoAccept`/`CoDial` 自由函数）；符号与迁移清单见
-> [决策 0010](../../docs/decisions/0010-gnet-network-foundation.md) 与
-> [ICoConnection 接口终评](../../docs/decisions/0012-icoconn-member-interface.md)。
+最终退出码还包括宿主的收口结果。

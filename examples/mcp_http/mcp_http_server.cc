@@ -6,7 +6,7 @@
  *
  *   GlobalConfig/Scheduler 启动共享协程运行时
  *   → McpServer::Create → 注册 resource/prompt → Start 冻结快照
- *   → net::Engine 装配 + McpHttpTransport::Create → engine->Run（监听 127.0.0.1）
+ *   → net::Engine/TcpServer 装配 + McpHttpTransport::Create → engine->Run（监听 127.0.0.1）
  *   → transport->Start → 打印 http://127.0.0.1:<port>/mcp
  *   → 主线程等 SIGINT/SIGTERM
  *   → 按契约同步收口：StopAccepting → Drain → Close → WaitStopped
@@ -41,6 +41,7 @@
 #include <bbt/infra/mcp/McpServer.hpp>
 #include <bbt/infra/mcp/McpTypes.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
@@ -153,6 +154,11 @@ int main(int argc, char** argv)
     }
 
     auto engine = bbt::infra::net::Engine::Create(std::shared_ptr<bbt::infra::net::RawHandler>{});
+    auto acceptor = std::make_shared<bbt::infra::net::TcpServer>(engine);
+    if (auto handoff = acceptor->EnableAcceptHandoff(16)) {
+        std::fprintf(stderr, "mcp-example: accept handoff 配置失败\n");
+        return 1;
+    }
     bbt::infra::mcp::McpHttpOptions http_options;
 
     /**
@@ -160,7 +166,7 @@ int main(int argc, char** argv)
      * 改 allowed_hosts（鉴权在 infra 之上）。
      */
     http_options.allowed_hosts = {"127.0.0.1", "localhost"};
-    auto made_transport = bbt::infra::mcp::McpHttpTransport::Create(server, engine, std::move(http_options));
+    auto made_transport = bbt::infra::mcp::McpHttpTransport::Create(server, acceptor, std::move(http_options));
     if (!made_transport) {
         std::fprintf(stderr, "mcp-example: McpHttpTransport::Create 失败\n");
         return 1;
@@ -187,7 +193,7 @@ int main(int argc, char** argv)
         return 1;
     }
     std::vector<bbt::infra::net::Address> addresses;
-    if (engine->LocalAddresses(addresses) || addresses.empty()) {
+    if (acceptor->LocalAddresses(addresses) || addresses.empty()) {
         std::fprintf(stderr, "mcp-example: 无监听地址\n");
         return 1;
     }

@@ -69,7 +69,7 @@ template <class T> void RequireOk(const result<T>& value, const char* stage)
  * 不算问题（重复清理或已被删都正常），但删除本身报错要带给调用方。只在协程内
  * 调用：不进析构、不在 owner 关闭之后 await，也不宽范围删集合。
  */
-static std::string CleanupInsertedBody(std::shared_ptr<mongo::Collection> coll, mongo::Document filter)
+bbt_co_async(std::string) CleanupInserted(std::shared_ptr<mongo::Collection> coll, mongo::Document filter)
 {
     std::string problems;
     const auto removed = bbt_co_await coll->DeleteOne(filter, Budget(5000));
@@ -84,12 +84,7 @@ static std::string CleanupInsertedBody(std::shared_ptr<mongo::Collection> coll, 
             problems += "; ";
         problems += "DeleteOne failed: " + removed.error().message;
     }
-    return problems;
-}
-
-bbt_co_async(std::string) CleanupInserted(std::shared_ptr<mongo::Collection> coll, mongo::Document filter)
-{
-    return bbt_co_bind(CleanupInsertedBody, std::move(coll), std::move(filter));
+    bbt_co_return std::move(problems);
 }
 
 /**
@@ -207,7 +202,8 @@ void SessionAndStream(
     std::optional<result<mongo::Document>> probe;
     auto admin = client->GetDatabase("admin");
     RequireOk(admin, "GetDatabase(admin)");
-    probe.emplace(bbt_co_await admin.value()->RunCommand(mongo::Document::FromJson(R"({"hello": 1})").value(), Budget(5000)));
+    probe.emplace(
+        bbt_co_await admin.value()->RunCommand(mongo::Document::FromJson(R"({"hello": 1})").value(), Budget(5000)));
     RequireOk(*probe, "hello");
     if (!probe->value().Has("setName")) {
         std::cout << "mongo_client_example: standalone 后端，跳过 Session/Change Stream 段\n";
@@ -258,8 +254,10 @@ void SessionAndStream(
     RequireOk(stream_created, "Watch");
     auto stream = stream_created.value();
     try {
-        RequireOk(bbt_co_await coll->InsertOne(mongo::Document::FromJson(
-            "{\"_id\":\"" + id + ":cs\", \"n\": 2}").value(), Budget(5000)), "InsertOne(cs)");
+        RequireOk(
+            bbt_co_await coll->InsertOne(
+                mongo::Document::FromJson("{\"_id\":\"" + id + ":cs\", \"n\": 2}").value(), Budget(5000)),
+            "InsertOne(cs)");
         auto change = bbt_co_await stream->Next(Budget(10000));
         RequireOk(change, "ChangeStream::Next");
         Require(change.value().event.has_value(), "ChangeStream::Next: 无事件");

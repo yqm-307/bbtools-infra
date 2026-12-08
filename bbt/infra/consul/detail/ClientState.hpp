@@ -84,7 +84,7 @@ private:
     bool BeginHttpCloseLocked();
 
     /**
-     * 只关闭专属 HTTP Client，不关共享 Engine；Immediate 可在操作仍在途时进入，
+     * 只关闭专属 HTTP Client，不关闭其 source 背后的共享网络执行域；Immediate 可在操作仍在途时进入，
      * 物理凭据仍须等操作退出和 HTTP 连接真实退役。
      */
     void CompleteHttpClose() noexcept;

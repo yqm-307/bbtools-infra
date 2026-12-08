@@ -2,6 +2,8 @@
 
 #include <bbt/infra/redis/CoRedisCli.hpp>
 #include <bbt/infra/redis/CoRedisPool.hpp>
+#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
 #include <bbt/coroutine/coroutine.hpp>
@@ -198,12 +200,14 @@ inline bool DrainComplete(bool returned, net::EnginePhase phase, unsigned submit
 class Host {
 public:
     std::shared_ptr<net::Engine> engine;
+    std::shared_ptr<net::ISource> source;
     std::shared_ptr<Ledger> ledger{std::make_shared<Ledger>()};
     std::error_code run_error;
     std::atomic<bool> run_returned{false};
 
     explicit Host(std::shared_ptr<net::RawHandler> handler = {}, net::Options options = {})
         : engine(net::Engine::Create(std::move(handler)))
+        , source(std::make_shared<net::TcpClient>(engine))
     {
         Access::ClearConnectInjection(*engine);
         net::EngineConfig config;
@@ -266,7 +270,7 @@ public:
 
     std::shared_ptr<Client> Make(net::Address address = Loopback())
     {
-        auto value = Client::Create(engine, address);
+        auto value = Client::Create(source, address);
         CHECK(value);
         auto client = std::move(value).value();
         m_clients.push_back(client);
@@ -312,13 +316,18 @@ public:
         CHECK(Access::ConnectTableSize(*engine) == 0);
         CHECK(Access::PendingConnectCount(*engine) == 0);
         CHECK(Access::DirtyCount(*engine) == 0);
-        CHECK(Access::RecvHoldBytes(*engine) == 0);
+
+        /**
+         * fd/owner 物理收口：登记册清空后无任何在册 fd（recv_hold 概念已随
+         * 单一 recv 事务退役，不伪造该项计数）。
+         */
+        CHECK(Access::FirstConnectionFd(*engine) == -1);
         std::vector<std::uint64_t> main, subs;
         CHECK(engine->ReactorOwnerIds(main, subs) == std::errc::operation_not_permitted);
         CHECK(main.empty() && subs.empty());
         std::cout << "receipt run_returned=1 joined=1 phase=Stopped tasks=" << ledger->completed.load() << "/"
                   << ledger->submitted.load()
-                  << " connections=0 connect_table=0 pending_dials=0 dirty=0 recv_hold=0 driver_owners=0\n";
+                  << " connections=0 connect_table=0 pending_dials=0 dirty=0 first_fd=-1 driver_owners=0\n";
     }
 
 private:

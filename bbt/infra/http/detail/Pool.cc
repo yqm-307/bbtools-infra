@@ -1,5 +1,7 @@
 #include <bbt/infra/http/detail/Pool.hpp>
 
+#include <algorithm>
+
 #include <bbt/infra/detail/CloseWait.hpp>
 
 namespace bbt::infra::http {
@@ -17,44 +19,43 @@ ConnectionPool::Lease& ConnectionPool::Lease::operator=(Lease&& other) noexcept
 }
 
 ConnectionPool::ConnectionPool(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::ISource> source,
     PoolLimits limits,
     std::uint64_t max_body_bytes,
     std::optional<std::uint64_t> max_header_bytes)
-    : m_state(std::make_shared<State>(std::move(engine), limits, max_body_bytes, max_header_bytes))
+    : m_state(std::make_shared<State>(std::move(source), limits, max_body_bytes, max_header_bytes))
 {
 }
 
 bbt_co_async(result<ConnectionPool::Lease>)
     ConnectionPool::Acquire(const Origin& origin, const net::Address& address, const PhaseDeadlines& deadlines)
 {
-    return bbt_co_bind([state = m_state, origin = origin, address, deadlines]() -> result<ConnectionPool::Lease> {
-        if (bbt::coroutine::GetLocalCoroutineId() == 0) {
-            return result<Lease>::err(MakeError(ErrorCode::InvalidContext, "http pool: coroutine context required"));
+    const auto state = m_state;
+    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+        bbt_co_return result<Lease>::err(MakeError(ErrorCode::InvalidContext, "http pool: coroutine context required"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->phase != Phase::Open) {
+            bbt_co_return result<Lease>::err(state->ClosedErrorLocked());
         }
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->phase != Phase::Open) {
-                return result<Lease>::err(state->ClosedErrorLocked());
-            }
-            ++state->inflight;
-            ++state->operation_tasks[bbt::coroutine::GetLocalCoroutineId()];
-        }
-        auto lease_result = AcquireLease(state, origin, address, deadlines);
-        if (!lease_result) {
+        ++state->inflight;
+        ++state->operation_tasks[bbt::coroutine::GetLocalCoroutineId()];
+    }
+    auto lease_result = AcquireLease(state, origin, address, deadlines);
+    if (!lease_result) {
 
-            /**
-             * 唯一出口归还本操作的在途名额；成功路径的责任已随租借移交。
-             */
-            std::lock_guard<std::mutex> lock(state->mutex);
-            --state->inflight;
-            auto task = state->operation_tasks.find(bbt::coroutine::GetLocalCoroutineId());
-            if (--task->second == 0)
-                state->operation_tasks.erase(task);
-            state->cv.notify_all();
-        }
-        return lease_result;
-    });
+        /**
+         * 唯一出口归还本操作的在途名额；成功路径的责任已随租借移交。
+         */
+        std::lock_guard<std::mutex> lock(state->mutex);
+        --state->inflight;
+        auto task = state->operation_tasks.find(bbt::coroutine::GetLocalCoroutineId());
+        if (--task->second == 0)
+            state->operation_tasks.erase(task);
+        state->cv.notify_all();
+    }
+    bbt_co_return std::move(lease_result);
 }
 
 void ConnectionPool::RequestClose(Error reason) noexcept
@@ -264,7 +265,14 @@ PoolStats ConnectionPool::Stats() const noexcept
             ++stats.idle;
             break;
         case Entry::Phase::Dialing:
-            ++stats.dialing;
+
+            /**
+             * 立即关闭后迟到的连接只能退役；内部仍保留 Dialing，直到拨号方交回条目。
+             */
+            if (state->phase == Phase::Closed)
+                ++stats.retiring;
+            else
+                ++stats.dialing;
             break;
         case Entry::Phase::Retiring:
             ++stats.retiring;
@@ -277,11 +285,11 @@ PoolStats ConnectionPool::Stats() const noexcept
 }
 
 ConnectionPool::State::State(
-    std::shared_ptr<net::Engine> engine_arg,
+    std::shared_ptr<net::ISource> source_arg,
     PoolLimits limits_arg,
     std::uint64_t body,
     std::optional<std::uint64_t> header)
-    : engine(std::move(engine_arg))
+    : source(std::move(source_arg))
     , limits(limits_arg)
     , body_limit(body)
     , header_limit(header)
@@ -304,10 +312,10 @@ Error ConnectionPool::State::ClosedErrorLocked() const
     return MakeError(ErrorCode::Closed, "http pool: closed");
 }
 
-ConnectionPool::Entry* ConnectionPool::State::FindLocked(std::uint64_t connection_id)
+ConnectionPool::Entry* ConnectionPool::State::FindLocked(const Http11Connection* connection)
 {
     for (auto& entry : entries) {
-        if (entry->connection.Valid() && entry->connection.Id() == connection_id) {
+        if (entry->http.get() == connection) {
             return entry.get();
         }
     }
@@ -333,11 +341,14 @@ void ConnectionPool::State::RetireLocked(Entry& entry)
 {
 
     /**
-     * 拨号中可能还没有连接可关。先标记退役，DialReserved 交付迟到连接时再请求关闭。
+     * 不摘除仍被 DialReserved 借用的条目；迟到成功由拨号方按池状态退役。
      */
+    if (entry.phase == Entry::Phase::Dialing && !entry.connection) {
+        return;
+    }
     entry.phase = Entry::Phase::Retiring;
-    if (entry.connection.Valid()) {
-        (void)entry.connection.Close();
+    if (entry.connection) {
+        (void)entry.connection->Close();
     }
     cv.notify_all();
 }
@@ -387,7 +398,7 @@ void ConnectionPool::State::AdmitHandedLocked(const std::shared_ptr<Waiter>& wai
     }
     auto connection = std::move(waiter->handed);
     waiter->has_handed = false;
-    auto* entry = FindLocked(connection->Net().Id());
+    auto* entry = FindLocked(connection.get());
     if (!entry) {
         return;
     }
@@ -427,23 +438,22 @@ void ConnectionPool::State::SweepLocked()
     const auto now = std::chrono::steady_clock::now();
     for (auto it = entries.begin(); it != entries.end();) {
         auto& entry = *it;
-        if (entry->phase == Entry::Phase::Retiring && entry->reclaim) {
-            const bool released = entry->connection.Valid() ? entry->connection.Released() : entry->reclaim->Released();
+        if (entry->phase == Entry::Phase::Retiring) {
 
             /**
              * 只消费 net 真实物理回收凭据，逻辑 Closed 不释放名额；
              * 条目出账后仍在途的租借只由 inflight 记账，归还时按
-             * conn.Id 找不到条目也只结算名额（见 Release/Retire）。
+             * HTTP 连接对象找不到条目也只结算名额（见 Release/Retire）。
              */
-            if (released) {
+            if (entry->connection ? entry->connection->IsReleased() : entry->dial.Empty()) {
                 it = entries.erase(it);
                 continue;
             }
         } else if (entry->phase == Entry::Phase::Idle) {
-            const bool stale =
-                entry->connection.ReadEof() || entry->connection.ReadError() || entry->connection.ReadableBytes() > 0;
+            const auto status = entry->connection->Status();
+            const bool stale = status.read_eof || status.read_error || status.readable_bytes > 0;
             const bool expired = limits.keepalive_expiry && entry->expire_at <= now;
-            if (stale || expired || entry->connection.Closed()) {
+            if (stale || expired || status.closed) {
                 RetireLocked(*entry);
             }
         }
@@ -479,7 +489,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
     }
 
     /**
-     * 预算内新建（Dialing 名额锁内预留、锁外 Engine::CoDial）。
+     * 预算内新建（Dialing 名额锁内预留、锁外 ISource::Connect）。
      */
     {
         std::unique_lock<std::mutex> lock(state->mutex);
@@ -493,7 +503,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             entry->address = address;
             state->entries.push_back(std::move(entry));
 
-            /* 锁外拨号尚未交回 reclaim，SweepLocked 不会擦除此条目。 */
+            /* 锁外拨号尚未返回，SweepLocked 不会擦除此条目。 */
             Entry* dial_entry = state->entries.back().get();
             lock.unlock();
             return DialReserved(state, dial_entry, deadlines);
@@ -613,20 +623,28 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
     Entry* dial_entry,
     const PhaseDeadlines& deadlines)
 {
-    net::ConnectionResult dialed;
     auto error = CheckCall(deadlines.total);
+    std::shared_ptr<net::IConnection> connection;
+    net::PhysicalDialReservation reservation;
     if (!error) {
-        dialed =
-            state->engine->CoDial(dial_entry->address, {StageDeadline(deadlines.connect_timeout, deadlines.total)});
-        error = dialed.error;
+        auto dial = net::DialAccess::Connect(
+            *state->source,
+            dial_entry->address,
+            {StageDeadline(deadlines.connect_timeout, deadlines.total)},
+            dial_entry->dial);
+        error = dial.error;
+        connection = std::move(dial.connection);
+        reservation = std::move(dial.reservation);
         if (!error && state->before_dial_handoff_for_test) {
             state->before_dial_handoff_for_test();
         }
     }
     std::lock_guard<std::mutex> lock(state->mutex);
-    dial_entry->reclaim = std::move(dialed.reclaim);
     if (error) {
-        state->RetireLocked(*dial_entry);
+        dial_entry->phase = Entry::Phase::Retiring;
+        state->SweepLocked();
+        reservation.Reset();
+        state->NotifyLocked();
         if (error == std::errc::operation_canceled) {
             return result<Lease>::err(MakeError(ErrorCode::Cancelled, "http pool: connect cancelled"));
         }
@@ -641,11 +659,13 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
          */
         return result<Lease>::err(NetToError(error, "http pool: connect failed: " + error.message()));
     }
-    dial_entry->connection = dialed.connection.Raw();
+    dial_entry->connection = std::move(connection);
     if (state->phase != Phase::Open) {
         state->RetireLocked(*dial_entry);
+        reservation.Reset();
         return result<Lease>::err(state->ClosedErrorLocked());
     }
+    reservation.Reset();
     try {
         dial_entry->http =
             std::make_shared<Http11Connection>(dial_entry->connection, state->body_limit, state->header_limit);
@@ -680,7 +700,7 @@ void ConnectionPool::Lease::Release(bool healthy) noexcept
     auto task = state->operation_tasks.find(m_task);
     if (--task->second == 0)
         state->operation_tasks.erase(task);
-    auto* entry = state->FindLocked(http->Net().Id());
+    auto* entry = state->FindLocked(http.get());
     if (!entry) {
         state->cv.notify_all();
         return;

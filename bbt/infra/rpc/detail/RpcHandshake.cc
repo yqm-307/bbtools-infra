@@ -51,7 +51,7 @@ struct HandshakeStash {
  * decoder，大声明仍按握手限额拒绝）。stash 无跨批语义，每帧调用清零。
  */
 result<SessionFrame> ReadHandshakeFrame(
-    detail::ICoChannel& channel,
+    net::IConnection& channel,
     SessionFrameDecoder& decoder,
     bbt::coroutine::Deadline deadline,
     HandshakeStash& stash)
@@ -120,7 +120,7 @@ result<SessionFrame> ReadHandshakeFrame(
                 return accept(std::move(nxt.value().value()));
             }
         }
-        auto [read_data, read_error] = channel.ReadBytes({deadline});
+        auto [read_data, read_error] = channel.CoRead({deadline});
         if (!read_error) {
 
             /**
@@ -196,7 +196,7 @@ result<void> CommitStashAfterFinalAck(SessionFrameDecoder& decoder, HandshakeSta
 }
 
 result<void> WriteHandshakeFrame(
-    detail::ICoChannel& channel,
+    net::IConnection& channel,
     const SessionFrame& frame,
     bbt::coroutine::Deadline deadline,
     std::size_t max_frame)
@@ -206,9 +206,7 @@ result<void> WriteHandshakeFrame(
         return result<void>::err(bytes.error());
     }
     std::string out(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
-    const auto total = out.size();
-    const auto report = channel.WriteBytes(std::move(out), {deadline});
-    return detail::TcpSettleWrite(report, total, "handshake write failed");
+    return detail::WriteFrameBytes(channel, std::move(out), deadline, "handshake write failed");
 }
 
 SessionFrame MakeHello(const ClientOptions& options, std::uint64_t epoch, std::uint64_t nonce)
@@ -241,8 +239,8 @@ SessionFrame MakeHelloAck(const ClientOptions& options, std::uint64_t epoch, std
  * 成功时 out_decoder 收编握手 decoder（含未耗尽的合包余帧），供 session
  * live reader 继续消费（余帧移交）。
  */
-result<std::uint64_t> detail::OutboundHandshakeOnChannel(
-    detail::ICoChannel& channel,
+result<std::uint64_t> detail::OutboundHandshakeOnConnection(
+    net::IConnection& channel,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,
@@ -332,8 +330,8 @@ result<std::uint64_t> detail::OutboundHandshakeOnChannel(
  * 入站方向（接纳侧）：读 Hello → 写 Hello → 同样规则。
  * out_decoder 同 OutboundHandshake：成功时收编含余帧的握手 decoder。
  */
-result<std::uint64_t> detail::InboundHandshakeOnChannel(
-    detail::ICoChannel& channel,
+result<std::uint64_t> detail::InboundHandshakeOnConnection(
+    net::IConnection& channel,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,

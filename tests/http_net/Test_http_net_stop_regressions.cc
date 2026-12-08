@@ -7,6 +7,8 @@
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/http/detail/ServerTestAccess.hpp>
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -40,7 +42,11 @@ int main()
     g_scheduler->Start();
 
     auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
-    auto made = http::Server::Create(engine, [](bbt::infra::IncomingCallContext, http::IncomingRequest) {
+    auto acceptor = std::make_shared<net::TcpServer>(engine);
+    if (acceptor->EnableAcceptHandoff(16)) {
+        std::_Exit(2);
+    }
+    auto made = http::Server::Create(acceptor, [](bbt::infra::IncomingCallContext, http::IncomingRequest) {
         return bbt::infra::result<http::Response>::ok({200, {}, "ok"});
     });
     if (!made) {

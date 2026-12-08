@@ -11,9 +11,8 @@
 
 #include <bbt/infra/NetError.hpp>
 #include <bbt/infra/detail/CloseWait.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
-#include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/detail/DialAccess.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include "detail/RedisDetail.hpp"
 
 namespace bbt::infra::redis {
@@ -71,7 +70,7 @@ const char* CauseName(ErrorCode code)
 
 /**
  * 底层分类交给公共桥 NetToError；closed/runtime_unavailable 是 Redis
- * 客户端自身事实（close 封口、engine 非 Running），桥无从知晓，仍在此覆盖。
+ * 客户端自身封口及未接纳的建连失败，由调用方补充分类。
  */
 Error NetError(std::error_code code, bool closed, bool runtime_unavailable = false)
 {
@@ -147,24 +146,25 @@ bool ExpectedReply(const std::string& command, const RawReply& reply, bool set_n
 
 struct CoRedisCli::State {
 
-    /**
+    /*
      * mutex 保护接纳/发布/封口；活动操作独占 reader，Close 在 busy 时不能释放它。
-     * 这一个位置同时串行化 Connect 与五个命令，锁永不跨 CoDial/Write/Read。
+     * 这一个位置同时串行化 Connect 与五个命令，锁永不跨 Connect/Write/Read。
      */
     std::mutex mutex;
-    const std::shared_ptr<net::Engine> engine;
+    const std::shared_ptr<net::ISource> source;
     const net::Address address;
     const RedisHandshake handshake;
-    net::Connection connection;
+    std::shared_ptr<net::IConnection> connection;
     Reader reader{redisReaderCreate(), &redisReaderFree};
-    std::vector<net::ReclaimReceipt> reclaims;
+    net::PhysicalDialBudget dials;
+    std::vector<std::shared_ptr<net::IConnection>> retiring_connections;
     std::optional<Error> close_reason;
     bool closed{false};
     bool busy{false};
     bool broken{false};
 
-    State(std::shared_ptr<net::Engine> target, net::Address endpoint, RedisHandshake shake)
-        : engine(std::move(target))
+    State(std::shared_ptr<net::ISource> target, net::Address endpoint, RedisHandshake shake)
+        : source(std::move(target))
         , address(std::move(endpoint))
         , handshake(std::move(shake))
     {
@@ -183,6 +183,13 @@ struct CoRedisCli::State {
         }
     };
 
+    void CloseConnectionLocked()
+    {
+        if (connection) {
+            (void)connection->Close();
+        }
+    }
+
     /**
      * 仅活动操作调用；先退役整条流，再发布失败。迟到回复永不进入下一次命令。
      */
@@ -191,7 +198,7 @@ struct CoRedisCli::State {
         {
             std::lock_guard<std::mutex> lock(mutex);
             broken = true;
-            (void)connection.Close();
+            CloseConnectionLocked();
             connection = {};
             reader.reset();
         }
@@ -204,108 +211,131 @@ struct CoRedisCli::State {
 
     bbt_co_async(result<void>) Connect(CallOptions options)
     {
-        return bbt_co_bind([this, options]() mutable -> result<void> {
-            if (bbt::coroutine::GetLocalCoroutineId() == 0) {
-                return result<void>::err(ContextError());
+        if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+            bbt_co_return result<void>::err(ContextError());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                bbt_co_return result<void>::err(ClosedError());
             }
+
+            /**
+         * 已健康连接的幂等 Connect 不触碰 reader，也不占活动位置。
+         */
+            if (!broken && connection && !connection->IsClosed()) {
+                bbt_co_return result<void>::ok();
+            }
+            if (busy) {
+                bbt_co_return result<void>::err(BusyError());
+            }
+            retiring_connections.erase(
+                std::remove_if(
+                    retiring_connections.begin(),
+                    retiring_connections.end(),
+                    [](const auto& conn) { return conn->IsReleased(); }),
+                retiring_connections.end());
+
+            /**
+             * 成功交付即接管关闭责任；必须在拨号前准备好记账空间。
+             */
+            try {
+                retiring_connections.reserve(retiring_connections.size() + 1);
+            } catch (const std::bad_alloc&) {
+                bbt_co_return result<void>::err(
+                    MakeError(ErrorCode::InternalError, "redis: connection tracking allocation failed"));
+            }
+            busy = true;
+            CloseConnectionLocked();
+            connection = {};
+        }
+        Active active{*this};
+        auto dial = net::DialAccess::Connect(*source, address, {options.deadline}, dials);
+        auto dial_error = dial.error;
+        auto delivered = std::move(dial.connection);
+        auto reservation = std::move(dial.reservation);
+        std::shared_ptr<net::IConnection> local;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (delivered) {
+                retiring_connections.push_back(delivered);
+            }
+            reservation.Reset();
+            if (closed) {
+                if (delivered) {
+                    (void)delivered->Close();
+                }
+                bbt_co_return result<void>::err(ClosedError());
+            }
+            if (dial_error) {
+
+                /*
+                 * A source reports runtime availability without exposing Engine. A running source
+                 * may still reject delivery after the post was attempted, which remains Cancelled.
+                 */
+                const bool unavailable = !source->IsRunning() && dial_error == std::errc::operation_canceled;
+                bbt_co_return result<void>::err(NetError(dial_error, false, unavailable));
+            }
+
+            /**
+         * 只有显式建连成功才恢复流；失败期间不发布任何可用连接。
+         */
+            if (!reader) {
+                reader.reset(redisReaderCreate());
+            }
+            if (!reader) {
+                (void)delivered->Close();
+                bbt_co_return result<void>::err(MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
+            }
+            broken = false;
+            connection = std::move(delivered);
+
+            /**
+         * 握手全程用锁内快照的本地句柄：Close 可能与握手 I/O 并发，不在
+         * 挂起恢复后读写共享成员 connection；句柄共享同一底层状态，
+         * Close 对成员的 RequestClose 仍会封掉这条连接的在途 I/O。
+         */
+            local = connection;
+        }
+
+        /**
+     * 连接级握手：配置后在每次建连（含显式重连）内按 AUTH 再 SELECT
+     * 顺序各等 +OK。仍占本次活动位置与同一绝对 deadline，不流水线；
+     * 锁不跨挂起——握手 I/O 在锁外执行。
+     * 失败返回原样错误（RemoteError 不回密码），随后标记 broken 使后续
+     * 命令按「显式 Connect required」处理；未配置时零动作。
+     */
+        if (const auto outcome = bbt_co_await RunHandshake(options, local); !outcome) {
+
+            /**
+         * 握手失败即退役连接：显式置 broken，后续命令按
+         * 「explicit Connect required」处理，client 仍可 Close。
+         */
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                if (closed) {
-                    return result<void>::err(ClosedError());
-                }
-
-                /**
-             * 已健康连接的幂等 Connect 不触碰 reader，也不占活动位置。
-             */
-                if (!broken && connection.Valid() && !connection.Closed()) {
-                    return result<void>::ok();
-                }
-                if (busy) {
-                    return result<void>::err(BusyError());
-                }
-                busy = true;
-                (void)connection.Close();
+                broken = true;
+                CloseConnectionLocked();
                 connection = {};
+                reader.reset();
             }
-            Active active{*this};
-            auto dialed = engine->CoDial(address, {options.deadline});
-            net::Connection local;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                reclaims.erase(
-                    std::remove_if(
-                        reclaims.begin(), reclaims.end(), [](const auto& receipt) { return receipt.Released(); }),
-                    reclaims.end());
-                reclaims.push_back(dialed.reclaim);
-                if (closed) {
-                    (void)dialed.connection.Close();
-                    return result<void>::err(ClosedError());
-                }
-                if (dialed.error) {
-                    return result<void>::err(
-                        NetError(dialed.error, false, engine->Phase() != net::EnginePhase::Running));
-                }
+            bbt_co_return result<void>::err(outcome.error());
+        }
 
-                /**
-             * 只有显式建连成功才恢复流；失败期间不发布任何可用连接。
-             */
-                if (!reader) {
-                    reader.reset(redisReaderCreate());
-                }
-                if (!reader) {
-                    (void)dialed.connection.Close();
-                    return result<void>::err(MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
-                }
-                broken = false;
-                connection = dialed.connection.Raw();
-
-                /**
-             * 握手全程用锁内快照的本地句柄：Close 可能与握手 I/O 并发，不在
-             * 挂起恢复后读写共享成员 connection；句柄共享同一底层状态，
-             * Close 对成员的 RequestClose 仍会封掉这条连接的在途 I/O。
-             */
-                local = connection;
+        /**
+     * 握手成功后的线性化复查：Close 在握手期间胜出时 Connect 不得返回
+     * 成功——与 Close 共用同一状态锁的线性化点，退役本次已发布连接。
+     */
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                broken = true;
+                CloseConnectionLocked();
+                connection = {};
+                reader.reset();
+                bbt_co_return result<void>::err(ClosedError());
             }
-
-            /**
-         * 连接级握手：配置后在每次建连（含显式重连）内按 AUTH 再 SELECT
-         * 顺序各等 +OK。仍占本次活动位置与同一绝对 deadline，不流水线；
-         * 锁不跨挂起——握手 I/O 在锁外执行。
-         * 失败返回原样错误（RemoteError 不回密码），随后标记 broken 使后续
-         * 命令按「显式 Connect required」处理；未配置时零动作。
-         */
-            if (const auto outcome = bbt_co_await RunHandshake(options, local); !outcome) {
-
-                /**
-             * 握手失败即退役连接：显式置 broken，后续命令按
-             * 「explicit Connect required」处理，client 仍可 Close。
-             */
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    broken = true;
-                    (void)connection.Close();
-                    connection = {};
-                    reader.reset();
-                }
-                return result<void>::err(outcome.error());
-            }
-
-            /**
-         * 握手成功后的线性化复查：Close 在握手期间胜出时 Connect 不得返回
-         * 成功——与 Close 共用同一状态锁的线性化点，退役本次已发布连接。
-         */
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (closed) {
-                    broken = true;
-                    (void)connection.Close();
-                    connection = {};
-                    reader.reset();
-                    return result<void>::err(ClosedError());
-                }
-            }
-            return result<void>::ok();
-        });
+        }
+        bbt_co_return result<void>::ok();
     }
 
     /**
@@ -314,29 +344,27 @@ struct CoRedisCli::State {
      * 快照的本地句柄，握手期间不再访问共享成员 connection。
      */
 
-    bbt_co_async(result<void>) RunHandshake(const CallOptions& options, const net::Connection& local)
+    bbt_co_async(result<void>) RunHandshake(CallOptions options, std::shared_ptr<net::IConnection> local)
     {
-        return bbt_co_bind([this, options, local]() -> result<void> {
-            if (!handshake.password.empty()) {
-                std::vector<std::string> args{"AUTH"};
-                if (!handshake.username.empty()) {
-                    args.push_back(handshake.username);
-                }
-                args.push_back(handshake.password);
-                auto reply = bbt_co_await RedisRoundtrip(std::move(args), options, false, local);
-                if (!reply) {
-                    return result<void>::err(std::move(reply.error()));
-                }
+        if (!handshake.password.empty()) {
+            std::vector<std::string> args{"AUTH"};
+            if (!handshake.username.empty()) {
+                args.push_back(handshake.username);
             }
-            if (handshake.database >= 0) {
-                auto reply =
-                    bbt_co_await RedisRoundtrip({"SELECT", std::to_string(handshake.database)}, options, false, local);
-                if (!reply) {
-                    return result<void>::err(std::move(reply.error()));
-                }
+            args.push_back(handshake.password);
+            auto reply = bbt_co_await RedisRoundtrip(std::move(args), options, false, local);
+            if (!reply) {
+                bbt_co_return result<void>::err(std::move(reply.error()));
             }
-            return result<void>::ok();
-        });
+        }
+        if (handshake.database >= 0) {
+            auto reply =
+                bbt_co_await RedisRoundtrip({"SELECT", std::to_string(handshake.database)}, options, false, local);
+            if (!reply) {
+                bbt_co_return result<void>::err(std::move(reply.error()));
+            }
+        }
+        bbt_co_return result<void>::ok();
     }
 
     /**
@@ -348,102 +376,103 @@ struct CoRedisCli::State {
 
     bbt_co_async(result<RawReply>) RedisRoundtrip(
         std::vector<std::string> args,
-        const CallOptions& options,
+        CallOptions options,
         bool set_nil_ok,
-        net::Connection local)
+        std::shared_ptr<net::IConnection> local)
     {
-        return bbt_co_bind([this, args = std::move(args), options, set_nil_ok, local]() mutable -> result<RawReply> {
-            std::vector<const char*> argv;
-            std::vector<std::size_t> lengths;
-            for (const auto& arg : args) {
-                argv.push_back(arg.data());
-                lengths.push_back(arg.size());
+        std::vector<const char*> argv;
+        std::vector<std::size_t> lengths;
+        for (const auto& arg : args) {
+            argv.push_back(arg.data());
+            lengths.push_back(arg.size());
+        }
+        char* formatted = nullptr;
+        const auto size =
+            redisFormatCommandArgv(&formatted, static_cast<int>(argv.size()), argv.data(), lengths.data());
+        std::unique_ptr<char, decltype(&redisFreeCommand)> allocation(formatted, &redisFreeCommand);
+        if (size < 0 || !formatted) {
+            bbt_co_return result<RawReply>::err(
+                MakeError(ErrorCode::InternalError, "redis: command allocation failed"));
+        }
+        const std::string command(formatted, static_cast<std::size_t>(size));
+        const bbt::coroutine::WaitOptions wait{options.deadline};
+
+        /**
+         * 编码耗尽预算时必须在 Write 接纳命令前返回。
+         */
+        if (std::chrono::steady_clock::now() >= options.deadline) {
+            bbt_co_return result<RawReply>::err(MakeError(ErrorCode::TimedOut, "redis: deadline expired before write"));
+        }
+        const auto [sent, write_error] = local->CoWrite(command, wait);
+        if (write_error) {
+            bool sealed;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                sealed = closed;
             }
-            char* formatted = nullptr;
-            const auto size =
-                redisFormatCommandArgv(&formatted, static_cast<int>(argv.size()), argv.data(), lengths.data());
-            std::unique_ptr<char, decltype(&redisFreeCommand)> allocation(formatted, &redisFreeCommand);
-            if (size < 0 || !formatted) {
-                return result<RawReply>::err(MakeError(ErrorCode::InternalError, "redis: command allocation failed"));
+            auto cause = NetError(write_error, sealed);
+            if (sent > 0) {
+                bbt_co_return result<RawReply>::err(Fail(std::move(cause), true));
             }
-            const std::string command(formatted, static_cast<std::size_t>(size));
-            const bbt::coroutine::WaitOptions wait{options.deadline};
-            net::CoTcpConnection co{local};
-            // 编码耗尽预算时必须在 Write 接纳命令前返回。
-            if (std::chrono::steady_clock::now() >= options.deadline) {
-                return result<RawReply>::err(MakeError(ErrorCode::TimedOut, "redis: deadline expired before write"));
+            if (cause.code == ErrorCode::Closed || cause.code == ErrorCode::TransportError) {
+                cause = Fail(std::move(cause), false);
             }
-            const auto [sent, write_error] = co.Write(command, wait);
-            if (write_error) {
+            bbt_co_return result<RawReply>::err(std::move(cause));
+        }
+
+        /**
+     * Read 交付一次可用字节而非一条 RESP 帧。整个循环复用同一个绝对 deadline。
+     */
+        for (;;) {
+            auto [read_data, read_error] = local->CoRead(wait);
+            if (bool(read_error)) {
                 bool sealed;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     sealed = closed;
                 }
-                auto cause = NetError(write_error, sealed);
-                if (sent > 0) {
-                    return result<RawReply>::err(Fail(std::move(cause), true));
-                }
-                if (cause.code == ErrorCode::Closed || cause.code == ErrorCode::TransportError) {
-                    cause = Fail(std::move(cause), false);
-                }
-                return result<RawReply>::err(std::move(cause));
+                bbt_co_return result<RawReply>::err(Fail(NetError(read_error, sealed), true));
+            }
+            const auto bytes = read_data.CopyTo();
+            if (redisReaderFeed(reader.get(), bytes.data(), bytes.size()) != REDIS_OK) {
+                bbt_co_return result<RawReply>::err(Fail(
+                    redis_detail::ClassifyHiredisError(reader->err, reader->errstr, "redis: reader feed failed"),
+                    true));
+            }
+            void* raw = nullptr;
+            const auto parsed = redisReaderGetReply(reader.get(), &raw);
+            Reply reply(static_cast<redisReply*>(raw), &freeReplyObject);
+            if (parsed != REDIS_OK) {
+                bbt_co_return result<RawReply>::err(Fail(
+                    redis_detail::ClassifyHiredisError(reader->err, reader->errstr, "redis: reply parse failed"),
+                    true));
+            }
+            if (!reply) {
+                continue;
             }
 
             /**
-         * Read 交付一次可用字节而非一条 RESP 帧。整个循环复用同一个绝对 deadline。
+         * 无流水线：同批次回复之后的任何额外字节都没有请求归属。
          */
-            for (;;) {
-                auto [read_data, read_error] = co.Read(wait);
-                if (bool(read_error)) {
-                    bool sealed;
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        sealed = closed;
-                    }
-                    return result<RawReply>::err(Fail(NetError(read_error, sealed), true));
-                }
-                const auto bytes = read_data.CopyTo();
-                if (redisReaderFeed(reader.get(), bytes.data(), bytes.size()) != REDIS_OK) {
-                    return result<RawReply>::err(Fail(
-                        redis_detail::ClassifyHiredisError(reader->err, reader->errstr, "redis: reader feed failed"),
-                        true));
-                }
-                void* raw = nullptr;
-                const auto parsed = redisReaderGetReply(reader.get(), &raw);
-                Reply reply(static_cast<redisReply*>(raw), &freeReplyObject);
-                if (parsed != REDIS_OK) {
-                    return result<RawReply>::err(Fail(
-                        redis_detail::ClassifyHiredisError(reader->err, reader->errstr, "redis: reply parse failed"),
-                        true));
-                }
-                if (!reply) {
-                    continue;
-                }
-
-                /**
-             * 无流水线：同批次回复之后的任何额外字节都没有请求归属。
-             */
-                if (reader->len != reader->pos) {
-                    return result<RawReply>::err(Fail(ProtocolError(), true));
-                }
-                auto decoded = redis_detail::DecodeReply(reply.get());
-                if (!decoded) {
-                    if (decoded.error().code == ErrorCode::RemoteError) {
-                        return decoded;
-
-                        /**
-                 * 完整 Redis ERROR 保持流同步。
-                 */
-                    }
-                    return result<RawReply>::err(Fail(std::move(decoded.error()), true));
-                }
-                if (!ExpectedReply(args[0], decoded.value(), set_nil_ok)) {
-                    return result<RawReply>::err(Fail(ProtocolError(), true));
-                }
-                return decoded;
+            if (reader->len != reader->pos) {
+                bbt_co_return result<RawReply>::err(Fail(ProtocolError(), true));
             }
-        });
+            auto decoded = redis_detail::DecodeReply(reply.get());
+            if (!decoded) {
+                if (decoded.error().code == ErrorCode::RemoteError) {
+                    bbt_co_return std::move(decoded);
+
+                    /**
+             * 完整 Redis ERROR 保持流同步。
+             */
+                }
+                bbt_co_return result<RawReply>::err(Fail(std::move(decoded.error()), true));
+            }
+            if (!ExpectedReply(args[0], decoded.value(), set_nil_ok)) {
+                bbt_co_return result<RawReply>::err(Fail(ProtocolError(), true));
+            }
+            bbt_co_return std::move(decoded);
+        }
     }
 
     /**
@@ -453,66 +482,64 @@ struct CoRedisCli::State {
 
     bbt_co_async(result<RawReply>) Execute(std::vector<std::string> args, CallOptions options, bool set_nil_ok = false)
     {
-        return bbt_co_bind([this, args = std::move(args), options, set_nil_ok]() mutable -> result<RawReply> {
-            if (bbt::coroutine::GetLocalCoroutineId() == 0) {
-                return result<RawReply>::err(ContextError());
+        if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+            bbt_co_return result<RawReply>::err(ContextError());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                bbt_co_return result<RawReply>::err(ClosedError());
             }
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (closed) {
-                    return result<RawReply>::err(ClosedError());
-                }
-            }
+        }
 
-            /**
-         * 参数拥有于本调用，编码后不借用调用者的 key/value/options。
-         * args[0] 是命令名；以下参数（i>=1）才做 key/field 空值校验：
-         * - DEL/HDEL：全部后续参数为 key/field，须非空且列表非空；
-         * - HSET/HGET/HEXISTS：args[1] key 与 args[2] field 都须非空；
-         * - 其余命令：第一个参数（key）须非空，value/delta 等允许空串。
-         */
-            const bool list_command = args[0] == "DEL" || args[0] == "HDEL";
-            if ((args.size() == 1 && list_command)
-                || args.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-                return result<RawReply>::err(MakeError(ErrorCode::InvalidArgument, "redis: invalid key list"));
+        /*
+     * 参数拥有于本调用，编码后不借用调用者的 key/value/options。
+     * args[0] 是命令名；以下参数（i>=1）才做 key/field 空值校验：
+     * - DEL/HDEL：全部后续参数为 key/field，须非空且列表非空；
+     * - HSET/HGET/HEXISTS：args[1] key 与 args[2] field 都须非空；
+     * - 其余命令：第一个参数（key）须非空，value/delta 等允许空串。
+     */
+        const bool list_command = args[0] == "DEL" || args[0] == "HDEL";
+        if ((args.size() == 1 && list_command)
+            || args.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            bbt_co_return result<RawReply>::err(MakeError(ErrorCode::InvalidArgument, "redis: invalid key list"));
+        }
+        const bool hash_field_command = args[0] == "HSET" || args[0] == "HGET" || args[0] == "HEXISTS";
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (!args[i].empty()) {
+                continue;
             }
-            const bool hash_field_command = args[0] == "HSET" || args[0] == "HGET" || args[0] == "HEXISTS";
-            for (std::size_t i = 1; i < args.size(); ++i) {
-                if (!args[i].empty()) {
-                    continue;
-                }
-                if (list_command || i == 1 || (hash_field_command && i == 2)) {
-                    return result<RawReply>::err(MakeError(ErrorCode::InvalidArgument, "redis: empty key or field"));
-                }
+            if (list_command || i == 1 || (hash_field_command && i == 2)) {
+                bbt_co_return result<RawReply>::err(MakeError(ErrorCode::InvalidArgument, "redis: empty key or field"));
             }
-            net::Connection local;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (closed) {
-                    return result<RawReply>::err(ClosedError());
-                }
-                if (busy) {
-                    return result<RawReply>::err(BusyError());
-                }
-                if (broken || (connection.Valid() && connection.Closed())) {
-                    broken = true;
-                    (void)connection.Close();
-                    reader.reset();
-                    return result<RawReply>::err(
-                        MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
-                }
-                if (!connection.Valid()) {
-                    return result<RawReply>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
-                }
-                busy = true;
-                local = connection;
+        }
+        std::shared_ptr<net::IConnection> local;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                bbt_co_return result<RawReply>::err(ClosedError());
             }
-            Active active{*this};
-            if (local.ReadableBytes() != 0) {
-                return result<RawReply>::err(Fail(ProtocolError(), false));
+            if (busy) {
+                bbt_co_return result<RawReply>::err(BusyError());
             }
-            return bbt_co_await RedisRoundtrip(std::move(args), options, set_nil_ok, std::move(local));
-        });
+            if (broken || (connection && connection->IsClosed())) {
+                broken = true;
+                CloseConnectionLocked();
+                reader.reset();
+                bbt_co_return result<RawReply>::err(
+                    MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
+            }
+            if (!connection) {
+                bbt_co_return result<RawReply>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
+            }
+            busy = true;
+            local = connection;
+        }
+        Active active{*this};
+        if (local->Status().readable_bytes != 0) {
+            bbt_co_return result<RawReply>::err(Fail(ProtocolError(), false));
+        }
+        bbt_co_return bbt_co_await RedisRoundtrip(std::move(args), options, set_nil_ok, std::move(local));
     }
 };
 
@@ -526,26 +553,26 @@ CoRedisCli::~CoRedisCli() noexcept
     (void)Close();
 }
 
-result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(std::shared_ptr<net::Engine> engine, net::Address address)
+result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(std::shared_ptr<net::ISource> source, net::Address address)
 {
-    return Create(std::move(engine), std::move(address), RedisHandshake{});
+    return Create(std::move(source), std::move(address), RedisHandshake{});
 }
 
 result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::ISource> source,
     net::Address address,
     RedisHandshake handshake)
 {
-    if (!engine || !address.Valid()
+    if (!source || !address.Valid()
         || (address.Family() != net::AddressFamily::IPv4 && address.Family() != net::AddressFamily::IPv6)) {
         return result<std::shared_ptr<CoRedisCli>>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis: Engine and IP address required"));
+            MakeError(ErrorCode::InvalidArgument, "redis: source and IP address required"));
     }
     if (handshake.database < -1 || handshake.database > kMaxDatabase) {
         return result<std::shared_ptr<CoRedisCli>>::err(
             MakeError(ErrorCode::InvalidArgument, "redis: handshake database out of range"));
     }
-    auto state = std::make_shared<State>(std::move(engine), std::move(address), std::move(handshake));
+    auto state = std::make_shared<State>(std::move(source), std::move(address), std::move(handshake));
     if (!state->reader) {
         return result<std::shared_ptr<CoRedisCli>>::err(
             MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
@@ -564,7 +591,7 @@ void CoRedisCli::_CloseConnection(Error reason) noexcept
      * 与接纳和连接发布共用短锁的线性化点。
      */
     state->closed = true;
-    (void)state->connection.Close();
+    state->CloseConnectionLocked();
     if (!state->busy) {
         state->reader.reset();
     }
@@ -574,7 +601,7 @@ bool CoRedisCli::StreamHealthy() const noexcept
 {
     const auto state = state_;
     std::lock_guard<std::mutex> lock(state->mutex);
-    return !state->closed && !state->broken && state->connection.Valid() && !state->connection.Closed();
+    return !state->closed && !state->broken && state->connection && !state->connection->IsClosed();
 }
 
 bool CoRedisCli::IsClosed() const noexcept
@@ -879,9 +906,10 @@ bool CoRedisCli::Released() const noexcept
 {
     const auto state = state_;
     std::lock_guard<std::mutex> lock(state->mutex);
-    return !state->busy && state->connection.Released()
-           && std::all_of(
-               state->reclaims.begin(), state->reclaims.end(), [](const auto& receipt) { return receipt.Released(); });
+    return !state->busy && state->dials.Empty()
+           && std::all_of(state->retiring_connections.begin(), state->retiring_connections.end(), [](const auto& conn) {
+                  return conn->IsReleased();
+              });
 }
 
 std::optional<Error> CoRedisCli::CloseReason() const noexcept

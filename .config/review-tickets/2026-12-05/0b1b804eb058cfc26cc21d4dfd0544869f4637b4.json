@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-05",
+  "commit": "0b1b804eb058cfc26cc21d4dfd0544869f4637b4",
+  "base": "a19c07961de3457c84997a9f98fe92408f65cb11",
+  "result": "pass",
+  "reviewer": "独立复审（gpt-6.2-astra，HTTP/Consul/MCP/RPC/Mongo，Redis 补审）+ QA（swe-2.1，测试夹具）",
+  "summary": "按协程规范将立即消费的 async 实现收敛为函数体内顺序 bbt_co_await 与 bbt_co_return，保留 Redis 公共命令、Redis 池 RunBorrowed/PoolTestAccess::Take 以及 Mongo Collection 的真实惰性入口。参数副本、owner 保活、连接与池资源收口、Consul OpScope、RPC 写责任和 Mongo 关闭语义均经复核。无 P0/P1/P2/P3 发现。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "未参与编写的独立复审覆盖 HTTP、Consul、MCP、RPC、Mongo 和本次新增的 Redis 两个实现文件，未发现阻塞问题。QA 复核了 HTTP streaming、RPC v2 session 与正向消费者的 13 处立即消费测试夹具迁移。",
+      "evidence": {
+        "reviewer": "gpt-6.2-astra 独立复审；Redis 补审沿用同一 reviewer；QA 为 swe-2.1",
+        "scope": "a19c07961de3457c84997a9f98fe92408f65cb11..0b1b804eb058cfc26cc21d4dfd0544869f4637b4；生产改动覆盖 bbt/infra/consul、http、mcp、mongo、redis、rpc 与 examples/mongo_client，测试复核覆盖 tests/http_net/Test_http_net_streaming.cc、tests/rpc_net/Test_rpc_v2_session.cc、tests/rpc_net/consumers/positive_rpc_v2_surface.cc"
+      }
+    },
+    {
+      "id": "build",
+      "kind": "auto",
+      "status": "pass",
+      "summary": "flock /tmp/bbt-build.lock cmake --build build-focus --parallel 2 成功完成。"
+    },
+    {
+      "id": "smoke",
+      "kind": "auto",
+      "status": "pass",
+      "summary": "BBT_REDIS_PORT=6390 ctest --test-dir build-focus -j1 -L smoke --output-on-failure：29/29 通过。"
+    },
+    {
+      "id": "focused",
+      "kind": "auto",
+      "status": "pass",
+      "summary": "BBT_REDIS_PORT=6390 ctest --test-dir build-focus -j1 --output-on-failure -R '^(http\\.net\\.|redis\\.net\\.|rpc\\.net\\.v2s_|infra\\.consul\\.protocol$|mcp\\.http\\.|mongo\\.unit$)'：186/186 通过。"
+    },
+    {
+      "id": "format",
+      "kind": "auto",
+      "status": "pass",
+      "summary": "仓库 C/C++ formatter 检查 19 个改动文件通过，git diff --check 通过。"
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

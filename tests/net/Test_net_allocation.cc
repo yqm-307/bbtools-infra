@@ -4,6 +4,7 @@
  */
 #include <bbt/infra/net/detail/EventRingBuffer.hpp>
 #include <bbt/infra/net/detail/OutboundQueue.hpp>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
@@ -18,12 +19,77 @@ static bool allocation_window = false;
 static std::size_t allocation_count = 0;
 static std::size_t fail_at = 0;
 
+/**
+ * Record every allocation in the isolated queue window; classify backing by the addresses
+ * actually returned by GatherViews, never by an expected allocation size.
+ */
+struct AllocationTrace {
+    struct Block {
+        std::uintptr_t address;
+        std::size_t bytes, begin, end;
+        bool payload;
+    } blocks[256]{};
+
+    std::size_t count{}, tick{};
+
+    void Add(void* p, std::size_t bytes) noexcept
+    {
+
+        /**
+         * Incomplete evidence must not pass.
+         */
+        if (count == std::size(blocks))
+            std::abort();
+        blocks[count++] = {reinterpret_cast<std::uintptr_t>(p), bytes, ++tick, 0, false};
+    }
+
+    void Remove(void* p) noexcept
+    {
+        for (std::size_t i = count; i > 0; --i) {
+            auto& b = blocks[i - 1];
+            if (!b.end && b.address == reinterpret_cast<std::uintptr_t>(p)) {
+                b.end = ++tick;
+                break;
+            }
+        }
+    }
+
+    bool Mark(std::string_view view) noexcept
+    {
+        const auto address = reinterpret_cast<std::uintptr_t>(view.data());
+        for (std::size_t i = 0; i < count; ++i) {
+            auto& b = blocks[i];
+            if (!b.end && address >= b.address && address - b.address < b.bytes
+                && view.size() <= b.bytes - (address - b.address)) {
+                b.payload = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::size_t LiveAt(std::size_t time) const noexcept
+    {
+        std::size_t live = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& b = blocks[i];
+            if (b.payload && b.begin <= time && (!b.end || time < b.end))
+                live += b.bytes;
+        }
+        return live;
+    }
+};
+
+static AllocationTrace* trace = nullptr;
+
 void* operator new(std::size_t size)
 {
     if (allocation_window && ++allocation_count == fail_at) {
         throw std::bad_alloc();
     }
     if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        if (trace)
+            trace->Add(p, size);
         return p;
     }
     throw std::bad_alloc();
@@ -36,22 +102,24 @@ void* operator new[](std::size_t size)
 
 void operator delete(void* p) noexcept
 {
+    if (trace)
+        trace->Remove(p);
     std::free(p);
 }
 
 void operator delete(void* p, std::size_t) noexcept
 {
-    std::free(p);
+    ::operator delete(p);
 }
 
 void operator delete[](void* p) noexcept
 {
-    std::free(p);
+    ::operator delete(p);
 }
 
 void operator delete[](void* p, std::size_t) noexcept
 {
-    std::free(p);
+    ::operator delete(p);
 }
 
 class AllocationWindow {
@@ -362,9 +430,59 @@ static void TestReserve()
     std::printf("reserve allocations=%zu; every failure unchanged\n", allocations);
 }
 
+static void TestPayloadPeak(std::size_t limit)
+{
+    constexpr std::size_t initial = 64 * 1024;
+
+    /**
+     * The source does not belong to the queue.
+     */
+    const std::string input(limit, 'p');
+    AllocationTrace observations;
+
+    struct Reset {
+        ~Reset() { trace = nullptr; }
+    } reset;
+
+    trace = &observations;
+    std::size_t constructed;
+    {
+        OutboundQueue queue(initial, limit, 8);
+        constructed = observations.tick;
+        auto append = [&](std::size_t bytes) {
+            CHECK(!queue.Append(std::string_view(input).substr(0, bytes)));
+            std::string_view views[16];
+            const auto count = queue.GatherViews(views, std::size(views));
+            std::size_t covered = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                CHECK(observations.Mark(views[i]));
+                covered += views[i].size();
+            }
+            CHECK(covered == queue.TotalBytes());
+        };
+        append(initial);
+        append(1);
+        if (limit > initial + 1)
+            append(limit - initial - 1);
+        CHECK(queue.TotalBytes() == limit && !queue.CanAppend(1));
+        CHECK(observations.LiveAt(observations.tick) >= limit);
+    }
+    trace = nullptr;
+    std::size_t peak = 0;
+    for (std::size_t i = 0; i < observations.count; ++i)
+        peak = std::max(peak, observations.LiveAt(observations.blocks[i].begin));
+    const auto startup = observations.LiveAt(constructed);
+    std::printf(
+        "queue_payload initial=%zu limit=%zu live_at_construction=%zu peak=%zu bytes\n", initial, limit, startup, peak);
+    CHECK(startup == initial);
+    CHECK(peak == limit && observations.LiveAt(observations.tick) == 0);
+}
+
 int main()
 {
     try {
+        TestPayloadPeak(128 * 1024);
+        TestPayloadPeak(64 * 1024 + 1);
         TestMove();
         TestAppend();
         TestAliasAllocation();

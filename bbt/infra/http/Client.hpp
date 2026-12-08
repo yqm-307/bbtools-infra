@@ -6,13 +6,12 @@
  * 功能兼容实现。已支持范围与验证入口见 docs/guides/http-net.md。
  *
  * 职责边界：
- *   - Client 只装配，不联网、不建线程、不建 Engine、无全局单例；执行底座
- *     （coroutine scheduler + client-only net::Engine + 宿主 Run 线程）由应用
- *     一次性装配并最终收口。多个 Client 可共享同一 Engine，池/默认配置互不共享。
+ *   - Client 只装配，不联网、不建线程、无全局单例；连接来源与执行底座由应用
+ *     装配并收口。多个 Client 可共享同一来源，池/默认配置互不共享。
  *   - HTTP 4xx/5xx 是有效 Response（不是错误）；result 错误只表达传输/排队/
  *     装配失败。错误码沿用 bbt::infra::ErrorCode。
- *   - 编解码用 Beast；网络只经 bbt::infra::net 协程成员接口（Engine::CoDial、
- *     CoTcpConnection::Read/Write），不触碰 Asio socket/native fd/net detail。
+ *   - 编解码用 Beast；网络只经 bbt::infra::net 协程成员接口（ISource::Connect、
+ *     IConnection::CoRead/CoWrite），不触碰 Asio socket/native fd/net detail。
  *
  * 支持范围（未实现能力不得在注释或接口上暗示）：
  *   - 支持：GET/POST/Request（任意方法）、raw body、base_url/默认与请求级
@@ -36,7 +35,7 @@
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
-#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/ISource.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
 namespace bbt::infra::http {
@@ -270,7 +269,7 @@ struct Response {
  * 值类型用 PreparedRequest。
  *
  * target_for_wire 是 origin-form（path[?query]），即 HTTP/1.1 wire 目标；
- * address 是 Engine::CoDial 用的数值地址；host_header 是无用户覆盖时的默认 Host。
+ * address 是 ISource::Connect 用的数值地址；host_header 是无用户覆盖时的默认 Host。
  */
 struct PreparedRequest {
     std::string method;
@@ -305,20 +304,20 @@ struct PoolStats {
 /**
  * @brief 单一有栈协程 HTTP 客户端，持有连接池与默认配置。
  *
- * 生命周期单向：Open → Draining → Closed，不可重开。对象不拥有 Engine，
- * 物理回收（fd 关闭）由 Engine owner 收口。
+ * 生命周期单向：Open → Draining → Closed，不可重开。Client 只关闭自己的池连接，
+ * 物理回收由底层 owner 收口。
  */
 class Client {
 public:
     /**
      * @brief 只装配：校验 options、构造池；不联网。
      *
-     * Engine 由应用装配并保证可推进。
-     * @param engine 应用装配并推进的 net::Engine，Client 只借用
+     * 连接来源由应用装配并保证可推进。
+     * @param source 应用提供的非空、未停止的连接来源
      * @param options 默认地址、头/参数、分档超时与池配额
      * @return 装配失败时为错误（参数非法等）
      */
-    static result<std::shared_ptr<Client>> Create(std::shared_ptr<net::Engine> engine, ClientOptions options);
+    static result<std::shared_ptr<Client>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
     ~Client() noexcept;
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
@@ -422,7 +421,7 @@ public:
      *   真实回收出账到同一绝对期限；false 时物理事实仍由 `Close(wait_release=true)` 证明。
      *
      * 重复调用幂等、首因固定；`Graceful → Immediate` 升级由任一次
-     * Immediate/Close(Immediate) 触发。不关共享 Engine。
+     * Immediate/Close(Immediate) 触发。不关闭连接来源。
      * @param options 模式、首因与优雅关闭的有限绝对期限
      * @return 排空完成、已关闭或相应错误
      */

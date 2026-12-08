@@ -18,7 +18,7 @@ CoRpcServer::CoRpcServer(std::shared_ptr<ServerState> state) noexcept
 }
 
 result<std::shared_ptr<CoRpcServer>> CoRpcServer::Create(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     std::shared_ptr<CoRpcClient> session_owner,
     AdmissionHandler admission_handler,
     ServerOptions options)
@@ -32,7 +32,7 @@ result<std::shared_ptr<CoRpcServer>> CoRpcServer::Create(
      * CoRpcClient 的 m_owner 访问经 friend class CoRpcServer 授权。
      */
     auto owner = session_owner->m_owner;
-    auto made = detail::ServerCreate(std::move(engine), owner, std::move(admission_handler), std::move(options));
+    auto made = detail::ServerCreate(std::move(acceptor), owner, std::move(admission_handler), std::move(options));
     if (!made) {
         return R::err(made.error());
     }
@@ -89,7 +89,9 @@ result<void> CoRpcServer::Start()
 
 bbt_co_async(result<void>) CoRpcServer::Close(const CloseOptions& options)
 {
-    return bbt_co_bind([state = m_state, options]() -> result<void> { return detail::ServerClose(state, options); });
+    const auto state = m_state;
+    const auto close_options = options;
+    bbt_co_return detail::ServerClose(state, close_options);
 }
 
 result<void> CoRpcServer::CloseImmediate(const CloseOptions& options)
@@ -124,7 +126,7 @@ result<bbt::infra::net::Address> CoRpcServer::LocalAddress() const
         }
     }
     std::vector<net::Address> addresses;
-    if (auto error = m_state->engine->LocalAddresses(addresses); error || addresses.empty()) {
+    if (auto error = m_state->acceptor->LocalAddresses(addresses); error || addresses.empty()) {
         return R::err(Err(ErrorCode::Unavailable, "listen address not observable"));
     }
     return R::ok(addresses.front());

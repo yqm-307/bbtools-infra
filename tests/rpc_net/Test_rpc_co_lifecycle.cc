@@ -16,6 +16,8 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 #include <bbt/infra/rpc/Options.hpp>
@@ -77,7 +79,7 @@ BOOST_AUTO_TEST_CASE(non_co_session_call_send_do_not_create_pending_work)
     auto engine = bbt::infra::net::Engine::Create(nullptr);
     rpc::ClientOptions options;
     options.SetLocalIdentity("gate-test").SetTrustedNetworkPlaintext(true);
-    auto created = rpc::CoRpcClient::Create(engine, options);
+    auto created = rpc::CoRpcClient::Create(std::make_shared<bbt::infra::net::TcpClient>(engine), options);
     BOOST_REQUIRE(created);
     auto client = std::move(created).value();
     for (int closed = 0; closed != 2; ++closed) {
@@ -120,7 +122,7 @@ BOOST_AUTO_TEST_CASE(close_callback_once_and_observation_does_not_retain_server)
     auto engine = bbt::infra::net::Engine::Create(nullptr);
     rpc::ClientOptions client_options;
     client_options.SetLocalIdentity("close-observer").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(engine, client_options);
+    auto made_client = rpc::CoRpcClient::Create(std::make_shared<bbt::infra::net::TcpClient>(engine), client_options);
     BOOST_REQUIRE(made_client);
     auto client = std::move(made_client).value();
 
@@ -132,7 +134,8 @@ BOOST_AUTO_TEST_CASE(close_callback_once_and_observation_does_not_retain_server)
         (void)item;
         return result<void>::err(bbt::infra::MakeError(ErrorCode::Unavailable, "not started"));
     };
-    auto created = rpc::CoRpcServer::Create(engine, client, std::move(handler), server_options);
+    auto created = rpc::CoRpcServer::Create(
+        std::make_shared<bbt::infra::net::TcpServer>(engine), client, std::move(handler), server_options);
     BOOST_REQUIRE(created);
     auto server = std::move(created).value();
     std::weak_ptr<rpc::CoRpcServer> weak = server;
@@ -153,7 +156,7 @@ BOOST_AUTO_TEST_CASE(close_callback_once_and_observation_does_not_retain_server)
 }
 
 /**
- * Create 失败不得提交 Co 对象观测：以 engine/handler 缺失与空 identity
+ * Create 失败不得提交 Co 对象观测：以 source 缺失与空 identity
  * 为拒绝面（旧 IRpcTransport 空 seam 已随接口删除）。
  */
 BOOST_AUTO_TEST_CASE(failed_create_has_no_committed_observation)
@@ -165,7 +168,9 @@ BOOST_AUTO_TEST_CASE(failed_create_has_no_committed_observation)
     rpc::ClientOptions empty_identity;
     empty_identity.SetTrustedNetworkPlaintext(true);
     ExpectCode(
-        rpc::CoRpcClient::Create(bbt::infra::net::Engine::Create(nullptr), empty_identity), ErrorCode::InvalidArgument);
+        rpc::CoRpcClient::Create(
+            std::make_shared<bbt::infra::net::TcpClient>(bbt::infra::net::Engine::Create(nullptr)), empty_identity),
+        ErrorCode::InvalidArgument);
     const auto after = co::GetCoObjectStats("infra.rpc.CoRpcClient");
     BOOST_CHECK_EQUAL(after.created_total, before.created_total);
     BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
@@ -237,7 +242,7 @@ BOOST_AUTO_TEST_CASE(close_immediate_from_native_uses_only_reason)
     auto engine = bbt::infra::net::Engine::Create(nullptr);
     rpc::ClientOptions client_options;
     client_options.SetLocalIdentity("close-immediate").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(engine, client_options);
+    auto made_client = rpc::CoRpcClient::Create(std::make_shared<bbt::infra::net::TcpClient>(engine), client_options);
     BOOST_REQUIRE(made_client);
     auto client = std::move(made_client).value();
 
@@ -249,7 +254,8 @@ BOOST_AUTO_TEST_CASE(close_immediate_from_native_uses_only_reason)
     std::error_code address_error;
     server_options.SetListenAddress(bbt::infra::net::Address::Ip("127.0.0.1", 0, address_error));
     BOOST_REQUIRE(!address_error);
-    auto made_server = rpc::CoRpcServer::Create(engine, client, std::move(handler), server_options);
+    auto made_server = rpc::CoRpcServer::Create(
+        std::make_shared<bbt::infra::net::TcpServer>(engine), client, std::move(handler), server_options);
     BOOST_REQUIRE(made_server);
     auto server = std::move(made_server).value();
 

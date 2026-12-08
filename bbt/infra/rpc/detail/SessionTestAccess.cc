@@ -32,21 +32,21 @@ std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForPeer(
     const auto it = owner->by_identity.find(peer);
     if (it != owner->by_identity.end()) {
         if (auto session = it->second.lock()) {
-            return LinkReleaseProbe(session->channel->Raw());
+            return LinkReleaseProbe(session->connection);
         }
     }
     return std::nullopt;
 }
 
-std::optional<net::ReclaimReceipt> detail::LinkReleaseProbe::EstablishingReceipt(
+std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForEstablishing(
     const CoRpcClient& client,
     const std::string& endpoint)
 {
     const auto& owner = client.m_owner;
     std::lock_guard<std::mutex> lock(owner->mu);
     const auto it = owner->establishing.find(endpoint);
-    if (it != owner->establishing.end() && it->second->reclaim.Valid()) {
-        return it->second->reclaim;
+    if (it != owner->establishing.end() && it->second->conn) {
+        return LinkReleaseProbe(it->second->conn);
     }
     return std::nullopt;
 }
@@ -64,7 +64,7 @@ std::vector<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForHandshakes(co
         std::lock_guard<std::mutex> lock(server->mu);
         for (const auto& entry : server->handshakes) {
             const auto& conn = entry.second.conn;
-            if (conn.Valid()) {
+            if (conn) {
                 probes.push_back(LinkReleaseProbe(conn));
             }
         }

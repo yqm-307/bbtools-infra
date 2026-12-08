@@ -44,9 +44,9 @@ hiredis 仅用于实现的 RESP2 编码/reader 和共享的 `bbt/infra/redis/det
 
 ## 调用语义
 
-`Create(engine, address)` 只装配，不拨号；空 Engine、无效地址或 Unix 地址返回 InvalidArgument。地址由 `net::Address::Ip` 注入，接受数值 IPv4/IPv6，不执行 DNS。Engine 必须由宿主以 `RuntimeProgress::Independent` 合法启动，且没有 RawHandler；不会替换或接管宿主 handler。
+`Create(source, address)` 只装配，不拨号；空 `ISource`、无效地址或 Unix 地址返回 InvalidArgument。单连接和池都由宿主注入 `std::shared_ptr<net::ISource>`；TCP 装配使用 `net::TcpClient`，其 Engine 由宿主以 `RuntimeProgress::Independent` 启动且不得带 RawHandler。Redis 只使用角色交付的通用连接和回收凭据，不替换或接管宿主 handler。地址由 `net::Address::Ip` 注入，接受数值 IPv4/IPv6，不执行 DNS。参见 [TCP 连接角色层](../architecture/tcp-role-layer.md)。
 
-装配可携带连接级握手配置：`Create(engine, address, RedisHandshake)`。`RedisHandshake{username, password, database}` 中 username 为空时 AUTH 走单参数 legacy 形式，password 为空不发送 AUTH，database<0（默认 -1）不 SELECT，合法值 0..`kMaxDatabase`（1000000），越界在装配时返回 InvalidArgument；原两参重载保留，等价于不握手。握手发生在每次 `Connect` 成功建连后的同一活动位置、同一绝对 deadline 内，按 AUTH 再 SELECT 顺序各等待一次 +OK，不流水线、不缓存终态。握手 I/O 使用发布锁内快照的本地连接句柄，挂起期间不读写共享成员，不与并发 `Close` 产生数据竞争；握手成功后以同一状态锁复查封口，`Close` 胜出时 `Connect` 不返回成功。任一步失败：`Connect` 返回映射后的错误（服务端拒绝为 RemoteError），连接退役，后续命令按「显式 Connect required」处理，client 仍可 `Close`；错误消息与 details 由服务端原文组成，不含密码。未配置握手（password 空且 database<0）时握手零动作，行为与原先完全一致。
+装配可携带连接级握手配置：`Create(source, address, RedisHandshake)`。`RedisHandshake{username, password, database}` 中 username 为空时 AUTH 走单参数 legacy 形式，password 为空不发送 AUTH，database<0（默认 -1）不 SELECT，合法值 0..`kMaxDatabase`（1000000），越界在装配时返回 InvalidArgument；原两参重载保留，等价于不握手。握手发生在每次 `Connect` 成功建连后的同一活动位置、同一绝对 deadline 内，按 AUTH 再 SELECT 顺序各等待一次 +OK，不流水线、不缓存终态。握手 I/O 使用发布锁内快照的本地连接句柄，挂起期间不读写共享成员，不与并发 `Close` 产生数据竞争；握手成功后以同一状态锁复查封口，`Close` 胜出时 `Connect` 不返回成功。任一步失败：`Connect` 返回映射后的错误（服务端拒绝为 RemoteError），连接退役，后续命令按「显式 Connect required」处理，client 仍可 `Close`；错误消息与 details 由服务端原文组成，不含密码。未配置握手（password 空且 database<0）时握手零动作，行为与原先完全一致。
 
 `Connect` 与全部命令入口返回惰性操作：创建时持有共享状态和参数快照（包括 `string_view` 的内容），不接纳命令、不执行 I/O。调用方在受管协程内用 `bbt_co_await` 取得 `result<T>`；在协程域外使用 `bbt_co_await` 会抛 `std::logic_error`。调用方式：
 
@@ -78,8 +78,8 @@ key/value 二进制安全；拒绝空 key 和空 DEL 列表。PING 只接受 PON
 | 事实 | 结果与后续动作 |
 |---|---|
 | 非协程 / 未连接 / 已封口 | InvalidContext / RuntimeUnavailable / Closed，零提交 |
-| `Engine::CoDial` 拒连 / deadline / 取消 | TransportError / TimedOut / Cancelled，不发布连接；失败不代表 fd 已回收 |
-| Engine 不可用或有 RawHandler | RuntimeUnavailable，保留 net 原始错误码 |
+| `ISource::Connect` 拒连 / deadline / 已接纳后的取消 | TransportError / TimedOut / Cancelled，不发布连接；失败不代表 fd 已回收 |
+| TCP 出站域不可用、提交前取消或 Engine 带 RawHandler | RuntimeUnavailable，保留 net 原始错误码 |
 | 编码后、调用 Write 前已过 deadline | TimedOut，零提交，已有连接仍可复用 |
 | 写返回 n=0 且有错误（含已接纳后零发送即撤销） | 按原因 Closed、TimedOut、Cancelled、Overloaded 或 TransportError，不一概映射 Overloaded |
 | 写返回 n>0，没有可信完整回复 | OutcomeUnknown，`details["cause"]` 保存物理错误类别，`backend_category/backend_code` 保留后端原因；不填 request_phase，不推断 Redis 未执行 |
@@ -92,11 +92,11 @@ key/value 二进制安全；拒绝空 key 和空 DEL 列表。PING 只接受 PON
 
 ## 池（CoRedisPool）
 
-`CoRedisPool::Create(engine, address, {connections, max_waiters, handshake{}})` 只装配不联网；`connections` 固定池大小且大于零，`max_waiters=0` 表示池满立即返回 Overloaded、拒绝排队。`Connect(CallOptions)` 显式把全池建好才 Ready；部分失败回滚本次建连，不发布半就绪状态；已就绪且无坏 slot 时重复 Connect 幂等零动作；并发 Connect 竞争返回 Overloaded。`PoolOptions.handshake` 为可选连接级握手配置，语义与单连接一致，对池开的每条连接（含修复/重建）在其 `Connect` 内生效；握手失败按现有部分失败回滚归还预算，不泄漏连接，后续命令报 not connected，显式 `Connect` 可再修复；既有 `{connections, max_waiters}` 两元素聚合初始化继续可用。
+`CoRedisPool::Create(source, address, {connections, max_waiters, handshake{}})` 只装配不联网；`connections` 固定池大小且大于零，`max_waiters=0` 表示池满立即返回 Overloaded、拒绝排队。`Connect(CallOptions)` 显式把全池建好才 Ready；部分失败回滚本次建连，不发布半就绪状态；已就绪且无坏 slot 时重复 Connect 幂等零动作；并发 Connect 竞争返回 Overloaded。`PoolOptions.handshake` 为可选连接级握手配置，语义与单连接一致，对池开的每条连接（含修复/重建）在其 `Connect` 内生效；握手失败按现有部分失败回滚归还预算，不泄漏连接，后续命令报 not connected，显式 `Connect` 可再修复；既有 `{connections, max_waiters}` 两元素聚合初始化继续可用。
 
 每个命令（与单连接同签名，含 SET 选项重载、Expire/Ttl、INCR 族与 Hash 全部命令）内部借一条连接执行后 RAII 归还，业务无需手动 Acquire；借与命令执行共用同一绝对 deadline。池满时有界 FIFO 排队：归还方锁内 handoff 连接并 Notify 队首等待者；超时、协程取消与 Close 分别可区分（TimedOut/Cancelled/Closed），等待者不遗失；离场时已收到的 handoff 连接转交回池。
 
-命令退出后按单连接实际流状态判断：传输/协议等破坏流的失败关闭该连接并退役归属 slot，坏流不回池；完整 RemoteError、参数错误及零接纳且流仍健康的失败正常归还；slot 由显式 `Connect` 重建（只建坏 slot），无自动重发命令或后台重连。`Close` 并发安全幂等不可重开：立即逻辑封口、唤醒全部等待者并关闭持有 client，不关共享 Engine，不假装物理排空；in-flight 命令按单连接语义保留 OutcomeUnknown。
+命令退出后按单连接实际流状态判断：传输/协议等破坏流的失败关闭该连接并退役归属 slot，坏流不回池；完整 RemoteError、参数错误及零接纳且流仍健康的失败正常归还；slot 由显式 `Connect` 重建（只建坏 slot），无自动重发命令或后台重连。`Close` 并发安全幂等不可重开：立即逻辑封口、唤醒全部等待者并关闭持有 client，不关 source 背后的共享网络执行域，不假装物理排空；in-flight 命令按单连接语义保留 OutcomeUnknown。
 
 ## 关闭与宿主收尾
 
@@ -105,7 +105,7 @@ key/value 二进制安全；拒绝空 key 和空 DEL 列表。PING 只接受 PON
 - 借出连接的协程内调用 `Close`（Graceful 或 wait_release=true）是自等待，在副作用前返回 `InvalidContext`；首因固定，`Graceful → Immediate` 升级由任一次 Immediate（同一 `Close(CloseOptions)` 入口）触发。
 - `IsClosed` 在池与单连接上都只表示逻辑封口；任何 `Close` 返回都不替代物理回收证据。
 
-在途 Connect 可能继续到原 deadline/owner 完成；迟到成功在同一锁内复查封口，Close 已胜就请求回收局部连接并返回 Closed。库没有后台 owner 协程或捕获公开句柄的 net 回调。宿主须从提交时就登记所有 API 任务，注册失败也必须明确记为终态。
+在途 Connect 可能继续到原 deadline/owner 完成；迟到成功在同一锁内复查封口，Close 已胜就请求回收局部连接并返回 Closed。池通过 `DialAccess::Connect` 要求来源实现 `IPhysicalDialSource`，并显式传递 `PhysicalDialReservation`；不支持时在拨号前返回 `operation_not_supported`。未交付时预留由 net owner 持有到实际回收，成功交棒后由 pool 归还；池的 `wait_release` 继续等待自身条目真实退役。库没有后台 owner 协程或捕获公开句柄的 net 回调。宿主须从提交时就登记所有 API 任务，注册失败也必须明确记为终态。
 
 最终收尾由普通 native 宿主执行：停止接纳业务、Close 所有 client、整体 Engine Close(Immediate)、等待 Run 返回并 join，确认 Phase 是 Stopped 及检查错误；运行时继续推进直至全部登记任务完成、任务捕获与 client 释放，随后核对 fd/driver/未交付拨号等资源。Run 返回但仍 Closing 不构成排空；CountConnections==0 和 IsClosed 也不能单独证明完成。没有 coroutine Stop/restart。示例在所有局部业务资源收口后以 `_Exit` 结束进程寿命 runtime，不验证全局静态析构；测试统一复用 `tests/net/ProcessRuntimeTestMain.hpp` 的退出边界。
 
@@ -115,7 +115,7 @@ key/value 二进制安全；拒绝空 key 和空 DEL 列表。PING 只接受 PON
 
 数据面增量在 [tests/redis_net/DataPlaneCases.hpp](../../tests/redis_net/DataPlaneCases.hpp) 新增九个契约用例（经 `Test_redis_net_contract.cc` 分发、CMakeLists.txt 注册）：`set_options_contract`（SET NX/XX/PX、nil→false、零接纳）、`expire_ttl_contract`（PEXPIRE/PTTL 三态、-1/-2 不泄漏）、`incr_family_contract`（INCR 族、非整数/溢出→RemoteError 且连接保留）、`hash_contract`（HSet/HGet/HDel/HExists/HGetAll 顺序与二进制、WRONGTYPE→RemoteError、空参零接纳）、`handshake_auth_select`（AUTH/SELECT 顺序、失败退役、错误不含密码、非法库号、CLIENT KILL 后重连重握手）、`pool_new_commands`（池镜像全部新命令）、`pool_handshake_auth`（PoolOptions.handshake 对每条连接含修复重建生效、握手失败归还预算）、`hgetall_protocol_faults`（受控 Peer：分帧、嵌套数组/元素数超限/单元素与累计字节超限/奇数元素/nil 元素/非数组→ProtocolError+退役+OutcomeUnknown）、`close_during_handshake`（AUTH 已到对端后 Close 胜出，Connect 不返回成功、后续命令 Closed）。真实后端用例一律要求显式注入 `BBT_REDIS_PORT` 指向自起无鉴权实例，缺失即拒跑（不回落 6379、不 skip）；鉴权用例复用同一实例，由管理连接现场创建本用例唯一 ACL 用户（pid+随机、临时密码、`~prefix*` 键域与所需命令授权），RAII 清理 DELUSER 并以 GETUSER 返回 nil 读回，CLIENT KILL 只按 CLIENT LIST 中归属本用例用户的连接 ID 定点执行；不改 default 用户密码、不 CONFIG SET requirepass、不动共享全局鉴权。单参数 AUTH 的线上编码（`{AUTH,password}` 与 `{AUTH,user,pass}` 两种形式）及 AUTH→SELECT 顺序由进程内受控 Peer 断言覆盖。
 
-测试使用真实 `CoDial` 提交屏障、真实完整请求接收、被扣留的回复、owner 回收屏障、weak 句柄、reader 分配/释放计数、完整任务集、Run/Stopped、总 fd/socket 基线。每例有有限 watchdog，成功失败都清理自有 keys。原始日志、机器结果与本机绝对路径留在私有交接目录，不进入仓库。
+测试使用真实出站连接提交屏障、真实完整请求接收、被扣留的回复、owner 回收屏障、weak 句柄、reader 分配/释放计数、完整任务集、Run/Stopped、总 fd/socket 基线。每例有有限 watchdog，成功失败都清理自有 keys。原始日志、机器结果与本机绝对路径留在私有交接目录，不进入仓库。
 
 PR #95 的本地独立验收限于 Linux/WSL、IPv4 RESP2：新 Redis 测试、公开示例及直接耦合 net 选集合计 25/25，通过且零跳过；仓外只链接公开目标的消费程序完成真实命令、清键读回和宿主排空。验证按进入目标阶段、触发事件、检查结果与资源收口构造，方法见[开发指南](development.md#测试要证明什么)。
 

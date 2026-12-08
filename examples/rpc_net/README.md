@@ -3,7 +3,7 @@
 本示例用两个真实 OS 进程验证 RPC 会话：server 进程绑定动态 loopback 端口
 并把端口经 stdout 交给 client；client 进程拨号完成 Hello/HelloAck 握手后
 发起一次 `Call`（Required）与一次 `Send`（RequireRemoteAcceptance），两侧
-各一 Engine + Client owner + 同 owner 的 Server。服务端以 `Graceful` 和
+各由宿主用一个 Engine 装配 `TcpClient` / `TcpServer`，再将角色注入 RPC Client owner 与同 owner 的 RPC Server。服务端以 `Graceful` 和
 `wait_release=true` 调用一次 `Close(options)`，在同一个绝对期限内完成已接纳
 责任的排空和连接回收。父进程核对 `SERVER CLOSED ok` 与 `CONSUMER PASS`。
 

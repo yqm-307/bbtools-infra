@@ -1,71 +1,195 @@
 /**
- * S7 写泵按轮持锁 + owner try_lock 重试：确定性交错测试。
+ * S7 写泵按轮持锁 + owner try_lock 重试：真实 TCP 上的确定性交错测试。
  *
- * 直构 ConnectionState，自备 TestHooks；以 std::thread + 屏障
- *（mutex/cv/atomic、有界 yield 轮询，无 sleep_for）驱动各方交错，
- *不依赖真实网络，不改产品代码。
+ * 单 Connection 候选后 ConnCore/ConnectionState 删除，写锁、retry 交接与按轮
+ * 预算由唯一 Connection + owner 泵承载，不再有可直构的账本与可注入 sink。
+ * 本文件在真实 loopback TCP + Engine 上重建同一批契约证据：
+ *  - 写锁竞争由本目标专属的 --wrap=pthread_mutex_lock 制造：持锁线程在成功
+ *    取得写锁后受控停留（thread_local 闸门，只作用于测试自己的持锁线程），
+ *    owner 泵的 pthread_mutex_trylock 在此期间必然 EBUSY；
+ *  - 发送侧由 --wrap=sendmsg 按 fd 精确控制预算（耗尽注入 EAGAIN）与单次
+ *    调用上限（制造同一泵调用内的多轮迭代），字节真实到达对端；
+ *  - 候选架构的现实约束：owner 泵由 driver tick 持续驱动（OnTick 每轮调度前
+ *    无条件推进 PumpOwner），因此 retry 交接唤醒与 tick 推进在黑盒上不可
+ *    分离——交接唤醒不是唯一的进度来源。本文件只断言可区分的接缝行为：
+ *    try_lock busy 在竞争窗口内真实发生、各持锁出口的解锁经过 retry-claim
+ *    点（AfterWriteUnlockBeforeRetry 在持锁线程触发）、竞争窗口内零字节
+ *    零终态（泵被真实排除）、放行后字节无丢失无重复、终态逐操作恰一次、
+ *    以及 retry 标志的正确清/置（成功 trylock 后安静系统不产生伪唤醒，
+ *    交接后 retry 不粘连）。不做无法归因的"唤醒必来自交接"断言。
  *
  * 覆盖项（对应 S7 简报与实现交接）：
- *  1. owner try_lock 失败后，持锁者解锁接手 retry：两种先后均不丢 retry，
- *     最终数据全部送达，每条写恰一次终态，不重复泵出错；
- *  2. 每个持锁出口（提交/撤销/查询/关闭等）的解锁均走 retry-claim 点
- *     （_UnlockWrite），且唤醒后 owner 仍能继续推进；
- *  3. 轮间 CancelWrite/超时撤销返回的 n 为终值，且与 sink 实收字节一致；
- *  4. 按轮持锁下轮数/字节预算语义不变，contention 后 owner 能继续推进（fairness）；
+ *  1. owner try_lock 失败后不丢进度：两种先后均全量送达、逐写恰一次终态；
+ *  2. 各持锁出口（AsyncWrite/LastWriteError/Close）的解锁均走 retry-claim 点，
+ *     出口后系统继续推进；CancelWrite 出口的锁行为由 co_write 撤销用例覆盖
+ *     （无法在协程线程上确定性地武装持锁闸门，见内联注释）；
+ *  3. 轮间撤销返回的 n 为终值，且与对端实收字节一致；
+ *  4. 按轮预算语义：单次调用上限制造多轮迭代（BetweenWriteRounds 真实触发），
+ *     大数据最终完整送达，同 owner 第二连接不被卡死；
  *  5. 选择器 counts 复用：见 Test_net_primitives load_balancing 组（结果与改前一致）。
  *
- * 判据全部为状态断言（送达字节、终态 id/sent/error、lock_busy 计数、
- * 钩子触发次数），不靠时序或 sleep 判定。
- *
- * 常量取舍：写 op 3000 字节、byte_budget 4000 字节。OutboundQueue 的 GatherViews
- * 会把 ring 内连续未发数据合并成一个视图，因此单轮 sendmsg 最多投递 byte_budget
- * 字节；按轮预算小于一个 op 且大于零时，可在 op 边界处制造“轮间”窗口：
- * 轮 0 发完 op1、轮 1 屏障处 op2 仍完全未发（或 op1 仅部分发送）。
+ * 判据全部为状态断言（送达字节、终态 sent/error、busy/钩子计数、对端字节流
+ * 逐字节比对），不靠 sleep 判定；等待只用于有界轮询可观察事实。
  */
 
 #define BOOST_TEST_NO_MAIN
 #define BOOST_TEST_ALTERNATIVE_INIT_API
 #include <boost/test/included/unit_test.hpp>
 
+#include <tests/net/CancelTarget.hpp>
+
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/coroutine/detail/Coroutine.hpp>
 #include <bbt/infra/net/Address.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
+#include <bbt/infra/net/Error.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/detail/TestHooks.hpp>
 
-#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
+
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace bbt::infra::net;
 using namespace std::chrono_literals;
 
+namespace co_ns = bbt::coroutine;
+
 namespace {
 
-constexpr std::size_t kOpBytes = 3000;
-constexpr std::size_t kBigOpBytes = 5000;
-constexpr std::size_t kOutboundMax = 1 << 20;
-constexpr std::size_t kMaxOps = 8;
-constexpr std::size_t kByteBudget = 4000; // 小于一个 op，大于零，用于在 op 边界拆分轮
-constexpr std::size_t kMaxRounds = 4;
 constexpr auto kWait = 5000ms;
+
+/* ---- 线网控制（--wrap=sendmsg）：预算耗尽注入 EAGAIN；单次调用上限制造多轮 ---- */
+std::atomic<int> g_selected_fd{-1};
+std::atomic<std::size_t> g_wire_budget{0};
+
+/* 0 = 不限 */
+std::atomic<std::size_t> g_wire_call_cap{0};
+std::atomic<std::size_t> g_wire_bytes{0};
+std::atomic<unsigned> g_send_calls{0};
+
+extern "C" ssize_t __real_sendmsg(int, const msghdr*, int);
+
+extern "C" ssize_t __wrap_sendmsg(int fd, const msghdr* message, int flags)
+{
+    if (fd != g_selected_fd.load(std::memory_order_acquire)) {
+        return __real_sendmsg(fd, message, flags);
+    }
+    g_send_calls.fetch_add(1, std::memory_order_acq_rel);
+    auto remaining = g_wire_budget.load(std::memory_order_acquire);
+    if (remaining == 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    const auto call_cap = g_wire_call_cap.load(std::memory_order_acquire);
+    iovec iov[64];
+    auto bounded = *message;
+    bounded.msg_iov = iov;
+    bounded.msg_iovlen = 0;
+    for (std::size_t i = 0; i < message->msg_iovlen && remaining && i < std::size(iov); ++i) {
+        auto slice = message->msg_iov[i];
+        slice.iov_len = std::min(remaining, slice.iov_len);
+        if (call_cap != 0) {
+            slice.iov_len = std::min(slice.iov_len, call_cap);
+        }
+        remaining -= slice.iov_len;
+        iov[bounded.msg_iovlen++] = slice;
+        if (call_cap != 0) {
+
+            /**
+             * 单次调用上限：一轮只交付一段，留给下一轮
+             */
+            break;
+        }
+    }
+    const auto sent = __real_sendmsg(fd, &bounded, flags);
+    if (sent > 0) {
+        g_wire_budget.fetch_sub(static_cast<std::size_t>(sent), std::memory_order_acq_rel);
+        g_wire_bytes.fetch_add(static_cast<std::size_t>(sent), std::memory_order_acq_rel);
+    }
+    return sent;
+}
+
+void WireReset(int fd, std::size_t budget, std::size_t call_cap = 0)
+{
+    g_wire_bytes.store(0);
+    g_send_calls.store(0);
+    g_wire_call_cap.store(call_cap);
+    g_wire_budget.store(budget);
+    g_selected_fd.store(fd, std::memory_order_release);
+}
+
+void WireOpen(std::size_t budget = 1 << 22)
+{
+    g_wire_budget.store(budget, std::memory_order_release);
+}
+
+void WireRelease()
+{
+    g_selected_fd.store(-1, std::memory_order_release);
+}
+
+/**
+ * ---- 持锁闸门（--wrap=pthread_mutex_lock）：持锁线程在成功取锁后受控停留 ----
+ * thread_local 武装：只有测试自己的持锁线程会被拦截，owner/其他线程透明转发。
+ * 拦截期间该线程真实持有目标 mutex——这是写锁竞争事实本身，不自造锁序。
+ */
+struct LockHoldGate {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> open{false};
+    std::atomic<bool> timed_out{false};
+};
+
+thread_local LockHoldGate* g_lock_hold_gate = nullptr;
+
+extern "C" int __real_pthread_mutex_lock(pthread_mutex_t* mutex);
+
+extern "C" int __wrap_pthread_mutex_lock(pthread_mutex_t* mutex)
+{
+    const int result = __real_pthread_mutex_lock(mutex);
+    if (result != 0) {
+        return result;
+    }
+    auto* gate = g_lock_hold_gate;
+    if (gate == nullptr) {
+        return result;
+    }
+    g_lock_hold_gate = nullptr;
+    gate->entered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!gate->open.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            gate->timed_out.store(true);
+            break;
+        }
+        std::this_thread::yield();
+    }
+    return result;
+}
 
 bool WaitUntil(const std::function<bool()>& pred, std::chrono::milliseconds timeout)
 {
@@ -78,906 +202,6 @@ bool WaitUntil(const std::function<bool()>& pred, std::chrono::milliseconds time
     }
     return pred();
 }
-
-/** 模拟发送 sink（运行在写锁内）。per_call_cap 为 0 时一次投递全部视图；
- * 非零时每段最多投递 per_call_cap 字节，用于制造部分发送。
- * block_call 为 1-based 调用索引时，该调用投递完毕后阻塞直到 release()，
- * 用于让 holder 线程持写锁停留，制造确定性的锁竞争窗口。 */
-class MockSink {
-public:
-    MockSink(std::size_t block_call = 0, bool block_enabled = false, std::size_t per_call_cap = 0)
-        : m_block_call(block_call)
-        , m_block_enabled(block_enabled)
-        , m_per_call_cap(per_call_cap)
-    {
-    }
-
-    ssize_t operator()(const std::string_view* views, std::size_t count, std::size_t budget)
-    {
-        std::size_t sent = 0;
-        {
-            std::lock_guard<std::mutex> lk(m_mx);
-            ++m_call_count;
-            if (count != 0 && budget != 0) {
-                std::size_t take = views[0].size();
-                if (m_per_call_cap != 0) {
-                    take = std::min(take, m_per_call_cap);
-                }
-                take = std::min(take, budget);
-                m_chunks.emplace_back(views[0].data(), take);
-                m_total_bytes += take;
-                sent = take;
-            }
-        }
-        if (m_block_enabled && m_call_count == m_block_call) {
-            m_in_block.store(true);
-            std::unique_lock<std::mutex> lk(m_block_mx);
-            m_block_cv.wait(lk, [this] { return m_block_release.load(); });
-            m_in_block.store(false);
-        }
-        return static_cast<ssize_t>(sent);
-    }
-
-    void release()
-    {
-        m_block_release.store(true);
-        m_block_cv.notify_all();
-    }
-
-    bool in_block() const { return m_in_block.load(); }
-
-    std::size_t call_count() const
-    {
-        std::lock_guard<std::mutex> lk(m_mx);
-        return m_call_count;
-    }
-
-    std::size_t total_bytes() const
-    {
-        std::lock_guard<std::mutex> lk(m_mx);
-        return m_total_bytes;
-    }
-
-private:
-    mutable std::mutex m_mx;
-    std::size_t m_call_count{0};
-    std::size_t m_total_bytes{0};
-    std::vector<std::string> m_chunks;
-
-    std::mutex m_block_mx;
-    std::condition_variable m_block_cv;
-    std::atomic<bool> m_block_release{false};
-    std::atomic<bool> m_in_block{false};
-    const std::size_t m_block_call;
-    const bool m_block_enabled;
-    const std::size_t m_per_call_cap;
-};
-
-struct HookCounters {
-    std::atomic<int> try_lock_busy{0};
-    std::atomic<int> unlock_before_retry{0};
-    std::atomic<std::size_t> tagged_unlocks{0};
-    std::atomic<std::size_t> last_unlock_tag{0};
-};
-
-enum ExitTag : std::size_t {
-    TagNone = 0,
-    TagSubmitWrite = 1,
-    TagCancelWrite = 2,
-    TagQueryWrite = 3,
-    TagTryPopTerminal = 4,
-    TagDrainTerminal = 5,
-    TagHasPendingWrites = 6,
-    TagActiveOpCount = 7,
-    TagCanAcceptWrite = 8,
-    TagRequestClose = 9,
-    TagMarkClosed = 10,
-    TagClosed = 11,
-    TagCloseReason = 12,
-    TagAcceptance = 13,
-    TagLastWriteError = 14,
-};
-
-struct ExitExpectation {
-    std::vector<CompletedWrite> popped; // 出口期内弹出的终态
-    std::vector<std::tuple<std::uint64_t, std::size_t, std::error_code>>
-        expected;                       // 期望的全部终态（popped + 最终 drain）
-};
-
-struct Fixture {
-    std::shared_ptr<std::atomic<bool>> sealed;
-    std::shared_ptr<TestHooks> hooks;
-    std::shared_ptr<ConnectionState> state;
-    std::uint64_t op1{0};
-    std::uint64_t op2{0};
-
-    Fixture()
-        : sealed(std::make_shared<std::atomic<bool>>(false))
-        , hooks(std::make_shared<TestHooks>())
-        , state(
-              std::make_shared<
-                  ConnectionState>(1, 65536, kOutboundMax, kMaxOps, sealed, std::shared_ptr<ReclaimRecord>{}, hooks))
-    {
-        std::uint64_t id = 0;
-        BOOST_REQUIRE_MESSAGE(!state->SubmitWrite(std::string(kOpBytes, 'A'), id), "op1 接纳失败");
-        op1 = id;
-        BOOST_REQUIRE_MESSAGE(!state->SubmitWrite(std::string(kOpBytes, 'B'), id), "op2 接纳失败");
-        op2 = id;
-    }
-
-    std::vector<CompletedWrite> drain()
-    {
-        std::vector<CompletedWrite> out;
-        CompletedWrite item;
-        while (state->TryPopTerminal(item)) {
-            out.push_back(item);
-        }
-        return out;
-    }
-};
-
-/** 确定性编排（所有线程在返回前均已 join，exit_fn 抛异常时也会放行 owner
- * 并 join，不挂起测试进程）：
- * 1. holder 线程跑 PumpWrites(1 轮)，sink 在第 1 次调用内阻塞（此时 holder 持写锁）；
- * 2. owner 线程跑 TryPumpWrites，观测 lock_busy 并登记 retry；
- * 3. 释放 holder，holder 解锁并接手 retry（唤醒 owner），写完 op1 后结束；
- * 4. 执行 exit_fn（测试线程，此时写锁已空闲；标签由 exit_fn 自行设置）；
- * 5. 放行 owner 重试，owner 必取得空闲锁并继续推进。
- *
- * exit_fn 返回出口期内弹出的终态。返回 owner 的首次与重试结果。 */
-struct DanceResult {
-    ConnectionState::SendResult first;
-    ConnectionState::SendResult second;
-    bool first_busy{false};
-    ExitExpectation exit_outcome;
-};
-
-DanceResult RunDance(
-    std::shared_ptr<ConnectionState> state,
-    MockSink& sink,
-    const std::function<ExitExpectation()>& exit_fn)
-{
-    std::atomic<bool> busy_seen{false};
-    ConnectionState::SendResult first{};
-    ConnectionState::SendResult second{};
-    ExitExpectation exit_outcome;
-
-    std::mutex go_mx;
-    std::condition_variable go_cv;
-    bool go = false;
-    auto go_wait = [&]() {
-        std::unique_lock<std::mutex> lk(go_mx);
-        go_cv.wait(lk, [&] { return go; });
-    };
-
-    struct GoReleaser {
-        std::mutex* mx;
-        std::condition_variable* cv;
-        bool* go;
-
-        ~GoReleaser()
-        {
-            std::lock_guard<std::mutex> lk(*mx);
-            *go = true;
-            cv->notify_all();
-        }
-    } go_releaser{&go_mx, &go_cv, &go};
-
-    std::thread holder_thread([&] { state->PumpWrites(1, kByteBudget, sink); });
-    WaitUntil([&] { return sink.in_block(); }, kWait); // holder 持写锁阻塞在 sink 内
-
-    std::thread owner_thread([&] {
-        first = state->TryPumpWrites(kMaxRounds, kByteBudget, sink);
-        busy_seen.store(first.lock_busy);
-        go_wait();
-        second = state->TryPumpWrites(kMaxRounds, kByteBudget, sink);
-    });
-    WaitUntil([&] { return busy_seen.load(); }, kWait); // owner 观测到忙并登记 retry
-
-    sink.release();                                     // holder 解锁，接手 retry，写完 op1
-    if (holder_thread.joinable()) {
-        holder_thread.join();
-    }
-    try {
-        exit_outcome = exit_fn(); // 测试线程执行持锁出口（写锁已空闲）
-    } catch (...) {
-
-        /**
-         * 出口内断言失败时先放行并 join owner，不能让异常穿过 joinable std::thread。
-         */
-        {
-            std::lock_guard<std::mutex> lk(go_mx);
-            go = true;
-        }
-        go_cv.notify_all();
-        if (owner_thread.joinable()) {
-            owner_thread.join();
-        }
-        throw;
-    }
-    // 必须在 join owner 之前放行，否则与 owner_thread.join() 互锁死锁。
-    {
-        std::lock_guard<std::mutex> lk(go_mx);
-        go = true;
-    }
-    go_cv.notify_all();
-    if (owner_thread.joinable()) {
-        owner_thread.join();
-    }
-    // GoReleaser 析构时 go 已为 true，无副作用。
-
-    return {first, second, busy_seen.load(), std::move(exit_outcome)};
-}
-
-bool IsOk(const std::error_code& error)
-{
-    return !error;
-}
-
-const std::error_code kOpCanceled = std::make_error_code(std::errc::operation_canceled);
-
-bool IsCanceled(const std::error_code& error)
-{
-    return error == kOpCanceled;
-}
-
-std::vector<std::tuple<std::uint64_t, std::size_t, std::error_code>> Project(const std::vector<CompletedWrite>& terms)
-{
-    std::vector<std::tuple<std::uint64_t, std::size_t, std::error_code>> out;
-    out.reserve(terms.size());
-    for (const auto& t : terms) {
-        out.emplace_back(t.id, t.sent, t.error);
-    }
-    return out;
-}
-
-void ArmTryLockBusy(HookCounters& c, std::shared_ptr<TestHooks> hooks)
-{
-    hooks->Arm(HookPoint::AfterWriteTryLockBusy, [&c] { c.try_lock_busy.fetch_add(1); }, false);
-}
-
-void ArmUnlockBeforeRetry(HookCounters& c, std::shared_ptr<TestHooks> hooks, std::atomic<std::size_t>& current_tag)
-{
-    hooks->Arm(
-        HookPoint::AfterWriteUnlockBeforeRetry,
-        [&c, &current_tag] {
-            c.unlock_before_retry.fetch_add(1);
-            const auto tag = current_tag.load();
-            if (tag != TagNone) {
-                c.tagged_unlocks.fetch_add(1);
-                c.last_unlock_tag.store(tag);
-            }
-        },
-        false);
-}
-
-/** 持有者线程若在轮间屏障等待，提前 THROW 时先放行再 join，避免 joinable
- * std::thread 析构终止进程；正常路径已显式 join，析构时只做幂等放行。 */
-class RoundGateJoiner {
-public:
-    RoundGateJoiner(std::thread& thread, std::mutex& mutex, std::condition_variable& cv, bool& go)
-        : m_thread(thread)
-        , m_mutex(mutex)
-        , m_cv(cv)
-        , m_go(go)
-    {
-    }
-
-    ~RoundGateJoiner()
-    {
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_go = true;
-        }
-        m_cv.notify_all();
-        if (m_thread.joinable()) {
-            m_thread.join();
-        }
-    }
-
-    RoundGateJoiner(const RoundGateJoiner&) = delete;
-    RoundGateJoiner& operator=(const RoundGateJoiner&) = delete;
-
-private:
-    std::thread& m_thread;
-    std::mutex& m_mutex;
-    std::condition_variable& m_cv;
-    bool& m_go;
-};
-
-} // namespace
-
-BOOST_AUTO_TEST_SUITE(net_s7_write_lock)
-
-/** (1) 先序：owner try_lock 先见忙。holder 持锁阻塞，owner 首次 try_lock 失败
- * 并登记 retry；holder 解锁接手 retry 后，owner 重试取得空闲锁并继续推进。
- * 期望：全部 6000 字节送达，op1/op2 各恰一次终态且全成功，try_lock_busy 仅一次，
- * 不重复泵出错。 */
-BOOST_AUTO_TEST_CASE(try_busy_retry_delivers_all)
-{
-    Fixture f;
-    MockSink sink(1, true); // holder 第 1 次 sendmsg 阻塞，持写锁
-    HookCounters counters;
-    std::atomic<std::size_t> current_tag{TagNone};
-    ArmTryLockBusy(counters, f.hooks);
-    ArmUnlockBeforeRetry(counters, f.hooks, current_tag);
-
-    auto dance = RunDance(f.state, sink, []() -> ExitExpectation { return {}; });
-
-    BOOST_REQUIRE_MESSAGE(dance.first_busy, "首次 try_lock 应失败并登记 retry");
-    BOOST_REQUIRE_MESSAGE(!dance.second.lock_busy, "holder 解锁接手 retry 后，owner 重试应取得空闲锁");
-    BOOST_REQUIRE_EQUAL(counters.try_lock_busy.load(), 1);
-    BOOST_REQUIRE_EQUAL(sink.total_bytes(), 2 * kOpBytes);
-
-    auto terms = f.drain();
-    BOOST_REQUIRE_EQUAL(terms.size(), 2);
-    std::map<std::uint64_t, CompletedWrite> by_id;
-    for (const auto& t : terms) {
-        by_id.emplace(t.id, t);
-    }
-    BOOST_REQUIRE_EQUAL(by_id.size(), 2);
-    BOOST_REQUIRE(by_id.count(f.op1) && by_id[f.op1].sent == kOpBytes && IsOk(by_id[f.op1].error));
-    BOOST_REQUIRE(by_id.count(f.op2) && by_id[f.op2].sent == kOpBytes && IsOk(by_id[f.op2].error));
-    BOOST_TEST_MESSAGE(
-        "SENT_BYTES=" << sink.total_bytes() << " TERMINALS=" << terms.size()
-                      << " TRY_LOCK_BUSY=" << counters.try_lock_busy.load()
-                      << " UNLOCK_BEFORE_RETRY=" << counters.unlock_before_retry.load());
-}
-
-/** (1) 后序：owner 注册 retry 时已晚于某次解锁（该次解锁看到 retry=false）。
- * 先由 holder 不带争用地完成一轮，再进入争用窗口；owner 首次 try_lock 仍失败，
- * 后续由下一持锁者解锁接手，重试必成功。 */
-BOOST_AUTO_TEST_CASE(uncontended_try_succeeds_after_unlock)
-{
-    Fixture f;
-    MockSink immediate(0, false);
-
-    // holder0 不带争用地完成一轮：此时 retry 未被登记，其解锁不接手任何 retry。
-    {
-        std::thread h([&] { f.state->PumpWrites(1, kByteBudget, immediate); });
-        h.join();
-    }
-    BOOST_REQUIRE_EQUAL(immediate.total_bytes(), kByteBudget); // holder0 按 byte_budget 发送（op1 全部 + op2 部分）
-
-    HookCounters counters;
-    std::atomic<std::size_t> current_tag{TagNone};
-    ArmTryLockBusy(counters, f.hooks);
-    ArmUnlockBeforeRetry(counters, f.hooks, current_tag);
-
-    MockSink sink(1, true);
-    auto dance = RunDance(f.state, sink, []() -> ExitExpectation { return {}; });
-
-    BOOST_REQUIRE_MESSAGE(dance.first_busy, "争用窗口内首次 try_lock 应失败");
-    BOOST_REQUIRE_MESSAGE(!dance.second.lock_busy, "置位晚于解锁后，owner 随后的 try_lock 必成功");
-    BOOST_REQUIRE_EQUAL(immediate.total_bytes() + sink.total_bytes(), 2 * kOpBytes);
-
-    auto terms = f.drain();
-    BOOST_REQUIRE_EQUAL(terms.size(), 2);
-    bool ok1 = false, ok2 = false;
-    for (const auto& t : terms) {
-        if (t.id == f.op1 && t.sent == kOpBytes && IsOk(t.error)) {
-            ok1 = true;
-        }
-        if (t.id == f.op2 && t.sent == kOpBytes && IsOk(t.error)) {
-            ok2 = true;
-        }
-    }
-    BOOST_REQUIRE_MESSAGE(ok1 && ok2, "两条写均须恰一次成功终态");
-}
-
-/** (1) 三方：两个先后持锁者，每次 owner try_lock 失败后，均由随后解锁的
- * 持锁者接手 retry（retry 不丢）。期望观测 2 次 lock_busy，最终全部送达。 */
-BOOST_AUTO_TEST_CASE(two_contentions_next_holder_claims)
-{
-    Fixture f;
-    MockSink sink1(1, true);
-    MockSink sink2(1, true);
-    HookCounters counters;
-    std::atomic<std::size_t> current_tag{TagNone};
-    ArmTryLockBusy(counters, f.hooks);
-
-    // H1 阻塞；owner try #1 失败（sink1 被 owner 复用，但 try 在发送前即失败）。
-    std::thread h1([&] { f.state->PumpWrites(1, kByteBudget, sink1); });
-    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return sink1.in_block(); }, kWait), "H1 未进入阻塞窗口");
-    ConnectionState::SendResult r1{};
-    std::atomic<bool> o1done{false};
-    std::thread o1([&] {
-        r1 = f.state->TryPumpWrites(kMaxRounds, kByteBudget, sink1);
-        o1done.store(true);
-    });
-    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return o1done.load(); }, kWait), "owner try #1 未返回");
-    BOOST_REQUIRE_MESSAGE(r1.lock_busy, "owner try #1 应失败并登记 retry");
-
-    // H1 解锁接手 retry。
-    sink1.release();
-    h1.join();
-
-    // H2 又持锁阻塞；owner try #2 又失败（retry 再次被登记）。
-    std::thread h2([&] { f.state->PumpWrites(1, kByteBudget, sink2); });
-    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return sink2.in_block(); }, kWait), "H2 未进入阻塞窗口");
-    ConnectionState::SendResult r2{};
-    std::atomic<bool> o2done{false};
-    std::thread o2([&] {
-        r2 = f.state->TryPumpWrites(kMaxRounds, kByteBudget, sink2);
-        o2done.store(true);
-    });
-    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return o2done.load(); }, kWait), "owner try #2 未返回");
-    BOOST_REQUIRE_MESSAGE(r2.lock_busy, "owner try #2 应因 H2 占锁而失败");
-
-    // H2 解锁接手 retry；owner try #3 取得空闲锁。
-    sink2.release();
-    h2.join();
-    if (o1.joinable()) {
-        o1.join();
-    }
-    if (o2.joinable()) {
-        o2.join();
-    }
-    ConnectionState::SendResult r3 = f.state->TryPumpWrites(kMaxRounds, kByteBudget, sink1);
-    BOOST_REQUIRE_MESSAGE(!r3.lock_busy, "owner try #3 应取得空闲锁");
-
-    BOOST_REQUIRE_EQUAL(counters.try_lock_busy.load(), 2);
-    BOOST_REQUIRE_EQUAL(sink1.total_bytes() + sink2.total_bytes(), 2 * kOpBytes);
-
-    auto terms = f.drain();
-    BOOST_REQUIRE_EQUAL(terms.size(), 2);
-    bool ok1 = false, ok2 = false;
-    for (const auto& t : terms) {
-        if (t.id == f.op1 && t.sent == kOpBytes && IsOk(t.error)) {
-            ok1 = true;
-        }
-        if (t.id == f.op2 && t.sent == kOpBytes && IsOk(t.error)) {
-            ok2 = true;
-        }
-    }
-    BOOST_REQUIRE_MESSAGE(ok1, "op1 未恰一次成功终态");
-    BOOST_REQUIRE_MESSAGE(ok2, "op2 未恰一次成功终态");
-    BOOST_TEST_MESSAGE(
-        "TRY_LOCK_BUSY=" << counters.try_lock_busy.load()
-                         << " SENT_BYTES=" << sink1.total_bytes() + sink2.total_bytes());
-}
-
-/** (2) 每个持锁出口的解锁均经过 retry-claim 点（_UnlockWrite），且出口执行后
- * owner 重试仍能继续推进（唤醒不丢失）。对每个出口：fresh state，holder 阻塞
- * 写 op1、owner 登记 retry、holder 解锁接手、执行出口、owner 重试推进。 */
-struct ExitSpec {
-    const char* name;
-    std::size_t tag;
-    std::size_t expect_exit_unlocks; // 该出口自身的解锁次数（1 或 2，作文档）
-    std::size_t expect_total_bytes;  // 所有泵结束后 sink 累计送达字节
-    std::function<ExitExpectation(Fixture&)> fn;
-};
-
-BOOST_AUTO_TEST_CASE(every_locked_exit_passes_retry_point)
-{
-    std::vector<ExitSpec> specs = {
-        {"SubmitWrite",
-         TagSubmitWrite,
-         1,
-         8000,
-         [](Fixture& fx) -> ExitExpectation {
-             std::uint64_t id = 0;
-             BOOST_REQUIRE_MESSAGE(!fx.state->SubmitWrite(std::string(2000, 'C'), id), "op3 接纳失败");
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}, {id, 2000, {}}}};
-         }},
-        {"CancelWrite",
-         TagCancelWrite,
-         1,
-         4000,
-         [](Fixture& fx) -> ExitExpectation {
-             WriteWait waiter{};
-             auto result = fx.state->CancelWrite(fx.op2, waiter, kOpCanceled);
-             BOOST_REQUIRE_EQUAL(std::get<0>(result), 0);
-             // waiter 为空时返回值不承载错误，终态队列才是权威（下方 expected 已断言）。
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, 1000, kOpCanceled}}};
-         }},
-        {"QueryWrite",
-         TagQueryWrite,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             (void)fx.state->QueryWrite(WriteWait{});
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"TryPopTerminal",
-         TagTryPopTerminal,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             CompletedWrite item;
-             bool popped = fx.state->TryPopTerminal(item);
-             BOOST_REQUIRE_MESSAGE(popped, "应弹出 op1 终态");
-             return ExitExpectation{{item}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"DrainTerminal",
-         TagDrainTerminal,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             return ExitExpectation{fx.state->DrainTerminal(), {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"HasPendingWrites",
-         TagHasPendingWrites,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             (void)fx.state->HasPendingWrites();
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"ActiveOpCount",
-         TagActiveOpCount,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             (void)fx.state->ActiveOpCount();
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"CanAcceptWrite",
-         TagCanAcceptWrite,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             (void)fx.state->CanAcceptWrite(1);
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"RequestClose",
-         TagRequestClose,
-         1,
-         4000,
-         [](Fixture& fx) -> ExitExpectation {
-             fx.state->RequestClose({});
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, 1000, kOpCanceled}}};
-         }},
-        {"MarkClosed",
-         TagMarkClosed,
-         2,
-         4000,
-         [](Fixture& fx) -> ExitExpectation {
-             fx.state->MarkClosed(kOpCanceled);
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, 1000, kOpCanceled}}};
-         }},
-        {"Closed",
-         TagClosed,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             (void)fx.state->Closed();
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"CloseReason",
-         TagCloseReason,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             (void)fx.state->CloseReason();
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"Acceptance",
-         TagAcceptance,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             (void)fx.state->Acceptance();
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-        {"LastWriteError",
-         TagLastWriteError,
-         1,
-         6000,
-         [](Fixture& fx) -> ExitExpectation {
-             (void)fx.state->LastWriteError(nullptr);
-             return ExitExpectation{{}, {{fx.op1, kOpBytes, {}}, {fx.op2, kOpBytes, {}}}};
-         }},
-    };
-
-    for (const auto& spec : specs) {
-        Fixture f;
-        MockSink sink(1, true);
-        HookCounters counters;
-        std::atomic<std::size_t> current_tag{TagNone};
-        ArmTryLockBusy(counters, f.hooks);
-        ArmUnlockBeforeRetry(counters, f.hooks, current_tag);
-
-        std::size_t tagged_before = 0;
-        std::size_t tagged_after_exit = 0;
-        auto tagged_fn = [&, spec = &spec]() -> ExitExpectation {
-            tagged_before = counters.tagged_unlocks.load();
-            current_tag.store(spec->tag);
-
-            /**
-             * 出口返回（或抛出）即清 tag，之后 owner 的解锁不得再被计入或覆盖标签。
-             */
-            struct ResetTag {
-                std::atomic<std::size_t>& tag;
-                ~ResetTag() { tag.store(TagNone); }
-            } reset{current_tag};
-            auto outcome = spec->fn(f);
-            tagged_after_exit = counters.tagged_unlocks.load();
-            return outcome;
-        };
-
-        auto dance = RunDance(f.state, sink, tagged_fn);
-
-        BOOST_REQUIRE_MESSAGE(dance.first_busy, std::string(spec.name) + ": 首次 try_lock 应失败");
-        BOOST_REQUIRE_MESSAGE(!dance.second.lock_busy, std::string(spec.name) + ": 出口后 owner 重试应取得空闲锁");
-        BOOST_REQUIRE_MESSAGE(
-            tagged_after_exit - tagged_before >= spec.expect_exit_unlocks,
-            std::string(spec.name) + ": 出口自身应带标签解锁");
-        BOOST_REQUIRE_MESSAGE(
-            static_cast<int>(counters.last_unlock_tag.load()) == static_cast<int>(spec.tag),
-            std::string(spec.name) + ": 出口解锁的标签应与被测出口一致");
-
-        /**
-         * 标签已在出口内清除：owner 随后的解锁不得再计入同一标签。
-         */
-        BOOST_REQUIRE_EQUAL(counters.tagged_unlocks.load(), tagged_after_exit);
-        BOOST_REQUIRE_EQUAL(counters.try_lock_busy.load(), 1);
-        BOOST_REQUIRE_EQUAL(sink.total_bytes(), spec.expect_total_bytes);
-        BOOST_REQUIRE_MESSAGE(
-            counters.unlock_before_retry.load() >= 2,
-            std::string(spec.name) + ": holder 与出口均应解锁并经过 retry 点");
-
-        auto terms = f.drain();
-        auto all = Project(dance.exit_outcome.popped);
-        auto rest = Project(terms);
-        all.insert(all.end(), rest.begin(), rest.end());
-        BOOST_REQUIRE_MESSAGE(
-            all.size() == dance.exit_outcome.expected.size(), std::string("终态数量不符：") + spec.name);
-        std::sort(all.begin(), all.end());
-        std::vector<decltype(dance.exit_outcome.expected)::value_type> expected = dance.exit_outcome.expected;
-        std::sort(expected.begin(), expected.end());
-        BOOST_REQUIRE_MESSAGE(
-            std::equal(all.begin(), all.end(), expected.begin()), std::string("终态内容不符：") + spec.name);
-
-        BOOST_TEST_MESSAGE("EXIT=" << spec.name << " SENT_BYTES=" << sink.total_bytes() << " TERMINALS=" << all.size());
-    }
-}
-
-/** (3) 轮间 CancelWrite/超时撤销：撤销尚未发送的 op，返回 n=0 作为终值，
- * 且与对端实收（sink 实收）一致。 */
-BOOST_AUTO_TEST_CASE(cancel_between_rounds_terminal_zero)
-{
-    auto sealed = std::make_shared<std::atomic<bool>>(false);
-    auto hooks = std::make_shared<TestHooks>();
-    auto state = std::make_shared<ConnectionState>(
-        1, 65536, kOutboundMax, kMaxOps, sealed, std::shared_ptr<ReclaimRecord>{}, hooks);
-    std::uint64_t op1 = 0, op2 = 0;
-    BOOST_REQUIRE_MESSAGE(!state->SubmitWrite(std::string(kOpBytes, 'A'), op1), "op1 接纳失败");
-    WriteWait op2_waiter{};
-    BOOST_REQUIRE_MESSAGE(!state->SubmitWrite(std::string(kOpBytes, 'B'), op2, &op2_waiter), "op2 接纳失败");
-    MockSink sink(0, false, kOpBytes); // 每次仅投递一个 op（3000 字节），制造部分发送
-
-    std::atomic<bool> at_round1{false};
-    std::mutex r1_mx;
-    std::condition_variable r1_cv;
-    bool r1_go = false;
-    hooks->Arm(
-        HookPoint::BetweenWriteRounds,
-        [&] {
-            at_round1.store(true);
-            std::unique_lock<std::mutex> lk(r1_mx);
-            r1_cv.wait(lk, [&] { return r1_go; });
-        },
-        false);
-
-    std::thread holder([&] { state->PumpWrites(10, kByteBudget, sink); });
-    RoundGateJoiner joiner(holder, r1_mx, r1_cv, r1_go);
-    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return at_round1.load(); }, kWait), "holder 未到达第 1 轮屏障");
-
-    // 轮间撤销 op2（尚未发送）：n 必为 0，与对端实收一致。
-    WriteWait waiter{};
-    auto result = state->CancelWrite(op2, waiter, kOpCanceled);
-    BOOST_REQUIRE_EQUAL(std::get<0>(result), 0);
-    // waiter 为空时返回值不承载错误，终态队列才是权威（下方 expected 已断言）。
-    // waiter 为空时返回值不承载错误，终态队列已断言 n=0、canceled。
-
-    {
-        std::lock_guard<std::mutex> lk(r1_mx);
-        r1_go = true;
-    }
-    r1_cv.notify_all();
-    holder.join();
-
-    // 对端仅实收 op1（3000 字节），op2 一字节未收。
-    BOOST_REQUIRE_EQUAL(sink.total_bytes(), kOpBytes);
-    std::vector<CompletedWrite> terms;
-    CompletedWrite item;
-    while (state->TryPopTerminal(item)) {
-        terms.push_back(item);
-    }
-    BOOST_REQUIRE_EQUAL(terms.size(), 2);
-    bool ok1 = false, revoked = false;
-    for (const auto& t : terms) {
-        if (t.id == op1 && t.sent == kOpBytes && IsOk(t.error)) {
-            ok1 = true;
-        }
-        if (t.id == op2 && t.sent == 0 && IsCanceled(t.error)) {
-            revoked = true;
-        }
-    }
-    BOOST_REQUIRE_MESSAGE(ok1 && revoked, "op1 全部送达，op2 撤销为终值 n=0");
-    BOOST_TEST_MESSAGE("SENT_BYTES=" << sink.total_bytes() << " TERMINALS=" << terms.size());
-}
-
-/** (3) 部分发送后的轮间撤销：n 必为已发前缀（1000 字节），等于对端实际收到的
- * 字节；剩余后缀被撤出，不再下发。 */
-BOOST_AUTO_TEST_CASE(cancel_partial_sent_terminal_prefix)
-{
-    auto sealed = std::make_shared<std::atomic<bool>>(false);
-    auto hooks = std::make_shared<TestHooks>();
-    auto state = std::make_shared<ConnectionState>(
-        1, 65536, kOutboundMax, kMaxOps, sealed, std::shared_ptr<ReclaimRecord>{}, hooks);
-    std::uint64_t op1 = 0, op2 = 0;
-    WriteWait op1_waiter{};
-    BOOST_REQUIRE_MESSAGE(!state->SubmitWrite(std::string(kOpBytes, 'A'), op1, &op1_waiter), "op1 接纳失败");
-    BOOST_REQUIRE_MESSAGE(!state->SubmitWrite(std::string(kOpBytes, 'B'), op2), "op2 接纳失败");
-    MockSink sink(0, false, 1000); // 每次仅投递 1000 字节，制造部分发送
-
-    std::atomic<bool> at_round1{false};
-    std::mutex r1_mx;
-    std::condition_variable r1_cv;
-    bool r1_go = false;
-    hooks->Arm(
-        HookPoint::BetweenWriteRounds,
-        [&] {
-            at_round1.store(true);
-            std::unique_lock<std::mutex> lk(r1_mx);
-            r1_cv.wait(lk, [&] { return r1_go; });
-        },
-        false);
-
-    std::thread holder([&] { state->PumpWrites(10, kByteBudget, sink); });
-    RoundGateJoiner joiner(holder, r1_mx, r1_cv, r1_go);
-    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return at_round1.load(); }, kWait), "holder 未到达第 1 轮屏障");
-
-    // op1 已发 1000 字节：撤销 op1 返回 n=1000（已发前缀，终值）。
-    auto result = state->CancelWrite(op1, op1_waiter, kOpCanceled);
-    BOOST_REQUIRE_EQUAL(std::get<0>(result), 1000);
-    // waiter 为空时返回值不承载错误，终态队列才是权威（下方 expected 已断言）。
-    BOOST_REQUIRE_MESSAGE(op1_waiter.sent == 1000 && op1_waiter.error == kOpCanceled, "等待者可见的 n 与终值应一致");
-
-    {
-        std::lock_guard<std::mutex> lk(r1_mx);
-        r1_go = true;
-    }
-    r1_cv.notify_all();
-    holder.join();
-
-    // 1000（op1 已发前缀，对端已收）+ 3000（op2 全量）= 4000，op1 后续字节不再下发。
-    BOOST_REQUIRE_EQUAL(sink.total_bytes(), 1000 + kOpBytes);
-    std::vector<CompletedWrite> terms;
-    CompletedWrite item;
-    while (state->TryPopTerminal(item)) {
-        terms.push_back(item);
-    }
-    BOOST_REQUIRE_EQUAL(terms.size(), 2);
-    bool revoked_prefix = false, op2_ok = false;
-    for (const auto& t : terms) {
-        if (t.id == op1 && t.sent == 1000 && IsCanceled(t.error)) {
-            revoked_prefix = true;
-        }
-        if (t.id == op2 && t.sent == kOpBytes && IsOk(t.error)) {
-            op2_ok = true;
-        }
-    }
-    BOOST_REQUIRE_MESSAGE(revoked_prefix && op2_ok, "op1 终值为已发前缀，op2 全部送达");
-    BOOST_TEST_MESSAGE("SENT_BYTES=" << sink.total_bytes() << " TERMINALS=" << terms.size());
-}
-
-/** (4) 轮数/字节预算与 fairness：单次泵受 max_rounds 与 byte_budget 双重约束，
- * 余额留待下一轮；contention 后 owner 重试仍推进完全部未发数据。 */
-BOOST_AUTO_TEST_CASE(rounds_byte_budget_and_fairness)
-{
-    // (a) 字节预算：单次泵不得超预算，余额留待下一轮。
-    {
-        Fixture f;
-        MockSink sink(0, false);
-        auto r = f.state->PumpWrites(10, kOpBytes, sink);
-        BOOST_REQUIRE_EQUAL(r.bytes, kOpBytes);            // 仅 op1
-        BOOST_REQUIRE_EQUAL(sink.call_count(), 1);         // 1 轮
-        BOOST_REQUIRE_EQUAL(f.state->ActiveOpCount(), 1u); // op2 仍在途
-        r = f.state->PumpWrites(10, kOpBytes, sink);
-        BOOST_REQUIRE_EQUAL(r.bytes, kOpBytes);            // 仅 op2
-        BOOST_REQUIRE_EQUAL(f.state->ActiveOpCount(), 0u);
-        auto terms = f.drain();
-        BOOST_REQUIRE_EQUAL(terms.size(), 2);
-        for (const auto& t : terms) {
-            BOOST_REQUIRE_MESSAGE(IsOk(t.error) && t.sent == kOpBytes, "每条写须恰一次成功终态");
-        }
-    }
-    // (b) 轮数上限：三个 3000 字节大写连续在环中，两轮各发一个，第三个留至下一轮。
-    {
-        auto sealed2 = std::make_shared<std::atomic<bool>>(false);
-        auto hooks2 = std::make_shared<TestHooks>();
-        auto bs = std::make_shared<ConnectionState>(
-            1, 65536, kOutboundMax, kMaxOps, sealed2, std::shared_ptr<ReclaimRecord>{}, hooks2);
-        std::uint64_t b1 = 0, b2 = 0, b3 = 0;
-        BOOST_REQUIRE_MESSAGE(!bs->SubmitWrite(std::string(kOpBytes, 'X'), b1), "b1 接纳失败");
-        BOOST_REQUIRE_MESSAGE(!bs->SubmitWrite(std::string(kOpBytes, 'Y'), b2), "b2 接纳失败");
-        BOOST_REQUIRE_MESSAGE(!bs->SubmitWrite(std::string(kOpBytes, 'Z'), b3), "b3 接纳失败");
-        MockSink sink(0, false);
-        auto r = bs->PumpWrites(2, kOpBytes, sink);
-        BOOST_REQUIRE_EQUAL(sink.call_count(), 1);    // 第 1 轮发 op1（预算耗尽）
-        BOOST_REQUIRE_EQUAL(r.bytes, kOpBytes);       // op1
-        BOOST_REQUIRE_EQUAL(bs->ActiveOpCount(), 2u); // op2、op3 仍在途
-        r = bs->PumpWrites(2, kOpBytes, sink);
-        BOOST_REQUIRE_EQUAL(sink.call_count(), 2);    // 第 2 轮发 op2
-        BOOST_REQUIRE_EQUAL(r.bytes, kOpBytes);       // op2
-        BOOST_REQUIRE_EQUAL(bs->ActiveOpCount(), 1u); // op3 仍在途
-        r = bs->PumpWrites(2, kOpBytes, sink);
-        BOOST_REQUIRE_EQUAL(sink.call_count(), 3);    // 第 3 轮发 op3
-        BOOST_REQUIRE_EQUAL(r.bytes, kOpBytes);       // op3
-        std::vector<CompletedWrite> bterms;
-        CompletedWrite bi;
-        while (bs->TryPopTerminal(bi)) {
-            bterms.push_back(bi);
-        }
-        BOOST_REQUIRE_EQUAL(bterms.size(), 3);
-        for (const auto& t : bterms) {
-            BOOST_REQUIRE_MESSAGE(IsOk(t.error) && t.sent == kOpBytes, "每条大写须恰一次成功终态");
-        }
-    }
-    // (c) 竞争后 fairness：holder 阻塞后 owner 重试仍推进完全部未发数据。
-    {
-        auto sealed2 = std::make_shared<std::atomic<bool>>(false);
-        auto hooks2 = std::make_shared<TestHooks>();
-        auto bs = std::make_shared<ConnectionState>(
-            1, 5000, kOutboundMax, kMaxOps, sealed2, std::shared_ptr<ReclaimRecord>{}, hooks2);
-        std::uint64_t b1 = 0, b2 = 0, b3 = 0;
-        BOOST_REQUIRE_MESSAGE(!bs->SubmitWrite(std::string(kBigOpBytes, 'X'), b1), "b1 接纳失败");
-        BOOST_REQUIRE_MESSAGE(!bs->SubmitWrite(std::string(kBigOpBytes, 'Y'), b2), "b2 接纳失败");
-        BOOST_REQUIRE_MESSAGE(!bs->SubmitWrite(std::string(kBigOpBytes, 'Z'), b3), "b3 接纳失败");
-        MockSink sink(1, true);
-        HookCounters counters;
-        std::atomic<std::size_t> current_tag{TagNone};
-        ArmTryLockBusy(counters, hooks2);
-        ArmUnlockBeforeRetry(counters, hooks2, current_tag);
-
-        std::thread h([&] { bs->PumpWrites(1, kByteBudget, sink); });
-        BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return sink.in_block(); }, kWait), "holder 未进入阻塞窗口");
-        ConnectionState::SendResult r1{};
-        std::atomic<bool> odone{false};
-        std::thread o([&] {
-            r1 = bs->TryPumpWrites(kMaxRounds, kByteBudget, sink);
-            odone.store(true);
-        });
-        BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return odone.load(); }, kWait), "owner 试 #1 未返回");
-        BOOST_REQUIRE_MESSAGE(r1.lock_busy, "owner 试 #1 应失败并登记 retry");
-
-        sink.release();
-        h.join();
-        if (o.joinable()) {
-            o.join();
-        }
-
-        ConnectionState::SendResult r2 = bs->TryPumpWrites(kMaxRounds, kOutboundMax, sink);
-        BOOST_REQUIRE_MESSAGE(!r2.lock_busy, "owner 重试应取得空闲锁并继续推进");
-        BOOST_REQUIRE_EQUAL(counters.try_lock_busy.load(), 1);
-        BOOST_REQUIRE_EQUAL(sink.total_bytes(), 3 * kBigOpBytes);
-
-        std::vector<CompletedWrite> bterms;
-        CompletedWrite bi;
-        while (bs->TryPopTerminal(bi)) {
-            bterms.push_back(bi);
-        }
-        BOOST_REQUIRE_EQUAL(bterms.size(), 3);
-        for (const auto& t : bterms) {
-            BOOST_REQUIRE_MESSAGE(IsOk(t.error) && t.sent == kBigOpBytes, "每条大写须恰一次成功终态");
-        }
-        BOOST_TEST_MESSAGE("TRY_LOCK_BUSY=" << counters.try_lock_busy.load() << " SENT_BYTES=" << sink.total_bytes());
-    }
-}
-
-BOOST_AUTO_TEST_SUITE_END()
-
-/* ======================================================================
- * (5) 选择器 counts 复用：并发 connect 安全（Engine 层，真实 loopback）。
- * 多客户端并发建连，每条 connect 必被分配到有效 owner 并被完整计入，
- * 不崩溃、不丢连接。算法层面的“复用后结果与改前一致”由
- * Test_net_primitives load_balancing 组的纯单元测试覆盖。
- * ====================================================================== */
-
-namespace {
 
 Address Loopback(int port)
 {
@@ -994,6 +218,39 @@ void StartRuntime(std::size_t workers)
     g_scheduler->Start();
 }
 
+co_ns::WaitOptions Until(std::chrono::milliseconds duration)
+{
+    return {std::chrono::steady_clock::now() + duration};
+}
+
+template <class F> auto StartCo(F run)
+{
+    using Result = std::invoke_result_t<F>;
+    auto promise = std::make_shared<std::promise<Result>>();
+    auto future = promise->get_future();
+    bool submitted = false;
+    bbtco_noexcept(&submitted) [promise, run = std::move(run)]() mutable {
+        try {
+            if constexpr (std::is_void_v<Result>) {
+                run();
+                promise->set_value();
+            } else {
+                promise->set_value(run());
+            }
+        } catch (...) {
+            promise->set_exception(std::current_exception());
+        }
+    };
+    BOOST_REQUIRE(submitted);
+    return future;
+}
+
+template <class T> T Take(std::future<T>& future)
+{
+    BOOST_REQUIRE(future.wait_for(7s) == std::future_status::ready);
+    return future.get();
+}
+
 EngineConfig ServerConfig(const Address& listen)
 {
     EngineConfig config;
@@ -1002,23 +259,6 @@ EngineConfig ServerConfig(const Address& listen)
     config.options.num_event_loop = 1;
     return config;
 }
-
-struct StoreHandler : RawHandler {
-    std::atomic<int> accepted{0};
-    std::mutex mutex;
-    std::shared_ptr<Connection> stored;
-
-    void OnAccept(Connection connection) override
-    {
-        accepted.fetch_add(1);
-        std::lock_guard<std::mutex> lock(mutex);
-        stored = std::make_shared<Connection>(connection);
-    }
-
-    void OnRead(Connection) override {}
-
-    void OnClose(Connection, std::error_code) override {}
-};
 
 struct EngineRunner {
     Engine& engine;
@@ -1040,6 +280,29 @@ struct EngineRunner {
     }
 
     ~EngineRunner() { CloseAndJoin(); }
+};
+
+struct StoreHandler : RawHandler {
+    std::atomic<int> accepted{0};
+    std::atomic<int> closed{0};
+    std::mutex mutex;
+    std::shared_ptr<Connection> stored;
+    std::vector<WriteResult> writes;
+
+    void OnAccept(std::shared_ptr<Connection> connection) override
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        stored = std::move(connection);
+        accepted.fetch_add(1, std::memory_order_release);
+    }
+
+    void OnWrite(std::shared_ptr<Connection>, WriteResult result) override
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        writes.push_back(result);
+    }
+
+    void OnClose(std::shared_ptr<Connection>, std::error_code) override { closed.fetch_add(1); }
 };
 
 NativeSocket ConnectClient(const Address& address, bool& ok)
@@ -1066,7 +329,763 @@ NativeSocket ConnectClient(const Address& address, bool& ok)
     return client;
 }
 
+std::size_t DrainPeer(NativeSocket& peer, std::string& acc)
+{
+    std::size_t added = 0;
+    for (;;) {
+        char buffer[65536];
+        const auto result = peer.Receive(buffer, sizeof(buffer));
+        if (result.bytes > 0) {
+            acc.append(buffer, result.bytes);
+            added += result.bytes;
+            continue;
+        }
+        return added;
+    }
+}
+
+bool WaitPeerBytes(NativeSocket& peer, std::string& acc, std::size_t target, std::chrono::milliseconds timeout)
+{
+    return WaitUntil(
+        [&] {
+            DrainPeer(peer, acc);
+            return acc.size() >= target;
+        },
+        timeout);
+}
+
+/**
+ * 单连接夹具：server engine + 一条真实 loopback 连接（写方向在服务端）。
+ */
+struct ConnFixture {
+    std::shared_ptr<StoreHandler> handler = std::make_shared<StoreHandler>();
+    Engine engine{handler};
+    EngineRunner runner;
+    std::shared_ptr<Connection> conn;
+    NativeSocket peer;
+    int fd{-1};
+
+    ConnFixture()
+        : runner(engine, PrepareConfig())
+    {
+        BOOST_REQUIRE_MESSAGE(
+            WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, kWait), "engine 未进入 Running");
+        std::vector<Address> addresses;
+        BOOST_REQUIRE(!engine.LocalAddresses(addresses));
+        BOOST_REQUIRE(!addresses.empty());
+        bool ok = false;
+        peer = ConnectClient(addresses[0], ok);
+        BOOST_REQUIRE(ok);
+        BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return handler->accepted.load() >= 1; }, kWait), "连接未交付");
+        {
+            std::lock_guard<std::mutex> lock(handler->mutex);
+            conn = handler->stored;
+        }
+        BOOST_REQUIRE(conn);
+        fd = EngineTestAccess::FirstConnectionFd(engine);
+        BOOST_REQUIRE(fd >= 0);
+    }
+
+    EngineConfig PrepareConfig()
+    {
+
+        /**
+         * Idle 阶段预装 hooks：连接创建时才持有同一 TestHooks。
+         */
+        EngineTestAccess::ClearConnectInjection(engine);
+        return ServerConfig(Loopback(0));
+    }
+
+    std::vector<WriteResult> Writes()
+    {
+        std::lock_guard<std::mutex> lock(handler->mutex);
+        return handler->writes;
+    }
+
+    std::size_t WriteCount()
+    {
+        std::lock_guard<std::mutex> lock(handler->mutex);
+        return handler->writes.size();
+    }
+};
+
+/**
+ * 钩子计数面：busy/解锁/dirty 唤醒，全部经 EngineTestAccess 武装。
+ */
+struct HookCounters {
+    std::atomic<int> try_lock_busy{0};
+    std::atomic<int> unlock_on_holder{0};
+    std::atomic<int> dirty_wake{0};
+    std::atomic<int> rounds{0};
+};
+
+/**
+ * AfterWriteUnlockBeforeRetry 与 AfterWriteTryLockBusy 都在全局 test_hooks 槽，
+ * 需要同时计数时用组合钩子一次武装。
+ */
+void ArmWriteHooks(Engine& engine, HookCounters& counters, std::thread::id* holder_id)
+{
+    EngineTestAccess::ArmHook(
+        engine, HookPoint::AfterWriteTryLockBusy, [&counters] { counters.try_lock_busy.fetch_add(1); }, false);
+    EngineTestAccess::ArmHook(
+        engine,
+        HookPoint::AfterWriteUnlockBeforeRetry,
+        [&counters, holder_id] {
+            if (holder_id != nullptr && std::this_thread::get_id() == *holder_id) {
+                counters.unlock_on_holder.fetch_add(1);
+            }
+        },
+        false);
+}
+
+void ArmDirtyHook(Engine& engine, HookCounters& counters)
+{
+    EngineTestAccess::ArmHook(
+        engine, HookPoint::AfterDirtyWeakLock, [&counters] { counters.dirty_wake.fetch_add(1); }, false);
+}
+
+/**
+ * 确定性竞争编排：
+ * 1. 先在线网关闭（预算 0，sendmsg 恒 EAGAIN）下提交种子写：泵受阻后挂在
+ * 写就绪回调链上持续尝试，保证 holder 持锁期间 owner 泵真实到达 trylock；
+ * 2. holder 线程执行 op，wrap 在成功取得写锁后停于闸门（真实持有写锁），
+ * owner 泵的 trylock 在窗口内必失败（busy 增加为进入交错的事实）；
+ * 3. 冻结窗口内重复采样：种子写零终态零字节，证明泵被真实排除；
+ * 4. 放行 holder，op 完成；返回窗口内观测。调用方随后放行线网验证送达。
+ * op 不在 holder 线程内做 Boost 断言（非线程安全）：结果经 out 回传主线程。
+ */
+struct ContentionOutcome {
+    int busy_in_window{0};
+    std::size_t writes_in_window{0};
+    std::size_t writes_before{0};
+    std::size_t peer_bytes_in_window{0};
+    int seed_dirty_baseline{0};
+    bool op_done{false};
+};
+
+template <class Op>
+ContentionOutcome RunContention(
+    ConnFixture& fx,
+    HookCounters& counters,
+    Op&& op,
+    std::thread::id& holder_id_out,
+    std::atomic<int>* dirty_counter = nullptr)
+{
+
+    /**
+     * 种子写挂起就绪链；线网在整个编排期间保持关闭。
+     * dirty/终态基线在种子提交完成后才取：归属窗口不含种子自身的提交唤醒
+     * 与其终态。
+     */
+    WireReset(fx.fd, 0);
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(64, 'a')));
+    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return g_send_calls.load() >= 1; }, kWait), "种子写未到达发送点");
+    BOOST_REQUIRE_EQUAL(g_wire_bytes.load(), 0u);
+
+    LockHoldGate gate;
+    ContentionOutcome outcome;
+    if (dirty_counter != nullptr) {
+        outcome.seed_dirty_baseline = dirty_counter->load();
+    }
+    std::atomic<bool> op_done{false};
+    const int busy_before = counters.try_lock_busy.load();
+
+    std::thread holder([&] {
+        g_lock_hold_gate = &gate;
+        op();
+        g_lock_hold_gate = nullptr;
+        op_done.store(true, std::memory_order_release);
+    });
+    holder_id_out = holder.get_id();
+    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return gate.entered.load(); }, kWait), "持锁线程未进入闸门");
+
+    /**
+     * 等 busy 真实发生：就绪链驱动的泵在持锁窗口内 try_lock 失败。
+     */
+    BOOST_REQUIRE_MESSAGE(
+        WaitUntil([&] { return counters.try_lock_busy.load() > busy_before; }, kWait),
+        "竞争窗口内未观测到 try_lock busy，交错未进入");
+
+    /* 冻结窗口重复采样：在途写被真实排除——终态不增、字节为零，不是单点巧合。 */
+    const std::size_t writes_before = fx.WriteCount();
+    for (int i = 0; i < 5; ++i) {
+        std::string acc;
+        DrainPeer(fx.peer, acc);
+        BOOST_REQUIRE_EQUAL(acc.size(), 0u);
+        BOOST_REQUIRE_EQUAL(fx.WriteCount(), writes_before);
+        std::this_thread::sleep_for(5ms);
+    }
+    outcome.busy_in_window = counters.try_lock_busy.load() - busy_before;
+    outcome.writes_in_window = fx.WriteCount() - writes_before;
+    outcome.writes_before = writes_before;
+    outcome.peer_bytes_in_window = 0;
+
+    gate.open.store(true, std::memory_order_release);
+    if (holder.joinable()) {
+        holder.join();
+    }
+    BOOST_REQUIRE_MESSAGE(!gate.timed_out.load(), "持锁闸门超时，交错不是真实观测");
+    outcome.op_done = op_done.load();
+    return outcome;
+}
+
+/**
+ * 纯查询持锁出口（不在线程内断言）。
+ */
+std::error_code ProbeLastWriteError(const std::shared_ptr<Connection>& conn)
+{
+    return conn->LastWriteError(nullptr);
+}
+
+bool IsOk(const std::error_code& error)
+{
+    return !error;
+}
+
+const std::error_code kOpCanceled = std::make_error_code(std::errc::operation_canceled);
+
+bool IsCanceled(const std::error_code& error)
+{
+    return error == kOpCanceled;
+}
+
 } // namespace
+
+BOOST_AUTO_TEST_SUITE(net_s7_write_lock)
+
+/**
+ * (1) 先序竞争：holder 持锁停留期间 owner 泵 try_lock 失败（busy 真实观测），
+ * 冻结窗口内零终态零字节；放行后提交的数据全部送达、逐写恰一次终态，
+ * 无丢失无重复。
+ */
+BOOST_AUTO_TEST_CASE(try_busy_retry_delivers_all)
+{
+    StartRuntime(2);
+    ConnFixture fx;
+    HookCounters counters;
+    std::thread::id holder_id;
+    ArmWriteHooks(fx.engine, counters, &holder_id);
+
+    /**
+     * 无争用基线：安静系统无 busy。
+     */
+    BOOST_REQUIRE_EQUAL(counters.try_lock_busy.load(), 0);
+
+    /*
+     * 交接 exchange 的唤醒（恰一次消费 retry）：种子写在竞争前已提交、
+     * holder 是纯查询，除交接外无其它 MarkDirty 来源。基线在种子提交完成后
+     * 取（outcome.seed_dirty），归属窗口不含种子自身的提交唤醒；dirty 增量
+     * 恰一次证明 retry 被置位并被交接消费，而不是从未登记或粘连重复。
+     */
+    HookCounters dirty_counters;
+    ArmDirtyHook(fx.engine, dirty_counters);
+
+    std::atomic<int> probe_error{-1};
+    auto outcome = RunContention(
+        fx,
+        counters,
+        [&] {
+            std::uint64_t operation = 0;
+            const auto error = fx.conn->LastWriteError(&operation);
+            probe_error.store(error.value());
+        },
+        holder_id,
+        &dirty_counters.dirty_wake);
+
+    BOOST_REQUIRE_EQUAL(probe_error.load(), 0);
+    BOOST_REQUIRE_MESSAGE(outcome.busy_in_window >= 1, "竞争窗口内应观测到 try_lock busy");
+    BOOST_REQUIRE_EQUAL(outcome.writes_in_window, 0u);
+    BOOST_REQUIRE_EQUAL(outcome.peer_bytes_in_window, 0u);
+    BOOST_REQUIRE(outcome.op_done);
+    BOOST_REQUIRE_MESSAGE(
+        WaitUntil([&] { return counters.unlock_on_holder.load() >= 1; }, kWait), "持锁出口的解锁未经过 retry-claim 点");
+
+    const int dirty_window = dirty_counters.dirty_wake.load() - outcome.seed_dirty_baseline;
+    BOOST_REQUIRE_MESSAGE(dirty_window >= 1, "holder 解锁后未观测到交接唤醒");
+    BOOST_REQUIRE_EQUAL(dirty_window, 1);
+
+    /**
+     * 放行线网：种子与后续两条写全部送达，对端逐字节一致。
+     */
+    WireOpen();
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(3000, 'A')));
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(3000, 'B')));
+    std::string acc;
+    BOOST_REQUIRE_MESSAGE(WaitPeerBytes(fx.peer, acc, 6064, kWait), "数据未全部送达");
+    BOOST_REQUIRE(acc == std::string(64, 'a') + std::string(3000, 'A') + std::string(3000, 'B'));
+
+    /**
+     * 逐写恰一次成功终态。
+     */
+    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return fx.WriteCount() >= 3; }, kWait), "终态未全部交付");
+    const auto writes = fx.Writes();
+    BOOST_REQUIRE_EQUAL(writes.size(), 3u);
+    std::size_t full_ok = 0;
+    for (const auto& result : writes) {
+        if ((result.sent == 64 || result.sent == 3000) && IsOk(result.error)) {
+            ++full_ok;
+        }
+    }
+    BOOST_REQUIRE_EQUAL(full_ok, 3u);
+    WireRelease();
+    BOOST_TEST_MESSAGE(
+        "BUSY=" << outcome.busy_in_window << " UNLOCK_ON_HOLDER=" << counters.unlock_on_holder.load()
+                << " SENT=" << acc.size() << " TERMINALS=" << writes.size());
+}
+
+/**
+ * (1) 后序：无争用 trylock 成功后 retry 被正确清除——安静系统里一次纯查询
+ * 持锁出口（LastWriteError，本身不唤醒 owner）不得产生 dirty 唤醒；
+ * 竞争交接中 retry 被恰一次消费（holder 解锁后 dirty 唤醒恰一次、交接后
+ * 不粘连），且系统照常推进。
+ * 归因说明：种子写在竞争前提交、线网关闭，除交接 exchange 的唤醒外系统内
+ * 无其它 MarkDirty 来源，窗口内的 dirty 增量只能来自该交接。
+ */
+BOOST_AUTO_TEST_CASE(uncontended_try_succeeds_after_unlock)
+{
+    StartRuntime(2);
+    ConnFixture fx;
+    HookCounters counters;
+    ArmDirtyHook(fx.engine, counters);
+
+    /**
+     * 先制造一次无争用的完整泵：数据立即送达。
+     */
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(1000, 'u')));
+    std::string acc;
+    BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, 1000, kWait));
+    BOOST_REQUIRE(acc == std::string(1000, 'u'));
+    BOOST_REQUIRE(WaitUntil([&] { return fx.WriteCount() >= 1; }, kWait));
+
+    /**
+     * 等 dirty 队列排空后的安静基线。
+     */
+    BOOST_REQUIRE_MESSAGE(
+        WaitUntil([&] { return EngineTestAccess::DirtyCount(fx.engine) == 0; }, kWait), "dirty 未排空");
+    const int dirty_baseline = counters.dirty_wake.load();
+
+    /**
+     * 无争用 trylock 成功后，纯查询出口不产生任何唤醒：
+     * 若成功路径不清 retry，本次解锁会伪造一次 dirty 唤醒。
+     */
+    for (int i = 0; i < 4; ++i) {
+        BOOST_REQUIRE(!fx.conn->LastWriteError(nullptr));
+    }
+    BOOST_REQUIRE_EQUAL(counters.dirty_wake.load() - dirty_baseline, 0);
+
+    /*
+     * 真实竞争：holder 持锁期间泵 trylock 失败登记 retry；交接恰一次消费。
+     * 基线在种子提交完成后取（outcome.seed_dirty_baseline）：归属窗口不含
+     * 种子自身的提交唤醒。
+     */
+    HookCounters busy_counters;
+    std::thread::id holder_id;
+    ArmWriteHooks(fx.engine, busy_counters, &holder_id);
+    std::atomic<int> probe_error{-1};
+    auto outcome = RunContention(
+        fx,
+        busy_counters,
+        [&] { probe_error.store(ProbeLastWriteError(fx.conn).value()); },
+        holder_id,
+        &counters.dirty_wake);
+    BOOST_REQUIRE_EQUAL(probe_error.load(), 0);
+    BOOST_REQUIRE(outcome.busy_in_window >= 1);
+
+    /*
+     * 交接 exchange 的唤醒恰一次：种子写在竞争前已提交、holder 是纯查询，
+     * 除交接外无其它 MarkDirty 来源。
+     */
+    const int dirty_window = counters.dirty_wake.load() - outcome.seed_dirty_baseline;
+    BOOST_REQUIRE_MESSAGE(dirty_window >= 1, "holder 解锁后未观测到交接唤醒");
+    BOOST_REQUIRE_EQUAL(dirty_window, 1);
+
+    /**
+     * 交接后 retry 不粘连：放行线网让种子送达并安静后，纯查询仍无伪唤醒。
+     */
+    WireOpen();
+    BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, 1064, kWait));
+    BOOST_REQUIRE(acc == std::string(1000, 'u') + std::string(64, 'a'));
+    BOOST_REQUIRE_MESSAGE(
+        WaitUntil([&] { return EngineTestAccess::DirtyCount(fx.engine) == 0; }, kWait), "交接后 dirty 未排空");
+    const int dirty_after = counters.dirty_wake.load();
+    for (int i = 0; i < 4; ++i) {
+        BOOST_REQUIRE(!fx.conn->LastWriteError(nullptr));
+    }
+    BOOST_REQUIRE_EQUAL(counters.dirty_wake.load() - dirty_after, 0);
+
+    /**
+     * 交接后系统照常推进。
+     */
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(500, 'v')));
+    BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, 1564, kWait));
+    BOOST_REQUIRE(acc == std::string(1000, 'u') + std::string(64, 'a') + std::string(500, 'v'));
+    WireRelease();
+}
+
+/**
+ * (1) 两次先后竞争：每次 holder 持锁窗口内都独立观测到 busy，
+ * 最终数据全部送达、逐写恰一次终态。
+ */
+BOOST_AUTO_TEST_CASE(two_contentions_next_holder_claims)
+{
+    StartRuntime(2);
+    ConnFixture fx;
+    HookCounters counters;
+    std::thread::id holder_id;
+    ArmWriteHooks(fx.engine, counters, &holder_id);
+
+    std::atomic<int> probe_error{-1};
+    auto first =
+        RunContention(fx, counters, [&] { probe_error.store(ProbeLastWriteError(fx.conn).value()); }, holder_id);
+    BOOST_REQUIRE_EQUAL(probe_error.load(), 0);
+    BOOST_REQUIRE(first.busy_in_window >= 1);
+    const int busy_after_first = counters.try_lock_busy.load();
+
+    auto second =
+        RunContention(fx, counters, [&] { probe_error.store(ProbeLastWriteError(fx.conn).value()); }, holder_id);
+    BOOST_REQUIRE_EQUAL(probe_error.load(), 0);
+    BOOST_REQUIRE_MESSAGE(second.busy_in_window >= 1, "第二次竞争未观测到 busy（retry 未重新置位或锁未竞争）");
+    BOOST_REQUIRE(counters.try_lock_busy.load() > busy_after_first);
+
+    /**
+     * 两次竞争后放行线网并提交数据：两颗种子与新写全部送达、逐写恰一次终态。
+     */
+    WireOpen();
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(3000, 'A')));
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(3000, 'B')));
+    std::string acc;
+    BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, 6128, kWait));
+    BOOST_REQUIRE(acc == std::string(64, 'a') + std::string(64, 'a') + std::string(3000, 'A') + std::string(3000, 'B'));
+    BOOST_REQUIRE(WaitUntil([&] { return fx.WriteCount() >= 4; }, kWait));
+    const auto writes = fx.Writes();
+    BOOST_REQUIRE_EQUAL(writes.size(), 4u);
+    for (const auto& result : writes) {
+        BOOST_REQUIRE(IsOk(result.error) && (result.sent == 64 || result.sent == 3000));
+    }
+    WireRelease();
+    BOOST_TEST_MESSAGE("BUSY_TOTAL=" << counters.try_lock_busy.load() << " SENT=" << acc.size());
+}
+
+/**
+ * (2) 各持锁出口的解锁均经过 retry-claim 点（AfterWriteUnlockBeforeRetry 在
+ * 持锁线程触发），出口完成后系统继续推进。行：AsyncWrite / LastWriteError /
+ * Close。CancelWrite 出口无法在协程线程上确定性地武装 thread_local 闸门
+ * （worker 线程与其他协程共享，武装会误拦无关锁），其写锁路径行为由
+ * co_write 的撤销用例覆盖；按 WriteGuard 单一收口，四者同走 _UnlockWrite。
+ */
+BOOST_AUTO_TEST_CASE(every_locked_exit_passes_retry_point)
+{
+    StartRuntime(2);
+    enum class ExitKind { AsyncWriteOp, LastWriteErrorOp, CloseOp };
+
+    const struct {
+        const char* name;
+        ExitKind kind;
+    } specs[] = {
+        {"AsyncWrite", ExitKind::AsyncWriteOp},
+        {"LastWriteError", ExitKind::LastWriteErrorOp},
+        {"Close", ExitKind::CloseOp},
+    };
+
+    for (const auto& spec : specs) {
+        ConnFixture fx;
+        HookCounters counters;
+        std::thread::id holder_id;
+        ArmWriteHooks(fx.engine, counters, &holder_id);
+
+        std::atomic<int> op_error{0};
+        auto outcome = RunContention(
+            fx,
+            counters,
+            [&] {
+                std::error_code error;
+                switch (spec.kind) {
+                case ExitKind::AsyncWriteOp:
+                    error = fx.conn->AsyncWrite(std::string(64, 'a'));
+                    break;
+                case ExitKind::LastWriteErrorOp:
+                    error = fx.conn->LastWriteError(nullptr);
+                    break;
+                case ExitKind::CloseOp:
+                    error = fx.conn->Close({}, kOpCanceled);
+                    break;
+                }
+                op_error.store(error.value());
+            },
+            holder_id);
+
+        BOOST_REQUIRE_MESSAGE(outcome.busy_in_window >= 1, std::string(spec.name) + ": 窗口内未观测到 busy");
+        BOOST_REQUIRE_MESSAGE(
+            WaitUntil([&] { return counters.unlock_on_holder.load() >= 1; }, kWait),
+            std::string(spec.name) + ": 持锁出口的解锁未经过 retry-claim 点");
+        BOOST_REQUIRE_EQUAL(counters.unlock_on_holder.load(), 1);
+        BOOST_REQUIRE(outcome.op_done);
+        BOOST_REQUIRE_EQUAL(op_error.load(), 0);
+
+        if (spec.kind == ExitKind::CloseOp) {
+
+            /**
+             * 关闭行为完成：拒绝新写、到达关闭终态、OnClose 恰一次。
+             */
+            BOOST_REQUIRE(
+                fx.conn->AsyncWrite(std::string(1, 'x')) == bbt::infra::net::make_error_code(NetErrc::Closed));
+            BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return fx.conn->Closed(); }, kWait), "未到达关闭终态");
+            BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return fx.handler->closed.load() == 1; }, kWait), "OnClose 未交付");
+        } else {
+
+            /**
+             * 系统继续推进：种子、op 写（若有）与后续写全部送达，对端逐字节一致。
+             */
+            if (spec.kind == ExitKind::LastWriteErrorOp) {
+                BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(64, 'a')));
+            }
+            WireOpen();
+            BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(32, 'b')));
+            std::string acc;
+            BOOST_REQUIRE_MESSAGE(
+                WaitPeerBytes(fx.peer, acc, 160, kWait), std::string(spec.name) + ": 出口后数据未送达");
+            BOOST_REQUIRE(acc == std::string(64, 'a') + std::string(64, 'a') + std::string(32, 'b'));
+            BOOST_REQUIRE(WaitUntil([&] { return fx.WriteCount() >= 3; }, kWait));
+        }
+        WireRelease();
+        BOOST_TEST_MESSAGE("EXIT=" << spec.name << " BUSY=" << outcome.busy_in_window);
+    }
+}
+
+/**
+ * 析构 release promise 同样放行 owner，钩子不借用测试栈。
+ */
+struct RoundPause {
+    std::promise<void> release;
+    std::future<void> entered;
+
+    explicit RoundPause(Engine& engine)
+    {
+        auto event = std::make_shared<std::promise<void>>();
+        entered = event->get_future();
+        EngineTestAccess::ArmHook(
+            engine,
+            HookPoint::BetweenWriteRounds,
+            [event, resume = release.get_future().share()] {
+                event->set_value();
+                resume.wait();
+            },
+            true);
+    }
+};
+
+/**
+ * (3) 轮间撤销：撤销尚未发送的写，n=0 为终值，且与对端实收一致（一字节未收）。
+ */
+BOOST_AUTO_TEST_CASE(cancel_between_rounds_terminal_zero)
+{
+    StartRuntime(2);
+    ConnFixture fx;
+
+    /**
+     * 全部接纳后才放行，限制每次 sendmsg 的长度。
+     */
+    WireReset(fx.fd, 0, 3000);
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(3000, 'A')));
+    bbt_net_test::CancelTarget target;
+    auto registered = bbt_net_test::ObserveRegistration(fx.engine, HookPoint::AfterWriteRegistered);
+    auto write = StartCo(target.Protect([conn = fx.conn] {
+        TcpConnectionHandle co_conn{conn};
+        return co_conn.CoWrite(std::string(3000, 'B'), Until(3000ms));
+    }));
+    BOOST_REQUIRE(registered.wait_for(5s) == std::future_status::ready);
+
+    /**
+     * 捕获证明 W2 已接纳后，W3 才入队：账本顺序 W1/W2/W3。
+     */
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(3000, 'C')));
+
+    RoundPause pause(fx.engine);
+    WireOpen();
+    BOOST_REQUIRE(pause.entered.wait_for(kWait) == std::future_status::ready);
+    BOOST_REQUIRE_EQUAL(g_wire_bytes.load(), 3000u);
+    target.RequestCancel();
+    const auto report = Take(write);
+    BOOST_REQUIRE_EQUAL(std::get<0>(report), 0u);
+    BOOST_REQUIRE(std::get<1>(report) == kOpCanceled);
+
+    /**
+     * 放行线网：对端只有 W1+W3，W2 一字节也不出现。
+     */
+    pause.release.set_value();
+    std::string acc;
+    BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, 6000, kWait));
+    BOOST_REQUIRE(acc == std::string(3000, 'A') + std::string(3000, 'C'));
+
+    /**
+     * 逐写终态恰一次：W1/W3 全量成功，W2 整段撤销。
+     */
+    BOOST_REQUIRE(WaitUntil([&] { return fx.WriteCount() >= 3; }, kWait));
+    const auto writes = fx.Writes();
+    BOOST_REQUIRE_EQUAL(writes.size(), 3u);
+    bool w1_ok = false, w2_revoked = false, w3_ok = false;
+    for (const auto& result : writes) {
+        if (result.sent == 3000 && IsOk(result.error)) {
+            if (!w1_ok) {
+                w1_ok = true;
+            } else {
+                w3_ok = true;
+            }
+        }
+        if (result.sent == 0 && IsCanceled(result.error)) {
+            w2_revoked = true;
+        }
+    }
+    BOOST_REQUIRE(w1_ok && w2_revoked && w3_ok);
+    WireRelease();
+    BOOST_TEST_MESSAGE("SENT=" << acc.size() << " TERMINALS=" << writes.size());
+}
+
+/**
+ * (3) 部分发送后的撤销：n 为已发前缀终值（1000），与对端实收一致；
+ * 剩余后缀被撤出，不再下发。
+ */
+BOOST_AUTO_TEST_CASE(cancel_partial_sent_terminal_prefix)
+{
+    StartRuntime(2);
+    ConnFixture fx;
+
+    /**
+     * 全部接纳后才放行，限制每次 sendmsg 的长度。
+     */
+    WireReset(fx.fd, 0, 1000);
+    bbt_net_test::CancelTarget target;
+    auto registered = bbt_net_test::ObserveRegistration(fx.engine, HookPoint::AfterWriteRegistered);
+    auto write = StartCo(target.Protect([conn = fx.conn] {
+        TcpConnectionHandle co_conn{conn};
+        return co_conn.CoWrite(std::string(3000, 'A'), Until(3000ms));
+    }));
+    BOOST_REQUIRE(registered.wait_for(5s) == std::future_status::ready);
+
+    /**
+     * 捕获证明 W1 已接纳后，W2 才入队：账本顺序 W1/W2。
+     */
+    BOOST_REQUIRE(!fx.conn->AsyncWrite(std::string(3000, 'B')));
+
+    RoundPause pause(fx.engine);
+    WireOpen();
+    BOOST_REQUIRE(pause.entered.wait_for(kWait) == std::future_status::ready);
+    BOOST_REQUIRE_EQUAL(g_wire_bytes.load(), 1000u);
+    target.RequestCancel();
+    const auto report = Take(write);
+    BOOST_REQUIRE_EQUAL(std::get<0>(report), 1000u);
+    BOOST_REQUIRE(std::get<1>(report) == kOpCanceled);
+
+    /**
+     * 放行线网：对端恰为 W1 前缀 1000 + W2 全量 3000，W1 后缀不下发。
+     */
+    pause.release.set_value();
+    std::string acc;
+    BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, 4000, kWait));
+    BOOST_REQUIRE(acc == std::string(1000, 'A') + std::string(3000, 'B'));
+
+    BOOST_REQUIRE(WaitUntil([&] { return fx.WriteCount() >= 2; }, kWait));
+    const auto writes = fx.Writes();
+    BOOST_REQUIRE_EQUAL(writes.size(), 2u);
+    bool prefix_revoked = false, w2_ok = false;
+    for (const auto& result : writes) {
+        if (result.sent == 1000 && IsCanceled(result.error)) {
+            prefix_revoked = true;
+        }
+        if (result.sent == 3000 && IsOk(result.error)) {
+            w2_ok = true;
+        }
+    }
+    BOOST_REQUIRE(prefix_revoked && w2_ok);
+    WireRelease();
+    BOOST_TEST_MESSAGE("SENT=" << acc.size() << " TERMINALS=" << writes.size());
+}
+
+/**
+ * (4) 轮数/字节预算与 fairness：单次调用上限制造同一泵调用内的多轮迭代
+ * （BetweenWriteRounds 真实触发），大数据最终完整送达且逐字节一致；同 owner
+ * 第二连接的写不被大写卡死。
+ */
+BOOST_AUTO_TEST_CASE(rounds_byte_budget_and_fairness)
+{
+    StartRuntime(2);
+    ConnFixture fx;
+    HookCounters counters;
+    EngineTestAccess::ArmHook(
+        fx.engine, HookPoint::BetweenWriteRounds, [&counters] { counters.rounds.fetch_add(1); }, false);
+
+    /**
+     * 单次 sendmsg 最多 16 KiB：200 KiB 大写必须跨多次调用与多轮预算。
+     */
+    WireReset(fx.fd, 1 << 22, 16 * 1024);
+
+    /* 同 owner 第二连接（fairness 对照）。 */
+    bool ok = false;
+    std::vector<Address> addresses;
+    BOOST_REQUIRE(!fx.engine.LocalAddresses(addresses));
+    NativeSocket peer_b = ConnectClient(addresses[0], ok);
+    BOOST_REQUIRE(ok);
+    BOOST_REQUIRE(WaitUntil([&] { return fx.handler->accepted.load() >= 2; }, kWait));
+    std::shared_ptr<Connection> conn_b;
+    {
+        std::lock_guard<std::mutex> lock(fx.handler->mutex);
+        conn_b = fx.handler->stored;
+    }
+    BOOST_REQUIRE(conn_b && conn_b != fx.conn);
+
+    /* 大写与小写同时进行：小写在大写完成前或同时完成，双方都不被卡死。 */
+    const std::size_t big_size = 200 * 1024;
+    auto big = StartCo([&] {
+        TcpConnectionHandle co_conn{fx.conn};
+        return co_conn.CoWrite(std::string(big_size, 'x'), Until(3000ms));
+    });
+    BOOST_REQUIRE(!conn_b->AsyncWrite(std::string(4096, 's')));
+
+    std::string acc_b;
+    BOOST_REQUIRE_MESSAGE(WaitPeerBytes(peer_b, acc_b, 4096, kWait), "第二连接的写被大写卡死");
+    BOOST_REQUIRE(acc_b == std::string(4096, 's'));
+
+    const auto report = Take(big);
+    BOOST_REQUIRE_EQUAL(std::get<0>(report), big_size);
+    BOOST_REQUIRE(!std::get<1>(report));
+    std::string acc;
+    BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, big_size, kWait));
+    BOOST_REQUIRE(acc == std::string(big_size, 'x'));
+
+    /**
+     * 多轮迭代证据：预算受限下泵确实进入后续轮。
+     */
+    BOOST_REQUIRE_MESSAGE(counters.rounds.load() >= 1, "BetweenWriteRounds 未触发，预算证据不成立");
+
+    /**
+     * 终态逐写恰一次。
+     */
+    BOOST_REQUIRE(WaitUntil([&] { return fx.WriteCount() >= 2; }, kWait));
+    const auto writes = fx.Writes();
+    BOOST_REQUIRE_EQUAL(writes.size(), 2u);
+    bool big_ok = false, small_ok = false;
+    for (const auto& result : writes) {
+        if (result.sent == big_size && IsOk(result.error)) {
+            big_ok = true;
+        }
+        if (result.sent == 4096 && IsOk(result.error)) {
+            small_ok = true;
+        }
+    }
+    BOOST_REQUIRE(big_ok && small_ok);
+    WireRelease();
+    (void)peer_b.Close();
+    BOOST_TEST_MESSAGE("ROUNDS=" << counters.rounds.load() << " BIG=" << big_size << " BOTH_COMPLETE=1");
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+/* ======================================================================
+ * (5) 选择器 counts 复用：并发 connect 安全（Engine 层，真实 loopback）。
+ * 多客户端并发建连，每条 connect 必被分配到有效 owner 并被完整计入，
+ * 不崩溃、不丢连接。算法层面的“复用后结果与改前一致”由
+ * Test_net_primitives load_balancing 组的纯单元测试覆盖。
+ * ====================================================================== */
 
 BOOST_AUTO_TEST_SUITE(net_s7_concurrent_connect)
 
@@ -1076,13 +1095,11 @@ BOOST_AUTO_TEST_CASE(concurrent_connects_all_accounted)
     auto handler = std::make_shared<StoreHandler>();
     Engine engine(handler);
     EngineTestAccess::ClearConnectInjection(engine);
-    EngineConfig config = ServerConfig(Loopback(0));
-    config.options.num_event_loop = 1; // 单 owner 即可；Select 被真实调用，并发 connect 安全亦得到验证
-    EngineRunner runner(engine, config);
+    EngineRunner runner(engine, ServerConfig(Loopback(0)));
     BOOST_REQUIRE_MESSAGE(
-        WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 3000ms), "engine 未进入 Running");
+        WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, kWait), "engine 未进入 Running");
     std::vector<Address> addresses;
-    BOOST_REQUIRE_MESSAGE(!engine.LocalAddresses(addresses) && !addresses.empty(), "无监听地址");
+    BOOST_REQUIRE(!engine.LocalAddresses(addresses) && !addresses.empty());
 
     const int n = 8;
     std::atomic<int> connected{0};
@@ -1102,7 +1119,7 @@ BOOST_AUTO_TEST_CASE(concurrent_connects_all_accounted)
         t.join();
     }
     BOOST_REQUIRE_MESSAGE(
-        WaitUntil([&] { return handler->accepted.load() == n; }, 5000ms), "并发 connect 未全部被 accept");
+        WaitUntil([&] { return handler->accepted.load() == n; }, kWait), "并发 connect 未全部被 accept");
     BOOST_CHECK_EQUAL(EngineTestAccess::ConnectionCount(engine), n);
     BOOST_CHECK_EQUAL(connected.load(), n);
     runner.CloseAndJoin();

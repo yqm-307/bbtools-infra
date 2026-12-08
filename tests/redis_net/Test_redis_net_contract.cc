@@ -1,4 +1,5 @@
 #include "TestSupport.hpp"
+#include "../net/LoopbackSocketProbe.hpp"
 #include <bbt/infra/redis/detail/PoolTestAccess.hpp>
 #include <bbt/infra/redis/detail/RedisDetail.hpp>
 #include "../net/ProcessRuntimeTestMain.hpp"
@@ -302,7 +303,7 @@ void ConnectFailureOwned()
     CHECK(Access::ConnectTableSize(*raw_host.engine) == 0);
     raw_cli.reset();
     raw_host.Finish();
-    auto idle = net::Engine::Create(nullptr);
+    auto idle = std::make_shared<net::TcpClient>(net::Engine::Create(nullptr));
     auto idle_cli = Client::Create(idle, Loopback());
     CHECK(idle_cli);
     ExpectCode(
@@ -386,6 +387,7 @@ void CloseIdempotent()
     Host host;
     auto cli = host.Make();
     host.Connect(cli);
+
     NativeBarrier barrier;
     std::atomic<int> removals{0};
     Access::SetRemoveBarrierOnce(*host.engine, [&] {
@@ -524,7 +526,7 @@ void DestroyLateCallback()
     CHECK(terminals.load() == 1);
 
     /**
-     * Connect 已经进入 CoDial 后销毁公开句柄；只允许入口持有的 State 保活。
+     * Connect 已经进入 source Connect 后销毁公开句柄；只允许入口持有的 State 保活。
      */
     Endpoint listener(true);
     Host connecting;
@@ -664,20 +666,33 @@ void FramingAndFaults()
         auto cli = host.Make(peer.address);
         host.Connect(cli);
         CHECK(host.Call([&] { return bbt_co_await cli->Ping(Until()); }));
-        Access::SetReadAppendHook(*host.engine, [&] { extra_received.store(true); });
+
+        /*
+         * 未请自来的帧必须先经 recv 事务真实入库：SetReceiveCommitHook 在字节
+         * 已提交、释放数据锁后触发，是「下一命令发出前帧已进 ring」的直接证据。
+         * 武装前链路静默（首个 PING/PONG 已结算、对端无其他流量），故武装后的
+         * 第一次提交就是这条未请自来的 +PONG。
+         */
+        std::atomic<int> receive_commits{0};
+        Access::SetReceiveCommitHook(*host.engine, [&] {
+            if (receive_commits.fetch_add(1) == 0) {
+                extra_received.store(true);
+            }
+        });
         send_extra.store(true);
         CHECK(WaitUntil([&] { return extra_sent.load() && extra_received.load(); }));
+        CHECK(receive_commits.load() >= 1);
 
         /**
-         * 单 worker 的标记任务只能在 owner append 返回后运行，保证字节已进 ring。
+         * 入库证据之后再发下一命令：帧在 ring 中先于命令被拒，结果必须是
+         * ProtocolError；Peer 端已断言其间零写。
          */
-        CHECK(host.Call([] { return true; }));
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::ProtocolError);
-        Access::SetReadAppendHook(*host.engine, {});
+        Access::SetReceiveCommitHook(*host.engine, {});
         peer.Join();
         cli.reset();
         host.Finish();
-        std::cout << "unsolicited_idle_frame rejected_before_write=1\n";
+        std::cout << "unsolicited_idle_frame committed_before_command=1 rejected_before_write=1\n";
     }
     {
         std::atomic<bool> received{false}, release{false};
@@ -746,7 +761,7 @@ using Pool = redis::CoRedisPool;
 std::shared_ptr<Pool> MakePool(Host& host, std::size_t connections, std::size_t max_waiters)
 {
     Pool::PoolOptions opts{connections, max_waiters};
-    auto value = Pool::Create(host.engine, Loopback(), opts);
+    auto value = Pool::Create(host.source, Loopback(), opts);
     CHECK(value);
     return std::move(value).value();
 }
@@ -898,6 +913,48 @@ void PoolClose()
     std::cout << "pool_close idempotent=1 commands=Closed connect=Closed\n";
 }
 
+void PoolCloseUndeliveredDial()
+{
+    Peer backend([](int fd) {
+        char byte;
+        CHECK(::recv(fd, &byte, 1, 0) <= 0);
+    });
+    Host host;
+    auto created = redis::CoRedisPool::Create(host.source, backend.address, {1, 2});
+    CHECK(created);
+    auto pool = std::move(created).value();
+    auto original = std::make_shared<bbt_net_test::SocketIdentity>();
+    Access::SetConnectDeliveryDelay(*host.engine, 2s);
+    net::CoTestAccess::SetDialBarrier(*host.engine, [original, port = backend.address.Port()] {
+        CHECK(WaitUntil([&] { return bbt_net_test::CaptureEstablishedLoopbackClientSocket(port, *original); }, 1s));
+    });
+    const auto connected = host.Call([&] { return bbt_co_await pool->Connect(Until(200ms)); });
+    net::CoTestAccess::SetDialBarrier(*host.engine, {});
+    ExpectCode(connected, ErrorCode::TimedOut);
+
+    const auto close = [&](std::chrono::milliseconds limit) {
+        return host.Call([&] {
+            auto result = pool->Close({CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + limit});
+            return std::make_pair(std::move(result), original->IsClosed());
+        });
+    };
+
+    /* 在关闭协程返回时采样，避免测试线程把后续回收误算成关闭保证。 */
+    const auto [early, released_at_return] = close(150ms);
+    std::cout << "pool physical close: wait_release_ok=" << static_cast<bool>(early)
+              << " original_released_at_return=" << released_at_return << '\n';
+    if (!early) {
+        ExpectCode(early, ErrorCode::TimedOut);
+        const auto [retried, released] = close(3s);
+        CHECK(retried && released);
+    }
+    CHECK(host.engine->Phase() == net::EnginePhase::Running);
+    CHECK(WaitUntil([&] { return original->IsClosed(); }));
+    backend.Join();
+    host.Finish();
+    CHECK(!early || released_at_return);
+}
+
 /**
  * CloseOptions：值校验、借出责任排空、超时保留、自等待拒绝、首因固定、
  * 升级与物理收口；单 worker 下关闭等待不阻塞其他任务。
@@ -911,7 +968,7 @@ void CloseOptionsCase()
         },
         3);
     Host host;
-    auto created = redis::CoRedisPool::Create(host.engine, backend.address, {1, 2});
+    auto created = redis::CoRedisPool::Create(host.source, backend.address, {1, 2});
     CHECK(created);
     auto pool = std::move(created).value();
     CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));
@@ -1013,7 +1070,7 @@ void CloseOptionsCase()
      * Graceful 超时保留首因；显式 Immediate 升级和后续 Graceful 都不能覆盖它，
      * 在借出责任未归还时，升级后的 Graceful 返回首因而不是继续等待。
      */
-    auto upgrade_created = redis::CoRedisPool::Create(host.engine, backend.address, {1, 1});
+    auto upgrade_created = redis::CoRedisPool::Create(host.source, backend.address, {1, 1});
     CHECK(upgrade_created);
     auto upgrade_pool = std::move(upgrade_created).value();
     CHECK(host.Call([&] { return bbt_co_await upgrade_pool->Connect(Until()); }));
@@ -1110,7 +1167,7 @@ void CloseOptionsCase()
          */
         int observed_pool = -1;
         {
-            auto first_cause_created = redis::CoRedisPool::Create(host.engine, backend.address, {1, 1});
+            auto first_cause_created = redis::CoRedisPool::Create(host.source, backend.address, {1, 1});
             CHECK(first_cause_created);
             auto first_cause_pool = std::move(first_cause_created).value();
             CHECK(host.Call([&] { return bbt_co_await first_cause_pool->Connect(Until()); }));
@@ -1222,6 +1279,8 @@ int Run(int argc, char** argv)
             PoolOverloaded();
         } else if (name == "pool_close") {
             PoolClose();
+        } else if (name == "pool_close_undelivered_dial") {
+            PoolCloseUndeliveredDial();
         } else if (name == "close_options") {
             CloseOptionsCase();
         } else if (name == "set_options_contract") {

@@ -1,11 +1,11 @@
 /**
  * @file CoRpcClient.hpp
- * @brief 双向 RPC 会话客户端，持有共享 Engine 与单一会话 owner。
+ * @brief 双向 RPC 会话客户端，持有出站连接来源与单一会话 owner。
  *
  * 只装配，不启动 Engine、不拨号。Call/Send 在受管协程内建立或复用
  * 双向 TCP link；会话负责握手、关联、预算、取消与提交后的未知结果。
  * CloseOptions 指定立即关闭或优雅排空，以及是否等待自身连接回收。
- * 共享 Engine 由宿主关闭。
+ * source 背后的共享网络执行域由宿主关闭。
  */
 #pragma once
 
@@ -28,7 +28,7 @@
  * 执行底座由应用装配并最终收口。
  */
 namespace bbt::infra::net {
-class Engine;
+class ISource;
 }
 
 namespace bbt::infra::rpc {
@@ -47,18 +47,18 @@ class SessionOwnerState;
 /**
  * @brief 双向 RPC 会话客户端。
  *
- * 校验 options 并持有共享 Engine，不在装配时联网。
+ * 校验 options 并持有出站连接来源，不在装配时联网。
  */
 class CoRpcClient : public bbt::coroutine::CoObject {
 public:
     /**
-     * @brief 会话 owner 装配：校验 options 并持有共享 Engine。
+     * @brief 会话 owner 装配：校验 options 并持有出站连接来源。
      *
      * 只装配：不启动 Engine、不建线程、不监听、不拨号。未显式
      * SetTrustedNetworkPlaintext(true) 且当前没有 verifier API 时返回
      * UnsupportedRoute。
      */
-    static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::Engine> engine, ClientOptions options);
+    static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
 
     /**
      * @brief 会话出站 RPC 调用（仅受管协程内调用，bbt_co_await 消费）。

@@ -2,10 +2,12 @@
  * 审查发现的协议、输入、期限及物理预算回归；只操作真实动态端口对端。
  */
 #include "TestSupport.hpp"
+#include "../net/LoopbackSocketProbe.hpp"
 #include "../net/ProcessRuntimeTestMain.hpp"
 #include <bbt/coroutine/detail/Coroutine.hpp>
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
+#include <bbt/infra/net/TlsSource.hpp>
 #include <limits>
 
 using namespace http_net_test;
@@ -13,19 +15,87 @@ namespace http = bbt::infra::http;
 
 namespace {
 
+class ForwardingSource final : public net::ISource, public net::IPhysicalDialSource {
+public:
+    explicit ForwardingSource(std::shared_ptr<net::ISource> source)
+        : m_source(std::move(source))
+    {
+    }
+
+    net::ConnectionResult Connect(const net::Address& address, const bbt::coroutine::WaitOptions& options) override
+    {
+        ++plain_connect_calls;
+        return m_source->Connect(address, options);
+    }
+
+    bool SupportsTransportHandoff() const noexcept override
+    {
+        const auto* physical = dynamic_cast<const net::IPhysicalDialSource*>(m_source.get());
+        return physical && physical->SupportsTransportHandoff();
+    }
+
+    net::PhysicalDialResult ConnectPhysical(
+        const net::Address& address,
+        const bbt::coroutine::WaitOptions& options,
+        net::PhysicalDialReservation reservation) override
+    {
+        auto* physical = dynamic_cast<net::IPhysicalDialSource*>(m_source.get());
+        if (!physical) {
+            return {std::make_error_code(std::errc::operation_not_supported), {}, {}, {}};
+        }
+        auto forwarded_options = options;
+        auto result = physical->ConnectPhysical(address, forwarded_options, std::move(reservation));
+        ++physical_calls;
+        if (result.transport) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_transport = result.transport;
+        }
+        return result;
+    }
+
+    bool IsRunning() const noexcept override { return m_source->IsRunning(); }
+
+    bool IsStopped() const noexcept override { return m_source->IsStopped(); }
+
+    net::RoleDomain GetDomain() const noexcept override { return m_source->GetDomain(); }
+
+    /**
+     * 观察首次拨号的 transport 是否已物理收口；只持弱引用，不延长其寿命。
+     */
+    bool OriginalReleased()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto transport = m_transport.lock();
+        return !transport || transport->Released();
+    }
+
+    std::atomic<unsigned> plain_connect_calls{0};
+    std::atomic<unsigned> physical_calls{0};
+
+private:
+    std::shared_ptr<net::ISource> m_source;
+    std::mutex m_mutex;
+    std::weak_ptr<net::Connection> m_transport;
+};
+
+enum class SourcePath { Direct, Forwarded };
+
 struct Fixture {
     Host host;
     HttpPeer peer;
     std::shared_ptr<http::Client> client;
     std::size_t baseline{SocketCount()};
 
-    explicit Fixture(http::ClientOptions options = {}, unsigned maximum = 1)
+    explicit Fixture(http::ClientOptions options = {}, unsigned maximum = 1, SourcePath path = SourcePath::Direct)
     {
         options.base_url = peer.base_url();
         options.limits.max_connections = maximum;
         options.limits.max_keepalive_connections = 1;
         options.limits.keepalive_expiry = std::nullopt;
-        auto made = http::Client::Create(host.engine, options);
+        if (path == SourcePath::Forwarded) {
+            host.source = std::make_shared<ForwardingSource>(host.source);
+        }
+        auto made = http::Client::Create(host.source, options);
         CHECK(made);
         client = made.value();
     }
@@ -43,6 +113,177 @@ struct Fixture {
         CHECK(WaitUntil([&] { return SocketCount() <= baseline; }));
     }
 };
+
+/**
+ * 能力显式声明，使用例到达来源的真实拒绝，而不是被拨号前的能力检查提前挡下。
+ */
+class RefusingSource final : public bbt::infra::net::ISource, public bbt::infra::net::IPhysicalDialSource {
+public:
+    bbt::infra::net::ConnectionResult Connect(
+        const bbt::infra::net::Address&,
+        const bbt::coroutine::WaitOptions&) override
+    {
+        ++connect_calls;
+        return {std::make_error_code(std::errc::connection_refused), nullptr};
+    }
+
+    bool SupportsTransportHandoff() const noexcept override { return true; }
+
+    net::PhysicalDialResult ConnectPhysical(
+        const net::Address&,
+        const bbt::coroutine::WaitOptions&,
+        net::PhysicalDialReservation) override
+    {
+        ++connect_calls;
+        return {std::make_error_code(std::errc::connection_refused), {}, {}, {}};
+    }
+
+    bool IsRunning() const noexcept override { return true; }
+
+    bool IsStopped() const noexcept override { return false; }
+
+    bbt::infra::net::RoleDomain GetDomain() const noexcept override { return {}; }
+
+    std::atomic<unsigned> connect_calls{0};
+};
+
+class CountingSource final : public bbt::infra::net::ISource {
+public:
+    explicit CountingSource(std::shared_ptr<net::ISource> source)
+        : m_source(std::move(source))
+    {
+    }
+
+    net::ConnectionResult Connect(const net::Address& address, const bbt::coroutine::WaitOptions& options) override
+    {
+        ++connect_calls;
+        return m_source->Connect(address, options);
+    }
+
+    bool IsRunning() const noexcept override { return m_source->IsRunning(); }
+
+    bool IsStopped() const noexcept override { return m_source->IsStopped(); }
+
+    net::RoleDomain GetDomain() const noexcept override { return m_source->GetDomain(); }
+
+    std::atomic<unsigned> connect_calls{0};
+
+private:
+    std::shared_ptr<net::ISource> m_source;
+};
+
+void UnsupportedSourceRejectsBeforeDial(bool tls)
+{
+    Host host;
+    auto counted = std::make_shared<CountingSource>(host.source);
+    std::shared_ptr<net::ISource> source = counted;
+    if (tls) {
+        net::TlsClientOptions tls_options;
+        tls_options.server_name = "localhost";
+        source = std::make_shared<net::TlsSource>(source, std::move(tls_options));
+    }
+    http::ClientOptions options;
+    options.base_url = "http://127.0.0.1:1";
+    options.limits.max_connections = 1;
+    auto made = http::Client::Create(source, options);
+    CHECK(made);
+    auto client = std::move(made).value();
+    const auto fds_before = SocketCount();
+    auto result = host.Call([&] { return bbt_co_await client->Get("/unsupported", {}, Until()); });
+    CHECK(!result);
+    CHECK(result.error().backend_code == std::make_error_code(std::errc::operation_not_supported).value());
+    CHECK(counted->connect_calls.load() == 0);
+    CHECK(SocketCount() == fds_before);
+    CHECK(client->Stats().budget == 0 && client->Stats().dialing == 0);
+    CHECK(client->Close(bbt::infra::CloseOptions::Immediate()));
+
+    /*
+     * 同一地址换成显式声明能力的来源：必须真的尝试拨号并得到连接拒绝，
+     * 证明 not_supported 来自能力缺口而不是该地址的普遍失败。
+     */
+    auto capable = std::make_shared<ForwardingSource>(host.source);
+    auto control_made = http::Client::Create(capable, options);
+    CHECK(control_made);
+    auto control = std::move(control_made).value();
+    auto control_result = host.Call([&] { return bbt_co_await control->Get("/control", {}, Until()); });
+    CHECK(!control_result);
+    CHECK(control_result.error().backend_code != std::make_error_code(std::errc::operation_not_supported).value());
+    CHECK(capable->physical_calls.load() == 1 && capable->plain_connect_calls.load() == 0);
+    CHECK(control->Stats().budget == 0 && control->Stats().dialing == 0);
+    CHECK(control->Close(bbt::infra::CloseOptions::Immediate()));
+    std::cout << "capability reject: tls=" << tls << " unsupported_backend=" << result.error().backend_code
+              << " source_connect_calls=" << counted->connect_calls.load()
+              << " control_backend=" << control_result.error().backend_code
+              << " control_physical_calls=" << capable->physical_calls.load() << '\n';
+    host.Finish();
+}
+
+/**
+ * TLS 代理：下层已接纳真实拨号，但握手在明文对端上失败。
+ * 预留归还时必须已经物理关闭原始 fd，且共享 Engine 仍 Running。
+ */
+void TlsProxyHandshakeFailureReleasesPhysical()
+{
+    Host host;
+    HttpPeer peer;
+    auto forward = std::make_shared<ForwardingSource>(host.source);
+    net::TlsClientOptions tls_options;
+    tls_options.server_name = "localhost";
+    tls_options.handshake_timeout = 500ms;
+    auto tls = std::make_shared<net::TlsSource>(forward, tls_options);
+    http::ClientOptions options;
+    options.base_url = peer.base_url();
+    options.limits.max_connections = 1;
+    auto made = http::Client::Create(tls, options);
+    CHECK(made);
+    auto client = std::move(made).value();
+
+    http::RequestOptions request;
+    request.SetConnectTimeout(3000ms);
+    auto result = host.Call([&] { return bbt_co_await client->Get("/tls", request, Until()); });
+    CHECK(!result);
+    CHECK(forward->physical_calls.load() == 1);
+    CHECK(forward->plain_connect_calls.load() == 0);
+    CHECK(peer.accept_total() == 1);
+    CHECK(WaitUntil([&] { return client->Stats().budget == 0; }));
+    const auto released_at_return = forward->OriginalReleased();
+    std::cout << "tls proxy handshake failure: original_released_at_reservation_return=" << released_at_return << '\n';
+    CHECK(released_at_return);
+    CHECK(client->Stats().dialing == 0 && client->Stats().retiring == 0);
+    CHECK(host.engine->Phase() == net::EnginePhase::Running);
+    CHECK(client->Close(bbt::infra::CloseOptions::Immediate()));
+    peer.Stop();
+    host.Finish();
+}
+
+void FailedDialReleasesBudget()
+{
+    Host host;
+    auto source = std::make_shared<RefusingSource>();
+    http::ClientOptions options;
+    options.base_url = "http://127.0.0.1:1";
+    options.limits.max_connections = 1;
+    options.limits.max_keepalive_connections = 1;
+    options.limits.max_queue = 1;
+    auto made = http::Client::Create(source, options);
+    CHECK(made);
+    auto client = std::move(made).value();
+
+    auto first = host.Call([&] { return bbt_co_await client->Get("/first", {}, Until()); });
+    CHECK(!first);
+    CHECK(first.error().backend_code == std::make_error_code(std::errc::connection_refused).value());
+    CHECK(source->connect_calls.load() == 1);
+    CHECK(client->Stats().budget == 0);
+    CHECK(client->Stats().dialing == 0 && client->Stats().retiring == 0);
+
+    auto second = host.Call([&] { return bbt_co_await client->Get("/second", {}, Until()); });
+    CHECK(!second);
+    CHECK(client->Stats().budget == 0);
+    CHECK(client->Stats().dialing == 0 && client->Stats().retiring == 0);
+
+    CHECK(client->Close(bbt::infra::CloseOptions::Immediate()));
+    host.Finish();
+}
 
 void Protocol(const std::string& mode)
 {
@@ -121,7 +362,7 @@ void Protocol(const std::string& mode)
         http::ClientOptions options;
         options.base_url = f.peer.base_url();
         options.max_body_bytes = 3;
-        auto small = http::Client::Create(f.host.engine, options);
+        auto small = http::Client::Create(f.host.source, options);
         CHECK(small);
         auto rejected = f.host.Call([&] { return bbt_co_await small.value()->Get("/large", {}, Until()); });
         ExpectCode(rejected, ErrorCode::ProtocolError);
@@ -187,7 +428,7 @@ void InputBoundary()
         && all_disabled.write_timeout == std::chrono::milliseconds::max()
         && all_disabled.pool_timeout == std::chrono::milliseconds::max());
     all_disabled.SetTimeout(1s).DisableTimeout();
-    auto unlimited = http::Client::Create(f.host.engine, all_disabled);
+    auto unlimited = http::Client::Create(f.host.source, all_disabled);
     CHECK(unlimited);
     auto unlimited_request = unlimited.value()->BuildRequest("GET", f.peer.base_url(), {});
     CHECK(unlimited_request && unlimited_request.value().read_timeout == std::chrono::milliseconds::max());
@@ -196,7 +437,7 @@ void InputBoundary()
     for (const auto invalid : {0ms, -1ms}) {
         auto bad = defaults;
         bad.SetReadTimeout(invalid);
-        auto created = http::Client::Create(f.host.engine, bad);
+        auto created = http::Client::Create(f.host.source, bad);
         ExpectCode(created, ErrorCode::InvalidArgument);
         override.SetReadTimeout(invalid);
         ExpectCode(f.client->BuildRequest("GET", "/invalid", override), ErrorCode::InvalidArgument);
@@ -222,7 +463,7 @@ void InputBoundary()
         == bbt::coroutine::Deadline::max());
     http::ClientOptions bad_defaults;
     bad_defaults.headers = {{"X-Test", "safe\r\nInjected: yes"}};
-    CHECK(!http::Client::Create(f.host.engine, bad_defaults));
+    CHECK(!http::Client::Create(f.host.source, bad_defaults));
     CHECK(!f.client->BuildRequest("BAD METHOD", "/", {}));
     CHECK(!f.client->BuildRequest("GET", "http://127.0.0.1:80garbage/", {}));
     CHECK(!f.client->BuildRequest("GET", "/with space", {}));
@@ -270,7 +511,7 @@ void Quotas()
     http::ClientOptions options;
     options.base_url = f.peer.base_url();
     options.max_request_body_bytes = 3;
-    auto bounded = http::Client::Create(f.host.engine, options);
+    auto bounded = http::Client::Create(f.host.source, options);
     CHECK(bounded);
 
     /* 恰好达到上限时仍须送出完整请求；随后用同一连接池验证超限拒绝。 */
@@ -319,7 +560,7 @@ void Quotas()
 
     options.max_request_body_bytes.reset();
     options.max_header_bytes = 64;
-    auto header_bounded = http::Client::Create(f.host.engine, options);
+    auto header_bounded = http::Client::Create(f.host.source, options);
     CHECK(header_bounded);
     f.peer.set_canned([](const HttpPeer::Recorded&) {
         return std::string("HTTP/1.1 200 OK\r\nX-Large: ") + std::string(80, 'x') + "\r\nContent-Length: 2\r\n\r\nok";
@@ -335,12 +576,12 @@ void Quotas()
 
     http::ClientOptions invalid;
     invalid.max_request_body_bytes = 0;
-    CHECK(!http::Client::Create(f.host.engine, invalid));
+    CHECK(!http::Client::Create(f.host.source, invalid));
     invalid.max_request_body_bytes.reset();
     invalid.max_header_bytes = 0;
-    CHECK(!http::Client::Create(f.host.engine, invalid));
+    CHECK(!http::Client::Create(f.host.source, invalid));
     invalid.max_header_bytes = std::numeric_limits<std::uint64_t>::max();
-    CHECK(!http::Client::Create(f.host.engine, invalid));
+    CHECK(!http::Client::Create(f.host.source, invalid));
     (void)bounded.value()->Close(bbt::infra::CloseOptions::Immediate());
     (void)header_bounded.value()->Close(bbt::infra::CloseOptions::Immediate());
     f.Finish();
@@ -526,7 +767,7 @@ void AbandonHoldsInflight()
 
         ServerHost(http::ServerHandler handler, http::ServerOptions options)
         {
-            auto made = http::Server::Create(engine, std::move(handler), options);
+            auto made = http::Server::Create(MakeTcpAcceptor(engine), std::move(handler), options);
             CHECK(made);
             server = std::move(made).value();
             net::EngineConfig config;
@@ -691,30 +932,107 @@ void AbandonHoldsInflight()
     std::cout << "abandoned connection keeps inflight credit until handler exits\n";
 }
 
-void PhysicalBudget(unsigned maximum)
+void PhysicalBudget(unsigned maximum, SourcePath path)
 {
-    Fixture f({}, maximum);
-    Access::SetConnectDeliveryDelay(*f.host.engine, 400ms);
+    std::atomic<std::size_t> established_at_retry{0};
+    std::atomic<bool> original_open_at_retry{false};
+    bbt_net_test::SocketIdentity original;
+    Fixture f({}, maximum, path);
+    const auto port = f.peer.port();
+    Access::SetConnectDeliveryDelay(*f.host.engine, 2s);
     http::RequestOptions options;
-    options.SetConnectTimeout(20ms).SetPoolTimeout(40ms);
+    options.SetConnectTimeout(150ms).SetPoolTimeout(150ms);
     for (unsigned i = 0; i != maximum; ++i) {
-        auto dialing = f.host.Submit([&] { return bbt_co_await f.client->Get("/late", options, Until()); });
-        CHECK(WaitUntil([&] { return f.peer.accept_total() == i + 1; }));
-        ExpectCode(Get(dialing), ErrorCode::TimedOut);
+
+        /**
+         * Establish the TCP connection before the caller can leave its wait path.
+         */
+        net::CoTestAccess::SetDialBarrier(*f.host.engine, [&peer = f.peer, &original, i, port, path] {
+            CHECK(WaitUntil([&] { return peer.accept_total() == i + 1; }, 1s));
+            if (path == SourcePath::Forwarded) {
+                CHECK(WaitUntil(
+                    [&] { return bbt_net_test::CaptureEstablishedLoopbackClientSocket(port, original); }, 1s));
+            }
+        });
+        const auto dialing = f.host.Call([&] { return bbt_co_await f.client->Get("/late", options, Until()); });
+        net::CoTestAccess::SetDialBarrier(*f.host.engine, {});
+        ExpectCode(dialing, ErrorCode::TimedOut);
     }
-    CHECK(f.client->Stats().budget == maximum && f.client->Stats().retiring == maximum);
-    for (unsigned i = 0; i != 3; ++i) {
-        auto blocked = f.host.Call([&] { return bbt_co_await f.client->Get("/blocked", options, Until()); });
-        ExpectCode(blocked, ErrorCode::TimedOut);
-        CHECK(f.peer.accept_total() == maximum && f.client->Stats().budget == maximum);
-        CHECK(SocketCount() <= f.baseline + 2 * maximum);
-    }
+
+    /**
+     * A retry can succeed if the old connections are already gone. If it reaches the peer,
+     * count simultaneous TCP connections while processing the retry, not cumulative accepts.
+     */
+    f.peer.set_canned([&established_at_retry, port](const HttpPeer::Recorded& request) {
+        if (request.target == "/retry") {
+            established_at_retry = bbt_net_test::EstablishedLoopbackClientFds(port).size();
+            return HttpPeer::HttpResponse(200, "OK", "retry", {{"Connection", "close"}});
+        }
+        return HttpPeer::HttpResponse(200, "OK", "peer-default");
+    });
     Access::SetConnectDeliveryDelay(*f.host.engine, 0ms);
-    CHECK(WaitUntil([&] { return f.client->Stats().budget == 0; }));
+    if (path == SourcePath::Forwarded) {
+        net::CoTestAccess::SetDialBarrier(*f.host.engine, [&] { original_open_at_retry = original.IsOpen(); });
+    }
+    const auto retry = f.host.Call([&] { return bbt_co_await f.client->Get("/retry", options, Until()); });
+    net::CoTestAccess::SetDialBarrier(*f.host.engine, {});
+    const auto established = established_at_retry.load();
+    if (retry) {
+        CHECK(established > 0);
+    } else {
+        ExpectCode(retry, ErrorCode::TimedOut);
+    }
+    std::cout << "physical budget: limit=" << maximum << " established_during_retry=" << established
+              << " original_open_at_retry_submit=" << original_open_at_retry << '\n';
+
+    CHECK(WaitUntil([&] { return Access::PendingConnectCount(*f.host.engine) == 0 && f.client->Stats().budget == 0; }));
+    const auto accepted = f.peer.accept_total();
+    const auto requests = f.peer.requests_total();
     CHECK(f.GetPath("/recovered"));
+    CHECK(f.peer.accept_total() == accepted + 1);
     CHECK(f.GetPath("/reused"));
-    CHECK(f.peer.accept_total() == maximum + 1 && f.peer.requests_total() == 2);
+    CHECK(f.peer.accept_total() == accepted + 1 && f.peer.requests_total() == requests + 2);
+    CHECK(f.host.engine->Phase() == net::EnginePhase::Running);
     f.Finish();
+    CHECK(established <= maximum);
+    CHECK(!original_open_at_retry);
+}
+
+void PhysicalCloseAfterUndeliveredDial()
+{
+    auto original = std::make_shared<bbt_net_test::SocketIdentity>();
+    Fixture f({}, 1, SourcePath::Forwarded);
+    const auto port = f.peer.port();
+    Access::SetConnectDeliveryDelay(*f.host.engine, 2s);
+    net::CoTestAccess::SetDialBarrier(*f.host.engine, [original, port] {
+        CHECK(WaitUntil([&] { return bbt_net_test::CaptureEstablishedLoopbackClientSocket(port, *original); }, 1s));
+    });
+    http::RequestOptions options;
+    options.SetConnectTimeout(150ms);
+    const auto dialing = f.host.Call([&] { return bbt_co_await f.client->Get("/late", options, Until()); });
+    net::CoTestAccess::SetDialBarrier(*f.host.engine, {});
+    ExpectCode(dialing, ErrorCode::TimedOut);
+
+    const auto close = [&](std::chrono::milliseconds limit) {
+        return f.client->Close({CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + limit});
+    };
+    const auto early = close(150ms);
+    const bool released_at_return = original->IsClosed();
+    std::cout << "physical close: wait_release_ok=" << static_cast<bool>(early)
+              << " original_released_at_return=" << released_at_return << '\n';
+    if (!early) {
+        ExpectCode(early, ErrorCode::TimedOut);
+        CHECK(close(3s));
+        CHECK(original->IsClosed());
+    }
+    CHECK(f.host.engine->Phase() == net::EnginePhase::Running);
+
+    /**
+     * Let a failing candidate drain too, but never use eventual release as the Close result.
+     */
+    CHECK(WaitUntil([&] { return original->IsClosed(); }));
+    f.Finish();
+    CHECK(!early || released_at_return);
 }
 
 void PhysicalCancel()
@@ -777,13 +1095,23 @@ int Run(int argc, char** argv)
         } else if (mode == "handoff_concurrency") {
             HandoffConcurrency();
         } else if (mode == "physical_budget") {
-            PhysicalBudget(1);
+            PhysicalBudget(1, SourcePath::Forwarded);
         } else if (mode == "physical_budget_two") {
-            PhysicalBudget(2);
+            PhysicalBudget(2, SourcePath::Direct);
+        } else if (mode == "physical_close_undelivered_dial") {
+            PhysicalCloseAfterUndeliveredDial();
         } else if (mode == "physical_cancel") {
             PhysicalCancel();
         } else if (mode == "abandon_holds_inflight") {
             AbandonHoldsInflight();
+        } else if (mode == "failed_dial_releases_budget") {
+            FailedDialReleasesBudget();
+        } else if (mode == "unsupported_source_no_dial") {
+            UnsupportedSourceRejectsBeforeDial(false);
+        } else if (mode == "tls_unsupported_source_no_dial") {
+            UnsupportedSourceRejectsBeforeDial(true);
+        } else if (mode == "tls_proxy_handshake_failure") {
+            TlsProxyHandshakeFailureReleasesPhysical();
         } else {
             CHECK(false);
         }

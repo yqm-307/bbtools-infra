@@ -108,7 +108,7 @@ void AttachCloseReason(Error& error, const Error& reason)
 bool LinkLease::Released() const
 {
     const auto live = session.lock();
-    return (!live || live->responsibilities.load() == 0) && conn.Released();
+    return (!live || live->responsibilities.load() == 0) && conn->IsReleased();
 }
 
 bool SessionOwnerState::DrainedLocked() const
@@ -128,7 +128,7 @@ void SessionOwnerState::ReapReleasedLocked()
         link_leases.end());
     for (auto it = by_identity.begin(); it != by_identity.end();) {
         auto session = it->second.lock();
-        if (!session || (session->responsibilities.load() == 0 && session->channel->IsReleased())) {
+        if (!session || (session->responsibilities.load() == 0 && session->connection->IsReleased())) {
             it = by_identity.erase(it);
         } else {
             ++it;
@@ -136,14 +136,14 @@ void SessionOwnerState::ReapReleasedLocked()
     }
     for (auto it = by_endpoint.begin(); it != by_endpoint.end();) {
         auto session = it->second.lock();
-        if (!session || (session->responsibilities.load() == 0 && session->channel->IsReleased())) {
+        if (!session || (session->responsibilities.load() == 0 && session->connection->IsReleased())) {
             it = by_endpoint.erase(it);
         } else {
             ++it;
         }
     }
     for (auto it = establishing.begin(); it != establishing.end();) {
-        if (it->second->done && it->second->reclaim.Released()) {
+        if (it->second->Released()) {
             it = establishing.erase(it);
         } else {
             ++it;
@@ -163,13 +163,13 @@ void ServerState::ReapReleasedLocked()
     links.erase(
         std::remove_if(links.begin(), links.end(), [](const auto& lease) { return lease.Released(); }), links.end());
     for (auto it = handshakes.begin(); it != handshakes.end();) {
-        if (it->second.finished && it->second.conn.Released()) {
+        if (it->second.finished && (!it->second.conn || it->second.conn->IsReleased())) {
             it = handshakes.erase(it);
         } else {
             ++it;
         }
     }
-    if (rejected_accept.Released()) {
+    if (rejected_accept && rejected_accept->IsReleased()) {
         rejected_accept = {};
     }
 }
@@ -206,13 +206,13 @@ bool ServerState::StoppedLocked() const
     if (starting) {
         return false;
     }
-    if (started && !engine->AcceptingStopped()) {
+    if (started && !acceptor->AcceptingStopped()) {
         return false;
     }
     if (started && !accept_loop_exited) {
         return false;
     }
-    if (!handshakes.empty() || !links.empty() || rejected_accept.Valid()) {
+    if (!handshakes.empty() || !links.empty() || rejected_accept) {
         return false;
     }
     return DrainedLocked();

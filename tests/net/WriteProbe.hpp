@@ -1,38 +1,59 @@
 #pragma once
 
-#include <memory>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <vector>
+
+#include <bbt/infra/net/RawHandler.hpp>
 
 /**
- * 既有账本测试借用的等待槽；观察与撤销均经 state 写锁，槽不进入公共 API。
+ * 写终态探针：只记录 owner 经 raw OnWrite 真实交付的 WriteResult，不做任何期望硬编码。
+ *
+ * AsyncWrite 按公共契约不返回票据；同一连接的非零写按 FIFO 完成并按序交付终态，
+ * 用例以「自己提交的顺序」对照「交付序」逐条断言。零长写在接纳时同步完成，
+ * 可能先于更早提交的非零写交付，用例断言顺序时须把这一真实语义纳入，不得在探针内猜测。
+ * 观察与记录都在 OnWrite 回调锁外路径；本探针只追加日志，不反向影响连接。
  */
 class WriteProbe {
 public:
-    std::error_code Submit(bbt::infra::net::ConnectionState& state, std::string_view data)
+    void Record(const bbt::infra::net::WriteResult& result)
     {
-        auto slot = std::make_unique<bbt::infra::net::WriteWait>();
-        std::uint64_t id = 0;
-        const auto error = state.SubmitWrite(data, id, slot.get());
-        if (!error) {
-            m_state = &state;
-            m_id = id;
-            m_slot = std::move(slot);
-        }
-        return error;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_results.push_back(result);
     }
 
-    bbt::infra::net::WriteWait Query() const { return m_state->QueryWrite(*m_slot); }
-
-    std::uint64_t Id() const { return m_id; }
-
-    ~WriteProbe()
+    /**
+     * 已交付的终态条数；用于等待「恰一次」交付。
+     */
+    std::size_t Count() const
     {
-        if (m_slot)
-            m_state->CancelWrite(m_id, *m_slot, std::make_error_code(std::errc::operation_canceled));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_results.size();
+    }
+
+    /**
+     * 第 index 条交付（FIFO 交付序）；越界返回默认终态。
+     */
+    bbt::infra::net::WriteResult At(std::size_t index) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (index >= m_results.size()) {
+            return {};
+        }
+        return m_results[index];
+    }
+
+    /**
+     * 全部交付的快照副本；调用方按真实值断言，不由探针内置期望。
+     */
+    std::vector<bbt::infra::net::WriteResult> Snapshot() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_results;
     }
 
 private:
-    bbt::infra::net::ConnectionState* m_state{nullptr};
-    std::uint64_t m_id{0};
-    std::unique_ptr<bbt::infra::net::WriteWait> m_slot;
+    mutable std::mutex m_mutex;
+    std::vector<bbt::infra::net::WriteResult> m_results;
 };

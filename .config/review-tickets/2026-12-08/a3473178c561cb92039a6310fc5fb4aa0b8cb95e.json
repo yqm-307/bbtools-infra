@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-08",
+  "commit": "a3473178c561cb92039a6310fc5fb4aa0b8cb95e",
+  "base": "508af4dcbe71f73c97b50fc5c5fd805244ebe0df",
+  "result": "pass",
+  "reviewer": "Hermes reviewer (sa-0-9e6905d8；分组与排版补审)",
+  "summary": "Connection 单实体、公共接口与调用方迁移沿用各阶段独立审查；最终提交范围和格式等价性经补审核对。公共头重建，定向 69 项和 smoke 29 项通过。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "分组保持前序迁移范围，队列与分配测试是写入路径直接依赖。两次补审核对分组、格式与此前审查覆盖，并非对全仓重新审查。",
+    "evidence": {
+      "reviewer": "Hermes reviewer (sa-0-9e6905d8)",
+      "scope": "508af4d 到 tree df4affea：TCP 实体及接口、HTTP/Redis/RPC 调用方、相关测试、示例及文档；补审 deleg_fae30b85、deleg_069b33ff 核对既有审查结论与最终分组，104 个 C/C++ 文件的格式证据。"
+    }
+  }]
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-09",
+  "commit": "2164ba9cdc988cbff9bf161e57917838f4eab630",
+  "base": "b103b9a2d7a77569ae764b3694c4959d71ed3f3f",
+  "result": "pass",
+  "reviewer": "Hermes reviewer (sa-0-aa5ce624)",
+  "summary": "独立审查两处 CI 修复。立即关池时只修正对外统计分类；拨号失败清理测试用同一 Engine 预热后的稳定 fd 基线，不削弱退账要求。定向 74/74、冒烟 29/29，无跳过。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "Closed 状态的在途拨号对外计入 retiring，不改变借用寿命、额度或 Draining 分类。两轮注入失败均须相对预热基线不增长，并保留同引擎恢复验证。",
+    "evidence": {
+      "reviewer": "Hermes reviewer (sa-0-aa5ce624)",
+      "scope": "deleg_cdea1372 对 b103b9a 至固定树 04c523171907e14777dae1f169f973d6491ded38 的两个文件完整 diff 和本地 JUnit 进行了只读核查。fd 断言验证进程净数不增长，不追踪单个 fd 身份。"
+    }
+  }]
+}
