@@ -1,5 +1,7 @@
 #include <bbt/infra/http/detail/Pool.hpp>
 
+#include <algorithm>
+
 #include <bbt/infra/detail/CloseWait.hpp>
 
 namespace bbt::infra::http {
@@ -427,14 +429,14 @@ void ConnectionPool::State::SweepLocked()
     const auto now = std::chrono::steady_clock::now();
     for (auto it = entries.begin(); it != entries.end();) {
         auto& entry = *it;
-        if (entry->phase == Entry::Phase::Retiring && entry->reclaim) {
+        if (entry->phase == Entry::Phase::Retiring && entry->connection) {
 
             /**
              * 只消费 net 真实物理回收凭据，逻辑 Closed 不释放名额；
              * 条目出账后仍在途的租借只由 inflight 记账，归还时按
              * HTTP 连接对象找不到条目也只结算名额（见 Release/Retire）。
              */
-            if (entry->reclaim->Released()) {
+            if (entry->connection->IsReleased()) {
                 it = entries.erase(it);
                 continue;
             }
@@ -492,7 +494,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             entry->address = address;
             state->entries.push_back(std::move(entry));
 
-            /* 锁外拨号尚未交回 reclaim，SweepLocked 不会擦除此条目。 */
+            /* 锁外拨号尚未返回，SweepLocked 不会擦除此条目。 */
             Entry* dial_entry = state->entries.back().get();
             lock.unlock();
             return DialReserved(state, dial_entry, deadlines);
@@ -612,20 +614,29 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
     Entry* dial_entry,
     const PhaseDeadlines& deadlines)
 {
-    net::ConnectionResult dialed;
     auto error = CheckCall(deadlines.total);
+    std::shared_ptr<net::IConnection> connection;
     if (!error) {
-        dialed =
+        std::tie(error, connection) =
             state->source->Connect(dial_entry->address, {StageDeadline(deadlines.connect_timeout, deadlines.total)});
-        error = dialed.error;
         if (!error && state->before_dial_handoff_for_test) {
             state->before_dial_handoff_for_test();
         }
     }
     std::lock_guard<std::mutex> lock(state->mutex);
-    dial_entry->reclaim = std::move(dialed.reclaim);
     if (error) {
-        state->RetireLocked(*dial_entry);
+
+        /**
+         * 失败结果不携带物理回收凭据，未交付的拨号责任已由 net owner 收口。
+         * 直接移除本次预留条目，不能把没有 receipt 的失败条目标成 Retiring。
+         */
+        const auto it = std::find_if(state->entries.begin(), state->entries.end(), [dial_entry](const auto& entry) {
+            return entry.get() == dial_entry;
+        });
+        if (it != state->entries.end()) {
+            state->entries.erase(it);
+        }
+        state->NotifyLocked();
         if (error == std::errc::operation_canceled) {
             return result<Lease>::err(MakeError(ErrorCode::Cancelled, "http pool: connect cancelled"));
         }
@@ -640,7 +651,7 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
          */
         return result<Lease>::err(NetToError(error, "http pool: connect failed: " + error.message()));
     }
-    dial_entry->connection = std::move(dialed.connection);
+    dial_entry->connection = std::move(connection);
     if (state->phase != Phase::Open) {
         state->RetireLocked(*dial_entry);
         return result<Lease>::err(state->ClosedErrorLocked());

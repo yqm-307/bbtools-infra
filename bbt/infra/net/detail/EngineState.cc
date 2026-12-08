@@ -38,7 +38,6 @@
 #include <bbt/infra/net/LoadBalancing.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
 #include <bbt/infra/net/detail/DriverBinder.hpp>
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
@@ -63,63 +62,6 @@ void EngineImpl::InvokeHook(HookPoint point) const
 {
     if (test_hooks)
         test_hooks->Invoke(point);
-}
-
-std::error_code Engine::InjectDriverFailureForTest()
-{
-    return m_impl->InjectDriverFailureForTest();
-}
-
-void Engine::RestrictConnectCapacityForTest(std::size_t limit)
-{
-    m_impl->RestrictConnectCapacityForTest(limit);
-}
-
-EngineTestSnapshot Engine::InspectForTest()
-{
-    return m_impl->InspectForTest();
-}
-
-ConnectTestSnapshot Engine::InspectConnectForTest(std::uint64_t id)
-{
-    return m_impl->InspectConnectForTest(id);
-}
-
-void Engine::DelayForTest(std::size_t point, std::chrono::milliseconds delay)
-{
-    m_impl->DelayForTest(point, delay);
-}
-
-void Engine::ArmHookForTest(std::size_t point, std::function<void()> hook, bool once)
-{
-    m_impl->ArmHookForTest(point, std::move(hook), once);
-}
-
-void Engine::ArmFaultForTest(std::size_t point)
-{
-    m_impl->ArmFaultForTest(point);
-}
-
-std::size_t Engine::OccupyConnectWaitersForTest(
-    std::uint64_t id,
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep)
-{
-    return m_impl->OccupyConnectWaitersForTest(id, keep);
-}
-
-void Engine::RequestOwnerPumpForTest()
-{
-    m_impl->RequestOwnerPumpForTest();
-}
-
-void Engine::OverrideWaitOnceForTest(int status)
-{
-    m_impl->OverrideWaitOnceForTest(status);
-}
-
-void Engine::ClearConnectInjectionForTest()
-{
-    m_impl->ClearConnectInjectionForTest();
 }
 
 void EngineImpl::PrepareHooksForTest()
@@ -162,26 +104,10 @@ EngineTestSnapshot EngineImpl::InspectForTest()
         owner->InspectConnectsForTest(snapshot);
         snapshot.m_connections += owner->ConnCount();
         snapshot.m_dirty += owner->DirtyCount();
-        snapshot.m_recvHold += owner->RecvHoldBytes();
         if (snapshot.m_firstFd < 0)
             snapshot.m_firstFd = owner->FirstConnFd();
     }
     return snapshot;
-}
-
-bool EngineImpl::RemoveConnForTest(std::uint64_t id)
-{
-    std::vector<std::shared_ptr<Reactor>> reactors;
-    {
-        auto guard = control.Acquire();
-        reactors = owners.SnapshotLocked(guard);
-    }
-    for (auto& reactor : reactors) {
-        if (reactor->RemoveConnForTest(id)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 std::shared_ptr<ConnectOp> EngineImpl::FindConnectForTest(std::uint64_t id)
@@ -214,8 +140,7 @@ void EngineImpl::ArmHookForTest(std::size_t point, std::function<void()> hook, b
     switch (hook_point) {
     case HookPoint::BeforeCallbackAuthorization:
     case HookPoint::AfterCallbackAuthorization:
-    case HookPoint::AfterReceiveBeforeAppend:
-    case HookPoint::AfterAppendBusy:
+    case HookPoint::AfterReceiveCommit:
     case HookPoint::AfterDirtyWeakLock:
     case HookPoint::AfterDirtyUnlinkBeforeErase:
     case HookPoint::BeforeShutdownStage:
@@ -646,7 +571,7 @@ void ConnectOp::AuthorizeDelivery()
     m_owner_delivering = true;
 
     /**
-     * ConnCore 已接管 fd。此后的物理回收只由连接发布。
+     * Connection 已接管 fd。此后的物理回收只由连接发布。
      */
     m_reclaim.reset();
 }
@@ -670,7 +595,7 @@ std::size_t ConnectOp::OccupyWaitersForTest(std::vector<std::shared_ptr<bbt::cor
     return added;
 }
 
-bool ConnectOp::Complete(Connection connection, std::error_code error, bool raw)
+bool ConnectOp::Complete(std::shared_ptr<Connection> connection, std::error_code error, bool raw)
 {
     bool delivered;
     {
@@ -693,7 +618,10 @@ bool ConnectOp::Complete(Connection connection, std::error_code error, bool raw)
     return delivered;
 }
 
-std::error_code ConnectOp::Wait(Connection& out, const bbt::coroutine::WaitOptions& options, bool allow_retry)
+std::error_code ConnectOp::Wait(
+    std::shared_ptr<Connection>& out,
+    const bbt::coroutine::WaitOptions& options,
+    bool allow_retry)
 {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -707,7 +635,7 @@ std::error_code ConnectOp::Wait(Connection& out, const bbt::coroutine::WaitOptio
     }
 
     auto take_ready = [&]() -> std::optional<std::error_code> {
-        Connection connection;
+        std::shared_ptr<Connection> connection;
         std::error_code error;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -725,7 +653,7 @@ std::error_code ConnectOp::Wait(Connection& out, const bbt::coroutine::WaitOptio
         if (error) {
             return error;
         }
-        if (!connection.Valid()) {
+        if (!connection) {
             return std::make_error_code(std::errc::operation_canceled);
         }
         out = std::move(connection);
@@ -733,7 +661,7 @@ std::error_code ConnectOp::Wait(Connection& out, const bbt::coroutine::WaitOptio
     };
 
     auto abandon = [&](bool retry, bool cancel_owner) {
-        Connection orphan;
+        std::shared_ptr<Connection> orphan;
         bool cancel;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -748,8 +676,8 @@ std::error_code ConnectOp::Wait(Connection& out, const bbt::coroutine::WaitOptio
                 m_cancel_requested.store(true);
             }
         }
-        if (orphan.Valid()) {
-            (void)orphan.Close({}, std::make_error_code(std::errc::operation_canceled));
+        if (orphan) {
+            (void)orphan->Close({}, std::make_error_code(std::errc::operation_canceled));
         }
         if (auto owner = m_reactor.lock()) {
             if (cancel) {
@@ -871,7 +799,7 @@ void AcceptQueue::SetHooksLocked(const EngineControl::Guard&, const std::shared_
 
 void AcceptQueue::Seal()
 {
-    std::deque<Connection> undelivered;
+    std::deque<std::shared_ptr<Connection>> undelivered;
     {
         std::lock_guard<std::mutex> lock(handoff_mutex);
         handoff_closed = true;
@@ -879,7 +807,7 @@ void AcceptQueue::Seal()
         undelivered.swap(handoff);
     }
     for (auto& connection : undelivered)
-        (void)connection.Close({}, std::make_error_code(std::errc::operation_canceled));
+        (void)connection->Close({}, std::make_error_code(std::errc::operation_canceled));
 }
 
 void AcceptQueue::Notify()
@@ -896,7 +824,7 @@ void AcceptQueue::SealForStop()
     }
     accept_hub.Notify(WaitLane::Accept);
     for (;;) {
-        Connection connection;
+        std::shared_ptr<Connection> connection;
         {
             std::lock_guard<std::mutex> lock(handoff_mutex);
             if (handoff.empty())
@@ -904,7 +832,7 @@ void AcceptQueue::SealForStop()
             connection = std::move(handoff.front());
             handoff.pop_front();
         }
-        (void)connection.Close({}, std::make_error_code(std::errc::operation_canceled));
+        (void)connection->Close({}, std::make_error_code(std::errc::operation_canceled));
     }
 }
 
@@ -960,7 +888,9 @@ void AcceptQueue::ReleaseHandoffReservation()
     m_engine->ResumeAcceptIfFree();
 }
 
-bool AcceptQueue::CommitHandoff(Connection connection, const std::shared_ptr<HandoffReservation>& reservation)
+bool AcceptQueue::CommitHandoff(
+    std::shared_ptr<Connection> connection,
+    const std::shared_ptr<HandoffReservation>& reservation)
 {
     {
         std::lock_guard<std::mutex> lock(handoff_mutex);
@@ -984,10 +914,10 @@ bool AcceptQueue::CommitHandoff(Connection connection, const std::shared_ptr<Han
     return true;
 }
 
-std::error_code AcceptQueue::WaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options)
+std::error_code AcceptQueue::WaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options)
 {
     for (;;) {
-        Connection popped;
+        std::shared_ptr<Connection> popped;
         bool sealed = false;
         {
             std::lock_guard<std::mutex> lock(handoff_mutex);
@@ -1002,7 +932,7 @@ std::error_code AcceptQueue::WaitAccepted(Connection& out, const bbt::coroutine:
         /**
          * 以本次实际弹出的连接判断成功；调用者原有的 out 有效不算。
          */
-        if (popped.Valid()) {
+        if (popped) {
             out = popped;
             m_engine->ResumeAcceptIfFree();
             return {};
@@ -1802,7 +1732,7 @@ result<void> EngineImpl::CoWaitRunning(const bbt::coroutine::WaitOptions& option
     }
 }
 
-std::error_code EngineImpl::CoWaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options)
+std::error_code EngineImpl::CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options)
 {
     auto impl = shared_from_this();
 

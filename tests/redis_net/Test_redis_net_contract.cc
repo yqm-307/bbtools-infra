@@ -386,6 +386,7 @@ void CloseIdempotent()
     Host host;
     auto cli = host.Make();
     host.Connect(cli);
+
     NativeBarrier barrier;
     std::atomic<int> removals{0};
     Access::SetRemoveBarrierOnce(*host.engine, [&] {
@@ -664,20 +665,33 @@ void FramingAndFaults()
         auto cli = host.Make(peer.address);
         host.Connect(cli);
         CHECK(host.Call([&] { return bbt_co_await cli->Ping(Until()); }));
-        Access::SetReadAppendHook(*host.engine, [&] { extra_received.store(true); });
+
+        /*
+         * 未请自来的帧必须先经 recv 事务真实入库：SetReceiveCommitHook 在字节
+         * 已提交、释放数据锁后触发，是「下一命令发出前帧已进 ring」的直接证据。
+         * 武装前链路静默（首个 PING/PONG 已结算、对端无其他流量），故武装后的
+         * 第一次提交就是这条未请自来的 +PONG。
+         */
+        std::atomic<int> receive_commits{0};
+        Access::SetReceiveCommitHook(*host.engine, [&] {
+            if (receive_commits.fetch_add(1) == 0) {
+                extra_received.store(true);
+            }
+        });
         send_extra.store(true);
         CHECK(WaitUntil([&] { return extra_sent.load() && extra_received.load(); }));
+        CHECK(receive_commits.load() >= 1);
 
         /**
-         * 单 worker 的标记任务只能在 owner append 返回后运行，保证字节已进 ring。
+         * 入库证据之后再发下一命令：帧在 ring 中先于命令被拒，结果必须是
+         * ProtocolError；Peer 端已断言其间零写。
          */
-        CHECK(host.Call([] { return true; }));
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::ProtocolError);
-        Access::SetReadAppendHook(*host.engine, {});
+        Access::SetReceiveCommitHook(*host.engine, {});
         peer.Join();
         cli.reset();
         host.Finish();
-        std::cout << "unsolicited_idle_frame rejected_before_write=1\n";
+        std::cout << "unsolicited_idle_frame committed_before_command=1 rejected_before_write=1\n";
     }
     {
         std::atomic<bool> received{false}, release{false};

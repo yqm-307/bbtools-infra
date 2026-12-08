@@ -15,7 +15,7 @@
 #include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
 #include <bbt/infra/http/detail/ServerTestAccess.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 
 namespace bbt::infra::http {
 namespace {
@@ -340,8 +340,7 @@ private:
     };
 
     struct Session {
-        std::shared_ptr<net::ICoConnection> connection;
-        net::ReclaimReceipt reclaim;
+        std::shared_ptr<net::IConnection> connection;
 
         /**
          * 序号升序；front 是 writer 当前负责的序号。记录只在写终态或连接放弃时
@@ -862,7 +861,7 @@ void Server::State::Sweep()
         std::remove_if(
             sessions.begin(),
             sessions.end(),
-            [](const auto& session) { return session->task_done && session->reclaim.Released(); }),
+            [](const auto& session) { return session->task_done && session->connection->IsReleased(); }),
         sessions.end());
 }
 
@@ -1002,10 +1001,9 @@ void Server::State::Accept()
 
         /* 在取得连接前准备物理记账槽；接纳后不再首次分配责任记录。 */
         auto session = std::make_shared<Session>();
-        auto accept_result = acceptor->Accept();
-        if (accept_result.error) {
-            if (accept_result.reclaim.Valid()
-                && (accept_result.error == std::errc::protocol_error || accept_result.error == std::errc::timed_out)) {
+        auto [accept_error, connection] = acceptor->Accept();
+        if (accept_error) {
+            if (accept_error == std::errc::protocol_error || accept_error == std::errc::timed_out) {
                 continue;
             }
             {
@@ -1016,8 +1014,7 @@ void Server::State::Accept()
             Stop(false);
             return;
         }
-        session->connection = std::move(accept_result.connection);
-        session->reclaim = std::move(accept_result.reclaim);
+        session->connection = std::move(connection);
 
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1159,7 +1156,7 @@ void Server::State::ReaderLoop(const std::shared_ptr<Session>& session)
                     continue;
                 }
             }
-            auto [read_data, read_error] = session->connection->Read({deadline});
+            auto [read_data, read_error] = session->connection->CoRead({deadline});
             if (bool(read_error)) {
 
                 /**
@@ -1519,7 +1516,7 @@ bool Server::State::Write(
             return false;
         }
         const auto count = std::min(chunk, bytes.size() - offset);
-        const auto [sent, error] = session->connection->Write(bytes.substr(offset, count), {deadline});
+        const auto [sent, error] = session->connection->CoWrite(bytes.substr(offset, count), {deadline});
 
         /**
          * 已发字节为零时可安全重试；有界减半探到 net 可接纳上限。

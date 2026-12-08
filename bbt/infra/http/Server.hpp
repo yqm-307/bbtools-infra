@@ -60,7 +60,7 @@ struct StreamStart {
  *
  * ResponseBody 是拉取源而非回调写器：Start 在响应头提交前选择 buffered 或
  * chunked；chunked 开始后 Next 逐个交还自拥 chunk（nullopt=EOF）。HTTP session
- * 经 ICoConnection::Write 写 wire chunk，调用方不持 socket/fd/序列化器。
+ * 经 IConnection::CoWrite 写 wire chunk，调用方不持 socket/fd/序列化器。
  *
  * Start/Next 由 writer 在受管协程内消费；调用方不直接驱动流源。
  */

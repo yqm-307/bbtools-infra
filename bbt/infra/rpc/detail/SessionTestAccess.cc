@@ -38,15 +38,15 @@ std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForPeer(
     return std::nullopt;
 }
 
-std::optional<net::ReclaimReceipt> detail::LinkReleaseProbe::EstablishingReceipt(
+std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForEstablishing(
     const CoRpcClient& client,
     const std::string& endpoint)
 {
     const auto& owner = client.m_owner;
     std::lock_guard<std::mutex> lock(owner->mu);
     const auto it = owner->establishing.find(endpoint);
-    if (it != owner->establishing.end() && it->second->reclaim.Valid()) {
-        return it->second->reclaim;
+    if (it != owner->establishing.end() && it->second->conn) {
+        return LinkReleaseProbe(it->second->conn);
     }
     return std::nullopt;
 }

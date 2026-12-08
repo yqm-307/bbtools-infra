@@ -143,7 +143,7 @@ void SessionOwnerState::ReapReleasedLocked()
         }
     }
     for (auto it = establishing.begin(); it != establishing.end();) {
-        if (it->second->done && it->second->reclaim.Released()) {
+        if (it->second->done && (!it->second->conn || it->second->conn->IsReleased())) {
             it = establishing.erase(it);
         } else {
             ++it;

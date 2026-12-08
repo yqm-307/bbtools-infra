@@ -4,10 +4,9 @@
  *
  * 与 b4_contract / r2_tcp 的分工：这里只针对"冻结后的公共面"与取消的内部接缝
  * 做可判别回归，不重复业务往返。每个用例名对应计划 的一行场景：
- * guard_lifetime 守卫保活/唯一释放/移动/空守卫（Engine 收口后尾部）
  * co_context_gate 四个 Co 入口在非法执行域零消费/零提交/零建连
  * options_contract 保留字段边界 + 默认值（编译期删除由负向 TU 证明）
- * write_output_reuse 写输出只描述本次调用（含接纳后等待失败）
+ * write_output_reuse 写输出只描述本次调用；真实前缀、逐笔回调与关闭首因
  * output_preservation 失败不覆盖调用者 out（CoRead/CoAccept/CoDial）
  * connect_delivery raw 单一交付：out_id/回调 once+相等/拒绝不变；
  * 早到交付用提交后屏障确定性制造（回调确在返回前）
@@ -20,15 +19,17 @@
  * 本文件除公共头外只经 detail/TestAccess、detail/CoInternal、detail/EngineTestAccess
  * 注入交错与内部状态；这些接缝不回到公共面，也不被公共 consumer 引用。
  */
-#include <bbt/infra/net/CoTcpConnection.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 
 #include <bbt/infra/net/Types.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
+#include <bbt/infra/net/Error.hpp>
+#include <bbt/infra/net/detail/TestHooks.hpp>
+#include <bbt/infra/net/detail/WaitSet.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
@@ -60,6 +61,7 @@
 #include <vector>
 
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -255,6 +257,18 @@ static NativeSocket ConnectClient(const Address& address)
 
 struct NullHandler : RawHandler {};
 
+static void ReceiveBytes(const std::shared_ptr<Connection>& connection, std::string_view bytes)
+{
+    int pair[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0);
+    const auto written = ::write(pair[0], bytes.data(), bytes.size());
+    const auto received = ConnectionTestAccess::Receive(connection, pair[1], bytes.size());
+    ::close(pair[0]);
+    ::close(pair[1]);
+    CHECK(written == static_cast<ssize_t>(bytes.size()));
+    CHECK(received.status == ReadStatus::Ok && received.bytes == bytes.size());
+}
+
 /**
  * co_context_gate
  */
@@ -274,19 +288,19 @@ struct GateProbe {
  * 已就绪 handoff 队列），从而证明拒绝发生在消费/提交/出队之前。
  */
 GateProbe RunAllCoEntries(
-    Connection& connection,
+    const std::shared_ptr<Connection>& connection,
     Engine& accept_engine,
     Engine& dial_engine,
     const Address& dial_address)
 {
     GateProbe probe;
-    CoTcpConnection co_conn{connection};
-    auto [read_data, read_error] = co_conn.Read(Until(50ms));
+    TcpConnectionHandle co_conn{connection};
+    auto [read_data, read_error] = co_conn.CoRead(Until(50ms));
     probe.read_error = read_error;
     if (!read_error) {
         read_data.AppendTo(probe.read_out);
     }
-    const auto report = co_conn.Write(std::string(4, 'w'), Until(50ms));
+    const auto report = co_conn.CoWrite("", Until(50ms));
     probe.write_error = std::get<1>(report);
     probe.sent = std::get<0>(report);
     const auto accepted = accept_engine.CoAccept(Until(50ms));
@@ -327,7 +341,23 @@ static void CoContextGate()
     /**
      * 服务端：handler + handoff，用来观察"已就绪 accept 是否被出队"。
      */
-    auto handler = std::make_shared<NullHandler>();
+    struct GateHandler : RawHandler {
+        std::mutex mutex;
+        std::packaged_task<GateProbe()> probe;
+
+        void OnRead(std::shared_ptr<Connection>) override
+        {
+            std::packaged_task<GateProbe()> once;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                once = std::move(probe);
+            }
+            if (once.valid())
+                once();
+        }
+    };
+
+    auto handler = std::make_shared<GateHandler>();
     Engine server(handler);
     EngineTestAccess::ClearConnectInjection(server);
     CHECK(!server.EnableAcceptHandoff(4));
@@ -345,17 +375,13 @@ static void CoContextGate()
     EngineRunner host_runner(host, ClientConfig());
     CHECK(WaitUntil([&] { return host.Phase() == EnginePhase::Running; }, 3000ms));
 
-    /**
-     * 连接真源：ring 里已有数据 + 一个活动写操作（任何提交都会推进 ActiveOpCount）。
-     */
-    auto state = std::make_shared<ConnectionState>(7, 4096, 1024, 4, nullptr);
-    CHECK(state->AppendReceived("pending-bytes").status == ReadStatus::Ok);
-    Connection connection = ConnectionTestAccess::Make(state);
-    std::uint64_t warm_id = 0;
-    CHECK(!state->SubmitWrite("queued", warm_id));
-    const std::size_t ring_before = state->Inspect().readable_bytes;
-    const std::size_t ops_before = state->ActiveOpCount();
-    const auto queue_before = state->Inspect().access_generation;
+    /* 两个写名额中预占一个，非法域返回后还能占用且只能占用剩余的一个。 */
+    auto connection = ConnectionTestAccess::Make(7, 4096, 1024, 2, nullptr);
+    ReceiveBytes(connection, "pending-bytes");
+    CHECK(!connection->AsyncWrite("queued"));
+    const auto ring_before = connection->ReadableBytes();
+    CHECK(ConnectionTestAccess::Inspect(connection).can_accept_one);
+    const auto queue_before = ConnectionTestAccess::Inspect(connection).access_generation;
 
     /**
      * 让 handoff 队列里真实有一个已接纳连接（否则"不出队"无法判别）。
@@ -391,32 +417,25 @@ static void CoContextGate()
         std::rethrow_exception(idle_thread_error);
     }
 
-    /**
-     * 域 3：raw owner 回调同域（非业务协程）。**这是模拟**：raw 回调在 owner 的
-     * 非协程边界执行，这里用一个不持协程上下文的普通线程复现同一判定，避免向
-     * 产品面加测试回调钩子；它不证明 owner 线程的其它属性（TLS 开关、线程名）。
-     */
-    std::exception_ptr owner_like_error;
-    std::thread owner_like([&] {
-        try {
-            CHECK(bbt::coroutine::GetLocalCoroutineId() == 0);
-            CheckGateProbe(
-                RunAllCoEntries(connection, server, host, server_addresses[0]), "owner_callback_domain_simulated");
-        } catch (...) {
-            owner_like_error = std::current_exception();
-        }
-    });
-    owner_like.join();
-    if (owner_like_error) {
-        std::rethrow_exception(owner_like_error);
+    /* 在真实 owner OnRead 内重试；该连接已交付到 handoff，拒绝不能取走它。 */
+    std::future<GateProbe> owner_probe;
+    {
+        std::lock_guard<std::mutex> lock(handler->mutex);
+        handler->probe = std::packaged_task<GateProbe()>(
+            [&] { return RunAllCoEntries(connection, server, host, server_addresses[0]); });
+        owner_probe = handler->probe.get_future();
     }
+    CHECK(::send(client.Fd(), "g", 1, MSG_NOSIGNAL) == 1);
+    CHECK(owner_probe.wait_for(3s) == std::future_status::ready);
+    CheckGateProbe(owner_probe.get(), "raw_owner_on_read");
 
     /**
      * 零副作用：数据未消费、无新活动写、handoff 队列未被弹走、零新建连。
      */
-    CHECK(state->Inspect().readable_bytes == ring_before);
-    CHECK(state->ActiveOpCount() == ops_before);
-    CHECK(state->Inspect().access_generation == queue_before);
+    CHECK(connection->ReadableBytes() == ring_before);
+    CHECK(!connection->AsyncWrite("remaining-slot"));
+    CHECK(connection->AsyncWrite("over-limit") == std::errc::no_buffer_space);
+    CHECK(ConnectionTestAccess::Inspect(connection).access_generation == queue_before);
     CHECK(EngineTestAccess::ConnectTableSize(host) == connect_table_before);
     CHECK(host.CountConnections() == 0);
 
@@ -444,12 +463,11 @@ static void CoContextGate()
      */
     std::atomic<int> positive{-1};
     auto positive_task = Task([&] {
-        auto pos_state = std::make_shared<ConnectionState>(8, 4096, 1024, 4, nullptr);
-        CHECK(pos_state->AppendReceived("in-domain").status == ReadStatus::Ok);
-        Connection pos = ConnectionTestAccess::Make(pos_state);
-        CoTcpConnection co_pos{pos};
+        auto pos = ConnectionTestAccess::Make(8, 4096, 1024, 4, nullptr);
+        ReceiveBytes(pos, "in-domain");
+        TcpConnectionHandle co_pos{pos};
         std::string out;
-        auto [read_data, read_error] = co_pos.Read(Until(2000ms));
+        auto [read_data, read_error] = co_pos.CoRead(Until(2000ms));
         if (!read_error) {
             read_data.AppendTo(out);
         }
@@ -460,10 +478,10 @@ static void CoContextGate()
         /**
          * 已接纳后无 owner 推进：超时返回零字节并撤销未发部分。
          */
-        const auto report = co_pos.Write("x", Until(300ms));
+        const auto report = co_pos.CoWrite("x", Until(300ms));
         const auto write_error = std::get<1>(report);
         const auto sent = std::get<0>(report);
-        if (!((write_error == std::errc::timed_out && sent == 0) || (!write_error && sent == 1))) {
+        if (write_error != std::errc::timed_out || sent != 0) {
             return;
         }
         auto res = host.CoDial(server_addresses[0], Until(3000ms));
@@ -714,191 +732,157 @@ static void OptionsContract()
  */
 static void WriteOutputReuse()
 {
-    StartRuntime(1);
-    auto state = std::make_shared<ConnectionState>(1, 4096, 256, 4, nullptr);
-    Connection connection = ConnectionTestAccess::Make(state);
-    auto sink = [](const std::string_view* views, std::size_t, std::size_t budget) -> ssize_t {
-        return static_cast<ssize_t>(std::min(views[0].size(), budget));
+    StartRuntime(3);
+
+    struct Recorder : RawHandler {
+        std::promise<std::shared_ptr<Connection>> accepted;
+        std::vector<WriteResult> writes;
+        std::error_code close_reason;
+        bool closed_before_release{false};
+
+        void OnAccept(std::shared_ptr<Connection> raw) override { accepted.set_value(std::move(raw)); }
+
+        void OnWrite(std::shared_ptr<Connection>, WriteResult result) override { writes.push_back(result); }
+
+        void OnClose(std::shared_ptr<Connection> raw, std::error_code reason) override
+        {
+            close_reason = reason;
+            closed_before_release = raw->Closed() && !raw->Released();
+        }
     };
 
-    /**
-     * 1) 先取得一次真实成功的结果，把它留在 返回元组 里（复用变量的起点）。
-     */
-    WriteWait done_record;
-    std::uint64_t done_id = 0;
-
-    /**
-     * 真实接纳路径
-     */
-    CHECK(!state->SubmitWrite("hello", done_id, &done_record));
-    state->PumpWrites(8, 4096, sink);
-    CHECK(state->QueryWrite(done_record).terminal);
-
-    std::atomic<int> result{-1};
-
-    /**
-     * 失败时定位到具体步骤
-     */
-    std::atomic<int> progress{0};
-    auto task = Task([&] {
-        const auto sample = state->QueryWrite(done_record);
-        std::tuple<std::size_t, std::error_code> output{sample.sent, sample.error};
-        if (!sample.terminal || sample.sent != 5 || sample.error)
-            return;
-        progress.store(2);
-
-        /**
-         * 2) 无效连接：必须覆盖为本次 零字节与错误，不泄露上次 Done。
-         */
-        Connection invalid;
-        const auto invalid_report = CoTcpConnection{invalid}.Write("x", Until(50ms));
-        const auto invalid_error = std::get<1>(invalid_report);
-        output = invalid_report;
-        if (invalid_error != make_error_code(NetErrc::Closed) || std::get<0>(output) != 0) {
-            return;
-        }
-
-        /**
-         * 3) 超大写（> max_outbound_bytes）：零字节与 no_buffer_space。
-         */
-        progress.store(4);
-        const std::string oversized(257, 'o');
-        const auto oversized_report = CoTcpConnection{connection}.Write(oversized, Until(500ms));
-        const auto oversized_error = std::get<1>(oversized_report);
-        output = oversized_report;
-        if (oversized_error != std::make_error_code(std::errc::no_buffer_space) || std::get<0>(output) != 0) {
-            return;
-        }
-
-        /**
-         * 4) 已封口连接：零字节与 Closed。
-         */
-        progress.store(5);
-        Connection closed_conn = ConnectionTestAccess::Make(state);
-        state->MarkClosed(std::make_error_code(std::errc::operation_canceled));
-        const auto closed_report = CoTcpConnection{closed_conn}.Write("y", Until(50ms));
-        const auto closed_error = std::get<1>(closed_report);
-        output = closed_report;
-        if (closed_error != make_error_code(NetErrc::Closed) || std::get<0>(output) != 0) {
-            return;
-        }
-        progress.store(6);
-        result.store(0);
+    auto handler = std::make_shared<Recorder>();
+    auto accepted = handler->accepted.get_future();
+    Engine engine(handler);
+    auto config = ServerConfig(Loopback(0));
+    config.options.socket_send_buffer = 4096;
+    EngineRunner runner(engine, config);
+    CHECK(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 3000ms));
+    std::vector<Address> addresses;
+    CHECK(!engine.LocalAddresses(addresses));
+    auto peer = ConnectClient(addresses.at(0));
+    CHECK(accepted.wait_for(3s) == std::future_status::ready);
+    auto raw = accepted.get();
+    TcpConnectionHandle live{raw};
+    auto limited = ConnectionTestAccess::Make(1, 4096, 256, 4, nullptr);
+    auto basic = Task([&] {
+        auto output = live.CoWrite("hello", Until(2000ms));
+        CHECK(std::get<0>(output) == 5 && !std::get<1>(output));
+        output = TcpConnectionHandle{nullptr}.CoWrite("x", Until(50ms));
+        CHECK(std::get<0>(output) == 0 && std::get<1>(output) == make_error_code(NetErrc::Closed));
+        output = TcpConnectionHandle{limited}.CoWrite(std::string(257, 'x'), Until(50ms));
+        CHECK(std::get<0>(output) == 0 && std::get<1>(output) == std::errc::no_buffer_space);
+        CHECK(!limited->Close());
+        output = TcpConnectionHandle{limited}.CoWrite("y", Until(50ms));
+        CHECK(std::get<0>(output) == 0 && std::get<1>(output) == make_error_code(NetErrc::Closed));
     });
-    Get(task);
-    if (result.load() != 0) {
-        throw std::runtime_error("write_output_reuse failed at step " + std::to_string(progress.load()));
-    }
-    CHECK(result.load() == 0);
+    Get(basic);
+
+    /* Without an owner the accepted write times out before its first byte; its entire capacity is reusable. */
+    auto idle = ConnectionTestAccess::Make(2, 4096, 8, 4, nullptr);
+    auto no_progress = Task([&] {
+        const auto [sent, error] = TcpConnectionHandle{idle}.CoWrite("12345678", Until(30ms));
+        CHECK(!sent && error == std::errc::timed_out);
+        CHECK(!idle->AsyncWrite("abcdefgh"));
+    });
+    Get(no_progress);
+
+    constexpr std::size_t outbound_limit = 64 * 1024 + 1;
+    auto alloc = ConnectionTestAccess::Make(3, 4096, outbound_limit, 1, nullptr);
 
     /**
-     * 5) 接纳后等待失败撤销本次未发部分，无 owner 推进时返回零字节。
+     * Move an already-owned payload: admission must grow the 64 KiB queue before it can register a wait.
      */
-    {
-        auto in_flight_state = std::make_shared<ConnectionState>(2, 4096, 4096, 16, nullptr);
-        Connection in_flight = ConnectionTestAccess::Make(in_flight_state);
-        std::atomic<int> inflight_result{-1};
-        auto inflight_task = Task([&] {
-            const auto report = CoTcpConnection{in_flight}.Write(std::string(8, 'd'), Until(30ms));
-            const auto error = std::get<1>(report);
-            const auto sent = std::get<0>(report);
-            if (error == std::make_error_code(std::errc::timed_out) && sent == 0) {
-                inflight_result.store(0);
-            }
-        });
-        Get(inflight_task);
-        CHECK(inflight_result.load() == 0);
+    auto allocation = Task([&] {
+        std::string payload(outbound_limit, 'z');
+        const auto deadline = Until(500ms);
+        g_fail_alloc = true;
+        const auto [sent, error] = TcpConnectionHandle{alloc}.CoWrite(std::move(payload), deadline);
+        g_fail_alloc = false;
+        CHECK(!sent && error == std::errc::not_enough_memory);
+        CHECK(!alloc->AsyncWrite(std::string(outbound_limit, 'a')));
+        const auto front = ConnectionTestAccess::FrontWriteProgress(*alloc);
+        CHECK(front && front->first == 1 && front->second == 0);
+    });
+    Get(allocation);
+
+    /* Fill the actual connection's capacity-wait lane, not a stand-alone WaitSet. */
+    auto hooks = std::make_shared<TestHooks>();
+    auto full = ConnectionTestAccess::Make(4, 4096, 4, 4, hooks);
+    CHECK(!full->AsyncWrite("warm"));
+    std::atomic<std::size_t> registered{0};
+    hooks->Arm(HookPoint::AfterWriteRegistered, [&] { ++registered; }, false);
+    std::vector<std::future<void>> waiting;
+    for (std::size_t i = 0; i < WaitSet::kMaxWaiters; ++i) {
+        waiting.push_back(Task([full] {
+            const auto [sent, error] = TcpConnectionHandle{full}.CoWrite("w", Until(5000ms));
+            CHECK(!sent && error == make_error_code(NetErrc::Closed));
+        }));
     }
+    CHECK(WaitUntil([&] { return registered == WaitSet::kMaxWaiters; }, 3000ms));
+    auto overflow = Task([&] {
+        const auto [sent, error] = TcpConnectionHandle{full}.CoWrite("yy", Until(500ms));
+        CHECK(!sent && error == std::errc::no_buffer_space);
+    });
+    Get(overflow);
+    CHECK(!full->Close());
+    for (auto& waiter : waiting)
+        Get(waiter);
+    std::uint64_t last_op = 0;
+    CHECK(full->LastWriteError(&last_op) == std::errc::operation_canceled && last_op == 1);
 
     /**
-     * 6) Write 的接纳分配失败：not_enough_memory → 本次 零字节与错误。
+     * The peer doesn't drain until timeout. A following marker proves the revoked suffix never reached the wire.
      */
-    {
-        auto alloc_state = std::make_shared<ConnectionState>(3, 4096, 4096, 4, nullptr);
-        Connection alloc_conn = ConnectionTestAccess::Make(alloc_state);
-        std::atomic<int> alloc_result{-1};
-        auto alloc_task = Task([&] {
-            g_fail_alloc = true;
-            const auto report = CoTcpConnection{alloc_conn}.Write("zz", Until(500ms));
-            g_fail_alloc = false;
-            const auto error = std::get<1>(report);
-            const auto sent = std::get<0>(report);
-            if (error == std::make_error_code(std::errc::not_enough_memory) && sent == 0
-                && alloc_state->ActiveOpCount() == 0) {
-                alloc_result.store(0);
-            }
-        });
-        Get(alloc_task);
-        CHECK(alloc_result.load() == 0);
-    }
+    const std::string payload(1024 * 1024, 'p');
+    std::size_t prefix = 0;
+    auto partial = Task([&] {
+        const auto [sent, error] = live.CoWrite(payload, Until(400ms));
+        CHECK(error == std::errc::timed_out && sent > 0 && sent < payload.size());
+        prefix = sent;
+    });
+    Get(partial);
+    CHECK(!raw->AsyncWrite("!"));
+    std::string wire;
+    CHECK(WaitUntil(
+        [&] {
+            char chunk[8192];
+            const auto n = ::recv(peer.Fd(), chunk, sizeof(chunk), MSG_DONTWAIT);
+            if (n > 0)
+                wire.append(chunk, static_cast<std::size_t>(n));
+            return wire.size() >= 5 + prefix + 1;
+        },
+        3000ms));
+    CHECK(wire == "hello" + payload.substr(0, prefix) + "!");
 
-    /**
-     * 7) 容量等待名额满（hub 256）：no_buffer_space，零接纳。
-     */
-    {
-        auto full_state = std::make_shared<ConnectionState>(4, 4096, 4, 4, nullptr);
-        Connection full_conn = ConnectionTestAccess::Make(full_state);
-        std::uint64_t warm_id = 0;
-
-        /**
-         * 占满 outbound=8
-         */
-        CHECK(!full_state->SubmitWrite("warm", warm_id));
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> keep;
-        for (std::size_t i = 0; i < WaitSet::kMaxWaiters; ++i) {
-            auto waiter = full_state->CreateWriteWaiter();
-            CHECK(full_state->AddWriteWaiter(waiter));
-            keep.push_back(std::move(waiter));
-        }
-        std::atomic<int> full_result{-1};
-        auto full_task = Task([&] {
-            const auto report = CoTcpConnection{full_conn}.Write("yy", Until(500ms));
-            const auto error = std::get<1>(report);
-            const auto sent = std::get<0>(report);
-            if (error == std::make_error_code(std::errc::no_buffer_space) && sent == 0) {
-                full_result.store(0);
-            }
-        });
-        Get(full_task);
-        CHECK(full_result.load() == 0);
-
-        /**
-         * 只有 warm 被接纳
-         */
-        CHECK(full_state->ActiveOpCount() == 1);
-    }
-
-    /**
-     * 8) 发送错误直接由返回元组表达，用 EPIPE sink 制造真实写失败。
-     */
-    {
-        std::promise<void> registered;
-        auto registration = registered.get_future();
-        auto hooks = std::make_shared<TestHooks>();
-        hooks->Arm(HookPoint::AfterWriteRegistered, [&] { registered.set_value(); }, true);
-        auto failed_state = std::make_shared<ConnectionState>(4, 4096, 4096, 4, nullptr, nullptr, hooks);
-        Connection failed_conn = ConnectionTestAccess::Make(failed_state);
-        std::atomic<int> failed_result{-1};
-        auto failed_task = Task([&] {
-            const auto report = CoTcpConnection{failed_conn}.Write("boom", Until(2000ms));
-            const auto wait_error = std::get<1>(report);
-            const auto sent = std::get<0>(report);
-
-            /**
-             * 发送失败路径直接返回 EPIPE 与已发字节数。
-             */
-            if (wait_error.value() == EPIPE && sent == 0) {
-                failed_result.store(0);
-            }
-        });
-        Get(registration);
-        failed_state->PumpWrites(4, 4096, [](const std::string_view*, std::size_t, std::size_t) -> ssize_t {
-            errno = EPIPE;
-            return -1;
-        });
-        Get(failed_task);
-        CHECK(failed_result.load() == 0);
-    }
+    /* After recv observes the peer's reset, the next real send fails with EPIPE and zero bytes. */
+    linger reset{1, 0};
+    CHECK(::setsockopt(peer.Fd(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+    CHECK(!peer.Close());
+    CHECK(WaitUntil([&] { return raw->ReadError() == std::errc::connection_reset; }, 3000ms));
+    auto failed = Task([&] {
+        const auto [sent, error] = live.CoWrite("boom", Until(2000ms));
+        CHECK(!sent && error == std::errc::broken_pipe);
+    });
+    Get(failed);
+    CHECK(!raw->Released());
+    const auto first = std::make_error_code(std::errc::operation_canceled);
+    CHECK(!raw->Close({}, first));
+    CHECK(!raw->Close({}, std::make_error_code(std::errc::permission_denied)));
+    CHECK(WaitUntil([&] { return raw->Released(); }, 3000ms));
+    runner.CloseAndJoin();
+    CHECK(!runner.error && handler->closed_before_release && handler->close_reason == first);
+    CHECK(raw->Closed() && raw->CloseReason() == first);
+    CHECK(handler->writes.size() == 4);
+    const auto& w = handler->writes;
+    CHECK(w[0].operation != 0 && w[0].sent == 5 && !w[0].error);
+    CHECK(w[1].sent == prefix && w[1].error == std::errc::timed_out);
+    CHECK(w[2].sent == 1 && !w[2].error);
+    CHECK(w[3].sent == 0 && w[3].error == std::errc::broken_pipe);
+    std::set<std::uint64_t> operations;
+    for (const auto& write : w)
+        CHECK(write.operation && operations.insert(write.operation).second);
+    CHECK(raw->LastWriteError(&last_op) == w[3].error && last_op == w[3].operation);
 
     std::cout << "write_output_reuse invalid/oversize/closed/wait_fail/done_error=ok\n";
 }
@@ -914,52 +898,36 @@ static void OutputPreservation()
      * 1) CoRead 超时不消费、不改非空 out。
      */
     {
-        auto state = std::make_shared<ConnectionState>(1, 4096, 1024, 4, nullptr);
-        Connection connection = ConnectionTestAccess::Make(state);
-        std::string out = "keep";
-        std::atomic<int> result{-1};
-        auto task = Task([&] {
-            auto [read_data, read_error] = CoTcpConnection{connection}.Read(Until(30ms));
-            if (!read_error) {
-                read_data.AppendTo(out);
-            }
-            if (bool(read_error) && read_error == std::make_error_code(std::errc::timed_out) && out == "keep") {
-                result.store(0);
-            }
-        });
+        auto connection = ConnectionTestAccess::Make(1, 4096, 1024, 4, nullptr);
+        Buffer out;
+        CHECK(out.WriteBytes("keep"));
+        auto task =
+            Task([&] { CHECK(TcpConnectionHandle{connection}.CoRead(out, Until(30ms)) == std::errc::timed_out); });
         Get(task);
-        CHECK(result.load() == 0);
-        CHECK(state->Inspect().readable_bytes == 0);
+        CHECK(out.CopyTo() == "keep" && connection->ReadableBytes() == 0);
     }
 
     /**
      * 2) Read 的快照或输出 Buffer 分配失败：out 与 ring 双不变（强保证）。
      */
     {
-        auto state = std::make_shared<ConnectionState>(2, 4096, 1024, 4, nullptr);
-        CHECK(state->AppendReceived("payload").status == ReadStatus::Ok);
-        Connection connection = ConnectionTestAccess::Make(state);
-        auto out = std::make_shared<std::string>("existing");
+        auto connection = ConnectionTestAccess::Make(2, 4096, 1024, 4, nullptr);
+        const std::string payload(4096, 'p');
+        ReceiveBytes(connection, payload);
+        Buffer out;
+        CHECK(out.WriteBytes("existing"));
         auto task = Task([&] {
             g_fail_alloc = true;
-            try {
-                auto [read_data, read_error] = CoTcpConnection{connection}.Read(Until(500ms));
-                g_fail_alloc = false;
-                CHECK(static_cast<bool>(read_error));
-                if (!read_error) {
-                    read_data.AppendTo(*out);
-                }
-            } catch (const std::bad_alloc&) {
-
-                /**
-                 * 分配失败未交付任何数据，等价 Error 路径
-                 */
-                g_fail_alloc = false;
-            }
+            const auto error = TcpConnectionHandle{connection}.CoRead(out, Until(500ms));
+            g_fail_alloc = false;
+            CHECK(error == std::errc::not_enough_memory);
+            CHECK(out.CopyTo() == "existing" && connection->ReadableBytes() == payload.size());
+            CHECK(!TcpConnectionHandle{connection}.CoRead(out, Until(500ms)));
         });
         Get(task);
-        CHECK(*out == "existing");
-        CHECK(state->Inspect().readable_bytes == 7);
+        CHECK(connection->ReadableBytes() == 0);
+        connection.reset();
+        CHECK(out.CopyTo() == "existing" + payload);
     }
 
     /**
@@ -972,15 +940,14 @@ static void OutputPreservation()
         EngineRunner runner(engine, ServerConfig(Loopback(0), 1));
         CHECK(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 3000ms));
 
-        auto original_state = std::make_shared<ConnectionState>(9, 1024, 1024, 4, nullptr);
-        CHECK(original_state->AppendReceived("original").status == ReadStatus::Ok);
-        Connection original = ConnectionTestAccess::Make(original_state);
+        auto original = ConnectionTestAccess::Make(9, 1024, 1024, 4, nullptr);
+        ReceiveBytes(original, "original");
         std::atomic<int> result{-1};
         auto task = Task([&] {
             auto res = engine.CoAccept(Until(100ms));
             std::string tail;
             if (res.error == std::make_error_code(std::errc::operation_not_permitted) && !res.connection.Valid()
-                && original.Valid() && original.TryRead(tail).status == ReadStatus::Ok && tail == "original") {
+                && original && original->TryRead(tail).status == ReadStatus::Ok && tail == "original") {
                 result.store(0);
             }
         });
@@ -1005,15 +972,14 @@ static void OutputPreservation()
          */
         CHECK(!dead_listener.Close());
 
-        auto original_state = std::make_shared<ConnectionState>(10, 1024, 1024, 4, nullptr);
-        CHECK(original_state->AppendReceived("kept").status == ReadStatus::Ok);
-        Connection original = ConnectionTestAccess::Make(original_state);
+        auto original = ConnectionTestAccess::Make(10, 1024, 1024, 4, nullptr);
+        ReceiveBytes(original, "kept");
         std::atomic<int> result{-1};
         auto task = Task([&] {
             auto res = host.CoDial(dead, Until(500ms));
             std::string tail;
-            if (res.error && !res.connection.Valid() && original.Valid()
-                && original.TryRead(tail).status == ReadStatus::Ok && tail == "kept") {
+            if (res.error && !res.connection.Valid() && original && original->TryRead(tail).status == ReadStatus::Ok
+                && tail == "kept") {
                 result.store(0);
             }
         });
@@ -1045,7 +1011,7 @@ static void ConnectDelivery()
         std::mutex mutex;
         std::set<std::uint64_t> operations;
 
-        void OnConnect(Connection connection, std::error_code error, std::uint64_t operation) override
+        void OnConnect(std::shared_ptr<Connection> connection, std::error_code error, std::uint64_t operation) override
         {
             if (!submit_returned.load()) {
                 callback_before_return.store(true);
@@ -1055,16 +1021,17 @@ static void ConnectDelivery()
                 operations.insert(operation);
             }
             last_operation.store(operation);
-            calls.fetch_add(1);
             if (error) {
                 failures.fetch_add(1);
                 last_error_value.store(error.value());
+                calls.fetch_add(1);
                 return;
             }
-            if (connection.Valid()) {
+            if (connection) {
                 success.fetch_add(1);
-                (void)connection.Close();
+                (void)connection->Close();
             }
+            calls.fetch_add(1);
         }
     };
 
@@ -1521,10 +1488,10 @@ static void ConnectFailureCleanup()
         CHECK(EngineTestAccess::FillConnectHub(client, id, keep) == WaitSet::kMaxWaiters);
         std::atomic<int> full{-2};
         auto task = Task([&] {
-            Connection out;
+            std::shared_ptr<Connection> out;
             full.store(CoAccess::WaitConnect(client, id, out, Until(2000ms)).value());
-            if (out.Valid()) {
-                (void)out.Close();
+            if (out) {
+                (void)out->Close();
             }
         });
         Get(task);
@@ -1596,17 +1563,17 @@ static void ConnectFailureCleanup()
             std::mutex mutex;
             std::shared_ptr<Connection> stored;
 
-            void OnConnect(Connection connection, std::error_code error, std::uint64_t) override
+            void OnConnect(std::shared_ptr<Connection> connection, std::error_code error, std::uint64_t) override
             {
-                if (error || !connection.Valid()) {
+                if (error || !connection) {
                     return;
                 }
-                connects.fetch_add(1);
                 std::lock_guard<std::mutex> lock(mutex);
-                stored = std::make_shared<Connection>(connection);
+                stored = std::move(connection);
+                connects.fetch_add(1);
             }
 
-            void OnClose(Connection, std::error_code) override { closes.fetch_add(1); }
+            void OnClose(std::shared_ptr<Connection>, std::error_code) override { closes.fetch_add(1); }
         };
 
         auto handler = std::make_shared<RawDelivery>();
@@ -1622,7 +1589,7 @@ static void ConnectFailureCleanup()
             std::lock_guard<std::mutex> lock(handler->mutex);
             delivered = handler->stored;
         }
-        CHECK(delivered && delivered->Valid());
+        CHECK(delivered && !delivered->Closed());
 
         /**
          * Co 侧同 Engine 一律拒绝（raw 唯一交付），且不影响已交付连接。
@@ -1720,18 +1687,16 @@ static void ConnectFailureCleanup()
             CHECK(WaitUntil([&] { return EngineTestAccess::PendingConnectCount(client) == 1; }, 3000ms));
             EngineTestAccess::SetConnectWaitStatusOnce(client, static_cast<int>(item.status));
 
-            auto original_state = std::make_shared<ConnectionState>(97, 1024, 1024, 4, nullptr);
-            CHECK(original_state->AppendReceived("held").status == ReadStatus::Ok);
-            Connection original = ConnectionTestAccess::Make(original_state);
+            auto original = ConnectionTestAccess::Make(97, 1024, 1024, 4, nullptr);
+            ReceiveBytes(original, "held");
             std::atomic<int> observed{-99};
             std::atomic<int> out_kept{-1};
             auto task = Task([&] {
-                Connection out = original;
+                auto out = original;
                 const auto error = CoAccess::WaitConnect(client, id, out, Until(3000ms));
                 observed.store(error.value());
                 std::string tail;
-                if (out.Valid() && out.Id() == original.Id() && out.TryRead(tail).status == ReadStatus::Ok
-                    && tail == "held") {
+                if (out && out == original && out->TryRead(tail).status == ReadStatus::Ok && tail == "held") {
                     out_kept.store(0);
                 }
             });
@@ -1769,17 +1734,16 @@ static void ConnectFailureCleanup()
             /**
              * 上一段已消费过 original 的字节，这里换一条新的同款连接做 out 保留证据。
              */
-            auto dial_state = std::make_shared<ConnectionState>(197, 1024, 1024, 4, nullptr);
-            CHECK(dial_state->AppendReceived("held-dial").status == ReadStatus::Ok);
-            Connection dial_original = ConnectionTestAccess::Make(dial_state);
+            auto dial_original = ConnectionTestAccess::Make(197, 1024, 1024, 4, nullptr);
+            ReceiveBytes(dial_original, "held-dial");
             std::atomic<int> dial_errc{-99};
             std::atomic<int> dial_out_kept{-1};
             auto dial_task = Task([&] {
                 auto res = client.CoDial(address, Until(3000ms));
                 dial_errc.store(res.error.value());
                 std::string tail;
-                if (!res.connection.Valid() && dial_original.Valid()
-                    && dial_original.TryRead(tail).status == ReadStatus::Ok && tail == "held-dial") {
+                if (!res.connection.Valid() && dial_original && dial_original->TryRead(tail).status == ReadStatus::Ok
+                    && tail == "held-dial") {
                     dial_out_kept.store(0);
                 }
             });
@@ -1900,9 +1864,8 @@ static void AcceptConfiguration()
      */
     auto expect_accept_rejection =
         [](Engine& engine, std::error_code expected, const char* label, std::uint64_t state_id) {
-            auto original_state = std::make_shared<ConnectionState>(state_id, 1024, 1024, 4, nullptr);
-            CHECK(original_state->AppendReceived("accept-kept").status == ReadStatus::Ok);
-            Connection original = ConnectionTestAccess::Make(original_state);
+            auto original = ConnectionTestAccess::Make(state_id, 1024, 1024, 4, nullptr);
+            ReceiveBytes(original, "accept-kept");
             const auto begin = std::chrono::steady_clock::now();
             std::atomic<int> errc{0};
             std::atomic<int> kept{-1};
@@ -1910,7 +1873,7 @@ static void AcceptConfiguration()
                 auto res = engine.CoAccept(Until(3000ms));
                 errc.store(res.error.value());
                 std::string tail;
-                if (!res.connection.Valid() && original.Valid() && original.TryRead(tail).status == ReadStatus::Ok
+                if (!res.connection.Valid() && original && original->TryRead(tail).status == ReadStatus::Ok
                     && tail == "accept-kept") {
                     kept.store(0);
                 }
@@ -2034,13 +1997,13 @@ static void AcceptConfiguration()
         struct CountingHandler : RawHandler {
             std::atomic<int> accepted{0};
             std::mutex mutex;
-            std::vector<std::uint64_t> ids;
+            std::vector<std::shared_ptr<Connection>> entities;
 
-            void OnAccept(Connection connection) override
+            void OnAccept(std::shared_ptr<Connection> connection) override
             {
-                accepted.fetch_add(1);
                 std::lock_guard<std::mutex> lock(mutex);
-                ids.push_back(connection.Id());
+                entities.push_back(std::move(connection));
+                accepted.fetch_add(1);
             }
         };
 
@@ -2054,30 +2017,30 @@ static void AcceptConfiguration()
         CHECK(!engine.LocalAddresses(addresses));
         auto client = ConnectClient(addresses[0]);
         CHECK(WaitUntil([&] { return handler->accepted.load() == 1; }, 3000ms));
-        std::atomic<std::uint64_t> handoff_id{0};
+        std::shared_ptr<Connection> handoff;
         std::atomic<int> result{-1};
         auto task = Task([&] {
             auto res = engine.CoAccept(Until(3000ms));
             if (!res.error && res.connection.Valid()) {
-                handoff_id.store(res.connection.Raw().Id());
+                handoff = res.connection.Raw();
                 result.store(0);
                 (void)res.connection.Close();
             }
         });
         Get(task);
         CHECK(result.load() == 0);
-        std::uint64_t raw_id = 0;
+        std::shared_ptr<Connection> raw;
         {
             std::lock_guard<std::mutex> lock(handler->mutex);
-            CHECK(handler->ids.size() == 1);
-            raw_id = handler->ids.front();
+            CHECK(handler->entities.size() == 1);
+            raw = handler->entities.front();
         }
-        CHECK(raw_id != 0);
+        CHECK(raw && raw->Id() != 0);
 
         /**
          * 同一连接、两个交付者
          */
-        CHECK(handoff_id.load() == raw_id);
+        CHECK(handoff == raw && handoff->Id() == raw->Id());
         (void)client.Close();
         runner.CloseAndJoin();
         CHECK(!runner.error);
@@ -2139,9 +2102,9 @@ static void AcceptConfiguration()
             if (res.error || !res.connection.Valid()) {
                 return;
             }
-            Connection out = res.connection.Raw();
+            auto out = res.connection.Raw();
             const auto second = CoAccess::WaitAccepted(engine, out, Until(40ms));
-            if (second == std::make_error_code(std::errc::timed_out)) {
+            if (second == std::make_error_code(std::errc::timed_out) && out == res.connection.Raw()) {
                 result.store(0);
             }
         });
@@ -2197,22 +2160,19 @@ static void WaiterCreateFailure()
 
     {
         auto hooks = std::make_shared<TestHooks>();
-        auto state = std::make_shared<ConnectionState>(1, 4096, 1024, 4, nullptr, nullptr, hooks);
-        CoTcpConnection connection{ConnectionTestAccess::Make(state)};
+        auto raw = ConnectionTestAccess::Make(1, 4096, 1024, 4, hooks);
+        TcpConnectionHandle connection{raw};
 
         /**
          * Publish after WouldBlock, before waiter creation: the failed read must leave the new bytes intact.
          */
-        hooks->Arm(
-            HookPoint::BeforeDataWaiter,
-            [&] { CHECK(state->AppendReceived("payload").status == ReadStatus::Ok); },
-            true);
+        hooks->Arm(HookPoint::BeforeDataWaiter, [&] { ReceiveBytes(raw, "payload"); }, true);
         hooks->FailOnce(FaultPoint::CreateWaiter);
         auto task = Task([&] {
-            auto [data, error] = connection.Read(Until(500ms));
+            auto [data, error] = connection.CoRead(Until(500ms));
             CHECK(error == no_buffer && data.Empty());
-            CHECK(state->Inspect().readable_bytes == 7);
-            auto [retry_data, retry_error] = connection.Read(Until(500ms));
+            CHECK(raw->ReadableBytes() == 7);
+            auto [retry_data, retry_error] = connection.CoRead(Until(500ms));
             std::string text;
             retry_data.AppendTo(text);
             CHECK(!retry_error && text == "payload");
@@ -2222,23 +2182,18 @@ static void WaiterCreateFailure()
 
     for (const bool full : {true, false}) {
         auto hooks = std::make_shared<TestHooks>();
-        auto state = std::make_shared<ConnectionState>(2, 4096, 4, 4, nullptr, nullptr, hooks);
-        CoTcpConnection connection{ConnectionTestAccess::Make(state)};
-        std::uint64_t warm_id = 0;
+        auto raw = ConnectionTestAccess::Make(2, 4096, 4, 4, hooks);
+        TcpConnectionHandle connection{raw};
         if (full)
-            CHECK(!state->SubmitWrite("warm", warm_id));
+            CHECK(!raw->AsyncWrite("warm"));
         hooks->FailOnce(FaultPoint::CreateWaiter);
         auto task = Task([&] {
-            const auto [sent, error] = connection.Write("next", Until(500ms));
+            const auto [sent, error] = connection.CoWrite("next", Until(500ms));
             CHECK(error == no_buffer && sent == 0);
         });
         Get(task);
-        CHECK(state->HasPendingWrites() == full);
-        if (full) {
-            CHECK(state->ActiveOpCount() == 1);
-        } else {
-            CHECK(state->CanAcceptWrite(4));
-        }
+        CHECK(ConnectionTestAccess::Inspect(raw).can_accept_one == !full);
+        CHECK(raw->AsyncWrite("four") == (full ? std::make_error_code(no_buffer) : std::error_code{}));
     }
 
     {
@@ -2270,7 +2225,7 @@ static void WaiterCreateFailure()
     }
 }
 
-#include "ProcessRuntimeTestMain.hpp"
+#include <tests/net/ProcessRuntimeTestMain.hpp>
 
 static void DumpBacktrace(int signal_number)
 {

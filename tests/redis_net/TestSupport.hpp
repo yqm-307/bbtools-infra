@@ -316,13 +316,18 @@ public:
         CHECK(Access::ConnectTableSize(*engine) == 0);
         CHECK(Access::PendingConnectCount(*engine) == 0);
         CHECK(Access::DirtyCount(*engine) == 0);
-        CHECK(Access::RecvHoldBytes(*engine) == 0);
+
+        /**
+         * fd/owner 物理收口：登记册清空后无任何在册 fd（recv_hold 概念已随
+         * 单一 recv 事务退役，不伪造该项计数）。
+         */
+        CHECK(Access::FirstConnectionFd(*engine) == -1);
         std::vector<std::uint64_t> main, subs;
         CHECK(engine->ReactorOwnerIds(main, subs) == std::errc::operation_not_permitted);
         CHECK(main.empty() && subs.empty());
         std::cout << "receipt run_returned=1 joined=1 phase=Stopped tasks=" << ledger->completed.load() << "/"
                   << ledger->submitted.load()
-                  << " connections=0 connect_table=0 pending_dials=0 dirty=0 recv_hold=0 driver_owners=0\n";
+                  << " connections=0 connect_table=0 pending_dials=0 dirty=0 first_fd=-1 driver_owners=0\n";
     }
 
 private:

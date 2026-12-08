@@ -1,6 +1,6 @@
 # gnet 风格网络：执行域、物理线程与所有权
 
-读取职责：Connection::TryRead(Buffer&) 与 ICoConnection::Read(Buffer&, options) 都把数据复制到调用方 Buffer 后消费 ring，不移交内部存储；`Connection::View()`/`ICoConnection::View()` 只返回短生命周期零拷贝只读视图，不消费数据。失败 out 不变、零消费；错误码表达 WouldBlock/Busy/Eof 及原有系统错误。旧 raw string 入口仍保留。见 [0019](../decisions/0019-read-view.md)。
+读取职责：`Connection::TryRead(Buffer&)` 与 `IConnection::CoRead(Buffer&, options)` 把数据复制到调用方 Buffer 后消费，失败不改输出、不消费字节。旧 raw string 入口仍保留；TCP/TLS 不再提供非消费的借用视图。需要跨调用保存字节时持有已交付的 Buffer。
 
 **状态：R2 TCP 契约与实现已合入主线**（PR #84，合入提交 `99d0821a0175c43d9ec2fff78de1f90af068f92b`）。本文描述执行模型与生命周期约束；当前实现落点与已知缺口见第 7 节。旧线程、事件快照及局部验证记录在文末历史区保留，不作为当前实施约束或新版本验收证据。
 
@@ -26,7 +26,7 @@ flowchart TB
     P0["已登记 P：main driver 槽<br/>main 自有 context · accept · LB<br/>也可执行业务协程"]
     P1["已登记 P：sub driver 槽<br/>sub 自有 context · connect/read/write/close<br/>也可执行业务协程"]
     State["稳定 Conn / operation 状态<br/>并发安全接收 ring · 有界发送序列"]
-    Co["业务协程可迁移 P<br/>可选 ICoConnection 成员薄封装<br/>（Read/Write/AsyncWrite/WaitClosed）+ TcpClient/TcpServer 角色"]
+    Co["业务协程可迁移 P<br/>可选 IConnection 成员薄封装<br/>（CoRead/CoWrite/AsyncWrite/Close）+ TcpClient/TcpServer 角色"]
     Host -->|"自动绑定；不新增 I/O 线程"| P0
     Host --> P1
     P0 -->|"唯一 fd 交接"| P1
@@ -72,14 +72,14 @@ gnet v2.10.0 是接纳交接、owner、读写泵、缓冲及公平性的参考�
 |---|---|
 | OnAccept / OnConnect | 交付稳定连接句柄或明确建连失败；net 不自动创建每连接业务协程 |
 | AsyncWrite | 按值接纳数据，全量或零接纳；只返回接纳错误，不等待、不返回票据，成功不代表已发完；见 [0018](../decisions/0018-async-write-fire.md) |
-| OnWrite | 报真实交内核进度和唯一终态；非终态进度须可区分，不承诺对端收到/执行 |
+| OnWrite | 正常 owner 对每笔已接纳写交付一次终态，含该笔实际交给内核的前缀和错误；不逐轮报告进度，也不承诺对端收到或执行。driver 失败的边界见第 6 节 |
 | OnRead | 只是通知，提示复查同一接收 ring 与持久读状态；可合并，不是包数或数据快照 |
 | `Connection` 状态查询 | `ReadEof`/`ReadError`/`ReadableBytes`/`Closed`/`CloseReason`/`LastWriteError`/`WriteAcceptance` 持久可查，通知合并或已发生后仍可观察 |
 | Close(Immediate) / OnClose | 显式封该连接并提交物理收口；关闭后通知，不把普通 fd 错误自动解释成该策略 |
 
 同连接接纳次序定义发送次序，一次 AsyncWrite 的字节连续；部分写不插入别的操作字节，多次调用不自动组成业务帧。字节、操作数、命令、在途数据和通知责任统一有界计账，接纳后不能因第二层排队满而丢失完成。
 
-容量满立即明确拒绝且零接纳；`ICoConnection::Write` 可无限或带绝对 deadline 等容量/本地完成，等待名额同样有界。返回 `(n, err)`，n 是本次已交给内核的前缀，返回即终值，不表示对端已收到。容量等待失败返回零字节；接纳后超时/取消在写锁内撤销本次未发部分，前后写不受影响，不进入 Settling、不写 LastWriteError、不自动关闭连接。写锁内先发布的终态优先。等待业务回包始终归上层。
+容量满立即明确拒绝且零接纳；`IConnection::CoWrite` 可无限或带绝对 deadline 等容量/本地完成，等待名额同样有界。返回 `(n, err)`，n 是本次已交给内核的前缀，返回即终值，不表示对端已收到。容量等待失败返回零字节；接纳后超时/取消在写锁内撤销本次未发部分，前后写不受影响，不进入 Settling、不写 LastWriteError、不自动关闭连接。写锁内先发布的终态优先。等待业务回包始终归上层。
 
 发送和撤销共用写锁，撤销可能等待当前持锁的整个有界发送批次。每个已接纳写（含撤销）恰一次经 `OnWrite` 交付最终 sent/error；raw `AsyncWrite` 只提交的规则不变。部分发送留下的协议半帧由上层决定关闭。完整决定见 [ADR 0024](../decisions/0024-co-write-syscall-semantics.md)。
 
@@ -89,7 +89,7 @@ CoWaiter 使用现有登记、复查、投递与 Notify 仲裁，登记失败不
 
 ### Co 入口的执行域 gate 与快速拒绝
 
-全部协程成员入口（`Engine::CoAccept`/`Engine::CoDial` 与 `ICoConnection::Read`/`Write`/`WaitClosed`）在任何消费、接纳、提交或创建等待责任**之前**校验当前执行域，非协程上下文（普通线程、runtime idle、raw owner 回调）统一 `operation_not_permitted`，包括带现成数据、零长度写、已就绪 accept 的快路径。gate 复用上游无创建查询 `GetLocalCoroutineId()`，不构造 `CoObject`、不创建 Processer、不产生网络副作用。
+全部协程成员入口（`Engine::CoAccept`/`Engine::CoDial` 与 `IConnection::CoRead`/`CoWrite` 与 `Close` 的等待选项）在任何消费、接纳、提交或创建等待责任**之前**校验当前执行域，非协程上下文（普通线程、runtime idle、raw owner 回调）统一 `operation_not_permitted`，包括带现成数据、零长度写、已就绪 accept 的快路径。gate 复用上游无创建查询 `GetLocalCoroutineId()`，不构造 `CoObject`、不创建 Processer、不产生网络副作用。
 
 `Engine::CoAccept` 的拒绝优先级本身是契约：执行域非法 → `operation_not_permitted`；已封口/`Closing`/`Stopped` → `operation_canceled`；`Idle`/`Starting` → `operation_not_permitted`；`Running` 未开 handoff → `operation_not_permitted`；`Running` + handoff 但无 main accept owner（client-only）→ `operation_not_supported`。终态判定先于布局判定：`Stopped` 时 main owner 已解绑，但那是收口结果，不得据此误报成「这类 Engine 不支持 accept」。完整错误码矩阵与迁移清单见 [决策 0010「冻结公共面与迁移」](../decisions/0010-gnet-network-foundation.md)。
 
@@ -106,7 +106,7 @@ CoWaiter 使用现有登记、复查、投递与 Notify 仲裁，登记失败不
 - 复用已有 ring 的存储与游标，补最小并发访问；Co 不另建权威收包队列。
 - 普通 TryRead 原子地复制并消费；多读者只保证各取线性化前缀，不匹配业务请求。竞争返回 Busy、零消费；空且无终态返回 WouldBlock。所有公开 ring 访问入口 try 获取保护，不让回调/owner 等 OS mutex。
 - Peek 与 Consume 必须处在同一次短保护内；不能持保护挂起、调用未知代码或将裸 view 带出。长期持有数据用自有拷贝。
-- owner 竞争失败延后；保护释放使用持久重试谓词、先登记再复查，覆盖先释放后登记交错。raw OnRead 遇 Busy 后合并补通知，不在当前栈递归、不依赖未来新字节。`ICoConnection::Read` 可挂起等释放，不 spin。
+- owner 竞争失败延后；保护释放使用持久重试谓词、先登记再复查，覆盖先释放后登记交错。raw OnRead 遇 Busy 后合并补通知，不在当前栈递归、不依赖未来新字节。`IConnection::CoRead` 可挂起等释放，不 spin。
 - 先预留容量再非阻塞读取，临时未提交字节也算入上限；复制失败不前移消费游标。满则暂停读取，不覆盖未消费数据；消费后持久唤醒并主动复查，不依赖下一次边沿。
 - 先发布数据/持久读状态，再 OnRead；仅有旧未消费数据不空转通知。EOF/错误即使无新增字节也须可观察。
 
@@ -149,16 +149,27 @@ Run 用有限间隔谓词等待，控制唤醒或到期后通过 QueryProcesserD
 
 ## 7. 当前实现与验证边界
 
+**调用方迁移：**旧 `ICoConnection.hpp` / `CoTcpConnection.hpp` 分别换成 `IConnection.hpp` / `TcpConnectionHandle.hpp`。连接接口和可复制句柄不登记 runtime 身份；`CoRead`（两个重载）和 `CoWrite` 在调用点标明只允许受管协程，仍直接返回原有的值和错误。`TryRead`、`AsyncWrite`、`IsClosed`、`Status` 不挂起。原来先请求关闭再等逻辑关闭的两次调用合为 `Close(ConnectionCloseOptions::WaitClosed(wait))`；若原调用只观察他人关闭，则改用 `ObserveClosed(wait)` 选项，不能用主动关闭替代。参数、执行域及物理等待边界见[关闭契约](close-options-contract.md#tcp-tls-连接一次调用指定是否等待)。
+
+每条已建立 TCP 连接只有一个不可复制的 `Connection`。raw 回调的连接参数和 `TcpConnectionHandle::Raw()` 都是 `std::shared_ptr<Connection>`。旧消费者应将按值保存连接、按值接收回调改为保存或传递该指针；未交付时检查空指针。丢弃业务引用不等于请求关闭，保留引用也不推迟 owner 回收。逐笔 raw `OnWrite` 保留：非等待提交的接纳结果不是本地发送完成，其实际发送前缀和错误由回调报告。
+
 owning 读取的公共非等待原语为
-`Connection::TryRead(Buffer&)`；`CoTcpConnection::Read` 在它之上
+`Connection::TryRead(Buffer&)`；`TcpConnectionHandle::CoRead` 在它之上
 增加执行域校验与等待。成功时把 `ReceiveRing` 的当前数据复制到调用方 Buffer，
-再推进 ring 游标；Busy、WouldBlock、EOF 和错误都不替换输出。`Connection::View()`
-只在锁内取得当前连续段的 `string_view`，释放锁后不再保活；调用方不得跨下一次
-I/O 或并发 owner 写入使用。接收存储由 Boost.Beast `multi_buffer` 承载，
-`EventRingBuffer` 保留内部适配名。
-增长和已消费块回收由 Boost 管理，内部 Capacity 表示当前免分配容量，不承诺单调增长。
-`ReceiveRing` 继续负责同步、未交付字节限额与尾部暂存；不改变 Engine 的接收临时数组或发送队列。
+再推进游标；Busy、WouldBlock、EOF 和错误都不替换输出。owner 尝试获得接收锁，拿不到就不从 fd 取字节；拿到后在接收上限内预留最终存储，非阻塞 `recv` 直接写入并按实际长度提交。关闭时已接收字节仍在同一存储中，不再另设尾部暂存。
 Buffer 不持连接状态、锁或 socket，持有已交付数据不阻碍物理回收。
+
+**同一连接上的三个动作：**
+
+| 动作 | 现在由谁完成 | 不再需要的协调 |
+|---|---|---|
+| 收到一批字节 | owner 在 `ReceiveRing` 中取得最终写入位置，`recv` 成功多少就提交多少。若取锁失败，字节仍在内核；已提交的尾部则留在原处，先于 EOF 交付。 | 原先 `ConnCore` 向 `ConnectionState` 领额度、读入自己的暂存区，再转交 ring；追加失败要保留并重试，关闭时还要移交尾部。 |
+| 提交一笔写 | `Connection` 在一份账本中接纳；owner 发送并将实际字节归给该笔。等待者与 raw 回调取同一个 `WriteResult`，回调在锁外派发。 | 不再由业务句柄经 state 通知另一个 core 来推进它的发送泵。保留的是唤醒 owner，以及对**每笔**最终结果的有界排队，不是另一套连接状态。 |
+| 请求关闭 | 首次请求固定原因并拒绝新写；正常 owner 拆 descriptor、发布终态、先交付写结果再调 `OnClose`，最后确认回收。迟到的就绪回调先检查后端是否还在。 | 不再让 `ConnCore::CloseStage` 和可留存的 `ConnectionState` 对齐关闭进度；业务引用可以保留终态与未取的字节，不保活 context。 |
+
+这些观察不能合成一个“已关闭”标志。对端半关闭后仍可能合法写入，所以 EOF 只属于读方向。一次发送出错与主动关闭都要拒绝向正在结算的旧队列追加，但只有前者在结算后可能重新接纳，所以写接纳状态 `Settling` 不等于已请求关闭。`OnClose` 执行时逻辑终态已经可见，回调尚未返回，回收凭据还不能确认为已释放。`TcpConnectionHandle::Status()` 只是分别读取这些事实，不维护另一份状态，也不是跨字段的原子快照。
+
+**谁需要看回收：** [回显示例](../../examples/co_net_service/main.cc) 在协程中 `CoRead` 到自己的 Buffer，`CoWrite` 等本地发送完成，最后 `Close()`，不等 fd 回收。[HTTP 连接池](../../bbt/infra/http/detail/Pool.cc)则用 `Status()` 判断空闲连接能否复用，等回收凭据确认后才移除退休条目。[RPC 会话表](../../bbt/infra/rpc/detail/RpcSessionState.cc)清理建连记录也要求拨号已结束且凭据已释放；[Redis 客户端](../../bbt/infra/redis/CoRedisCli.cc)在分支处理拨号错误之前就保存凭据。故已提交的拨号即使没有交付 `Connection`，也必须返回该次拨号的凭据，不能用空连接推断“没有资源要收”。
 
 `Buffer` 同时可由使用者构造为二进制流；`<<`/`>>` 支持整数、bool、float/double 与字符串。
 整数采用类型宽度的大端编码，线上字段应使用 `uint32_t` 等固定宽度类型；
@@ -178,8 +189,7 @@ bool 仅接受单字节 0/1，浮点数编码 IEEE 754 的大端位表示。
 序列化写入字符串仍须复制内容到编码存储，`std::move(string)` 不等于免复制编码。
 本能力不更改 `Connection::Write(std::string)` 的发送接口。
 这不保证上层总内存有界，也不使 Buffer 可并发修改。公共 raw
-`Connection::TryRead(std::string&)` 仍按既有契约提供复制和消费；`View()` 只提供
-零拷贝只读借用，不提供消费或修改入口。生命周期行为由 `net.buffer_transfer_lifetime`
+`Connection::TryRead(std::string&)` 仍按既有契约提供复制和消费。生命周期行为由 `net.buffer_transfer_lifetime`
 覆盖：真实 TCP 数据跨读等待保留，关闭后仍可读，并核对 Released、对端 EOF
 及 socket 基线恢复。
 
@@ -214,8 +224,8 @@ C++17、`bbt::infra::net`、Boost 优先及现有构建目标保持，不新增�
 
 - 无效句柄（默认构造）：`Valid()=false`、`Released()=true`，没有已提交责任。提交未接纳（执行域、Idle、容量、投递失败等）句柄保持无效。
 - 有效句柄 `Released()=false`：本次建连/物理 socket 责任仍存活（排队、建连中、已连接未交付、已交付未物理收口）；`Released()=true` 表示 fd 已真实关闭且 owner 资源责任清理完毕。
-- 提交接纳后，无论超时/取消/未交付/Close 竞态，句柄有效并描述本次真实责任；`error` 非空时 `connection` 无效但不遗留不可观察责任。句柄只观察：不等待、不取消、不收回；寿命不延长 socket/Engine，不与 Engine 成环。已交付连接的 `Released()` 与其 `reclaim` 同一记录、同终态。不关心回收的消费者可忽略该字段。
-- 内部责任流：共享释放记录（`detail/ReclaimRecord`）在提交前预分配，由 Reactor 的拨号操作持有，接管 fd 时转入 `ConnectionState`；标记释放只发生在真实 close 点之后（fd 关闭、`ConnCore` backend close 及析构兜底）；fd 创建前失败即时收口，fd 转交成功仅转移记录不提前标记。控制域兜底：`Run` 收口（含 driver Failed）与 `~Engine` 在同代解绑/控制收口后才对未转移记录补标记——解绑和清空容器本身不证明异步捕获已析构，不能提前发布 Released。
+- 回收凭据只随成功交付的连接返回。`error` 非空时 `connection` 与 `reclaim` 都为空或无效，未交付的拨号与接纳责任继续由 net owner 内部管理。句柄只观察已交付连接的物理回收，不等待、不取消、不收回；寿命不延长 socket/Engine，不与 Engine 成环。
+- 内部责任流：共享释放记录（`detail/ReclaimRecord`）在拨号提交前预分配，接管 fd 时交给同一 `Connection` 实体。owner 或同步解绑后的控制域销毁 descriptor、清理该连接的责任后才确认 `Released`，不等业务丢弃最后一个引用。未交付操作的记录只在 net 内部使用，失败结果不会把它传播给调用方。
 
 ## 8.2 测试进程退出约定与已知限制
 
@@ -321,7 +331,7 @@ native owner（infra）
 受管 Co 域（framework / infra Co facade）
   CoApp::CoInstall/CoBind/CoStart/CoStop
   Engine::CoAccept/CoDial
-  ICoConnection::Read/Write/WaitClosed
+  IConnection::CoRead/CoWrite 与 Close 的等待选项
   rpc::CoRpcClient::Call/Send 与 Close(CloseOptions)
 ```
 
@@ -331,8 +341,8 @@ native owner（infra）
   framework 不持有 runner/thread/future/join，Engine 的状态等待见
   [Engine 主线程宿主与共享所有权契约](native-lifecycle-seam-contract.md)。
 - `Engine::Close() noexcept`、`RequestStopAccepting() noexcept`、状态快照和 `Connection::Close()` 是跨域的非挂起控制/观察入口；它们只发布请求或值快照，不执行业务 hook、不等待自身、不证明物理释放。
-- `Engine::CoAccept(const WaitOptions&) -> TcpResult`、`Engine::CoDial(const Address&, const WaitOptions&) -> TcpResult` 是低层 Co 域入口；协议通过 `TcpClient`/`TcpServer` 取得角色层 `ConnectionResult`，再调用 `ICoConnection::Read/Write/WaitClosed`。执行域 gate 先于状态读取、容量消费、连接提交和 waiter 登记；非法域返回既有 `operation_not_permitted`/`InvalidContext`，快路径也不能绕过。
-- `ICoConnection::AsyncWrite`、`Status()`、`Connection` 的状态查询与 `ReclaimReceipt::{Valid,Released}` 是非挂起值/命令面，仍不取得 native owner 锁的长时间占用；`Write/Read/WaitClosed` 的等待只由 `CoWaiter` 等现有原语承接。
+- `Engine::CoAccept(const WaitOptions&) -> TcpResult`、`Engine::CoDial(const Address&, const WaitOptions&) -> TcpResult` 是低层 Co 域入口；协议通过 `TcpClient`/`TcpServer` 取得角色层 `ConnectionResult`，再调用 `IConnection::CoRead/CoWrite 与 Close 的等待选项`。执行域 gate 先于状态读取、容量消费、连接提交和 waiter 登记；非法域返回既有 `operation_not_permitted`/`InvalidContext`，快路径也不能绕过。
+- `IConnection::AsyncWrite`、`Status()`、`Connection` 的状态查询与 `ReclaimReceipt::{Valid,Released}` 是非挂起值/命令面，仍不取得 native owner 锁的长时间占用；`CoWrite`、`CoRead` 和 `Close` 等待选项 的等待只由 `CoWaiter` 等现有原语承接。
 - `OnAccept/OnConnect/OnRead/OnWrite/OnClose` 必须继续在 owner 的 native 非业务协程边界短、非阻塞、不可挂起地执行。回调更新稳定状态并通知 Co waiter，不能直接 `Resume`，不能要求协程回原 P，不能把 raw callback 改成业务 hook。
 
 ### 10.1.1 主入口与 native 控制接入（F17 已定型）
@@ -372,7 +382,7 @@ worker server 布局已支持。
 
 `WaitOptions`、RPC `CallOptions`、`SendOptions` 和 framework `LifecycleOptions` 均携带绝对 `bbt::coroutine::Deadline`；下层只取父子预算的最小值，不能在 adapter 层重置为新的完整预算。超时/取消结束调用方等待，不能撤销已接纳的 I/O、强杀 handler、清除 admission/lease、关闭共享 Engine 或把 `Released` 改成 true。
 
-`WaitClosed`/RPC `Client::Close(CloseOptions)`/`Server::Close(CloseOptions)` 是逻辑状态或有界观察；`Connection::Closed()`、`ICoConnection::Status().closed` 与 `Released()` 分开。只有 owner 已真实关闭 fd/backend、清掉本次责任并发布共享释放记录后，`Connection::Released()` 和 `ReclaimReceipt::Released()` 才为真。有效 receipt 在超时、取消、未交付或握手失败后继续可观察；无效 receipt 的 `Released()==true` 只表示提交前没有责任。物理责任、quota、retiring session、callback lease 未收口时必须保留 owner，不能以句柄清空、map 变空、逻辑 Close 或连接数为零充当证据。
+连接逻辑终态等待/RPC `Client::Close(CloseOptions)`/`Server::Close(CloseOptions)` 是逻辑状态或有界观察；`Connection::Closed()`、`IConnection::Status().closed` 与 `Released()` 分开。只有 owner 已真实关闭 fd/backend、清掉本次责任并发布共享释放记录后，成功交付连接的 `Connection::Released()` 和 `ReclaimReceipt::Released()` 才为真。未交付操作的 owner 责任由 net 内部继续持有，不能以错误返回、逻辑 Close 或等待者退出提前释放物理资源。物理责任、quota、retiring session、callback lease 未收口时必须保留 owner，不能以句柄清空、map 变空、逻辑 Close 或连接数为零充当证据。
 
 ### 10.3 对象/行为 → reuse、adapt、omit
 
@@ -381,21 +391,21 @@ worker server 布局已支持。
 | `bbt/infra/ICoObject.hpp` 与 `bbt::coroutine::ICoObject` | reuse | 不复制类型；继续聚合 coroutine 的 `ICoObject/CoObjectInfo/Deadline/WaitOptions` | 不拥有对象；公共类型由 coroutine 真源提供 | 公开头 selfcheck、`Test_contract_basics`；不新增 infra 同名接口 |
 | `rpc::CoRpcClient::Create`、`rpc::CoRpcServer::Create` | adapt | 既有 Create 委托 `MakeCoObject<T>(kind,name,creator)` → coroutine ManagerBase 唯一路径，沿用合法 shared_ptr creator/deleter | CoRpcClient/CoRpcServer owner 仍由 infra/framework AppNetwork 持有；观测索引只存 weak_ptr，Member 析构通知不保活；业务/回收 owner 不改弱 | 工厂构造/观测登记失败不提交计数；已创建后业务发布失败正常 destroyed；测试见 §10.4 实名映射 |
 | `net::Engine` | adapt observation, reuse native execution | 保留 Engine 名与 EnginePhase；`Engine::Run` 是唯一 native 控制入口；R3 创建点统一经 `Engine::Create`（委托 `MakeCoObject<Engine>("infra.net.Engine",name,creator)`），Engine 接 CoObject 身份/Member 实际析构通知 | 保留 native owner 和既有合法 owner/deleter；不继承 CoRuntimeOnly，Run 仍仅 native；物理回收与 G01 不因观测解决 | 创建/实际析构计数一次，Close(Immediate)/Run 返回均不减 alive；观察不保活；现有 net.reactor_driver_*/net.stop_*/net.reclaim_* 另证明原执行/物理语义 |
-| `Connection`/`CoTcpConnection` | reuse behavior, omit factory | `CoTcpConnection` 继续是值语义视图；不新增对象 registry | 视图销毁不关连接；owner 兑现 close；Co 方法在受管协程，状态/Close(Immediate) 可观察 | `WaitClosed` 不等 `Released`；`net.ico_*`、`net.reclaim_*` |
-| `ReclaimReceipt`/`ConnectionResult` | adapt | `Engine::TcpResult` 保留低层 TCP 值句柄；角色层 `ConnectionResult` 使用 `std::shared_ptr<ICoConnection>` 与 `{error, connection, reclaim}` | receipt 只观察，不等待、不取消、不延长 Engine/连接寿命 | 提交前无效、提交后有效且最终 Released；未交付/握手失败/Close 交错窗口 |
+| `Connection`/`TcpConnectionHandle` | reuse behavior, omit factory | `TcpConnectionHandle` 继续是值语义视图；不新增对象 registry | 视图销毁不关连接；owner 兑现 close；Co 方法在受管协程，状态/Close(Immediate) 可观察 | `WaitClosed` 不等 `Released`；`net.ico_*`、`net.reclaim_*` |
+| `ReclaimReceipt`/`ConnectionResult` | adapt | `Engine::TcpResult` 保留低层 TCP 值句柄；角色层 `ConnectionResult` 使用 `std::shared_ptr<IConnection>` 与 `{error, connection, reclaim}` | receipt 只观察，不等待、不取消、不延长 Engine/连接寿命 | 失败无效；成功交付后最终 Released；未交付与握手失败由 owner 内部收口 |
 | raw callback 与 native `AsyncConnect` | reuse | 保留 `RawHandler`、`AsyncConnect`；不加 `Co` 前缀 | native owner 短回调；通过状态/通知桥接 Co，不能直接 Resume 或调业务 hook | callback 抛错隔离、投递失败、fd 物理回收；`net.tcp_*`、driver failure |
-| `CoAccept`/`CoDial` 与 `ICoConnection` Co 方法 | adapt | 保留现有成员名；统一调用 coroutine context gate 和 `WaitOptions.deadline` | Co 域等待，native owner 持有连接/receipt/物理责任 | `InvalidContext`/`TimedOut`/`Closed`/`Overloaded`；快路径负例与真实 loopback |
+| `CoAccept`/`CoDial` 与 `IConnection` Co 方法 | adapt | 保留现有成员名；统一调用 coroutine context gate 和 `WaitOptions.deadline` | Co 域等待，native owner 持有连接/receipt/物理责任 | `InvalidContext`/`TimedOut`/`Closed`/`Overloaded`；快路径负例与真实 loopback |
 | RPC `Call`/`Send` | reuse | `bbt_co_async(result<Response>) Call(...)`、`bbt_co_async(result<void>) Send(...)` | 业务 Co handler 与 admission lease 分层；infra session owner 继续推进 callback/写终态 | `Deadline` 取 min；`OutcomeUnknown` 保留；按 `tests/rpc_net/CMakeLists.txt` 的真实 `rpc.net.v2s_*`、`rpc.net.*` 名称映射，不使用未注册的 `rpc.app_session.*` |
 | RPC 关闭控制面 | adapt | 目标签名与状态语义唯一见 [CloseOptions 契约](close-options-contract.md) §1–3；Start 仍由 native 宿主调用，不能据此认定生成式入口的宿主接缝已完成 | Close(Immediate) 不等待；逻辑关闭、callback、写终态、物理 Released 分别断言；不恢复 RPC StopAccepting/Drain 入口 |
 | `detail/Session.cc` 物理回收 ledger | reuse/adapt | 保留 `ReclaimReceipt`、retiring/handshake/lease 责任链；只把 framework Co 生命周期接到现有收口入口 | session owner 强持到真实 callback/conn `Released`；不由 coroutine 计数替代 | F6/F9/F10 原有上限不重置；`Test_rpc_v2_session` 定向物理窗口 |
 
-`CoObject` 统计覆盖 CoRpcClient/CoRpcServer 和有独立创建/销毁寿命的 Engine；native 域不是免观测理由。RPC 公开入口使用 CoRpcClient/CoRpcServer，不把 raw callback 或内核一刀切 Co-only；其 Co 业务方法按 §10.1 gate。Connection/CoTcpConnection、receipt、消息/Options、ring 元素和 callback lease 等值/责任记录不强制工厂化，不能把观测统计误报成 fd/任务/物理回收。通用 ManagerBase/MemberBase 放 coroutine，infra 只消费、去旧反射依赖，不为观测恢复 core 依赖；Manager 先销毁/最后引用 native 释放也须安全记账，不用 Co 锁做底层析构通知。
+`CoObject` 统计覆盖 CoRpcClient/CoRpcServer 和有独立创建/销毁寿命的 Engine；native 域不是免观测理由。RPC 公开入口使用 CoRpcClient/CoRpcServer，不把 raw callback 或内核一刀切 Co-only；其 Co 业务方法按 §10.1 gate。Connection/TcpConnectionHandle、receipt、消息/Options、ring 元素和 callback lease 等值/责任记录不强制工厂化，不能把观测统计误报成 fd/任务/物理回收。通用 ManagerBase/MemberBase 放 coroutine，infra 只消费、去旧反射依赖，不为观测恢复 core 依赖；Manager 先销毁/最后引用 native 释放也须安全记账，不用 Co 锁做底层析构通知。
 ### 10.4 R3 文件、签名与测试映射
 
 | R3 责任 | 最小文件范围 | 固定签名/改动 | 验证映射 |
 |---|---|---|---|
 | native Engine bridge / 观测 | `bbt/infra/net/Engine.hpp/.cc`、`Options.hpp`、`detail/ReactorDriver.*`、`detail/DriverBinder.*`、`detail/WaitSet.*`、Engine 直接创建点 | 同一 creator/CoObject 接身份和实际析构（`Engine::Create` 委托 `MakeCoObject<Engine>`）；`Engine::Run` 保留为唯一 native 控制入口，由应用入口 native host hook 调用一次；Close(Immediate)/StopAccepting/CoAccept/CoDial 保留，新增 `CoWaitRunning`；删除 `EngineLifecycle` 与 runner/timer，不新增 Begin/Advance/MainEngineControl/CoRun/runtime Stop | `net.reactor_driver_*`、`net.stop_*`、`net.tcp_*` 保原断言；R3 另补 Engine 创建/销毁计数及 native 非 Co-only 正例（`net.co_lifecycle`）与主线程 Run/CoWaitRunning 失败观察 |
-| connection Co view | `bbt/infra/net/Connection.hpp/.cc`、`ICoConnection.hpp`、`CoTcpConnection.hpp/.cc`、`ConnectionResult.hpp`、`detail/ConnectionState.hpp` | 保留 `Read/TryRead/View/AsyncWrite/Write/Close(Immediate)/WaitClosed/Status/IsReleased`；低层 `Engine::TcpResult` 使用值视图，角色层 `ConnectionResult` 使用 `ICoConnection` 共享视图；`Released` 与 receipt 共用物理记录 | `net.ico_*`、`net.reclaim_*`；Read/Write/WaitClosed 非 Co 负例、deadline 后责任仍在途 |
+| TCP 连接句柄 | `bbt/infra/net/Connection.hpp`、`IConnection.hpp`、`TcpConnectionHandle.hpp`、`ConnectionCloseOptions.hpp` | `Engine::TcpResult` 使用值句柄，角色层 `ConnectionResult` 返回错误码和 `IConnection` 共享指针；等待读写为 `CoRead/CoWrite`，等待关闭由 `Close` 选项表达；成功连接通过 `IsReleased()` 观察物理回收 | `net.ico_*`、`net.reclaim_*`；失败等待结束后未交付责任仍由 net owner 收口 |
 | RPC consumer | `bbt/infra/rpc/CoRpcClient.hpp/.cc`、`CoRpcServer.hpp/.cc`、`detail/Session.cc`、`SessionCodec.hpp/.cc`、`detail/Session.hpp`、必要 `Admission.hpp` | 保留 `Call/Send` Co 签名与 `Deadline`；关闭迁移只消费 [CloseOptions 契约](close-options-contract.md) §1–3，不保留冲突旧控制面或复制 session ledger | `tests/rpc_net/Test_rpc_v2_session.cc` 的 `rpc.net.v2s_roundtrip`、`rpc.net.v2s_bidirectional`、`rpc.net.v2s_admission_*`、`rpc.net.v2s_close_*`；`Test_rpc_v2_wire.cc` 的 `rpc.net.v2_*`；`Test_rpc_co_lifecycle.cc` 的 `rpc.net.co_lifecycle`、`rpc.net.v1_absent` 等真实注册项 |
 | framework v2 单 worker loopback | 拟新增 framework `tests/Test_framework_v2_coapp_loopback.cc`、`tests/CMakeLists.txt` 和直接消费点 | 拟新增 target `Test_framework_v2_coapp_loopback` / CTest `framework.v2_coapp_loopback`；真实 Engine/动态端口，单 worker 装配→启动→请求→CoStop/子对象 Join→实际 Released/计数回基线 | 尚未注册/构建/运行；按 §10.1.1 单槽 client-only Engine + 动态端口 peer 子进程；旧 framework.coapp_lifecycle/StubNetHost 不能充数。断言 worker raw I/O 由既有 P driver 推进、waiter 早到不丢、request≠stop、超时保 owner、解绑 Pending 无强制回收，真实 conn Released 后以析构通知而非 sleep 核统计回基线 |
 

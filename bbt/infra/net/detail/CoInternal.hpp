@@ -1,5 +1,4 @@
 #pragma once
-#include <bbt/infra/net/ReclaimReceipt.hpp>
 
 /**
  * Co 内部步骤与执行域 gate（内部部件，不列入公共头自检）。
@@ -22,7 +21,7 @@
 
 namespace bbt::infra::net {
 
-class ConnectionState;
+class ConnectionCloseOptions;
 class Buffer;
 class Engine;
 
@@ -37,6 +36,7 @@ struct ReclaimRecord;
  * 不创建 Processer。非法域返回 operation_not_permitted。
  */
 std::error_code RequireCoroutineContext();
+std::error_code CheckConnectionClose(const ConnectionCloseOptions& options, std::error_code native_reason);
 
 /**
  * WaitStatus → net 错误码（Completed 返回空）。逐项映射实际上游枚举：
@@ -54,12 +54,17 @@ std::error_code WaitStatusError(bbt::coroutine::WaitStatus status);
  */
 struct CoAccess {
 
-    static std::error_code Read(const Connection& connection, Buffer& out, const bbt::coroutine::WaitOptions& options);
+    static std::error_code Read(
+        std::shared_ptr<Connection> connection,
+        Buffer& out,
+        const bbt::coroutine::WaitOptions& options);
     static std::tuple<std::size_t, std::error_code> Write(
-        const Connection& connection,
+        std::shared_ptr<Connection> connection,
         std::string data,
         const bbt::coroutine::WaitOptions& options);
-    static std::error_code WaitClosed(const Connection& connection, const bbt::coroutine::WaitOptions& options);
+    static std::error_code WaitClosed(
+        std::shared_ptr<Connection> connection,
+        const bbt::coroutine::WaitOptions& options);
 
     /**
      * 提交：只用于无 handler 的 Engine（否则 operation_not_supported 且零提交）。
@@ -70,7 +75,6 @@ struct CoAccess {
         const Address& address,
         std::uint64_t& out_connect_id,
         const std::shared_ptr<ReclaimRecord>& reclaim = {});
-    static ReclaimReceipt MakeReceipt(std::shared_ptr<ReclaimRecord> record);
 
     /**
      * 领取：成功才写 out；任何未交付失败都由内部归还 claim 并让 owner 回收 fd。
@@ -78,13 +82,16 @@ struct CoAccess {
     static std::error_code WaitConnect(
         Engine& engine,
         std::uint64_t connect_id,
-        Connection& out,
+        std::shared_ptr<Connection>& out,
         const bbt::coroutine::WaitOptions& options);
 
     /**
      * 从 handoff 队列取连接；配置/生命周期错误立即返回，不等永远不会来的事件。
      */
-    static std::error_code WaitAccepted(Engine& engine, Connection& out, const bbt::coroutine::WaitOptions& options);
+    static std::error_code WaitAccepted(
+        Engine& engine,
+        std::shared_ptr<Connection>& out,
+        const bbt::coroutine::WaitOptions& options);
 };
 
 // clang-format off

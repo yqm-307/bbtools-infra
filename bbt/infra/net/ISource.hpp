@@ -6,7 +6,7 @@
  */
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/net/Address.hpp>
-#include <bbt/infra/net/ConnectionResult.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/RoleDomain.hpp>
 
 namespace bbt::infra::net {
@@ -23,7 +23,7 @@ public:
      *
      * @param address 本次连接的目标地址。
      * @param options 本次建连共用的绝对期限和取消条件。
-     * @return 连接或原始错误，以及本次已接纳资源责任的回收凭据。
+     * @return 成功时交付连接；失败时返回错误码和空指针。
      */
     virtual ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) = 0;
 

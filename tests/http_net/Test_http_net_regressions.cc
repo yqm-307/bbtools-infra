@@ -44,6 +44,49 @@ struct Fixture {
     }
 };
 
+class RefusingSource final : public bbt::infra::net::ISource {
+public:
+    bbt::infra::net::ConnectionResult Connect(
+        const bbt::infra::net::Address&,
+        const bbt::coroutine::WaitOptions&) override
+    {
+        return {std::make_error_code(std::errc::connection_refused), nullptr};
+    }
+
+    bool IsRunning() const noexcept override { return true; }
+
+    bool IsStopped() const noexcept override { return false; }
+
+    bbt::infra::net::RoleDomain GetDomain() const noexcept override { return {}; }
+};
+
+void FailedDialReleasesBudget()
+{
+    Host host;
+    auto source = std::make_shared<RefusingSource>();
+    http::ClientOptions options;
+    options.base_url = "http://127.0.0.1:1";
+    options.limits.max_connections = 1;
+    options.limits.max_keepalive_connections = 1;
+    options.limits.max_queue = 1;
+    auto made = http::Client::Create(source, options);
+    CHECK(made);
+    auto client = std::move(made).value();
+
+    auto first = host.Call([&] { return bbt_co_await client->Get("/first", {}, Until()); });
+    CHECK(!first);
+    CHECK(client->Stats().budget == 0);
+    CHECK(client->Stats().dialing == 0 && client->Stats().retiring == 0);
+
+    auto second = host.Call([&] { return bbt_co_await client->Get("/second", {}, Until()); });
+    CHECK(!second);
+    CHECK(client->Stats().budget == 0);
+    CHECK(client->Stats().dialing == 0 && client->Stats().retiring == 0);
+
+    CHECK(client->Close(bbt::infra::CloseOptions::Immediate()));
+    host.Finish();
+}
+
 void Protocol(const std::string& mode)
 {
     Fixture f;
@@ -702,18 +745,22 @@ void PhysicalBudget(unsigned maximum)
         CHECK(WaitUntil([&] { return f.peer.accept_total() == i + 1; }));
         ExpectCode(Get(dialing), ErrorCode::TimedOut);
     }
-    CHECK(f.client->Stats().budget == maximum && f.client->Stats().retiring == maximum);
+
+    /**
+     * 失败拨号的未交付 fd 由 net owner 收口，连接池不保留失败条目占名额。
+     */
+    CHECK(f.client->Stats().budget == 0 && f.client->Stats().retiring == 0);
     for (unsigned i = 0; i != 3; ++i) {
         auto blocked = f.host.Call([&] { return bbt_co_await f.client->Get("/blocked", options, Until()); });
         ExpectCode(blocked, ErrorCode::TimedOut);
-        CHECK(f.peer.accept_total() == maximum && f.client->Stats().budget == maximum);
-        CHECK(SocketCount() <= f.baseline + 2 * maximum);
+        CHECK(f.peer.accept_total() == maximum + i + 1 && f.client->Stats().budget == 0);
+        CHECK(SocketCount() <= f.baseline + 2 * (maximum + 3));
     }
     Access::SetConnectDeliveryDelay(*f.host.engine, 0ms);
     CHECK(WaitUntil([&] { return f.client->Stats().budget == 0; }));
     CHECK(f.GetPath("/recovered"));
     CHECK(f.GetPath("/reused"));
-    CHECK(f.peer.accept_total() == maximum + 1 && f.peer.requests_total() == 2);
+    CHECK(f.peer.accept_total() == maximum + 4 && f.peer.requests_total() == 2);
     f.Finish();
 }
 
@@ -784,6 +831,8 @@ int Run(int argc, char** argv)
             PhysicalCancel();
         } else if (mode == "abandon_holds_inflight") {
             AbandonHoldsInflight();
+        } else if (mode == "failed_dial_releases_budget") {
+            FailedDialReleasesBudget();
         } else {
             CHECK(false);
         }

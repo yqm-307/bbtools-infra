@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -192,34 +193,36 @@ struct Host {
 
 inline void Delivered(const net::ConnectionResult& result)
 {
-    TLS_CHECK(!result.error && result.connection && result.connection->Valid());
-    TLS_CHECK(result.reclaim.Valid() && !result.reclaim.Released() && !result.connection->IsReleased());
+    const auto& [error, connection] = result;
+    TLS_CHECK(!error && connection && connection->Valid());
+    TLS_CHECK(!connection->IsReleased());
 }
 
 inline void Release(const net::ConnectionResult& result)
 {
+    const auto& connection = std::get<1>(result);
     auto options = bbt::infra::CloseOptions::Immediate();
     options.wait_release = true;
     options.deadline = Until().deadline;
-    TLS_CHECK(!result.connection->Close(options));
-    TLS_CHECK(result.connection->IsReleased() && result.reclaim.Released());
+    TLS_CHECK(!connection->Close(options));
+    TLS_CHECK(connection->IsReleased());
 }
 
-inline std::string ReadBytes(net::ICoConnection& receiver, std::size_t size)
+inline std::string ReadBytes(net::IConnection& receiver, std::size_t size)
 {
     const auto deadline = Until();
     std::string received;
     while (received.size() < size) {
-        auto [part, error] = receiver.Read(deadline);
+        auto [part, error] = receiver.CoRead(deadline);
         TLS_CHECK(!error && !part.Empty());
         part.AppendTo(received);
     }
     return received;
 }
 
-inline void WriteBytes(net::ICoConnection& sender, const std::string& bytes)
+inline void WriteBytes(net::IConnection& sender, const std::string& bytes)
 {
-    const auto [count, error] = sender.Write(bytes, Until());
+    const auto [count, error] = sender.CoWrite(bytes, Until());
     TLS_CHECK(!error && count == bytes.size());
 }
 

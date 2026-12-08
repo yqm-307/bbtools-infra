@@ -16,7 +16,7 @@ if(TARGET bbt::infra_mongo)
     add_subdirectory(mongo_client)
 endif()
 
-# ICoConnection 成员化收口 + co_net_service 协程网络：只链接 bbt::infra_net。
+# IConnection 逻辑关闭与 TCP 回环：只链接 bbt::infra_net。
 if(TARGET bbt::infra_net)
     add_subdirectory(co_net_service)
     add_subdirectory(ico_connection)

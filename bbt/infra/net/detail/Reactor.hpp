@@ -61,7 +61,7 @@ public:
     std::shared_ptr<ConnectOp> FindConnectForTest(std::uint64_t id);
     void InspectConnectsForTest(EngineTestSnapshot& snapshot);
 
-    void MarkDirty(const ConnectionState& state);
+    void MarkDirty(const Connection& connection);
 
     void ArmHookForTest(HookPoint point, std::function<void()> hook, bool once);
 
@@ -83,13 +83,9 @@ public:
 
     void ResumeMainAccept();
     std::size_t DirtyCount();
-    std::size_t RecvHoldBytes();
     int FirstConnFd();
-    bool RemoveConnForTest(std::uint64_t id);
 
-    void InvokeReadAppendHook() { InvokeHook(HookPoint::AfterReceiveBeforeAppend); }
-
-    void InvokeAppendBusyHook() { InvokeHook(HookPoint::AfterAppendBusy); }
+    void InvokeReceiveCommitHook() { InvokeHook(HookPoint::AfterReceiveCommit); }
 
     /**
      * 不构造 std::function（避免回调派发前的分配/抛出）；用户异常仍隔离。
@@ -121,7 +117,7 @@ private:
     void FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::error_code error);
     void FinishConnectCallback(const std::shared_ptr<ConnectOp>& op);
     void CancelConnectOnOwner(ConnectOp& op);
-    void RemoveConn(const std::shared_ptr<ConnCore>& core);
+    void RemoveConn(const std::shared_ptr<Connection>& core);
     void PumpOwner();
     void PumpAllConnsOwner();
     void _SealMembers();
@@ -143,7 +139,7 @@ private:
     std::atomic<bool> m_connect_cancel_pending{false};
 
     struct DispatchEntry {
-        std::shared_ptr<ConnCore> core;
+        std::shared_ptr<Connection> core;
         std::uint64_t next{0};
         bool queued{false};
     };

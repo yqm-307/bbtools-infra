@@ -20,7 +20,8 @@ target_link_libraries(Test_http_net_regressions PRIVATE bbt::infra_http_net)
 target_compile_options(Test_http_net_regressions PRIVATE -Wall -Wextra -Wpedantic)
 foreach(_case fragment_header fragment_body chunked head_interim eof_truncated body_limit quotas
         input_boundary preexpired_cancelled phase_timeouts per_read_total cross_origin
-        handoff_concurrency physical_budget physical_budget_two physical_cancel abandon_holds_inflight)
+        handoff_concurrency physical_budget physical_budget_two physical_cancel abandon_holds_inflight
+        failed_dial_releases_budget)
     add_test(NAME http.net.${_case} COMMAND Test_http_net_regressions ${_case})
     set_tests_properties(http.net.${_case} PROPERTIES TIMEOUT 30 LABELS "unit")
 endforeach()

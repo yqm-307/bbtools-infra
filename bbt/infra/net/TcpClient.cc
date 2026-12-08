@@ -18,18 +18,18 @@ TcpClient::TcpClient(std::shared_ptr<Engine> engine)
 ConnectionResult TcpClient::Connect(const Address& address, const bbt::coroutine::WaitOptions& options)
 {
     if (const auto gate = RequireCoroutineContext())
-        return {gate, {}, {}};
+        return {gate, {}};
 
     /*
      * 先分配交付视图，避免拨号成功后因类型擦除分配失败而遗失关闭责任。
      */
-    auto connection = std::make_shared<CoTcpConnection>();
+    auto connection = std::make_shared<TcpConnectionHandle>();
     const auto engine = m_engine;
     auto result = engine->CoDial(address, options);
     if (result.error)
-        return {result.error, {}, std::move(result.reclaim)};
+        return {result.error, {}};
     *connection = std::move(result.connection);
-    return {{}, std::move(connection), std::move(result.reclaim)};
+    return {std::error_code{}, std::move(connection)};
 }
 
 bool TcpClient::IsRunning() const noexcept

@@ -20,7 +20,7 @@
 
 namespace bbt::infra::net {
 class IAcceptor;
-class ICoConnection;
+class IConnection;
 // clang-format off
 }
 // clang-format on
@@ -67,7 +67,7 @@ public:
  * `out_decoder` 保留握手后同批余帧。
  */
 result<std::uint64_t> InboundHandshakeOnConnection(
-    net::ICoConnection& connection,
+    net::IConnection& connection,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,
@@ -76,7 +76,7 @@ result<std::uint64_t> InboundHandshakeOnConnection(
     bbt::coroutine::Deadline deadline);
 
 result<std::uint64_t> OutboundHandshakeOnConnection(
-    net::ICoConnection& connection,
+    net::IConnection& connection,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,

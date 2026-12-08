@@ -15,9 +15,10 @@
 #include <openssl/x509v3.h>
 
 #include <bbt/infra/detail/CloseWait.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
+#include <bbt/infra/net/Error.hpp>
+#include <bbt/infra/net/detail/WaitSet.hpp>
 
 namespace bbt::infra::net {
 namespace {
@@ -221,47 +222,48 @@ private:
     }
 };
 
-class CoTlsConnection final : public ICoConnection {
+class TlsConnectionHandle final : public IConnection {
 public:
     static ConnectionResult Wrap(ConnectionResult result, const TlsContext& context, const WaitOptions& options)
     {
-        if (result.error)
+        auto& [error, connection] = result;
+        if (error)
             return result;
-        auto tcp = std::dynamic_pointer_cast<CoTcpConnection>(result.connection);
+        auto tcp = std::dynamic_pointer_cast<TcpConnectionHandle>(connection);
         try {
             if (context.error) {
-                result.error = context.error;
-            } else if (!tcp || !tcp->Raw().m_state) {
-                result.error = std::make_error_code(std::errc::operation_not_supported);
+                error = context.error;
+            } else if (!tcp || !tcp->Raw()) {
+                error = std::make_error_code(std::errc::operation_not_supported);
             } else {
-                auto tls = std::make_shared<CoTlsConnection>(tcp, tcp->Raw().m_state);
-                result.error = tls->m_state->BindTlsTransport();
-                if (!result.error) {
-                    result.error = tls->Handshake(context, options);
-                    if (context.name.empty() && IsPeerHandshakeClose(result.error))
-                        result.error = TlsError();
+                auto tls = std::make_shared<TlsConnectionHandle>(tcp, tcp->Raw());
+                error = tls->m_connection->BindTlsTransport();
+                if (!error) {
+                    error = tls->Handshake(context, options);
+                    if (context.name.empty() && IsPeerHandshakeClose(error))
+                        error = TlsError();
                 }
-                if (!result.error) {
-                    result.connection = std::move(tls);
+                if (!error) {
+                    connection = std::move(tls);
                     return result;
                 }
             }
         } catch (const std::bad_alloc&) {
-            result.error = std::make_error_code(std::errc::not_enough_memory);
+            error = std::make_error_code(std::errc::not_enough_memory);
         }
-        if (result.connection)
-            result.connection->Close({}, result.error);
-        result.connection.reset();
+        if (connection)
+            connection->Close({}, error);
+        connection.reset();
         return result;
     }
 
-    CoTlsConnection(std::shared_ptr<CoTcpConnection> tcp, std::shared_ptr<ConnectionState> state)
+    TlsConnectionHandle(std::shared_ptr<TcpConnectionHandle> tcp, std::shared_ptr<Connection> state)
         : m_tcp(std::move(tcp))
-        , m_state(std::move(state))
+        , m_connection(std::move(state))
     {
     }
 
-    std::error_code Read(Buffer& out, const WaitOptions& options) override
+    std::error_code CoRead(Buffer& out, const WaitOptions& options) override
     {
         if (const auto gate = RequireCoroutineContext())
             return gate;
@@ -279,11 +281,11 @@ public:
                 if (const auto wait = WaitActivity(m_writing, options))
                     return wait;
             } else if (error == NetErrc::Busy) {
-                if (const auto wait = m_state->WaitTlsAdmission(0, options))
+                if (const auto wait = m_connection->WaitTlsAdmission(0, options))
                     return wait;
             } else {
                 Buffer input;
-                const auto lower = m_tcp->Read(input, options);
+                const auto lower = m_tcp->CoRead(input, options);
                 lock.lock();
                 if (m_terminal)
                     return m_terminal;
@@ -303,24 +305,7 @@ public:
         return ReadAvailable(out);
     }
 
-    ReadView View() override
-    {
-        std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
-        if (!lock || m_reading)
-            return {ReadStatus::Busy, {}, {}};
-        const auto error = FillPlaintext();
-        if (!error)
-            return {ReadStatus::Ok, {m_plaintext.data(), m_plaintext_size}, {}};
-        if (error == NetErrc::Busy)
-            return {ReadStatus::Busy, {}, {}};
-        if (error == NetErrc::WouldBlock)
-            return {ReadStatus::WouldBlock, {}, {}};
-        if (error == NetErrc::Eof)
-            return {ReadStatus::Eof, {}, {}};
-        return {ReadStatus::Error, {}, error};
-    }
-
-    std::tuple<std::size_t, std::error_code> Write(std::string data, const WaitOptions& options) override
+    std::tuple<std::size_t, std::error_code> CoWrite(std::string data, const WaitOptions& options) override
     {
         if (const auto gate = RequireCoroutineContext())
             return {0, gate};
@@ -335,7 +320,7 @@ public:
             return {0, std::make_error_code(kPressure)};
         while (written != data.size()) {
             const auto count = std::min(data.size() - written, max_fragment);
-            auto error = m_state->WaitTlsAdmission(count + kAppOverhead, options);
+            auto error = m_connection->WaitTlsAdmission(count + kAppOverhead, options);
             if (!error)
                 error = CheckWait(options);
             std::unique_lock<std::mutex> lock(m_mutex);
@@ -375,12 +360,12 @@ public:
             return std::make_error_code(kPressure);
         if (m_terminal)
             return m_terminal;
-        if (const auto error = m_state->TlsAdmission(data.size() + kAppOverhead))
+        if (const auto error = m_connection->TlsAdmission(data.size() + kAppOverhead))
             return error;
         if (const auto error = Encrypt(data))
             return Retire(error);
         std::uint64_t id = 0;
-        if (const auto error = m_state->SubmitWrite(m_record.Bytes(), id, nullptr, true))
+        if (const auto error = m_connection->SubmitWrite(m_record.Bytes(), id, nullptr, true))
             return Retire(error);
 
         /**
@@ -390,23 +375,20 @@ public:
         return {};
     }
 
-    std::error_code Close(const CloseOptions& options, std::error_code reason) override
+    std::error_code Close(const ConnectionCloseOptions& options, std::error_code reason) override
     {
-        if (!bbt::infra::detail::ValidateCloseOptions(options) || options.mode != CloseMode::Immediate
-            || options.reason)
-            return std::make_error_code(std::errc::invalid_argument);
-        if (options.wait_release) {
-            if (const auto error = RequireCoroutineContext())
-                return error;
-        }
+        if (const auto error = CheckConnectionClose(options, reason))
+            return error;
+        if (options.GetIntent() == ConnectionCloseOptions::Intent::Observe)
+            return m_tcp->Close(options);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             Retire(reason ? reason : make_error_code(NetErrc::Closed), reason);
         }
-        return options.wait_release ? m_tcp->Close(options, reason) : std::error_code{};
+        if (options.GetIntent() == ConnectionCloseOptions::Intent::RequestAndWait)
+            return m_tcp->Close(ConnectionCloseOptions::ObserveClosed(options.LogicalWait()));
+        return options.RequestOptions().wait_release ? m_tcp->Close(options, reason) : std::error_code{};
     }
-
-    std::error_code WaitClosed(const WaitOptions& options) override { return m_tcp->WaitClosed(options); }
 
     ConnectionStatus Status() const override
     {
@@ -422,7 +404,7 @@ public:
 
 private:
     struct Activity {
-        Activity(CoTlsConnection& connection, bool& flag)
+        Activity(TlsConnectionHandle& connection, bool& flag)
             : connection(connection)
             , flag(flag)
         {
@@ -437,7 +419,7 @@ private:
             connection.m_waiters.Notify(WaitLane::Release);
         }
 
-        CoTlsConnection& connection;
+        TlsConnectionHandle& connection;
         bool& flag;
     };
 
@@ -474,7 +456,7 @@ private:
 
     std::size_t MaxFragment() const
     {
-        const auto capacity = m_state->MaxOutboundBytes();
+        const auto capacity = m_connection->MaxOutboundBytes();
         return capacity > kAppOverhead ? std::min(kPlaintext, capacity - kAppOverhead) : 0;
     }
 
@@ -507,7 +489,7 @@ private:
         if (const auto error = CheckWait(options))
             return {0, error};
         try {
-            return m_state->Write(record, options, true);
+            return m_connection->Write(record, options, true);
         } catch (const std::bad_alloc&) {
             return {0, std::make_error_code(std::errc::not_enough_memory)};
         }
@@ -545,7 +527,7 @@ private:
             return m_terminal;
         if (m_writing)
             return NetErrc::Busy;
-        if (const auto error = m_state->TlsAdmission(0))
+        if (const auto error = m_connection->TlsAdmission(0))
             return error == kPressure ? make_error_code(NetErrc::Busy) : Retire(error);
         for (;;) {
             ERR_clear_error();
@@ -629,7 +611,7 @@ private:
             if (m_record.size != 0) {
                 if (m_record.size != m_record.expected)
                     return TlsError();
-                if (const auto error = m_state->WaitTlsAdmission(m_record.size, options))
+                if (const auto error = m_connection->WaitTlsAdmission(m_record.size, options))
                     return error;
                 auto [delivered, error] = SendRecord(m_record.Bytes(), options);
                 if (error)
@@ -643,7 +625,7 @@ private:
                 return {};
             if (ssl_error == SSL_ERROR_WANT_READ) {
                 Buffer ciphertext;
-                if (const auto error = m_tcp->Read(ciphertext, options))
+                if (const auto error = m_tcp->CoRead(ciphertext, options))
                     return error == NetErrc::Eof ? TlsError() : error;
                 if (const auto error = Feed(ciphertext))
                     return error;
@@ -651,8 +633,8 @@ private:
         }
     }
 
-    std::shared_ptr<CoTcpConnection> m_tcp;
-    std::shared_ptr<ConnectionState> m_state;
+    std::shared_ptr<TcpConnectionHandle> m_tcp;
+    std::shared_ptr<Connection> m_connection;
     mutable std::mutex m_mutex;
     WaitSet m_waiters;
     bool m_reading{false};
@@ -675,8 +657,8 @@ TlsSource::TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options)
 ConnectionResult TlsSource::Connect(const Address& address, const WaitOptions& options)
 {
     if (const auto gate = RequireCoroutineContext())
-        return {gate, {}, {}};
-    return CoTlsConnection::Wrap(
+        return {gate, {}};
+    return TlsConnectionHandle::Wrap(
         m_source->Connect(address, options), *m_context, HandshakeOptions(options, m_context->handshake_timeout));
 }
 
@@ -691,19 +673,20 @@ TlsAcceptor::TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions o
 ConnectionResult TlsAcceptor::Accept(const WaitOptions& options)
 {
     if (const auto gate = RequireCoroutineContext())
-        return {gate, {}, {}};
+        return {gate, {}};
     try {
         for (;;) {
             const auto poll = std::chrono::steady_clock::now() + std::chrono::milliseconds{50};
             auto result = m_acceptor->Accept({std::min(options.deadline, poll)});
-            if (result.error == std::errc::timed_out && !result.reclaim.Valid() && poll < options.deadline
+            const auto& [error, connection] = result;
+            if (!connection && error == std::errc::timed_out && poll < options.deadline
                 && std::chrono::steady_clock::now() >= poll)
                 continue;
-            return CoTlsConnection::Wrap(
+            return TlsConnectionHandle::Wrap(
                 std::move(result), *m_context, HandshakeOptions(options, m_context->handshake_timeout));
         }
     } catch (const std::bad_alloc&) {
-        return {std::make_error_code(std::errc::not_enough_memory), {}, {}};
+        return {std::make_error_code(std::errc::not_enough_memory), {}};
     }
 }
 

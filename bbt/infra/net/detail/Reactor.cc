@@ -1,5 +1,5 @@
 #include <bbt/infra/net/detail/Reactor.hpp>
-#include <bbt/infra/net/detail/ConnCore.hpp>
+#include <bbt/infra/net/detail/ConnectionSocket.hpp>
 #include <bbt/infra/net/Engine.hpp>
 
 #include <algorithm>
@@ -37,7 +37,6 @@
 #include <bbt/infra/net/LoadBalancing.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
 #include <bbt/infra/net/detail/DriverBinder.hpp>
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
@@ -194,7 +193,7 @@ std::size_t Reactor::ConnCount()
 
 std::size_t Reactor::ReadLowWater() const
 {
-    return m_impl->Options().max_inbound_bytes / 2;
+    return std::max<std::size_t>(1, m_impl->Options().max_inbound_bytes / 2);
 }
 
 std::error_code Reactor::InstallOnOwner(const std::vector<Address>& addresses)
@@ -462,7 +461,7 @@ void Reactor::AdoptFdOnOwner(
      * accept/raw 连接另建活跃记录供 Connection::Released() 观察。
      */
     auto owner_record = op && op->m_reclaim ? op->m_reclaim : std::make_shared<ReclaimRecord>(false);
-    auto state = std::make_shared<ConnectionState>(
+    auto connection = std::shared_ptr<Connection>(new Connection(
         id,
         m_impl->Options().max_inbound_bytes,
         m_impl->Options().max_outbound_bytes,
@@ -470,28 +469,28 @@ void Reactor::AdoptFdOnOwner(
         m_impl->SealToken(),
         std::move(owner_record),
         m_impl->Hooks(),
-        weak_from_this());
-    auto core = std::make_shared<ConnCore>(state, std::move(descriptor), this, m_impl->Handler());
+        weak_from_this(),
+        std::make_unique<ConnectionSocket>(std::move(descriptor)),
+        m_impl->Handler()));
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
-        m_conns.emplace(id, DispatchEntry{core});
+        m_conns.emplace(id, DispatchEntry{connection});
     }
     m_impl->AddConnection();
-    Connection connection(state);
 
     if (op) {
         op->AuthorizeDelivery();
         InvokePreAuthBarrier();
         if (m_impl->IsSealed()) {
             const auto canceled = std::make_error_code(std::errc::operation_canceled);
-            core->CancelControl();
+            connection->CancelControl();
             FailConnectOnOwner(op, canceled);
             return;
         }
         InvokePostAuthBarrier();
         auto handler = m_impl->Handler();
         if (!op->Complete(connection, {}, handler != nullptr)) {
-            core->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
+            connection->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
             FinishConnectCallback(op);
             return;
         }
@@ -513,14 +512,14 @@ void Reactor::AdoptFdOnOwner(
         InvokePreAuthBarrier();
         const bool authorized = m_impl->AuthorizeAccept();
         if (!authorized) {
-            core->CancelControl();
-            RemoveConn(core);
+            connection->CancelControl();
+            RemoveConn(connection);
             return;
         }
         InvokePostAuthBarrier();
         if (m_impl->AcceptEnabled() && reservation) {
             if (!m_impl->CommitHandoff(connection, reservation)) {
-                core->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
+                connection->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
                 return;
             }
         } else if (reservation) {
@@ -534,7 +533,7 @@ void Reactor::AdoptFdOnOwner(
             SafeHandler([this, connection] { m_impl->Handler()->OnAccept(connection); });
         }
     }
-    core->StartOwner();
+    connection->PumpOwner();
     if (!op) {
         ResumeMainAccept();
     }
@@ -664,13 +663,13 @@ void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::erro
          * 失败回调也可立即重拨。先归还额度，关停仍等本次回调退出。
          */
         RemoveConnect(op->Id());
-        SafeHandler([&] { handler->OnConnect(Connection(), error, op->Id()); });
+        SafeHandler([&] { handler->OnConnect(nullptr, error, op->Id()); });
     }
     (void)op->Complete({}, error, handler != nullptr);
     FinishConnectCallback(op);
 }
 
-void Reactor::MarkDirty(const ConnectionState& state)
+void Reactor::MarkDirty(const Connection& connection)
 {
     // 业务线程持有的 Reactor 可能比 EngineImpl 活得更久。
     if (m_contextLease.expired() || m_sealed.load() || m_serviceSeal->load(std::memory_order_acquire)) {
@@ -679,7 +678,7 @@ void Reactor::MarkDirty(const ConnectionState& state)
     if (m_wakeHooks) {
         m_wakeHooks->InvokeOwner(HookPoint::AfterDirtyWeakLock, m_index);
     }
-    const auto id = state.Id();
+    const auto id = connection.Id();
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
         const auto it = m_conns.find(id);
@@ -687,7 +686,7 @@ void Reactor::MarkDirty(const ConnectionState& state)
         /**
          * ID 用于定位；在成员锁内核对仍存活的 state，拒绝旧句柄命中复用的 ID。
          */
-        if (m_sealed.load() || it == m_conns.end() || !it->second.core->OwnsState(state) || it->second.queued) {
+        if (m_sealed.load() || it == m_conns.end() || it->second.core.get() != &connection || it->second.queued) {
             return;
         }
         if (m_dirtyTail != 0) {
@@ -722,7 +721,7 @@ void Reactor::PumpOwner()
     const auto begin = std::chrono::steady_clock::now();
     std::size_t pumped = 0;
     while (pumped < kPumpBudget) {
-        std::shared_ptr<ConnCore> core;
+        std::shared_ptr<Connection> core;
         {
             std::lock_guard<std::mutex> lock(m_membersMutex);
             if (m_dirtyHead == 0) {
@@ -737,7 +736,7 @@ void Reactor::PumpOwner()
             entry.queued = false;
         }
         core->PumpOwner();
-        if (core->Closed()) {
+        if (core->Released()) {
             RemoveConn(core);
         }
         ++pumped;
@@ -753,7 +752,7 @@ void Reactor::PumpOwner()
 
 void Reactor::PumpAllConnsOwner()
 {
-    std::vector<std::shared_ptr<ConnCore>> conns;
+    std::vector<std::shared_ptr<Connection>> conns;
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
         for (auto& entry : m_conns) {
@@ -762,34 +761,18 @@ void Reactor::PumpAllConnsOwner()
     }
     for (auto& core : conns) {
         core->PumpOwner();
-        if (core->Closed()) {
+        if (core->Released()) {
             RemoveConn(core);
         }
     }
 }
 
-bool Reactor::RemoveConnForTest(std::uint64_t id)
-{
-    std::shared_ptr<ConnCore> core;
-    {
-        std::lock_guard<std::mutex> lock(m_membersMutex);
-        const auto it = m_conns.find(id);
-        if (it == m_conns.end()) {
-            return false;
-        }
-        core = it->second.core;
-    }
-    // RemoveConn 自行取成员锁并重新核对 core 身份。
-    RemoveConn(core);
-    return true;
-}
-
-void Reactor::RemoveConn(const std::shared_ptr<ConnCore>& core)
+void Reactor::RemoveConn(const std::shared_ptr<Connection>& core)
 {
     if (!core) {
         return;
     }
-    const std::uint64_t id = core->Identity();
+    const std::uint64_t id = core->Id();
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
         const auto it = m_conns.find(id);
@@ -884,7 +867,7 @@ bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
      * OnWrite/OnClose 责任。ShutdownOwner 分阶段幂等，异常可由重试续做。
      */
     for (;;) {
-        std::shared_ptr<ConnCore> core;
+        std::shared_ptr<Connection> core;
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(m_membersMutex);
@@ -896,7 +879,7 @@ bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
             core = it->second.core;
         }
         core->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
-        if (!core->Closed()) {
+        if (!core->Released()) {
             // 留在登记册中，重试完成后才能确认本 owner 的回执。
             return false;
         }
@@ -975,7 +958,7 @@ std::error_code Reactor::FinalizeControl()
     }
     // 同步解绑后由控制域独占收口。每条连接实际关闭后才移除登记。
     for (;;) {
-        std::shared_ptr<ConnCore> core;
+        std::shared_ptr<Connection> core;
         std::uint64_t id;
         {
             std::lock_guard<std::mutex> lock(m_membersMutex);
@@ -987,7 +970,7 @@ std::error_code Reactor::FinalizeControl()
             core = it->second.core;
         }
         core->CancelControl();
-        if (!core->Closed()) {
+        if (!core->Released()) {
             return std::make_error_code(std::errc::resource_unavailable_try_again);
         }
         std::lock_guard<std::mutex> lock(m_membersMutex);
@@ -1108,16 +1091,6 @@ void Reactor::ResumeMainAccept()
     if (main) {
         (void)main->TryPost([main] { main->ArmAcceptAll(); });
     }
-}
-
-std::size_t Reactor::RecvHoldBytes()
-{
-    std::lock_guard<std::mutex> lock(m_membersMutex);
-    std::size_t total = 0;
-    for (auto& entry : m_conns) {
-        total += entry.second.core->RecvHold();
-    }
-    return total;
 }
 
 std::size_t Reactor::DirtyCount()

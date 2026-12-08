@@ -126,7 +126,6 @@ result<std::shared_ptr<SessionCore>> InstallSession(
         } else {
             establishing->reserved = false;
             establishing->conn = {};
-            establishing->reclaim = {};
         }
         identity_slot = session;
         if (evicted) {
@@ -176,15 +175,13 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     bbt::coroutine::Deadline deadline)
 {
     using R = result<std::shared_ptr<SessionCore>>;
-    const auto dialed = owner->source->Connect(target, {deadline});
+    auto [dial_error, connection] = owner->source->Connect(target, {deadline});
     {
         std::lock_guard<std::mutex> lock(owner->mu);
-        // 失败也可能已有排队或 fd 责任；未交付时由 net owner 关闭。
-        establishing->reclaim = dialed.reclaim;
-        if (dialed.error) {
-            return R::err(detail::TcpCallError(dialed.error, "connect failed", false));
+        if (dial_error) {
+            return R::err(detail::TcpCallError(dial_error, "connect failed", false));
         }
-        establishing->conn = dialed.connection;
+        establishing->conn = connection;
         if (owner->closed) {
             return R::err(Err(ErrorCode::Closed, "owner closed"));
         }
@@ -198,9 +195,9 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     if (const auto gate = detail::RunHookCheckpoint(
             *owner->hooks,
             HookPoint::OutboundBeforeHandshake,
-            HookGate{owner.get(), nullptr, nullptr, dialed.connection.get(), deadline});
+            HookGate{owner.get(), nullptr, nullptr, connection.get(), deadline});
         !gate) {
-        (void)dialed.connection->Close();
+        (void)connection->Close();
         return R::err(gate.error());
     }
     std::string peer_identity;
@@ -208,14 +205,14 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     const auto nonce = owner->NextNonce();
     SessionFrameDecoder decoder(owner->options.MaxFrameBytes());
     auto epoch = detail::OutboundHandshakeOnConnection(
-        *dialed.connection, owner->options, proposal, nonce, peer_identity, decoder, deadline);
+        *connection, owner->options, proposal, nonce, peer_identity, decoder, deadline);
     if (!epoch) {
-        (void)dialed.connection->Close();
+        (void)connection->Close();
         return R::err(epoch.error());
     }
     auto session = std::make_shared<SessionCore>();
     session->owner = owner;
-    session->connection = dialed.connection;
+    session->connection = std::move(connection);
     session->peer_identity = std::move(peer_identity);
     session->outbound = true;
     session->epoch = epoch.value();
@@ -307,9 +304,8 @@ result<std::shared_ptr<SessionCore>> GetSession(
         std::lock_guard<std::mutex> lock(owner->mu);
         completion->outcome.emplace(std::move(made));
         mine->completion.reset();
-        mine->conn = {};
         mine->done = true;
-        if (mine->reclaim.Released()) {
+        if (!mine->conn || mine->conn->IsReleased()) {
             owner->establishing.erase(endpoint_key);
         }
         owner->close_signal->Notify();
@@ -320,7 +316,7 @@ result<std::shared_ptr<SessionCore>> GetSession(
 
 } // namespace
 
-void detail::ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<net::ICoConnection> connection)
+void detail::ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<net::IConnection> connection)
 {
     const auto deadline = RpcClock::now() + server->options.IncomingTimeout();
     auto owner = server->owner;

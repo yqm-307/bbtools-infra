@@ -1,6 +1,8 @@
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 
-#include <bbt/infra/net/detail/OwnerWake.hpp>
+#include <bbt/infra/net/Connection.hpp>
+#include <sys/socket.h>
+#include <pthread.h>
 
 #include <bbt/infra/net/detail/CoInternal.hpp>
 
@@ -10,7 +12,7 @@ ReceiveRing::ReceiveRing(
     std::size_t max_bytes,
     WaitSet& waiters,
     std::shared_ptr<TestHooks> hooks,
-    const OwnerWake* ownerWake)
+    const Connection* ownerWake)
     : m_ring(max_bytes)
     , m_max_bytes(max_bytes)
     , m_waiters(waiters)
@@ -24,131 +26,47 @@ void ReceiveRing::SetAppendFaultForTest(std::function<void()> hook)
     m_testHooks->Arm(HookPoint::BeforeOutputAppend, std::move(hook), false);
 }
 
-void ReceiveRing::ReserveDeferred(std::size_t capacity)
+ReadResult ReceiveRing::Receive(int fd, std::size_t budget)
 {
 
-    /**
-     * 预留真实 backing，且与 ring/计数同一协议锁；flush 后仍复用该存储。
-     */
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_pending.reserve(capacity);
-}
-
-void ReceiveRing::ReserveDetached(std::size_t capacity)
-{
-    std::lock_guard<std::mutex> lock(m_detached_mutex);
-    m_detached.reserve(capacity);
-}
-
-bool ReceiveRing::StageDetached(std::string_view data)
-{
-    if (data.empty()) {
-        return true;
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_detached_mutex);
-        try {
-            m_detached.append(data.data(), data.size());
-        } catch (...) {
-
-            /**
-             * 调用者保留 m_recv_hold 责任
-             */
-            return false;
-        }
-        m_detached_size.store(m_detached.size(), std::memory_order_release);
-    }
-
-    /**
-     * 数据已提交：通知失败不得逆转提交事务（不重复提交/不向调用者报未提交）。
-     */
-    NotifyDataChanged();
-    return true;
-}
-
-ReceiveRing::AppendGrant ReceiveRing::TryReserveForAppend(std::size_t want)
-{
-    std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
-    if (!lock.owns_lock()) {
+    /* POSIX trylock 只在实际占用时报告 Busy；消费者解锁后唤醒 owner。 */
+    const int acquired = pthread_mutex_trylock(m_mutex.native_handle());
+    if (acquired == EBUSY) {
+        if (m_testHooks)
+            m_testHooks->Invoke(HookPoint::ReceiveLockBusy);
         return {ReadStatus::Busy, 0, {}};
     }
-    const std::size_t used = m_ring.Size() + m_pending.size() + m_detached_size.load(std::memory_order_acquire);
-    const std::size_t available = m_max_bytes > used ? m_max_bytes - used : 0;
-    const std::size_t granted = want < available ? want : available;
-    std::error_code error;
-    if (granted == 0) {
-        error = std::make_error_code(std::errc::no_buffer_space);
+    if (acquired != 0)
+        return {ReadStatus::Error, 0, {acquired, std::system_category()}};
+    std::unique_lock<std::mutex> lock(m_mutex, std::adopt_lock);
+    const auto want = std::min(budget, m_max_bytes - m_ring.size());
+    ReadResult result;
+    if (!want) {
+        result.error = std::make_error_code(std::errc::no_buffer_space);
     } else {
-        error = m_ring.Reserve(used + granted);
+        try {
+            const auto space = m_ring.prepare(want);
+            const auto bytes = ::recv(fd, space.data(), space.size(), MSG_DONTWAIT);
+            if (bytes > 0) {
+                m_ring.commit(static_cast<std::size_t>(bytes));
+                m_size.store(m_ring.size(), std::memory_order_release);
+                result = {ReadStatus::Ok, static_cast<std::size_t>(bytes), {}};
+            } else if (bytes == 0) {
+                result.status = ReadStatus::Eof;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                result = {ReadStatus::Error, 0, {errno, std::system_category()}};
+            }
+        } catch (const std::bad_alloc&) {
+            result = {ReadStatus::Error, 0, std::make_error_code(std::errc::not_enough_memory)};
+        }
     }
     lock.unlock();
     NotifyRelease();
-    if (granted == 0 || error) {
-        return {ReadStatus::WouldBlock, 0, error ? error : std::make_error_code(std::errc::no_buffer_space)};
-    }
-    return {ReadStatus::Ok, granted, {}};
-}
-
-ReadResult ReceiveRing::TryAppend(std::string_view data)
-{
-    if (data.empty()) {
-        return {ReadStatus::Ok, 0, {}};
-    }
-    std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
-    if (!lock.owns_lock()) {
-        return {ReadStatus::Busy, 0, {}};
-    }
-    std::error_code error;
-    try {
-        error = m_ring.Append(data);
-    } catch (...) {
-        error = std::make_error_code(std::errc::not_enough_memory);
-    }
-    if (!error) {
-        m_size.store(m_ring.Size() + m_pending.size(), std::memory_order_release);
-    }
-    lock.unlock();
-    NotifyRelease();
-    if (error) {
-        return {ReadStatus::WouldBlock, 0, error};
-    }
-    NotifyDataChanged();
-    return {ReadStatus::Ok, data.size(), {}};
-}
-
-bool ReceiveRing::AppendDeferred(std::string_view data)
-{
-    if (data.empty()) {
-        return true;
-    }
-
-    /**
-     * 非阻塞：owner 读泵不在 driver handler 里等外部读者保护。Busy 立即
-     * 返回 false，由 SubmitReceivedOwner 保留 m_recv_hold，消费者释放
-     * （WakeOwnerOnly）后下一轮 owner 推进重试；不锁外读 underlying ring。
-     */
-    std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
-    if (!lock.owns_lock()) {
-
-        /**
-         * Busy：字节仍由 owner 持有，绝不覆盖/丢弃
-         */
-        return false;
-    }
-    try {
-        m_pending.append(data.data(), data.size());
-    } catch (...) {
-
-        /**
-         * 真实分配失败：同样保留 owner hold
-         */
-        return false;
-    }
-    m_pending_size.store(m_pending.size(), std::memory_order_release);
-    m_size.store(m_ring.Size() + m_pending.size(), std::memory_order_release);
-    lock.unlock();
-    NotifyDataChanged();
-    return true;
+    if (result.status == ReadStatus::Ok)
+        NotifyDataChanged();
+    else if (m_raw_retry.load(std::memory_order_acquire))
+        WakeOwnerOnly();
+    return result;
 }
 
 void ReceiveRing::MarkEof()
@@ -176,6 +94,7 @@ void ReceiveRing::MarkClosed()
 ReadResult ReceiveRing::TryRead(std::string& out)
 {
     RetryPendingNotification();
+    const auto generation = AccessGeneration();
     std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
 
@@ -183,11 +102,12 @@ ReadResult ReceiveRing::TryRead(std::string& out)
          * 保护释放后由 owner 补投 OnRead（合并非递归）
          */
         RequestRawRetry();
+        if (generation != AccessGeneration())
+            WakeOwnerOnly();
         return {ReadStatus::Busy, 0, {}};
     }
-    FlushPendingLocked();
     ReadResult result;
-    if (m_ring.Size() == 0) {
+    if (m_ring.size() == 0) {
         result = TerminalLocked();
     } else {
         std::size_t consumed = 0;
@@ -200,7 +120,7 @@ ReadResult ReceiveRing::TryRead(std::string& out)
         if (error) {
             result = {ReadStatus::Error, 0, error};
         } else {
-            m_size.store(m_ring.Size() + m_pending_size.load(), std::memory_order_release);
+            m_size.store(m_ring.size(), std::memory_order_release);
             result = {ReadStatus::Ok, consumed, {}};
         }
     }
@@ -217,14 +137,16 @@ ReadResult ReceiveRing::TryRead(std::string& out)
 ReadResult ReceiveRing::TryCopyConsume(Buffer& out)
 {
     RetryPendingNotification();
+    const auto generation = AccessGeneration();
     std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
         RequestRawRetry();
+        if (generation != AccessGeneration())
+            WakeOwnerOnly();
         return {ReadStatus::Busy, 0, {}};
     }
-    FlushPendingLocked();
     ReadResult result;
-    if (m_ring.Size() == 0) {
+    if (m_ring.size() == 0) {
         result = TerminalLocked();
     } else {
         std::size_t consumed = 0;
@@ -237,7 +159,7 @@ ReadResult ReceiveRing::TryCopyConsume(Buffer& out)
         if (error) {
             result = {ReadStatus::Error, 0, error};
         } else {
-            m_size.store(m_ring.Size() + m_pending_size.load(), std::memory_order_release);
+            m_size.store(m_ring.size(), std::memory_order_release);
             result = {ReadStatus::Ok, consumed, {}};
         }
     }
@@ -249,30 +171,6 @@ ReadResult ReceiveRing::TryCopyConsume(Buffer& out)
         WakeOwnerOnly();
     }
     return result;
-}
-
-ReadView ReceiveRing::TryView()
-{
-    RetryPendingNotification();
-    std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
-    if (!lock.owns_lock()) {
-        return ReadView(ReadStatus::Busy, {}, {});
-    }
-    FlushPendingLocked();
-    if (m_ring.Size() == 0) {
-        const ReadResult terminal = TerminalLocked();
-        lock.unlock();
-        NotifyRelease();
-        return ReadView(terminal.status, {}, terminal.error);
-    }
-
-    /**
-     * 视图只借用 ring 当前连续区域；调用方不得跨越下一次 I/O 或并发 owner 写入。
-     */
-    const std::string_view view = m_ring.Peek();
-    lock.unlock();
-    NotifyRelease();
-    return ReadView(ReadStatus::Ok, view, {});
 }
 
 std::error_code ReceiveRing::TryRead(Buffer& out)
@@ -399,68 +297,26 @@ std::error_code ReceiveRing::ReadError() const
 
 std::error_code ReceiveRing::CopyConsumeLocked(std::string& out, std::size_t& consumed)
 {
-    const std::size_t available = m_ring.Size();
-    EventSnapshot snapshot = m_ring.TakeSnapshot();
-    const auto view = snapshot.Peek();
+    const std::size_t available = m_ring.size();
+    const std::string_view view(static_cast<const char*>(m_ring.data().data()), available);
     if (m_testHooks)
         m_testHooks->Invoke(HookPoint::BeforeOutputAppend);
     out.append(view.data(), view.size());
-    const auto error = m_ring.Discard(available);
-    if (!error) {
-        consumed = available;
-    }
-    return error;
+    m_ring.consume(available);
+    consumed = available;
+    return {};
 }
 
 std::error_code ReceiveRing::CopyConsumeLocked(Buffer& out, std::size_t& consumed)
 {
-    const std::size_t available = m_ring.Size();
-    EventSnapshot snapshot = m_ring.TakeSnapshot();
-    const auto view = snapshot.Peek();
+    const std::size_t available = m_ring.size();
+    const std::string_view view(static_cast<const char*>(m_ring.data().data()), available);
     if (!out.Reserve(view.size()) || !out.WriteBytes(view)) {
         return std::make_error_code(std::errc::not_enough_memory);
     }
-    const auto error = m_ring.Discard(available);
-    if (!error) {
-        consumed = available;
-    }
-    return error;
-}
-
-void ReceiveRing::FlushPendingLocked()
-{
-    if (!m_pending.empty()) {
-        const auto error = m_ring.Append(std::string_view(m_pending));
-        if (!error) {
-
-            /**
-             * capacity retained
-             */
-            m_pending.clear();
-        }
-    }
-
-    /**
-     * 关闭前 detached（已 recv 的 hold 尾部）在 pending 之后合入，保持 FIFO。
-     */
-    if (m_detached_size.load(std::memory_order_acquire) != 0) {
-        std::lock_guard<std::mutex> lock(m_detached_mutex);
-        if (!m_detached.empty()) {
-            try {
-                if (!m_ring.Append(std::string_view(m_detached))) {
-                    m_detached.clear();
-                    m_detached_size.store(0, std::memory_order_release);
-                }
-            } catch (...) {
-
-                /**
-             * 保留 detached 责任，下一次读取重试
-             */
-            }
-        }
-    }
-    m_pending_size.store(m_pending.size(), std::memory_order_release);
-    m_size.store(m_ring.Size() + m_pending.size(), std::memory_order_release);
+    m_ring.consume(available);
+    consumed = available;
+    return {};
 }
 
 ReadResult ReceiveRing::TerminalLocked() const
@@ -482,7 +338,7 @@ void ReceiveRing::WakeOwnerOnly()
             m_testHooks->Invoke(HookPoint::BeforeOwnerWake);
         }
         if (m_ownerWake) {
-            m_ownerWake->Wake();
+            m_ownerWake->WakeOwner();
         }
     } catch (...) {
         // 可达推进责任留给下一次读或终态通知重试。

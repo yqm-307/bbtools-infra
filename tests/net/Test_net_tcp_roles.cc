@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -22,7 +23,7 @@ using namespace std::chrono_literals;
 namespace net = bbt::infra::net;
 namespace co = bbt::coroutine;
 
-static_assert(std::is_same_v<decltype(net::ConnectionResult::connection), std::shared_ptr<net::ICoConnection>>);
+static_assert(std::is_same_v<net::ConnectionResult, std::tuple<std::error_code, std::shared_ptr<net::IConnection>>>);
 
 namespace {
 void Check(bool ok, const char* expression, int line)
@@ -126,31 +127,29 @@ struct Host {
     ~Host() { Join(); }
 };
 
-void ExpectFailure(const net::ConnectionResult& result, std::errc error, bool has_receipt = false)
+void ExpectFailure(const net::ConnectionResult& result, std::errc expected)
 {
-    CHECK(result.error == error);
-    CHECK(!result.connection);
-    CHECK(result.reclaim.Valid() == has_receipt);
-    if (!has_receipt)
-        CHECK(result.reclaim.Released());
+    const auto& [error, connection] = result;
+    CHECK(error == expected);
+    CHECK(!connection);
 }
 
 void ExpectDelivered(const net::ConnectionResult& result)
 {
-    CHECK(!result.error);
-    CHECK(result.connection && result.connection->Valid());
-    CHECK(result.reclaim.Valid());
-    CHECK(!result.reclaim.Released() && !result.connection->IsReleased());
+    const auto& [error, connection] = result;
+    CHECK(!error);
+    CHECK(connection && connection->Valid());
+    CHECK(!connection->IsReleased());
 }
 
-void Exchange(net::ICoConnection& sender, net::ICoConnection& receiver, const std::string& bytes)
+void Exchange(net::IConnection& sender, net::IConnection& receiver, const std::string& bytes)
 {
     const auto deadline = Until(3s);
-    const auto [sent, write_error] = sender.Write(bytes, deadline);
+    const auto [sent, write_error] = sender.CoWrite(bytes, deadline);
     CHECK(!write_error && sent == bytes.size());
     std::string received;
     while (received.size() < bytes.size()) {
-        const auto [part, read_error] = receiver.Read(deadline);
+        const auto [part, read_error] = receiver.CoRead(deadline);
         CHECK(!read_error && !part.Empty());
         part.AppendTo(received);
     }
@@ -183,11 +182,13 @@ void CheckRoundtrip()
     ExpectFailure(acceptor.Accept(), std::errc::operation_not_permitted);
     const auto dialed = Take(StartCo([&] { return source.Connect(address, Until(3s)); }));
     ExpectDelivered(dialed);
+    const auto& dial_connection = std::get<1>(dialed);
     const auto accepted = Take(StartCo([&] { return acceptor.Accept(Until(3s)); }));
     ExpectDelivered(accepted);
+    const auto& accept_connection = std::get<1>(accepted);
     Take(StartCo([&] {
-        Exchange(*dialed.connection, *accepted.connection, "first-");
-        Exchange(*dialed.connection, *accepted.connection, "second");
+        Exchange(*dial_connection, *accept_connection, "first-");
+        Exchange(*dial_connection, *accept_connection, "second");
     }));
 
     armed->store(true);
@@ -198,17 +199,17 @@ void CheckRoundtrip()
     ExpectFailure(Take(std::move(waiting)), std::errc::operation_canceled);
     Await([&] { return acceptor.AcceptingStopped(); });
     CHECK(!source.IsStopped());
-    CHECK(!dialed.reclaim.Released() && !accepted.reclaim.Released());
+    CHECK(!dial_connection->IsReleased() && !accept_connection->IsReleased());
     Take(StartCo([&] {
         ExpectFailure(acceptor.Accept(Until(1s)), std::errc::operation_canceled);
-        Exchange(*accepted.connection, *dialed.connection, "reply after stop");
+        Exchange(*accept_connection, *dial_connection, "reply after stop");
         bbt::infra::CloseOptions close;
         close.wait_release = true;
         close.deadline = Until(3s).deadline;
-        CHECK(!dialed.connection->Close(close));
-        CHECK(dialed.connection->IsReleased() && dialed.reclaim.Released());
-        CHECK(!accepted.connection->Close(close));
-        CHECK(accepted.connection->IsReleased() && accepted.reclaim.Released());
+        CHECK(!dial_connection->Close(close));
+        CHECK(dial_connection->IsReleased());
+        CHECK(!accept_connection->Close(close));
+        CHECK(accept_connection->IsReleased());
     }));
     host.Join();
     CHECK(!host.run_error && source.IsStopped());
@@ -245,18 +246,17 @@ void CheckWaitFailures()
     ExpectDelivered(peer);
     caller->RequestCancel();
     const auto canceled = Take(std::move(canceled_dial));
-    ExpectFailure(canceled, std::errc::operation_canceled, true);
-    CHECK(!peer.connection->Close());
-    Await([&] { return canceled.reclaim.Released() && peer.reclaim.Released(); });
+    ExpectFailure(canceled, std::errc::operation_canceled);
+    CHECK(!std::get<1>(peer)->Close());
+    Await([&] { return std::get<1>(peer)->IsReleased(); });
 
     auto dial = StartCo([client = host.client, address]() mutable { return client.Connect(address, Until(300ms)); });
     peer = Take(StartCo([&] { return host.server.Accept(Until(1s)); }));
     ExpectDelivered(peer);
     const auto timed_out = Take(std::move(dial));
-    ExpectFailure(timed_out, std::errc::timed_out, true);
-    CHECK(!timed_out.reclaim.Released());
-    CHECK(!peer.connection->Close());
-    Await([&] { return timed_out.reclaim.Released() && peer.reclaim.Released(); });
+    ExpectFailure(timed_out, std::errc::timed_out);
+    CHECK(!std::get<1>(peer)->Close());
+    Await([&] { return std::get<1>(peer)->IsReleased(); });
     host.Join();
     CHECK(!host.run_error);
 }

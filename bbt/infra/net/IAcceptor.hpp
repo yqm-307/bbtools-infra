@@ -9,7 +9,7 @@
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/net/Address.hpp>
-#include <bbt/infra/net/ConnectionResult.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/RoleDomain.hpp>
 
 namespace bbt::infra::net {
@@ -25,7 +25,7 @@ public:
      * @brief 仅受管协程可调用；成功时移交关闭责任。
      *
      * @param options 本次接纳的绝对期限和取消条件，不影响其他等待者。
-     * @return 已交付连接与回收凭据，或本次等待的错误。
+     * @return 成功时交付连接；失败时返回错误码和空指针。
      */
     virtual ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) = 0;
 

@@ -18,17 +18,22 @@ int main()
         TLS_CHECK(client);
         const std::string command = "*2\r\n$3\r\nGET\r\n$3\r\ntls\r\n";
         auto peer = StartCo([&] {
-            auto accepted = acceptor->Accept(Until());
-            Delivered(accepted);
-            TLS_CHECK(ReadBytes(*accepted.connection, command.size()) == command);
-            WriteBytes(*accepted.connection, std::string("$3\r\na\0b\r\n", 9));
-            auto [tail, closed] = accepted.connection->Read(Until());
+            auto [error, connection] = acceptor->Accept(Until());
+            TLS_CHECK(!error && connection && connection->Valid());
+            TLS_CHECK(!connection->IsReleased());
+            TLS_CHECK(ReadBytes(*connection, command.size()) == command);
+            WriteBytes(*connection, std::string("$3\r\na\0b\r\n", 9));
+            auto [tail, closed] = connection->CoRead(Until());
 
             /**
              * Immediate close skips TLS close_notify, so the peer sees an unauthenticated EOF.
              */
             TLS_CHECK(tail.Empty() && closed == std::errc::protocol_error);
-            Release(accepted);
+            auto close = bbt::infra::CloseOptions::Immediate();
+            close.wait_release = true;
+            close.deadline = Until().deadline;
+            TLS_CHECK(!connection->Close(close));
+            TLS_CHECK(connection->IsReleased());
         });
         Take(StartCo([&] {
             bbt::infra::CallOptions call;

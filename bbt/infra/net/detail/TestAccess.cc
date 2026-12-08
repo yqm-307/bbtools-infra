@@ -3,7 +3,7 @@
 #include <cassert>
 #include <utility>
 
-#include <bbt/infra/net/detail/ConnectionState.hpp>
+#include <bbt/infra/net/detail/ConnectionSocket.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 
 /**
@@ -13,33 +13,39 @@
  */
 namespace bbt::infra::net {
 
-Connection ConnectionTestAccess::Make(std::shared_ptr<ConnectionState> state)
+std::shared_ptr<Connection> ConnectionTestAccess::Make(
+    std::uint64_t id,
+    std::size_t inbound,
+    std::size_t outbound,
+    std::size_t max_ops,
+    std::shared_ptr<TestHooks> hooks)
 {
-    return Connection(std::move(state));
+    return std::shared_ptr<Connection>(new Connection(
+        id, inbound, outbound, max_ops, {}, std::make_shared<ReclaimRecord>(true), std::move(hooks), {}, {}, {}));
 }
 
-ConnectionTestAccess::Observation ConnectionTestAccess::Inspect(const Connection& connection)
+ReadResult ConnectionTestAccess::Receive(const std::shared_ptr<Connection>& connection, int fd, std::size_t budget)
 {
-    const auto [identity, bytes, pending, generation, close_requested, can_accept] = connection.InspectForTest();
-    return {identity, bytes, pending, generation, close_requested, can_accept};
+    return connection->m_receive->Receive(fd, budget);
 }
 
-bool ConnectionTestAccess::ExerciseReadContention(const Connection& connection, const std::function<void()>& during)
+ConnectionTestAccess::Observation ConnectionTestAccess::Inspect(const std::shared_ptr<Connection>& connection)
 {
-    return connection.ExerciseReadContentionForTest(
-        [](const void* context) { (*static_cast<const std::function<void()>*>(context))(); }, &during);
+    if (!connection)
+        return {};
+    return {
+        reinterpret_cast<std::uintptr_t>(connection.get()),
+        connection->ReadableBytes(),
+        connection->m_receive->AccessGeneration(),
+        connection->m_close_requested.load(),
+        connection->CanAcceptWrite(1)};
 }
 
 bool ConnectionTestAccess::ExerciseReadContention(
-    const std::shared_ptr<ConnectionState>& state,
+    const std::shared_ptr<Connection>& connection,
     const std::function<void()>& during)
 {
-    return state && state->ExerciseReadContentionForTest(during);
-}
-
-bool ConnectionTestAccess::DeferReceived(const Connection& connection, const std::string& data)
-{
-    return connection.DeferReceivedForTest(data);
+    return connection && connection->m_receive->ExerciseReadContentionForTest(during);
 }
 
 Buffer BufferTestAccess::Make(std::shared_ptr<void> backing, std::vector<BufferSegment> segments)

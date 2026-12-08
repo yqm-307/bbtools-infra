@@ -8,8 +8,7 @@
 #include <string_view>
 #include <vector>
 
-#include <bbt/infra/net/ICoConnection.hpp>
-#include <bbt/infra/net/ReclaimReceipt.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 
 namespace bbt::infra::rpc {
 
@@ -22,24 +21,25 @@ namespace detail {
 class LinkReleaseProbe {
 public:
     static std::optional<LinkReleaseProbe> ForPeer(const CoRpcClient& client, const std::string& peer);
-    // endpoint 与 Call/Send 的 target 相同；仅返回仍在建立台账中的有效凭据。
-    static std::optional<net::ReclaimReceipt> EstablishingReceipt(
-        const CoRpcClient& client,
-        const std::string& endpoint);
+
+    /**
+     * endpoint 与 Call/Send 的 target 相同；仅返回仍在建立台账中的已交付连接观察器。
+     */
+    static std::optional<LinkReleaseProbe> ForEstablishing(const CoRpcClient& client, const std::string& endpoint);
     // 从此 owner 当前绑定的 server 捕获尚未移交给 link 的握手连接。
     static std::vector<LinkReleaseProbe> ForHandshakes(const CoRpcClient& client);
 
-    const net::ICoConnection* Identity() const noexcept { return m_conn.get(); }
+    const net::IConnection* Identity() const noexcept { return m_conn.get(); }
 
     bool Released() const { return m_conn->IsReleased(); }
 
 private:
-    explicit LinkReleaseProbe(const std::shared_ptr<net::ICoConnection>& conn)
+    explicit LinkReleaseProbe(const std::shared_ptr<net::IConnection>& conn)
         : m_conn(conn)
     {
     }
 
-    std::shared_ptr<net::ICoConnection> m_conn;
+    std::shared_ptr<net::IConnection> m_conn;
 };
 
 // The snapshot includes outstanding writes on retired links still held by tasks.

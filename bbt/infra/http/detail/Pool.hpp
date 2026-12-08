@@ -182,10 +182,7 @@ private:
 
         Origin origin;
         net::Address address;
-        std::shared_ptr<net::ICoConnection> connection;
-
-        /* 未交回责任时为空；已确认未提交则持有无效 receipt，两者不能混用。 */
-        std::optional<net::ReclaimReceipt> reclaim;
+        std::shared_ptr<net::IConnection> connection;
 
         std::shared_ptr<Http11Connection> http;
         std::chrono::steady_clock::time_point expire_at{std::chrono::steady_clock::time_point::max()};
@@ -247,7 +244,7 @@ private:
          */
         std::unordered_map<std::uint64_t, std::size_t> operation_tasks;
 
-        /* Entry 地址不随表移动；拨号交回 reclaim 前不得摘除条目。 */
+        /* Entry 地址不随表移动；锁外拨号返回前不得摘除 Dialing 条目。 */
         std::deque<std::unique_ptr<Entry>> entries;
 
         /**

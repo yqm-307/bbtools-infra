@@ -27,7 +27,7 @@ codec/PositionalCodec.hpp                   payload 位置参数 codec，不被�
 | 单 link 的收发缓存、拆包 decoder、pending、lane 顺序、关闭状态 | `SessionCore` | 每条 link 一份 |
 | 连接复用台账（epoch、identity → session）、自动尝试 ID 计数 | `SessionOwnerState`，由 owner（`CoRpcClient`）持有 | 自动 ID 使用固定大小计数，不记录已用 ID |
 | listener、入站握手、admission 队列、路由台账 | `ServerState`，由 `CoRpcServer` 持有 | |
-| 字节读写与物理回收 | 角色交付的 `net::ICoConnection` | 握手借用，会话持有；不解析帧、不关联请求 |
+| 字节读写与物理回收 | 角色交付的 `net::IConnection` | 握手借用，会话持有；不解析帧、不关联请求 |
 | 帧编解码 | `SessionCodec.hpp` | 帧值与字节规则不持有连接状态；握手通过后将本连接的 `SessionFrameDecoder` 交给 reader |
 
 `AdmissionQueue` 只接纳 Call 和 Send；Response 与 SendAccepted 不进入该 FIFO，直接结算当前 link 的关联表。
@@ -54,7 +54,7 @@ codec/PositionalCodec.hpp                   payload 位置参数 codec，不被�
 
 RPC 服务端排空已接纳的请求、回复、lease 与写责任。Graceful 到期时返回 `TimedOut` 并保留在途责任。`wait_release` 在同一期限内等待本对象责任退出及真实 `Released`，不等待 source/acceptor 背后的共享网络执行域退出。执行域和调用示例见 [RPC 指南](../guides/rpc-net.md)。
 
-- 会话 owner 在拨号前占 `MaxSessions`，成功安装后由 link 租约接管；被替换的 link 只退出路由索引，仍占额度直到收口。未安装的出站连接及已提交但未交付的拨号由原占位保留回收凭据；未回收的同地址拨号不新建。
+- 会话 owner 在拨号前占 `MaxSessions`，成功安装后由 link 租约接管；被替换的 link 只退出路由索引，仍占额度直到收口。未安装的出站连接及拨号操作由 net owner 内部收口，成功连接的 link 继续按物理释放状态清账；未收口的同地址拨号不新建。
 - 服务端从 `CoAccept` 成功交付起负责入站连接。握手安装时同一事务将连接交给会话 owner 并登记服务端 link 租约，握手任务仍须退出；未安装的连接由握手台账保留到释放。服务端 `MaxConnections` 覆盖握手和入站 link 退役期；超额或封口竞态下，至多额外保留一条已交付、待拒绝连接，未释放前不再领取新的连接。未交付的 accept 仍由 net 负责。
 
 ## 6. 测试与证据

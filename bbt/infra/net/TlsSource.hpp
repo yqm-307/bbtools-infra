@@ -27,7 +27,7 @@ struct TlsClientOptions {
  *
  * The handshake uses the existing execution domain and has a separate bounded budget. The optional client
  * identity is used for mutual TLS when configured by the server. The original reclaim receipt is returned,
- * including on failure after TCP delivery. Native TLS types are private. See ICoConnection::Write for TLS retirement.
+ * including on failure after TCP delivery. Native TLS types are private. See IConnection::CoWrite for TLS retirement.
  */
 class TlsSource final : public ISource {
 public:

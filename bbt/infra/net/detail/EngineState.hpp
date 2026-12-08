@@ -24,7 +24,6 @@
 namespace bbt::infra::net {
 
 class Reactor;
-class ConnCore;
 struct Listener;
 struct EngineImpl;
 class HandoffReservation;
@@ -186,13 +185,16 @@ public:
 
     ConnectTestSnapshot InspectForTest();
     std::size_t OccupyWaitersForTest(std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep);
-    std::error_code Wait(Connection& out, const bbt::coroutine::WaitOptions& options, bool allow_retry = false);
+    std::error_code Wait(
+        std::shared_ptr<Connection>& out,
+        const bbt::coroutine::WaitOptions& options,
+        bool allow_retry = false);
 
 private:
     friend class Reactor;
     void Seal(bool owner_stopped = false);
     void AuthorizeDelivery();
-    bool Complete(Connection connection, std::error_code result_error, bool raw);
+    bool Complete(std::shared_ptr<Connection> connection, std::error_code result_error, bool raw);
 
     const std::uint64_t m_id;
     const std::weak_ptr<Reactor> m_reactor;
@@ -204,13 +206,13 @@ private:
     bool m_receiver_claimed{false};
     bool m_owner_delivering{false};
     bool m_owner_finished{false};
-    Connection m_connection;
+    std::shared_ptr<Connection> m_connection;
     std::error_code m_error;
     WaitSet m_hub;
 
     std::atomic<bool> m_cancel_requested{false};
 
-    /* 仅 owner 访问，driver 解绑后由控制域接手。成功接管 fd 时将回执交给 ConnCore。 */
+    /* 仅 owner 访问，driver 解绑后由控制域接手。成功接管 fd 时将回执交给 Connection。 */
     std::shared_ptr<ReclaimRecord> m_reclaim;
     std::unique_ptr<TcpWait> m_descriptor;
     std::unique_ptr<asio::steady_timer> m_timer;
@@ -238,15 +240,15 @@ public:
     void FinishResume();
     std::shared_ptr<HandoffReservation> TryReserveHandoff();
     void ReleaseHandoffReservation();
-    bool CommitHandoff(Connection connection, const std::shared_ptr<HandoffReservation>& reservation);
-    std::error_code WaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options);
+    bool CommitHandoff(std::shared_ptr<Connection> connection, const std::shared_ptr<HandoffReservation>& reservation);
+    std::error_code WaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
 
 private:
     EngineImpl* m_engine;
     enum class StopStage { Open, Requested, Posted, Done };
     std::atomic<StopStage> m_stopStage{StopStage::Open};
     std::mutex handoff_mutex;
-    std::deque<Connection> handoff;
+    std::deque<std::shared_ptr<Connection>> handoff;
     std::size_t handoff_capacity{0};
     std::size_t handoff_reserved{0};
     bool handoff_enabled{false};
@@ -273,7 +275,7 @@ public:
         std::vector<std::uint64_t>& main_owners,
         std::vector<std::uint64_t>& sub_owners) const;
     result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& options);
-    std::error_code CoWaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options);
+    std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
     std::error_code StartConnect(
         const Address& address,
         std::shared_ptr<ConnectOp>& out,
@@ -313,7 +315,7 @@ public:
 
     std::shared_ptr<HandoffReservation> TryReserveHandoff() { return accepts.TryReserveHandoff(); }
 
-    bool CommitHandoff(Connection connection, const std::shared_ptr<HandoffReservation>& reservation)
+    bool CommitHandoff(std::shared_ptr<Connection> connection, const std::shared_ptr<HandoffReservation>& reservation)
     {
         return accepts.CommitHandoff(std::move(connection), reservation);
     }
@@ -371,7 +373,6 @@ private:
     void RestrictConnectCapacityForTest(std::size_t limit);
     std::shared_ptr<ConnectOp> FindConnectForTest(std::uint64_t id);
     struct EngineTestSnapshot InspectForTest();
-    bool RemoveConnForTest(std::uint64_t id);
     struct ConnectTestSnapshot InspectConnectForTest(std::uint64_t id);
     void DelayForTest(std::size_t point, std::chrono::milliseconds delay);
     void ArmHookForTest(std::size_t point, std::function<void()> hook, bool once);
