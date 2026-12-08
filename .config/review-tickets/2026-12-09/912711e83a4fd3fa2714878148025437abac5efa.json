@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-09",
+  "commit": "912711e83a4fd3fa2714878148025437abac5efa",
+  "base": "4d080d2c67b1d7373dffa4d21248ea578a22ac37",
+  "result": "pass",
+  "reviewer": "Hermes reviewer (sa-0-b45d19ca)",
+  "summary": "TCP 连接实体与回收状态迁移沿用第二父提交中的独审记录；整合候选经拨号额度与 TLS 代理返修，最终树定向复核无阻塞。定向测试 63/63、冒烟 29/29，无跳过；未验证远端 CI。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "核实关闭发布与物理额度交接顺序、HTTP/RPC/Redis 锁内登记、公开预留不可伪造、TLS 握手前的能力检查及独立代理转发。",
+    "evidence": {
+      "reviewer": "Hermes reviewer (sa-0-b45d19ca)",
+      "scope": "远端第一父 4d080d2 到合并树 b8c688ed43305fa5e42a1c7e080dc1357d5bc0b7。前期迁移审查见第二父中的 a3473178 和 4c64c908 票据。整合基线 7236fd2e 经独立审查发现未交付拨号计账问题；deleg_cff41476 核对真实 TLS 代理用例和三个适配器调用，deleg_72cf1f34 在最终树直接核实四项关键约束、产品快照匹配及测试差异。未将定向复核当作逐行全量审查。"
+    }
+  }]
+}
