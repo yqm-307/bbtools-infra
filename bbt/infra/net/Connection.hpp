@@ -1,66 +1,39 @@
 #pragma once
-#include <bbt/infra/CloseOptions.hpp>
+
+#include <bbt/infra/net/PhysicalDial.hpp>
 
 /**
  * @file Connection.hpp
- * @brief 公共连接句柄：值语义，持有共享的连接状态（ring、操作结果、关闭状态）。
- *
- * 句柄寿命独立于 socket 与 context。显式关闭或 Engine 收口后，已收数据仍可读。
- * 残留句柄不访问已销毁的 context，也不与 Engine 形成强引用环。
- *
- * 线程与域约束：AsyncWrite、TryRead、状态查询与 Close(Immediate) 可在任意合法调用域使用。
- * 物理 I/O 与原始回调只由 owner 推进。net 不做分帧、请求匹配或重发。
- *
- * 身份：Id() 只在创建它的 Engine 内唯一。连接 id 与建连操作 id 各自递增。它不是跨 Engine
- * 或跨进程的身份，也不是取消、等待或查找句柄。无效句柄的 Id() 为 0。
- *
- * 状态不公开：内部状态类型与 ring 表示不属于公共契约。实现位于 Connection.cc，本头只前向
- * 声明内部类型。消费方不能依赖 state 或 ring 的布局，也不能凭任意状态构造句柄，构造只供
- * Engine owner 与内部测试接缝使用。
+ * @brief 已建 TCP 连接。调用方共享实体而不共享 socket 的回收责任。
+ * owner 或同步解绑后的控制域销毁底层资源；残留引用可以继续消费已收字节。
  */
-#include <cstddef>
-#include <cstdint>
+#include <atomic>
 #include <memory>
-#include <string>
-#include <system_error>
-#include <utility>
+#include <mutex>
+#include <optional>
+#include <string_view>
 #include <tuple>
-
+#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/net/Buffer.hpp>
-
-#include <bbt/infra/net/ReadView.hpp>
 #include <bbt/infra/net/Types.hpp>
 
 namespace bbt::infra::net {
+class Reactor;
+class RawHandler;
+class ReceiveRing;
+class WaitSet;
+class TestHooks;
+struct ConnectionSocket;
+struct WriteResult;
 
-class ConnectionState;
-
-/**
- * detail：物理回收共享释放记录，布局不出公共面
- */
-struct ReclaimRecord;
-
-/**
- * detail：Co 内部步骤门面（唯一内部构造入口）
- */
-struct CoAccess;
-
-/**
- * @brief 协议无关的连接句柄，读侧提供 ring 访问，写侧提供非挂起提交。
- *
- * 副本共享同一连接状态，销毁副本不关闭连接。不做分帧、请求匹配与重发。
- */
-class Connection {
+class Connection final : public std::enable_shared_from_this<Connection> {
 public:
-    Connection() = default;
+    ~Connection();
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
 
     /**
-     * @brief 是否持有有效共享状态。
-     */
-    bool Valid() const noexcept;
-
-    /**
-     * @brief 连接身份，仅在创建它的 Engine 内唯一；无效句柄为 0。
+     * @brief 连接身份，仅在创建它的 Engine 内唯一。
      */
     std::uint64_t Id() const noexcept;
 
@@ -69,7 +42,7 @@ public:
      *
      * 返回空错误仅表示已接纳，由 owner 后续发送，不表示本地发送完成。
      * 队列满或连接关闭等接纳错误立即返回；不等待、不返回操作票，不自动重试。
-     * 后续终态经 raw OnWrite/LastWriteError 观察；需要等待时使用 CoTcpConnection::Write。
+     * 后续终态经 raw OnWrite/LastWriteError 观察；需要等待时使用 TcpConnectionHandle::CoWrite。
      * 按值接管输入，move 后即使被拒绝也不保证调用方原字符串内容保留。
      */
     std::error_code AsyncWrite(std::string data);
@@ -94,49 +67,44 @@ public:
     ReadResult TryRead(std::string& out);
 
     /**
-     * @brief 非等待只读查看；视图只在本次同步使用期间有效，不消费数据。
+     * @brief 已发布、尚未交付的字节数采样。
      */
-    ReadView View();
+    std::size_t ReadableBytes() const;
 
     /**
-     * @brief 已发布、尚未交付的字节数采样；无效句柄为 0。
-     */
-    std::size_t ReadableBytes();
-
-    /**
-     * @brief 持久读错误，可与尾部字节共存；无效句柄视为无错误。
+     * @brief 持久读错误，可与尾部字节共存。
      */
     std::error_code ReadError() const;
 
     /**
-     * @brief 读方向是否已见 EOF，可与尾部字节共存；无效句柄视为已到 EOF。
+     * @brief 读方向是否已见 EOF，可与尾部字节共存。
      */
     bool ReadEof() const;
 
     /**
      * @brief 最近一次写失败的原因。
      *
-     * operation 非空时写入对应操作身份，无对应操作时为 0。无效句柄返回 NetErrc::Closed。
+     * operation 非空时写入对应操作身份，无对应操作时为 0。
      */
     std::error_code LastWriteError(std::uint64_t* operation = nullptr);
 
     /**
-     * @brief 写方向接纳状态的真源采样；无效句柄为 Closed。
+     * @brief 写方向接纳状态的真源采样。
      */
     AcceptanceState WriteAcceptance() const;
 
     /**
-     * @brief 逻辑关闭终态；无效句柄视为已关闭。
+     * @brief 逻辑关闭终态。
      */
     bool Closed() const;
 
     /**
-     * @brief 第一次请求封口的关闭原因；无效句柄返回 NetErrc::Closed。
+     * @brief 第一次请求封口的关闭原因。
      */
     std::error_code CloseReason() const;
 
     /**
-     * @brief 物理回收观察：无效句柄返回 true。
+     * @brief 物理回收观察。
      *
      * 有效句柄仅在底层 fd 已物理关闭，且 owner 清理完对本连接的资源责任后才返回 true。
      * Closed() 是逻辑接纳的终态，可能早于物理收口，例如请求封口后 fd 仍由 owner 持有。
@@ -148,35 +116,112 @@ public:
      * @brief 请求封口：立即拒绝新写并唤醒 owner。
      *
      * 物理 fd 关闭、已接收的尾部数据入库、最终读 EOF 与 OnClose，均由 owner 完成。请求之后读侧
-     * 可能短暂返回 WouldBlock，在尾部数据入 ring 之前不会返回 EOF。该操作幂等。首次请求的 reason
+     * 可能短暂返回 WouldBlock，在已接收字节交付之前不会返回 EOF。该操作幂等。首次请求的 reason
      * （包括默认的 {}）被固定，之后的请求不覆盖，已达到的关闭状态不会回退。
      */
     std::error_code Close(const CloseOptions& options = {}, std::error_code reason = {});
 
 private:
-    /**
-     * 内部构造责任：只有 Engine owner（Engine/Reactor/ConnCore）与内部测试接缝
-     * 可以凭状态构造句柄，消费者不能。
-     */
     friend class Engine;
     friend class Reactor;
-    friend class ConnCore;
+    friend class TlsConnectionHandle;
+    friend class TcpClient;
+    friend class TlsSource;
+    friend struct DialAccess;
     friend struct CoAccess;
-    friend class CoTlsConnection;
-    friend class EngineTestAccess;
     friend class ConnectionTestAccess;
+    friend class ReceiveRing;
 
-    explicit Connection(std::shared_ptr<ConnectionState> state);
+    Connection(
+        std::uint64_t id,
+        std::size_t inbound,
+        std::size_t outbound,
+        std::size_t max_ops,
+        std::shared_ptr<std::atomic<bool>> sealed,
+        std::shared_ptr<TestHooks> hooks,
+        std::weak_ptr<Reactor> owner,
+        std::unique_ptr<ConnectionSocket> socket,
+        std::shared_ptr<RawHandler> handler);
 
-    std::error_code ReadCo(Buffer& out, const bbt::coroutine::WaitOptions& options) const;
-    std::tuple<std::size_t, std::error_code> WriteCo(std::string data, const bbt::coroutine::WaitOptions&) const;
-    std::error_code WaitClosedCo(const bbt::coroutine::WaitOptions& options) const;
-    std::shared_ptr<ReclaimRecord> ReclaimForOwner() const;
-    std::tuple<std::uintptr_t, std::size_t, std::size_t, std::uint64_t, bool, bool> InspectForTest() const;
-    bool ExerciseReadContentionForTest(void (*during)(const void*), const void* context) const;
-    bool DeferReceivedForTest(const std::string& data) const;
+    struct WriteLedger;
+    struct WriteWait;
+    struct WriteEntry;
+    class WriteGuard;
+    std::error_code Read(Buffer&, const bbt::coroutine::WaitOptions&);
+    std::tuple<std::size_t, std::error_code> Write(
+        std::string_view data,
+        const bbt::coroutine::WaitOptions&,
+        bool tls_record = false);
+    std::error_code WaitClosed(const bbt::coroutine::WaitOptions&);
+    std::error_code SubmitWrite(std::string_view, std::uint64_t&, WriteWait* = nullptr, bool tls_record = false);
+    bool CanAcceptWrite(std::size_t);
+    std::error_code WriteAdmissionLocked(std::size_t bytes, bool tls_record) const;
+    std::error_code BindTlsTransport();
+    std::error_code TlsAdmission(std::size_t);
+    std::error_code WaitTlsAdmission(std::size_t, const bbt::coroutine::WaitOptions&);
 
-    std::shared_ptr<ConnectionState> m_state;
+    std::size_t MaxOutboundBytes() const noexcept { return m_outbound_max; }
+
+    WriteWait QueryWrite(const WriteWait&);
+    std::tuple<std::size_t, std::error_code> CancelWrite(std::uint64_t, WriteWait&, std::error_code);
+    bool AttributeSentLocked(std::size_t bytes);
+    void CompleteLocked(WriteEntry&, std::error_code);
+    void FailCurrentLocked(std::error_code);
+    void RequestCloseLocked(std::error_code);
+    void RequestClose(std::error_code);
+    bool PublishClose(std::error_code reason, bool owner);
+    bool _TryWriteLock();
+    void _UnlockWrite() noexcept;
+    void WakeOwner() const;
+    void PumpOwner();
+    void ArmReadOwner();
+    void ArmWriteOwner();
+    void DoReadsOwner();
+    void PumpWritesOwner();
+    void NotifyReadOwner();
+    bool DeliverTerminalOwner();
+    void ShutdownOwner(std::error_code reason);
+    void CancelControl();
+    PhysicalDialReservation TakeDialReservation() noexcept;
+    void AdoptDialReservation(PhysicalDialReservation reservation) noexcept;
+    void ReleaseDialReservationOwner() noexcept;
+
+    int Fd() const noexcept { return m_observedFd.load(); }
+
+    const std::uint64_t m_id;
+    const std::weak_ptr<Reactor> m_owner;
+    const std::shared_ptr<TestHooks> m_testHooks;
+    std::atomic<bool> m_owner_released;
+    const std::shared_ptr<std::atomic<bool>> m_service_sealed;
+    std::unique_ptr<WaitSet> m_waiters;
+    std::unique_ptr<ReceiveRing> m_receive;
+    const std::size_t m_outbound_max;
+    const std::size_t m_max_ops;
+    std::unique_ptr<WriteLedger> m_writes;
+    mutable std::mutex m_write_mutex;
+    std::atomic<bool> m_writeRetry{false};
+    std::atomic<bool> m_close_requested{false};
+    std::atomic<AcceptanceState> m_acceptance{AcceptanceState::Open};
+    bool m_tls_transport{false};
+    std::error_code m_close_reason;
+    std::error_code m_last_error;
+    std::uint64_t m_last_error_op{0};
+    std::uint64_t m_next_op{1};
+
+    /* 发布前只由 owner 安装；归还可与外层成功交付并发。 */
+    mutable std::mutex m_dial_mutex;
+    std::shared_ptr<std::atomic_size_t> m_dialReservation;
+
+    /* 仅 owner 或同步解绑后的控制域访问；在发布 Released 之前销毁。 */
+    std::unique_ptr<ConnectionSocket> m_socket;
+    std::atomic<int> m_observedFd;
+    std::shared_ptr<RawHandler> m_handler;
+    std::optional<std::error_code> m_shutdownReason;
+    bool m_read_waiting{false};
+    bool m_write_waiting{false};
+    bool m_read_full{false};
+    bool m_read_busy{false};
+    bool m_read_stopped{false};
 };
 
 // clang-format off

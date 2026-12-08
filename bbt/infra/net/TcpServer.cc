@@ -24,18 +24,18 @@ std::error_code TcpServer::EnableAcceptHandoff(std::size_t capacity)
 ConnectionResult TcpServer::Accept(const bbt::coroutine::WaitOptions& options)
 {
     if (const auto gate = RequireCoroutineContext())
-        return {gate, {}, {}};
+        return {gate, {}};
 
     /*
      * 不能在摘取队列中的连接后才分配交付视图；此时关闭责任已转移。
      */
-    auto connection = std::make_shared<CoTcpConnection>();
+    auto connection = std::make_shared<TcpConnectionHandle>();
     const auto engine = m_engine;
     auto result = engine->CoAccept(options);
     if (result.error)
-        return {result.error, {}, std::move(result.reclaim)};
+        return {result.error, {}};
     *connection = std::move(result.connection);
-    return {{}, std::move(connection), std::move(result.reclaim)};
+    return {std::error_code{}, std::move(connection)};
 }
 
 void TcpServer::StopAccepting() noexcept

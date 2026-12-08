@@ -25,10 +25,11 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
+#include <bbt/infra/detail/DialAccess.hpp>
 #include <bbt/infra/net/IAcceptor.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/ISource.hpp>
-#include <bbt/infra/net/ReclaimReceipt.hpp>
+
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/CoRpcServer.hpp>
 #include <bbt/infra/rpc/Hooks.hpp>
@@ -92,7 +93,7 @@ void AttachCloseReason(Error& error, const Error& reason);
  */
 struct LinkLease {
     std::weak_ptr<SessionCore> session;
-    std::shared_ptr<net::ICoConnection> conn;
+    std::shared_ptr<net::IConnection> conn;
 
     bool Released() const;
 };
@@ -111,7 +112,7 @@ struct HookGate {
     const SessionOwnerState* owner{nullptr};
     const ServerState* server{nullptr};
     const SessionCore* session{nullptr};
-    const net::ICoConnection* connection{nullptr};
+    const net::IConnection* connection{nullptr};
     bbt::coroutine::Deadline deadline{bbt::coroutine::Deadline::max()};
 };
 
@@ -235,7 +236,7 @@ public:
     /* 入站接纳侧 */
     std::weak_ptr<ServerState> server;
 
-    std::shared_ptr<net::ICoConnection> connection;
+    std::shared_ptr<net::IConnection> connection;
     std::string peer_identity;
 
     bool outbound{false};
@@ -304,10 +305,12 @@ public:
         std::weak_ptr<Completion> completion;
         bool done{false};
 
-        /* 安装接管额度；未安装则保留到建立任务结束且 receipt 已 Released。 */
+        /* 安装接管额度；未安装则保留到建立任务结束且连接已物理回收。 */
         bool reserved{true};
-        std::shared_ptr<net::ICoConnection> conn;
-        net::ReclaimReceipt reclaim;
+        net::PhysicalDialBudget dial;
+        std::shared_ptr<net::IConnection> conn;
+
+        bool Released() const { return done && (!reserved || (conn ? conn->IsReleased() : dial.Empty())); }
     };
 
     ~SessionOwnerState();
@@ -398,7 +401,7 @@ public:
     };
 
     struct Handshake {
-        std::shared_ptr<net::ICoConnection> conn;
+        std::shared_ptr<net::IConnection> conn;
         bool finished{false};
     };
 
@@ -487,10 +490,10 @@ public:
 
     /* conn 为空表示已由 links 接管；未安装时握手退出后仍保留到 Released。
      * The handshake task retains the connection until its ledger entry is finished. */
-    std::unordered_map<const net::ICoConnection*, Handshake> handshakes;
+    std::unordered_map<const net::IConnection*, Handshake> handshakes;
 
     /* 超额或封口竞态下，至多多持有一条已交付但未接纳的连接。 */
-    std::shared_ptr<net::ICoConnection> rejected_accept;
+    std::shared_ptr<net::IConnection> rejected_accept;
 
     /**
      * AcceptLoop 协程退出标记：accept 循环本身也是一份退出责任——它可能
@@ -624,7 +627,7 @@ result<void> DispatchAdmission(const std::shared_ptr<ServerState>& server, Admis
  * @brief 入站 link 的握手与安装。
  * AcceptLoop 每接纳一条连接起一个本任务；任务持有连接直到安装或退出。
  */
-void ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<net::ICoConnection> connection);
+void ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<net::IConnection> connection);
 
 // clang-format off
 }

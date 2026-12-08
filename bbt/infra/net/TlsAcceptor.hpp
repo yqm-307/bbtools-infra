@@ -26,7 +26,7 @@ struct TlsServerOptions {
  *
  * Only a successful handshake yields a connection. A failed peer handshake returns protocol_error with
  * the original TCP reclaim receipt, allowing the accept loop to continue. The handshake has its own bounded
- * budget. Native TLS types are private. See ICoConnection::Write for TLS retirement.
+ * budget. Native TLS types are private. See IConnection::CoWrite for TLS retirement.
  */
 class TlsAcceptor final : public IAcceptor {
 public:

@@ -3,7 +3,7 @@
  * @brief HTTP/1.1 连接交换层（内部部件，仅 http 模块实现 TU 包含）。
  *
  *   - 序列化/解析交给 Beast（request_serializer + response_parser 手工喂养）；
- *   - 网络 I/O 只经 bbt::infra::net 协程成员接口（ICoConnection::Write/Read），
+ *   - 网络 I/O 只经 bbt::infra::net 协程成员接口（IConnection::CoWrite/CoRead），
  *     不触碰 Asio socket/native fd/net detail；
  *   - 一条连接同一时刻只承载一个活动请求（Active 独占由池保证）；
  *   - 超时语义：write 档从实际写开始，read 档从每次 Read 开始起算；
@@ -26,7 +26,7 @@
 
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/infra/Result.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 
 #include <bbt/infra/http/Client.hpp>
 
@@ -86,7 +86,7 @@ result<std::string> SerializeRequest(const PreparedRequest& request);
 class Http11Connection {
 public:
     Http11Connection(
-        std::shared_ptr<net::ICoConnection> connection,
+        std::shared_ptr<net::IConnection> connection,
         std::uint64_t max_body_bytes,
         std::optional<std::uint64_t> max_header_bytes) noexcept
         : m_connection(std::move(connection))
@@ -106,13 +106,13 @@ public:
     bbt_co_async(result<ExchangeResult>)
         Exchange(const PreparedRequest& request, const std::string& serialized, const PhaseDeadlines& deadlines);
 
-    std::shared_ptr<net::ICoConnection> Net() const noexcept { return m_connection; }
+    std::shared_ptr<net::IConnection> Net() const noexcept { return m_connection; }
 
 private:
     result<void> WriteRequest(const std::string& bytes, bbt::coroutine::Deadline write_deadline);
     result<ExchangeResult> ReadResponse(const PreparedRequest& request, const PhaseDeadlines& deadlines);
 
-    std::shared_ptr<net::ICoConnection> m_connection;
+    std::shared_ptr<net::IConnection> m_connection;
     std::uint64_t m_max_body_bytes;
     std::optional<std::uint64_t> m_max_header_bytes;
 };

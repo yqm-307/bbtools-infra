@@ -133,7 +133,7 @@ result<void> Http11Connection::WriteRequest(const std::string& bytes, bbt::corou
     if (const auto gate = CheckCall(deadline)) {
         return result<void>::err(CallError(gate, "write rejected before submission", false));
     }
-    const auto [sent, error] = m_connection->Write(bytes, {deadline});
+    const auto [sent, error] = m_connection->CoWrite(bytes, {deadline});
     if (!error && sent == bytes.size())
         return result<void>::ok();
     const bool committed = sent == bytes.size();
@@ -189,7 +189,8 @@ result<Http11Connection::ExchangeResult> Http11Connection::ReadResponse(
             if (const auto gate = CheckCall(deadlines.total)) {
                 return R::err(CallError(gate, "response read rejected", true));
             }
-            auto [read_data, read_error] = m_connection->Read({StageDeadline(deadlines.read_timeout, deadlines.total)});
+            auto [read_data, read_error] =
+                m_connection->CoRead({StageDeadline(deadlines.read_timeout, deadlines.total)});
             if (read_error == bbt::infra::net::make_error_code(bbt::infra::net::NetErrc::Eof)) {
 
                 /**

@@ -5,8 +5,8 @@
  * 契约要点：
  *   - origin（scheme/host/port）匹配；HTTP/1.1 一条连接一次一个活动请求。
  *   - 全池物理预算 entries.size()：Dialing/Active/Idle/Retiring 同列表；
- *     逻辑摘除不释放名额；拨号须先交回责任，之后才按连接或 receipt 的
- *     Released() 出账（未提交的拨号无需物理回收）。
+ *     逻辑摘除不释放名额；拨号调用退出后，未交付按底层归还的预留出账，
+ *     已交付按连接 IsReleased() 出账。
  *   - Idle stale 检查只用公开观察：Closed/ReadEof/ReadError/ReadableBytes>0；
  *     keepalive 过期惰性判定（sweep 内执行，无后台 reaper）。
  *   - 排队：有界 max_queue（满即 Overloaded）；CoWaiter 登记→锁内复查→Notify，
@@ -42,6 +42,7 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/infra/NetError.hpp>
 #include <bbt/infra/Result.hpp>
+#include <bbt/infra/detail/DialAccess.hpp>
 #include <bbt/infra/net/ISource.hpp>
 
 #include <bbt/infra/http/Client.hpp>
@@ -182,10 +183,8 @@ private:
 
         Origin origin;
         net::Address address;
-        std::shared_ptr<net::ICoConnection> connection;
-
-        /* 未交回责任时为空；已确认未提交则持有无效 receipt，两者不能混用。 */
-        std::optional<net::ReclaimReceipt> reclaim;
+        net::PhysicalDialBudget dial;
+        std::shared_ptr<net::IConnection> connection;
 
         std::shared_ptr<Http11Connection> http;
         std::chrono::steady_clock::time_point expire_at{std::chrono::steady_clock::time_point::max()};
@@ -247,7 +246,7 @@ private:
          */
         std::unordered_map<std::uint64_t, std::size_t> operation_tasks;
 
-        /* Entry 地址不随表移动；拨号交回 reclaim 前不得摘除条目。 */
+        /* Entry 地址不随表移动；锁外拨号返回前不得摘除 Dialing 条目。 */
         std::deque<std::unique_ptr<Entry>> entries;
 
         /**

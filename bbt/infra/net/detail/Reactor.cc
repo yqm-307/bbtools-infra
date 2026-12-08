@@ -1,5 +1,5 @@
 #include <bbt/infra/net/detail/Reactor.hpp>
-#include <bbt/infra/net/detail/ConnCore.hpp>
+#include <bbt/infra/net/detail/ConnectionSocket.hpp>
 #include <bbt/infra/net/Engine.hpp>
 
 #include <algorithm>
@@ -37,11 +37,9 @@
 #include <bbt/infra/net/LoadBalancing.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
 #include <bbt/infra/net/detail/DriverBinder.hpp>
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
-#include <bbt/infra/net/detail/ReclaimRecord.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
@@ -194,7 +192,7 @@ std::size_t Reactor::ConnCount()
 
 std::size_t Reactor::ReadLowWater() const
 {
-    return m_impl->Options().max_inbound_bytes / 2;
+    return std::max<std::size_t>(1, m_impl->Options().max_inbound_bytes / 2);
 }
 
 std::error_code Reactor::InstallOnOwner(const std::vector<Address>& addresses)
@@ -422,76 +420,46 @@ void Reactor::AdoptFdOnOwner(
         }
         return;
     }
-    TcpWait descriptor(Ctx());
-    boost::system::error_code boost_error;
-    const int adopted_fd = fd.Release();
-    descriptor.assign(adopted_fd, boost_error);
-    if (boost_error) {
-
-        /**
-         * assign 失败：descriptor 未取得所有权，此处是真实 close 点。
-         */
-        ::close(adopted_fd);
-        m_impl->RecordError(FromBoost(boost_error));
-        if (op) {
-            FailConnectOnOwner(op, FromBoost(boost_error));
-        }
+    std::shared_ptr<Connection> connection;
+    std::error_code adopt_error;
+    try {
+        if (op && m_impl->TakeFault(FaultPoint::ConnectOwnerAllocation))
+            throw std::bad_alloc();
+        adopt_error = RegisterConnectionOnOwner(fd, connection);
+    } catch (const std::bad_alloc&) {
+        if (!op)
+            throw;
+        (void)fd.Close();
+        FailConnectOnOwner(op, std::make_error_code(std::errc::not_enough_memory));
         return;
     }
-    descriptor.non_blocking(true, boost_error);
-    if (boost_error) {
-        boost::system::error_code close_ignored;
-
-        /**
-         * 真实 close 点；RecordError 仍用原错误
-         */
-        descriptor.close(close_ignored);
-        m_impl->RecordError(FromBoost(boost_error));
-        if (op) {
-            FailConnectOnOwner(op, FromBoost(boost_error));
-        }
+    if (adopt_error) {
+        (void)fd.Close();
+        m_impl->RecordError(adopt_error);
+        if (op)
+            FailConnectOnOwner(op, adopt_error);
         return;
-    }
-    if (const auto option_error = ApplyStreamOptions(descriptor.native_handle(), m_impl->Options())) {
-        m_impl->RecordError(option_error);
-    }
-    const std::uint64_t id = m_impl->NextConnectionId();
-
-    /**
-     * 责任转交：带句柄 CoDial 的记录原样随连接转入 owner 责任（不提前标释放）；
-     * accept/raw 连接另建活跃记录供 Connection::Released() 观察。
-     */
-    auto owner_record = op && op->m_reclaim ? op->m_reclaim : std::make_shared<ReclaimRecord>(false);
-    auto state = std::make_shared<ConnectionState>(
-        id,
-        m_impl->Options().max_inbound_bytes,
-        m_impl->Options().max_outbound_bytes,
-        m_impl->Options().max_pending_events,
-        m_impl->SealToken(),
-        std::move(owner_record),
-        m_impl->Hooks());
-    auto core = std::make_shared<ConnCore>(state, std::move(descriptor), this, m_impl->Handler());
-    state->AttachOwner(weak_from_this(), core);
-    {
-        std::lock_guard<std::mutex> lock(m_membersMutex);
-        m_conns.emplace(id, DispatchEntry{core});
     }
     m_impl->AddConnection();
-    Connection connection(state);
 
     if (op) {
+
+        /**
+         * 即使协程放弃领取，预留也跟随已接管 socket 的实体直到真实关闭。
+         */
+        connection->AdoptDialReservation(std::move(op->m_dialReservation));
         op->AuthorizeDelivery();
         InvokePreAuthBarrier();
         if (m_impl->IsSealed()) {
             const auto canceled = std::make_error_code(std::errc::operation_canceled);
-            core->CancelControl();
+            connection->CancelControl();
             FailConnectOnOwner(op, canceled);
             return;
         }
         InvokePostAuthBarrier();
         auto handler = m_impl->Handler();
         if (!op->Complete(connection, {}, handler != nullptr)) {
-            core->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
+            connection->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
             FinishConnectCallback(op);
             return;
         }
@@ -513,14 +481,14 @@ void Reactor::AdoptFdOnOwner(
         InvokePreAuthBarrier();
         const bool authorized = m_impl->AuthorizeAccept();
         if (!authorized) {
-            core->CancelControl();
-            RemoveConn(core);
+            connection->CancelControl();
+            RemoveConn(connection);
             return;
         }
         InvokePostAuthBarrier();
         if (m_impl->AcceptEnabled() && reservation) {
             if (!m_impl->CommitHandoff(connection, reservation)) {
-                core->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
+                connection->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
                 return;
             }
         } else if (reservation) {
@@ -534,10 +502,41 @@ void Reactor::AdoptFdOnOwner(
             SafeHandler([this, connection] { m_impl->Handler()->OnAccept(connection); });
         }
     }
-    core->StartOwner();
+    connection->PumpOwner();
     if (!op) {
         ResumeMainAccept();
     }
+}
+
+std::error_code Reactor::RegisterConnectionOnOwner(FdHandle& fd, std::shared_ptr<Connection>& out)
+{
+    TcpWait descriptor(Ctx());
+    boost::system::error_code error;
+    descriptor.assign(fd.Get(), error);
+    if (error)
+        return FromBoost(error);
+    (void)fd.Release();
+    descriptor.non_blocking(true, error);
+    if (error)
+        return FromBoost(error);
+    if (const auto option_error = ApplyStreamOptions(descriptor.native_handle(), m_impl->Options()))
+        m_impl->RecordError(option_error);
+
+    const auto id = m_impl->NextConnectionId();
+    auto connection = std::shared_ptr<Connection>(new Connection(
+        id,
+        m_impl->Options().max_inbound_bytes,
+        m_impl->Options().max_outbound_bytes,
+        m_impl->Options().max_pending_events,
+        m_impl->SealToken(),
+        m_impl->Hooks(),
+        weak_from_this(),
+        std::make_unique<ConnectionSocket>(std::move(descriptor)),
+        m_impl->Handler()));
+    std::lock_guard<std::mutex> lock(m_membersMutex);
+    m_conns.emplace(id, DispatchEntry{connection});
+    out = std::move(connection);
+    return {};
 }
 
 void Reactor::BeginConnectOnOwner(const Address& address, const std::shared_ptr<ConnectOp>& op)
@@ -552,17 +551,22 @@ void Reactor::BeginConnectOnOwner(const Address& address, const std::shared_ptr<
         StartConnectSocketOnOwner(address, op);
         return;
     }
-    op->m_timer = std::make_unique<asio::steady_timer>(Ctx(), std::chrono::milliseconds(delay));
-    op->m_timer->async_wait([self = shared_from_this(), address, op](const boost::system::error_code& error) {
+    try {
+        op->m_timer = std::make_unique<asio::steady_timer>(Ctx(), std::chrono::milliseconds(delay));
+        op->m_timer->async_wait([self = shared_from_this(), address, op](const boost::system::error_code& error) {
+            op->m_timer.reset();
+            if (error == asio::error::operation_aborted) {
+                self->FailConnectOnOwner(op, std::make_error_code(std::errc::operation_canceled));
+            } else if (error) {
+                self->FailConnectOnOwner(op, FromBoost(error));
+            } else {
+                self->StartConnectSocketOnOwner(address, op);
+            }
+        });
+    } catch (const std::bad_alloc&) {
         op->m_timer.reset();
-        if (error == asio::error::operation_aborted) {
-            self->FailConnectOnOwner(op, std::make_error_code(std::errc::operation_canceled));
-        } else if (error) {
-            self->FailConnectOnOwner(op, FromBoost(error));
-        } else {
-            self->StartConnectSocketOnOwner(address, op);
-        }
-    });
+        FailConnectOnOwner(op, std::make_error_code(std::errc::not_enough_memory));
+    }
 }
 
 void Reactor::StartConnectSocketOnOwner(const Address& address, const std::shared_ptr<ConnectOp>& op)
@@ -589,42 +593,45 @@ void Reactor::StartConnectSocketOnOwner(const Address& address, const std::share
         return;
     }
 
-    auto descriptor = std::make_unique<TcpWait>(Ctx());
-    boost::system::error_code boost_error;
-    descriptor->assign(socket.Fd(), boost_error);
-    if (boost_error) {
-        (void)socket.Close();
-        FailConnectOnOwner(op, FromBoost(boost_error));
-        return;
-    }
-    (void)socket.Release();
-    descriptor->non_blocking(true, boost_error);
-    op->m_descriptor = std::move(descriptor);
     try {
-        op->m_descriptor->async_wait(
-            TcpWait::wait_write, [self = shared_from_this(), op](const boost::system::error_code& wait_error) {
-                auto descriptor = std::move(op->m_descriptor);
-                std::error_code error = FromBoost(wait_error);
-                if (self->m_impl->IsSealed() || op->m_cancel_requested.load()) {
-                    error = std::make_error_code(std::errc::operation_canceled);
-                } else if (!error) {
-                    const int socket_error = GetSocketError(descriptor->native_handle());
-                    if (socket_error) {
-                        error = {socket_error, std::system_category()};
+        auto descriptor = std::make_unique<TcpWait>(Ctx());
+        boost::system::error_code boost_error;
+        descriptor->assign(socket.Fd(), boost_error);
+        if (!boost_error) {
+            (void)socket.Release();
+            descriptor->non_blocking(true, boost_error);
+        }
+        error = FromBoost(boost_error);
+        if (!error) {
+            op->m_descriptor = std::move(descriptor);
+            op->m_descriptor->async_wait(
+                TcpWait::wait_write, [self = shared_from_this(), op](const boost::system::error_code& wait_error) {
+                    auto descriptor = std::move(op->m_descriptor);
+                    std::error_code error = FromBoost(wait_error);
+                    if (self->m_impl->IsSealed() || op->m_cancel_requested.load()) {
+                        error = std::make_error_code(std::errc::operation_canceled);
+                    } else if (!error) {
+                        const int socket_error = GetSocketError(descriptor->native_handle());
+                        if (socket_error) {
+                            error = {socket_error, std::system_category()};
+                        }
                     }
-                }
-                if (error) {
-                    boost::system::error_code ignored;
-                    descriptor->close(ignored);
-                    self->FailConnectOnOwner(op, error);
-                    return;
-                }
-                self->DeliverConnectOnOwner(FdHandle(descriptor->release()), op);
-            });
-    } catch (...) {
-        op->m_descriptor.reset();
-        FailConnectOnOwner(op, std::make_error_code(std::errc::not_enough_memory));
+                    if (error) {
+                        boost::system::error_code ignored;
+                        descriptor->close(ignored);
+                        self->FailConnectOnOwner(op, error);
+                        return;
+                    }
+                    self->DeliverConnectOnOwner(FdHandle(descriptor->release()), op);
+                });
+            return;
+        }
+    } catch (const std::bad_alloc&) {
+        error = std::make_error_code(std::errc::not_enough_memory);
     }
+    (void)socket.Close();
+    op->m_descriptor.reset();
+    FailConnectOnOwner(op, error);
 }
 
 void Reactor::DeliverConnectOnOwner(FdHandle fd, const std::shared_ptr<ConnectOp>& op)
@@ -639,24 +646,30 @@ void Reactor::DeliverConnectOnOwner(FdHandle fd, const std::shared_ptr<ConnectOp
      * 测试在 TCP 已建立后的交付窗口观察超时与物理回收的先后。
      */
     op->m_delivery_fd = std::move(fd);
-    op->m_timer = std::make_unique<asio::steady_timer>(Ctx(), std::chrono::milliseconds(delay));
-    op->m_timer->async_wait([self = shared_from_this(), op](const boost::system::error_code& error) {
+    try {
+        op->m_timer = std::make_unique<asio::steady_timer>(Ctx(), std::chrono::milliseconds(delay));
+        op->m_timer->async_wait([self = shared_from_this(), op](const boost::system::error_code& error) {
+            op->m_timer.reset();
+            if (error) {
+                (void)op->m_delivery_fd.Close();
+                const auto cause = error == asio::error::operation_aborted
+                                       ? std::make_error_code(std::errc::operation_canceled)
+                                       : FromBoost(error);
+                self->FailConnectOnOwner(op, cause);
+                return;
+            }
+            self->AdoptFdOnOwner(std::move(op->m_delivery_fd), op);
+        });
+    } catch (const std::bad_alloc&) {
         op->m_timer.reset();
-        if (error) {
-            (void)op->m_delivery_fd.Close();
-            const auto cause = error == asio::error::operation_aborted
-                                   ? std::make_error_code(std::errc::operation_canceled)
-                                   : FromBoost(error);
-            self->FailConnectOnOwner(op, cause);
-            return;
-        }
-        self->AdoptFdOnOwner(std::move(op->m_delivery_fd), op);
-    });
+        (void)op->m_delivery_fd.Close();
+        FailConnectOnOwner(op, std::make_error_code(std::errc::not_enough_memory));
+    }
 }
 
 void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::error_code error)
 {
-    MarkReclaimReleased(op->m_reclaim);
+    op->m_dialReservation.Reset();
     auto handler = m_impl->Handler();
     if (handler) {
 
@@ -664,38 +677,30 @@ void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::erro
          * 失败回调也可立即重拨。先归还额度，关停仍等本次回调退出。
          */
         RemoveConnect(op->Id());
-        SafeHandler([&] { handler->OnConnect(Connection(), error, op->Id()); });
+        SafeHandler([&] { handler->OnConnect(nullptr, error, op->Id()); });
     }
     (void)op->Complete({}, error, handler != nullptr);
     FinishConnectCallback(op);
 }
 
-void Reactor::MarkDirty(const std::weak_ptr<ConnCore>& weakCore)
-{
-    // core 的 descriptor 析构需要 context。先取得它，并让它晚于临时 core 释放。
-    const auto contextLease = m_contextLease.lock();
-    if (!contextLease) {
-        return;
-    }
-    if (const auto core = weakCore.lock()) {
-        MarkDirty(core);
-    }
-}
-
-void Reactor::MarkDirty(const std::shared_ptr<ConnCore>& core)
+void Reactor::MarkDirty(const Connection& connection)
 {
     // 业务线程持有的 Reactor 可能比 EngineImpl 活得更久。
-    if (!core || m_sealed.load() || m_serviceSeal->load(std::memory_order_acquire)) {
+    if (m_contextLease.expired() || m_sealed.load() || m_serviceSeal->load(std::memory_order_acquire)) {
         return;
     }
     if (m_wakeHooks) {
         m_wakeHooks->InvokeOwner(HookPoint::AfterDirtyWeakLock, m_index);
     }
-    const auto id = core->Identity();
+    const auto id = connection.Id();
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
         const auto it = m_conns.find(id);
-        if (m_sealed.load() || it == m_conns.end() || it->second.core != core || it->second.queued) {
+
+        /**
+         * ID 用于定位；在成员锁内核对仍存活的 state，拒绝旧句柄命中复用的 ID。
+         */
+        if (m_sealed.load() || it == m_conns.end() || it->second.core.get() != &connection || it->second.queued) {
             return;
         }
         if (m_dirtyTail != 0) {
@@ -730,7 +735,7 @@ void Reactor::PumpOwner()
     const auto begin = std::chrono::steady_clock::now();
     std::size_t pumped = 0;
     while (pumped < kPumpBudget) {
-        std::shared_ptr<ConnCore> core;
+        std::shared_ptr<Connection> core;
         {
             std::lock_guard<std::mutex> lock(m_membersMutex);
             if (m_dirtyHead == 0) {
@@ -745,7 +750,7 @@ void Reactor::PumpOwner()
             entry.queued = false;
         }
         core->PumpOwner();
-        if (core->Closed()) {
+        if (core->Released()) {
             RemoveConn(core);
         }
         ++pumped;
@@ -761,7 +766,7 @@ void Reactor::PumpOwner()
 
 void Reactor::PumpAllConnsOwner()
 {
-    std::vector<std::shared_ptr<ConnCore>> conns;
+    std::vector<std::shared_ptr<Connection>> conns;
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
         for (auto& entry : m_conns) {
@@ -770,34 +775,18 @@ void Reactor::PumpAllConnsOwner()
     }
     for (auto& core : conns) {
         core->PumpOwner();
-        if (core->Closed()) {
+        if (core->Released()) {
             RemoveConn(core);
         }
     }
 }
 
-bool Reactor::RemoveConnForTest(std::uint64_t id)
-{
-    std::shared_ptr<ConnCore> core;
-    {
-        std::lock_guard<std::mutex> lock(m_membersMutex);
-        const auto it = m_conns.find(id);
-        if (it == m_conns.end()) {
-            return false;
-        }
-        core = it->second.core;
-    }
-    // RemoveConn 自行取成员锁并重新核对 core 身份。
-    RemoveConn(core);
-    return true;
-}
-
-void Reactor::RemoveConn(const std::shared_ptr<ConnCore>& core)
+void Reactor::RemoveConn(const std::shared_ptr<Connection>& core)
 {
     if (!core) {
         return;
     }
-    const std::uint64_t id = core->Identity();
+    const std::uint64_t id = core->Id();
     {
         std::lock_guard<std::mutex> lock(m_membersMutex);
         const auto it = m_conns.find(id);
@@ -892,7 +881,7 @@ bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
      * OnWrite/OnClose 责任。ShutdownOwner 分阶段幂等，异常可由重试续做。
      */
     for (;;) {
-        std::shared_ptr<ConnCore> core;
+        std::shared_ptr<Connection> core;
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(m_membersMutex);
@@ -904,7 +893,7 @@ bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
             core = it->second.core;
         }
         core->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
-        if (!core->Closed()) {
+        if (!core->Released()) {
             // 留在登记册中，重试完成后才能确认本 owner 的回执。
             return false;
         }
@@ -965,7 +954,7 @@ std::error_code Reactor::FinalizeControl()
     m_listeners.clear();
 
     /**
-     * 已解绑的回调可能仍持有 ConnectOp。回收 fd 后才能发布释放回执。
+     * 已解绑的回调可能仍持有 ConnectOp，不能靠操作析构来关闭 fd。
      */
     decltype(m_connects) connects;
     {
@@ -978,12 +967,12 @@ std::error_code Reactor::FinalizeControl()
         op.m_timer.reset();
         op.m_descriptor.reset();
         (void)op.m_delivery_fd.Close();
-        MarkReclaimReleased(op.m_reclaim);
+        op.m_dialReservation.Reset();
         op.Seal(true);
     }
     // 同步解绑后由控制域独占收口。每条连接实际关闭后才移除登记。
     for (;;) {
-        std::shared_ptr<ConnCore> core;
+        std::shared_ptr<Connection> core;
         std::uint64_t id;
         {
             std::lock_guard<std::mutex> lock(m_membersMutex);
@@ -995,7 +984,7 @@ std::error_code Reactor::FinalizeControl()
             core = it->second.core;
         }
         core->CancelControl();
-        if (!core->Closed()) {
+        if (!core->Released()) {
             return std::make_error_code(std::errc::resource_unavailable_try_again);
         }
         std::lock_guard<std::mutex> lock(m_membersMutex);
@@ -1116,16 +1105,6 @@ void Reactor::ResumeMainAccept()
     if (main) {
         (void)main->TryPost([main] { main->ArmAcceptAll(); });
     }
-}
-
-std::size_t Reactor::RecvHoldBytes()
-{
-    std::lock_guard<std::mutex> lock(m_membersMutex);
-    std::size_t total = 0;
-    for (auto& entry : m_conns) {
-        total += entry.second.core->RecvHold();
-    }
-    return total;
 }
 
 std::size_t Reactor::DirtyCount()

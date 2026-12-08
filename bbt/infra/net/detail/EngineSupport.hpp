@@ -4,7 +4,6 @@
 #include <system_error>
 #include <unistd.h>
 #include <boost/asio/posix/stream_descriptor.hpp>
-#include <bbt/infra/net/detail/ReclaimRecord.hpp>
 
 namespace bbt::infra::net {
 
@@ -34,7 +33,7 @@ public:
     int Release() noexcept;
 
     /**
-     * 显式物理 close 点：责任转移/失败收口前调用，使「记录释放」晚于真实关闭。
+     * 失败收口时显式关闭，不等持有者析构。
      */
     void Close() noexcept;
 
@@ -43,7 +42,6 @@ private:
 };
 
 std::error_code FromBoost(const boost::system::error_code& error);
-void MarkReclaimReleased(const std::shared_ptr<ReclaimRecord>& record);
 
 // clang-format off
 }

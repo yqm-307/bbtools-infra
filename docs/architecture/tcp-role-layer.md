@@ -7,13 +7,13 @@
 ```text
 宿主 ──装配并推进──> Engine ──owner──> Reactor / listener / NativeSocket
   └──装配──> TcpClient / TcpServer ──复用──> 同一代 Engine
-协议会话 ──依赖──> ISource / IAcceptor ──交付──> ICoConnection + ReclaimReceipt
+协议会话 ──依赖──> ISource / IAcceptor ──交付──> IConnection + ReclaimReceipt
 ```
 
 | 层 | 责任 |
 | --- | --- |
 | 资源与执行 | `NativeSocket` 持有 fd；`Engine` 和 Reactor owner 推进 I/O、管理 listener 与有界 handoff，并负责物理清理。宿主配置并运行唯一的 Engine，负责最终 `Close` 和收口。 |
-| 连接 | `ICoConnection` 提供可靠字节流、背压、关闭和状态观察。TCP 实现 `CoTcpConnection` 只转发到原有连接状态。 |
+| 连接 | `IConnection` 提供可靠字节流、背压、关闭和状态观察。TCP 实现 `TcpConnectionHandle` 只转发到原有连接状态。 |
 | 角色 | `TcpClient` 在现有 Engine 上拨号，`TcpServer` 接收已接纳的连接；两者都不创建线程、Reactor、`io_context` 或新的等待机制。 |
 | 协议 | 会话接管交付后的连接，负责分帧、握手、请求匹配、池化、重试以及会话关闭。 |
 
@@ -27,4 +27,4 @@
 
 `StopAccepting` 封掉接纳入口，不等待物理完成；它会唤醒等待者，由 owner 收口 listener 及未交付连接。`AcceptingStopped()` 只确认 listener 已物理关闭和接纳等待者已唤醒，不代表已交付连接释放。接纳角色不接受 `Graceful`、`wait_release` 或协议关闭原因；协议服务负责自己的业务排空，宿主另行负责整个 Engine 的关闭。参见[关闭契约](close-options-contract.md)。
 
-成功交付非空的 `ICoConnection` 和有效回收凭据；会话须显式关闭连接，丢弃视图不会关闭它。失败不交付连接。提交前拒绝和 TCP 接纳失败返回无效凭据（`Released()` 为 true，表示没有本次已提交的责任）；TCP 拨号一旦获准提交，即使随后超时、取消或失败，也保留有效凭据，由原 owner 收口未交付资源。成功后的 `connection->IsReleased()` 和 `reclaim.Released()` 来自同一份 owner 记录；只有 fd 真实关闭、owner 完成清理后才为 true。返回、逻辑 `Closed` 或接纳停止都不是物理释放凭据。
+成功交付非空的 `IConnection`；会话须显式关闭连接，丢弃视图不会关闭它。失败只返回错误和空连接。需要物理预算的 adapter 使用 `IPhysicalDialSource` 的 `PhysicalDialResult`，未交付预留由 net owner 收口，成功交棒后由 adapter 归还预留，最终物理事实由 `connection->IsReleased()` 观察。普通 `Connect` 不提供物理预算保证。

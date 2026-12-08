@@ -14,7 +14,7 @@ class Engine;
 /**
  * @brief 复用同代 Engine，既不推进执行域，也不在析构时封口。
  */
-class TcpClient final : public ISource {
+class TcpClient final : public ISource, public IPhysicalDialSource {
 public:
     /**
      * @brief 绑定现有 Engine，不启动执行域。
@@ -24,6 +24,13 @@ public:
     explicit TcpClient(std::shared_ptr<Engine> engine);
 
     ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
+
+    PhysicalDialResult ConnectPhysical(
+        const Address& address,
+        const bbt::coroutine::WaitOptions& options,
+        PhysicalDialReservation reservation) override;
+
+    bool SupportsTransportHandoff() const noexcept override { return true; }
 
     bool IsRunning() const noexcept override;
 

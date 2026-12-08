@@ -46,10 +46,10 @@
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
+#include <bbt/infra/net/PhysicalDial.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Options.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
-#include <bbt/infra/net/ReclaimReceipt.hpp>
 
 namespace bbt::infra::net {
 
@@ -94,11 +94,6 @@ struct EngineConfig {
  * 定义在 Engine.cc，布局不出公共面
  */
 struct EngineImpl;
-
-/**
- * detail：物理回收共享释放记录，带句柄 CoDial 内部传递
- */
-struct ReclaimRecord;
 
 class EngineTestAccess;
 struct CoAccess;
@@ -269,8 +264,7 @@ public:
      */
     struct TcpResult {
         std::error_code error;
-        CoTcpConnection connection;
-        ReclaimReceipt reclaim;
+        TcpConnectionHandle connection;
     };
 
     /**
@@ -279,7 +273,7 @@ public:
      * 一切状态判定，包括已就绪的快路径；非受管协程返回 operation_not_permitted，
      * 不创建 CoObject/Processer，也不产生网络副作用。
      * 终态（sealed/Closing/Stopped → operation_canceled）先于 Idle/Starting
-     * 与 client-only；失败不覆盖 result.connection，reclaim 按提交阶段描述本次 socket 责任。
+     * 与 client-only；失败不交付连接或未完成操作的回收凭据。
      * CoDial 在 Reactor 接纳后直接等待本次拨号，CoAccept 从 handoff 队列领取。
      * @brief 取一条已接纳的连接。必须在受管协程内调用，可挂起。
      */
@@ -303,20 +297,6 @@ public:
     result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& options);
 
 private:
-    std::error_code InjectDriverFailureForTest();
-    void RestrictConnectCapacityForTest(std::size_t limit);
-    struct EngineTestSnapshot InspectForTest();
-    struct ConnectTestSnapshot InspectConnectForTest(std::uint64_t id);
-    void DelayForTest(std::size_t point, std::chrono::milliseconds delay);
-    void ArmHookForTest(std::size_t point, std::function<void()> hook, bool once);
-    void ArmFaultForTest(std::size_t point);
-    std::size_t OccupyConnectWaitersForTest(
-        std::uint64_t id,
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep);
-    void RequestOwnerPumpForTest();
-    void OverrideWaitOnceForTest(int status);
-    void ClearConnectInjectionForTest();
-
     friend class EngineTestAccess;
     friend class TcpClient;
     friend class TcpServer;
@@ -327,7 +307,12 @@ private:
      * 判定优先级与 CoAccept 一致：终态（sealed/Closing/Stopped →
      * operation_canceled）先于 Idle/Starting 与 client-only 的判定。
      */
-    std::error_code CoWaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options);
+    std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
+
+    TcpResult _Dial(
+        const Address& address,
+        const bbt::coroutine::WaitOptions& options,
+        PhysicalDialReservation reservation);
 
     std::shared_ptr<EngineImpl> m_impl;
 };

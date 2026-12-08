@@ -1,4 +1,5 @@
 #include "TestSupport.hpp"
+#include "../net/LoopbackSocketProbe.hpp"
 #include <bbt/infra/redis/detail/PoolTestAccess.hpp>
 #include <bbt/infra/redis/detail/RedisDetail.hpp>
 #include "../net/ProcessRuntimeTestMain.hpp"
@@ -386,6 +387,7 @@ void CloseIdempotent()
     Host host;
     auto cli = host.Make();
     host.Connect(cli);
+
     NativeBarrier barrier;
     std::atomic<int> removals{0};
     Access::SetRemoveBarrierOnce(*host.engine, [&] {
@@ -664,20 +666,33 @@ void FramingAndFaults()
         auto cli = host.Make(peer.address);
         host.Connect(cli);
         CHECK(host.Call([&] { return bbt_co_await cli->Ping(Until()); }));
-        Access::SetReadAppendHook(*host.engine, [&] { extra_received.store(true); });
+
+        /*
+         * 未请自来的帧必须先经 recv 事务真实入库：SetReceiveCommitHook 在字节
+         * 已提交、释放数据锁后触发，是「下一命令发出前帧已进 ring」的直接证据。
+         * 武装前链路静默（首个 PING/PONG 已结算、对端无其他流量），故武装后的
+         * 第一次提交就是这条未请自来的 +PONG。
+         */
+        std::atomic<int> receive_commits{0};
+        Access::SetReceiveCommitHook(*host.engine, [&] {
+            if (receive_commits.fetch_add(1) == 0) {
+                extra_received.store(true);
+            }
+        });
         send_extra.store(true);
         CHECK(WaitUntil([&] { return extra_sent.load() && extra_received.load(); }));
+        CHECK(receive_commits.load() >= 1);
 
         /**
-         * 单 worker 的标记任务只能在 owner append 返回后运行，保证字节已进 ring。
+         * 入库证据之后再发下一命令：帧在 ring 中先于命令被拒，结果必须是
+         * ProtocolError；Peer 端已断言其间零写。
          */
-        CHECK(host.Call([] { return true; }));
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::ProtocolError);
-        Access::SetReadAppendHook(*host.engine, {});
+        Access::SetReceiveCommitHook(*host.engine, {});
         peer.Join();
         cli.reset();
         host.Finish();
-        std::cout << "unsolicited_idle_frame rejected_before_write=1\n";
+        std::cout << "unsolicited_idle_frame committed_before_command=1 rejected_before_write=1\n";
     }
     {
         std::atomic<bool> received{false}, release{false};
@@ -896,6 +911,48 @@ void PoolClose()
     host.Finish();
     backend.Cleanup();
     std::cout << "pool_close idempotent=1 commands=Closed connect=Closed\n";
+}
+
+void PoolCloseUndeliveredDial()
+{
+    Peer backend([](int fd) {
+        char byte;
+        CHECK(::recv(fd, &byte, 1, 0) <= 0);
+    });
+    Host host;
+    auto created = redis::CoRedisPool::Create(host.source, backend.address, {1, 2});
+    CHECK(created);
+    auto pool = std::move(created).value();
+    auto original = std::make_shared<bbt_net_test::SocketIdentity>();
+    Access::SetConnectDeliveryDelay(*host.engine, 2s);
+    net::CoTestAccess::SetDialBarrier(*host.engine, [original, port = backend.address.Port()] {
+        CHECK(WaitUntil([&] { return bbt_net_test::CaptureEstablishedLoopbackClientSocket(port, *original); }, 1s));
+    });
+    const auto connected = host.Call([&] { return bbt_co_await pool->Connect(Until(200ms)); });
+    net::CoTestAccess::SetDialBarrier(*host.engine, {});
+    ExpectCode(connected, ErrorCode::TimedOut);
+
+    const auto close = [&](std::chrono::milliseconds limit) {
+        return host.Call([&] {
+            auto result = pool->Close({CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + limit});
+            return std::make_pair(std::move(result), original->IsClosed());
+        });
+    };
+
+    /* 在关闭协程返回时采样，避免测试线程把后续回收误算成关闭保证。 */
+    const auto [early, released_at_return] = close(150ms);
+    std::cout << "pool physical close: wait_release_ok=" << static_cast<bool>(early)
+              << " original_released_at_return=" << released_at_return << '\n';
+    if (!early) {
+        ExpectCode(early, ErrorCode::TimedOut);
+        const auto [retried, released] = close(3s);
+        CHECK(retried && released);
+    }
+    CHECK(host.engine->Phase() == net::EnginePhase::Running);
+    CHECK(WaitUntil([&] { return original->IsClosed(); }));
+    backend.Join();
+    host.Finish();
+    CHECK(!early || released_at_return);
 }
 
 /**
@@ -1222,6 +1279,8 @@ int Run(int argc, char** argv)
             PoolOverloaded();
         } else if (name == "pool_close") {
             PoolClose();
+        } else if (name == "pool_close_undelivered_dial") {
+            PoolCloseUndeliveredDial();
         } else if (name == "close_options") {
             CloseOptionsCase();
         } else if (name == "set_options_contract") {

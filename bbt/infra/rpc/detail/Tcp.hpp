@@ -17,7 +17,7 @@
 #include <bbt/infra/net/Error.hpp>
 
 namespace bbt::infra::net {
-class ICoConnection;
+class IConnection;
 // clang-format off
 }
 // clang-format on
@@ -56,7 +56,7 @@ Error TcpCallError(std::error_code cause, const char* message, bool committed);
  * 调用方取消保留原取消码；连接作废仍由会话负责。
  */
 result<void> WriteFrameBytes(
-    net::ICoConnection& connection,
+    net::IConnection& connection,
     std::string bytes,
     bbt::coroutine::Deadline deadline,
     const char* message);

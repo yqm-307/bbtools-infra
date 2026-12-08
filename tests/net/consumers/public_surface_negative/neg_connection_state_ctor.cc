@@ -1,13 +1,14 @@
-// expect-error: is private within this context
+/**
+ * expect-error: use of deleted function
+ */
 #include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
 
-void Probe(std::shared_ptr<bbt::infra::net::ConnectionState> state)
+void Probe(bbt::infra::net::Connection& original)
 {
 
     /**
-     * 只能经 Engine/TestAccess 构造
+     * Connection 是不可复制实体：值复制已删除，共享只经 std::shared_ptr。
      */
-    bbt::infra::net::Connection connection(state);
-    (void)connection;
+    bbt::infra::net::Connection copy(original);
+    (void)copy;
 }

@@ -1,5 +1,5 @@
 #include <bbt/infra/rpc/detail/Tcp.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 
 namespace bbt::infra::rpc {
 namespace detail {
@@ -79,13 +79,13 @@ Error TcpCallError(std::error_code cause, const char* message, bool committed)
 }
 
 result<void> WriteFrameBytes(
-    net::ICoConnection& connection,
+    net::IConnection& connection,
     std::string bytes,
     bbt::coroutine::Deadline deadline,
     const char* message)
 {
     const auto total = bytes.size();
-    const auto [sent, cause] = connection.Write(std::move(bytes), {deadline});
+    const auto [sent, cause] = connection.CoWrite(std::move(bytes), {deadline});
     if (!cause && sent == total)
         return result<void>::ok();
     auto error = TcpCallError(cause, message, sent == total);

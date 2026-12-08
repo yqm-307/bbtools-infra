@@ -96,11 +96,11 @@ foreach(_case raw_roundtrip co_accept_read_write co_dial close_retained
 endforeach()
 
 # 协程 Write (n, err) 与超时/取消撤销未发部分（ADR 0024 / S1a）：
-# 真实 loopback 对端字节 + state 级确定性撤销交错，不依赖外部服务，label unit。
+# 在真实 loopback 上控制单连接发送预算，核对撤销后的对端字节。
 add_executable(Test_net_co_write Test_net_co_write.cc)
 target_link_libraries(Test_net_co_write PRIVATE bbt::infra_net Boost::headers)
 target_compile_options(Test_net_co_write PRIVATE -Wall -Wextra -Wpedantic)
-target_link_options(Test_net_co_write PRIVATE -rdynamic)
+target_link_options(Test_net_co_write PRIVATE -rdynamic -Wl,--wrap=sendmsg)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
 foreach(_case full partial capacity_zero revoke_interleaved async_prefix_revoke order_after_mid_revoke after_close zero_len onwrite_once queue_capacity)
     add_test(NAME net.co_write_${_case} COMMAND Test_net_co_write ${_case})
@@ -139,15 +139,14 @@ foreach(_case co_context_gate options_contract write_output_reuse
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
 endforeach()
 
-# 成员化 ICoConnection 写/关闭观察：AsyncWrite fire 提交、成员 Write
-# （等容量→接纳→等本地完成）、WaitClosed close hub、
+# IConnection 写/关闭观察：AsyncWrite 提交、CoWrite 等待容量与本地完成、
+# Close 选项区分发起封口和只观察逻辑关闭、
 # Status 投影、RequestClose 默认 reason 下未发完写非成功、facade 释放后 op
-# 可查、driver Failed 唤醒。所有等待挂起由 ConnectionState 的
-# Write/CloseAddHookForTest 屏障证明后才触发终态，不靠 sleep。
+# 可查、driver Failed 唤醒。以登记钩子和单连接发送预算建立等待窗口。
 add_executable(Test_net_ico_write_close Test_net_ico_write_close.cc)
 target_link_libraries(Test_net_ico_write_close PRIVATE bbt::infra_net Boost::headers)
 target_compile_options(Test_net_ico_write_close PRIVATE -Wall -Wextra -Wpedantic)
-target_link_options(Test_net_ico_write_close PRIVATE -rdynamic)
+target_link_options(Test_net_ico_write_close PRIVATE -rdynamic -Wl,--wrap=sendmsg)
 foreach(_case member_write_done async_write_fire
         write_unsubmitted_timeout write_accepted_timeout write_accepted_cancel
         op_wait_partial_error write_zero_len close_default_reason
@@ -194,7 +193,7 @@ foreach(_case        ring_alloc_no_consume hub_early_notify_retained
         waitconnect_single_receiver staged_close_before_release install_wait_driver_failed_exit seal_wait_driver_failed_exit request_close_read_terminal_order
         stage_detached_notify_fault_no_duplicate seal_notify_fault_callbacks
         waitconnect_claim_create_failure wakehub_capacity_bounded
-        co_read_hub_full_bounded dirty_lifetime_across_removeconn submit_gate_paused_before_post codial_fast_complete codial_timeout_recycles
+        co_read_hub_full_bounded dirty_lifetime_across_removeconn submit_gate_paused_before_post codial_fast_complete codial_timeout_recycles codial_owner_allocation_failure
         codial_cancel_post_failure write_terminal_interleaved_no_alloc
         raw_busy_deferred_onread seal_post_failure_retries seal_delay_beyond_deadline callback_auth_barriers
         request_close_write_error_intent request_close_write_readiness sealed_write_error_read_publication
@@ -207,13 +206,13 @@ foreach(_case        ring_alloc_no_consume hub_early_notify_retained
         LABELS "unit")
 endforeach()
 
-# 物理回收观察句柄契约：ReclaimReceipt / Connection::Released / 带句柄 CoDial。
+# 物理回收契约：用真实 socket 验证 Connection::Released 与 owner 收口。
 # 未交付窗口由 delivery-delay seam 与服务端真实 accept 证明，不靠固定 sleep。
 add_executable(Test_net_reclaim_receipt Test_net_reclaim_receipt.cc)
 target_link_libraries(Test_net_reclaim_receipt PRIVATE bbt::infra_net Boost::headers)
 target_compile_options(Test_net_reclaim_receipt PRIVATE -Wall -Wextra -Wpedantic)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
-foreach(_case receipt_invalid_default codial_success_close_released
+foreach(_case connection_without_socket codial_success_close_released
         codial_timeout_undelivered dial_refused_released dial_pre_submit_rejections
         released_not_before_physical_close engine_stop_releases driver_failed_releases driver_failed_live_fd)
     add_test(NAME net.reclaim_${_case} COMMAND Test_net_reclaim_receipt ${_case})
@@ -262,10 +261,7 @@ set_tests_properties(net.stop_fd_regression PROPERTIES TIMEOUT 120
     LABELS "unit"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
 
-# 接收路径确定性交错（Boost.Test + 产品内置接缝）：
-# 验证 pending 未合入前的 recv 不得越过它。用 EngineTestAccess::SetAppendBusyHook
-# 在 TryAppend Busy 与 AppendDeferred 之间取得控制权，取代此前仓外复制 Engine.cc
-# 的单对象替换手法。接缝为空 function 时产品行为零差异（既有 103 项回归仍全过）。
+# 在接收锁竞争或容量耗尽时暂停真实读泵，验证恢复后的字节顺序。
 # Boost.Test 用 included（header-only），不引入 libboost_unit_test_framework。
 add_executable(Test_net_append_busy_hook detail/Test_net_append_busy_hook.cc)
 target_link_libraries(Test_net_append_busy_hook PRIVATE bbt::infra_net Boost::headers)
@@ -280,12 +276,11 @@ foreach(_case pending_not_flushed_before_next_recv pending_without_next_recv_is_
         LABELS "unit")
 endforeach()
 
-# S7 写泵按轮持锁 / owner try-lock 重试的确定性交错：直构 ConnectionState，
-# 以线程 + TestHooks 屏障驱动，不靠 sleep 判定。
+# 写泵按轮持锁与 owner try-lock 重试：在真实连接上控制写锁与发送预算。
 add_executable(Test_net_s7_write_lock detail/Test_net_s7_write_lock.cc)
 target_link_libraries(Test_net_s7_write_lock PRIVATE bbt::infra_net Boost::headers)
 target_compile_options(Test_net_s7_write_lock PRIVATE -Wall -Wextra -Wpedantic)
-target_link_options(Test_net_s7_write_lock PRIVATE -rdynamic)
+target_link_options(Test_net_s7_write_lock PRIVATE -rdynamic -Wl,--wrap=sendmsg -Wl,--wrap=pthread_mutex_lock)
 foreach(_case
     try_busy_retry_delivers_all
     uncontended_try_succeeds_after_unlock
@@ -303,10 +298,7 @@ add_test(NAME net.s7_concurrent_connect
     COMMAND Test_net_s7_write_lock --run_test=net_s7_concurrent_connect)
 set_tests_properties(net.s7_concurrent_connect PROPERTIES TIMEOUT 120 LABELS "unit")
 
-# S5 Reactor 确定性交错：成员锁合一后的 dirty 登记去重、OwnerWake 弱绑定
-# 的寿命边界（Reactor 销毁 / driver 解绑 / 晚 Wake）、CloseStage 分段收口。
-# 直构用例不启动 runtime，端到端用例用真实 loopback TCP；竞态全部由
-# EngineTestAccess 的一次性屏障在目标阶段内制造，不睡眠。
+# 真实 loopback 与登记前屏障：验证迟到唤醒、关闭以及业务引用晚于后端回收。
 add_executable(Test_net_s5_reactor Test_net_s5_reactor.cc)
 target_link_libraries(Test_net_s5_reactor PRIVATE bbt::infra_net Boost::headers)
 target_compile_options(Test_net_s5_reactor PRIVATE -Wall -Wextra -Wpedantic)
@@ -350,7 +342,7 @@ target_compile_options(Test_net_buffer_oom PRIVATE -Wall -Wextra -Wpedantic)
 target_link_options(Test_net_buffer_oom PRIVATE -rdynamic)
 foreach(_case read_copy_oom_no_loss grant_copy_append_oom_no_throw
               staging_append_failure_keeps_bytes staging_reserved_capacity_reused copy_assign_deleted
-              public_ctor_forge_denied coaccept_reclaim_valid_ticket)
+              public_ctor_forge_denied coaccept_physical_release)
     add_test(NAME net.buffer_oom_${_case}
         COMMAND Test_net_buffer_oom --run_test=net_buffer_oom/${_case})
     set_tests_properties(net.buffer_oom_${_case} PROPERTIES TIMEOUT 60

@@ -11,37 +11,46 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <utility>
 
 #include <bbt/infra/net/Buffer.hpp>
 #include <bbt/infra/net/Connection.hpp>
 
 namespace bbt::infra::net {
 
-class ConnectionState;
 class Engine;
 
 class ConnectionTestAccess {
 public:
     /**
-     * 从内部状态构造公共句柄（等价于 Engine owner 的构造路径）。
+     * 无后端的独立夹具；通过真实 fd 的同一 recv 事务提供输入。
      */
-    static Connection Make(std::shared_ptr<ConnectionState> state);
+    static std::shared_ptr<Connection> Make(
+        std::uint64_t id,
+        std::size_t inbound,
+        std::size_t outbound,
+        std::size_t max_ops,
+        std::shared_ptr<TestHooks> hooks);
+    static ReadResult Receive(const std::shared_ptr<Connection>& connection, int fd, std::size_t budget);
+
+    /**
+     * 在现有写锁下观察队首在途操作的身份和已发送前缀；不保留历史或增加写泵回调。
+     */
+    static std::optional<std::pair<std::uint64_t, std::size_t>> FrontWriteProgress(Connection& connection);
 
     struct Observation {
         std::uintptr_t identity;
         std::size_t readable_bytes;
-        std::size_t pending_bytes;
         std::uint64_t access_generation;
         bool close_requested;
         bool can_accept_one;
     };
 
-    static Observation Inspect(const Connection& connection);
-    static bool ExerciseReadContention(const Connection& connection, const std::function<void()>& during);
+    static Observation Inspect(const std::shared_ptr<Connection>& connection);
     static bool ExerciseReadContention(
-        const std::shared_ptr<ConnectionState>& state,
+        const std::shared_ptr<Connection>& connection,
         const std::function<void()>& during);
-    static bool DeferReceived(const Connection& connection, const std::string& data);
 };
 
 class CoTestAccess {

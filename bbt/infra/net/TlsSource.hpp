@@ -26,13 +26,20 @@ struct TlsClientOptions {
  * against the peer certificate, using system trust when ca_file is empty. Uses TLS 1.2 AEAD suites.
  *
  * The handshake uses the existing execution domain and has a separate bounded budget. The optional client
- * identity is used for mutual TLS when configured by the server. The original reclaim receipt is returned,
- * including on failure after TCP delivery. Native TLS types are private. See ICoConnection::Write for TLS retirement.
+ * identity is used for mutual TLS when configured by the server. Only a successful handshake delivers a connection.
+ * Native TLS types are private. See IConnection::CoWrite for TLS retirement.
  */
-class TlsSource final : public ISource {
+class TlsSource final : public ISource, public IPhysicalDialSource {
 public:
     TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options);
     ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
+
+    PhysicalDialResult ConnectPhysical(
+        const Address& address,
+        const bbt::coroutine::WaitOptions& options,
+        PhysicalDialReservation reservation) override;
+
+    bool SupportsTransportHandoff() const noexcept override;
 
     bool IsRunning() const noexcept override { return m_source->IsRunning(); }
 

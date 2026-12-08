@@ -23,6 +23,7 @@ enum class HookPoint : std::size_t;
 enum class FaultPoint : std::size_t;
 
 class Engine;
+class ReactorDriver;
 
 class EngineTestAccess {
 public:
@@ -38,8 +39,13 @@ public:
      * 第一条已接纳连接的 fd（仅观察/getsockopt）；无连接返回 -1。
      */
     static int FirstConnectionFd(Engine& engine);
+
+    /**
+     * 只借弱引用观察本代已绑定的 driver；测试线程不得成为 context 的保活方。
+     */
+    static std::vector<std::weak_ptr<ReactorDriver>> ObserveBoundDrivers(Engine& engine);
+
     static std::size_t DirtyCount(Engine& engine);
-    static std::size_t RecvHoldBytes(Engine& engine);
     static void SetConnectStartDelay(Engine& engine, std::chrono::milliseconds delay);
 
     /**
@@ -60,15 +66,9 @@ public:
     static std::size_t ConnectionCount(Engine& engine);
 
     /**
-     * 测试屏障：owner recv 后、ring append 前调用（正常为空）。
+     * 测试屏障：recv 已提交、释放数据锁后调用（正常为空）。
      */
-    static void SetReadAppendHook(Engine& engine, std::function<void()> hook);
-
-    /**
-     * 测试接缝：TryAppend 观测 Busy 之后、AppendDeferred 之前调用（正常为空）。
-     * 用于确定性制造「Busy → 读者释放 → deferred 成功」的交错。
-     */
-    static void SetAppendBusyHook(Engine& engine, std::function<void()> hook);
+    static void SetReceiveCommitHook(Engine& engine, std::function<void()> hook);
 
     /**
      * 单次 seal post 失败注入（验证 Run 保持 Closing、不伪 Stopped）。
@@ -108,18 +108,12 @@ public:
     static void SetDirtyBarrierOnce(Engine& engine, std::function<void()> barrier);
 
     /**
-     * 在 AfterDirtyWeakLock 内按 Connection::Id() 同步撤销登记。返回是否找到登记。
-     * 测试须协调目标连接的关闭和 driver 寿命。
-     */
-    static bool RemoveConn(Engine& engine, std::uint64_t id);
-
-    /**
      * 一次性屏障：RemoveConn 撤链后、registry 擦除前（仍持 dirty+registry）。
      */
     static void SetRemoveBarrierOnce(Engine& engine, std::function<void()> barrier);
 
     /**
-     * 一次性屏障：ShutdownOwner 在 stage hold / 关 backend 之前。
+     * 一次性屏障：ShutdownOwner 在 关闭底层 fd 之前。
      */
     static void SetShutdownBarrierOnce(Engine& engine, std::function<void()> barrier);
 

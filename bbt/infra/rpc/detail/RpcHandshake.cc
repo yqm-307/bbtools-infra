@@ -51,7 +51,7 @@ struct HandshakeStash {
  * decoder，大声明仍按握手限额拒绝）。stash 无跨批语义，每帧调用清零。
  */
 result<SessionFrame> ReadHandshakeFrame(
-    net::ICoConnection& channel,
+    net::IConnection& channel,
     SessionFrameDecoder& decoder,
     bbt::coroutine::Deadline deadline,
     HandshakeStash& stash)
@@ -120,7 +120,7 @@ result<SessionFrame> ReadHandshakeFrame(
                 return accept(std::move(nxt.value().value()));
             }
         }
-        auto [read_data, read_error] = channel.Read({deadline});
+        auto [read_data, read_error] = channel.CoRead({deadline});
         if (!read_error) {
 
             /**
@@ -196,7 +196,7 @@ result<void> CommitStashAfterFinalAck(SessionFrameDecoder& decoder, HandshakeSta
 }
 
 result<void> WriteHandshakeFrame(
-    net::ICoConnection& channel,
+    net::IConnection& channel,
     const SessionFrame& frame,
     bbt::coroutine::Deadline deadline,
     std::size_t max_frame)
@@ -240,7 +240,7 @@ SessionFrame MakeHelloAck(const ClientOptions& options, std::uint64_t epoch, std
  * live reader 继续消费（余帧移交）。
  */
 result<std::uint64_t> detail::OutboundHandshakeOnConnection(
-    net::ICoConnection& channel,
+    net::IConnection& channel,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,
@@ -331,7 +331,7 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
  * out_decoder 同 OutboundHandshake：成功时收编含余帧的握手 decoder。
  */
 result<std::uint64_t> detail::InboundHandshakeOnConnection(
-    net::ICoConnection& channel,
+    net::IConnection& channel,
     const ClientOptions& options,
     std::uint64_t proposal,
     std::uint64_t nonce,

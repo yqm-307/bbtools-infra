@@ -5,6 +5,7 @@
  * 每进程一 Engine + Client(owner) + Server(同 owner)（ADR §3.1）。
  */
 #include "TestSupport.hpp"
+#include "../net/LoopbackSocketProbe.hpp"
 
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/SessionCodec.hpp>
@@ -1141,13 +1142,13 @@ void HandshakeCoalescedBig()
 }
 
 /**
- * ---- 8d. 确定性钉批：脚本化 ICoConnection 单次 Buffer 交付 -------
+ * ---- 8d. 确定性钉批：脚本化 IConnection 单次 Buffer 交付 -------
  * 「echo HelloAck + 192KiB Call」整批 >131076（4+2*64KiB 握手 pending
  * 界）。不经 TCP：批大小由脚本字节序固定钉住，不靠 TCP 分段/排程偶合。
  * 修复前整批先按 hello_phase Feed → pending 硬界拒绝；修复后 Ack 在
  * 增量补喂中先解出、验证后切数据态，同批余字节按数据限额准入。
  */
-class ScriptedCoConnection final : public net::ICoConnection {
+class ScriptedConnection final : public net::IConnection {
 public:
     /**
      * 队列化剧本：每次 Read 弹出一条 outcome（Data=整批 Buffer）。
@@ -1193,8 +1194,8 @@ public:
         return written;
     }
 
-    using net::ICoConnection::Read;
-    using net::ICoConnection::TryRead;
+    using net::IConnection::CoRead;
+    using net::IConnection::TryRead;
 
     std::error_code TryRead(net::Buffer& out) override
     {
@@ -1207,7 +1208,7 @@ public:
         return {};
     }
 
-    std::error_code Read(net::Buffer& buffer, const bbt::coroutine::WaitOptions&) override
+    std::error_code CoRead(net::Buffer& buffer, const bbt::coroutine::WaitOptions&) override
     {
         ++reads;
         std::unique_lock<std::mutex> lock(mu);
@@ -1228,7 +1229,7 @@ public:
 
     std::error_code AsyncWrite(std::string) override { return {}; }
 
-    std::tuple<std::size_t, std::error_code> Write(std::string data, const bbt::coroutine::WaitOptions&) override
+    std::tuple<std::size_t, std::error_code> CoWrite(std::string data, const bbt::coroutine::WaitOptions&) override
     {
         {
             std::lock_guard<std::mutex> lock(mu);
@@ -1238,11 +1239,7 @@ public:
         return {data.size(), {}};
     }
 
-    std::error_code Close(const bbt::infra::CloseOptions& = {}, std::error_code = {}) override { return {}; }
-
-    net::ReadView View() override { return {}; }
-
-    std::error_code WaitClosed(const bbt::coroutine::WaitOptions&) override { return {}; }
+    std::error_code Close(const net::ConnectionCloseOptions& = {}, std::error_code = {}) override { return {}; }
 
     net::ConnectionStatus Status() const override { return {}; }
 };
@@ -1271,7 +1268,7 @@ void HandshakeCoalescedBigPinned()
      * server 端身份 "app-b" < peer "zz-peer" → server 是 epoch owner：
      * InboundHandshake 剧本 = 读 Hello → 写 Hello+HelloAck → 读 echo。
      */
-    ScriptedCoConnection conn;
+    ScriptedConnection conn;
     rpc::ClientOptions options;
     options.SetLocalIdentity("app-b").SetTrustedNetworkPlaintext(true);
 
@@ -1372,7 +1369,7 @@ void HandshakeCoalescedBigPinned()
  */
 void HandshakeStashTailPreserved()
 {
-    ScriptedCoConnection conn;
+    ScriptedConnection conn;
     rpc::ClientOptions options;
     options.SetLocalIdentity("app-b").SetTrustedNetworkPlaintext(true);
 
@@ -2943,6 +2940,38 @@ void QuotaReleaseRetry()
     std::cout << "quota release then admit: shared record + retry ok\n";
 }
 
+void QuotaSameEndpointAfterTimeout()
+{
+    BareListen peer;
+    rpc::ClientOptions options;
+    options.SetMaxSessions(1);
+    AppHost host("app-a", options, {}, StartMode::Native, [](net::Engine& engine) {
+        net::EngineTestAccess::SetConnectDeliveryDelay(engine, 2s);
+    });
+    const auto target = peer.Target();
+    auto original = std::make_shared<bbt_net_test::SocketIdentity>();
+    net::CoTestAccess::SetDialBarrier(*host.engine, [original, port = peer.port] {
+        CHECK(WaitUntil([&] { return bbt_net_test::CaptureEstablishedLoopbackClientSocket(port, *original); }, 1s));
+    });
+    const auto first =
+        CallCo([&] { return bbt_co_await host.client->Call(target, MakeCall("first", 1, "key"), UntilMs(200ms)); });
+    net::CoTestAccess::SetDialBarrier(*host.engine, {});
+    CHECK(!first && first.error().code == ErrorCode::TimedOut);
+
+    /**
+     * 原拨号可能已回收，只有两条连接实际重叠才违反同址预留。
+     */
+    auto retry =
+        SubmitCo([&] { return bbt_co_await host.client->Call(target, MakeCall("retry", 2, "key"), UntilMs(200ms)); });
+    const bool overlapped = WaitUntil(
+        [&] { return original->IsOpen() && bbt_net_test::EstablishedLoopbackClientFds(peer.port).size() > 1; }, 250ms);
+    CHECK(!Get(retry));
+    std::cout << "same endpoint: simultaneous original and retry=" << overlapped << '\n';
+    CHECK(WaitUntil([&] { return original->IsClosed(); }));
+    CHECK(host.engine->Phase() == net::EnginePhase::Running);
+    CHECK(!overlapped);
+}
+
 /**
  * ---- 未 Start 直接 Close/Shutdown 幂等不虚假等待；queue-full + close +
  * stats 并发不卡死、计数一致；IsClosed/LocalAddress 并发读与 Start/Close
@@ -4500,10 +4529,11 @@ void AutoIdRedialAfterRetirement()
               << " on new link\n";
 }
 
-/** 未安装出站连接的回收：拨号成功、握手起点被 Pause 钉住时，establishing 台账仍持有
- * 有效单次拨号凭据且会话从未安装；Close(Immediate) 取消 Pause 后，物理释放被 engine
- * 一次性屏障扣住——同一 owner 第一次 Close(wait_release) 以短绝对期限到期且凭据未
- * 释放；放行后同一协程第二次 Close(wait_release) 成功，凭据在返回点已 Released。 */
+/**
+ * 未安装出站连接的回收：establishing 台账已持有拨号交付的连接，握手尚未开始。
+ * Close(Immediate) 取消 Pause 后，engine 屏障扣住物理释放。第一次 Close(wait_release)
+ * 到期时同一连接仍未释放；放行后第二次 Close 成功，返回点已释放。
+ */
 void UninstalledOutboundReclaim()
 {
     std::atomic<bool> barrier_entered{false};
@@ -4520,8 +4550,8 @@ void UninstalledOutboundReclaim()
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::OutboundBeforeHandshake) == 1; }, 3s));
     CHECK(a.client->Stats().sessions == 0); // 从未安装
 
-    /** 未安装凭据：establishing 台账中的有效单次拨号凭据（连接交付前即可观察）。 */
-    auto receipt = rpc::detail::LinkReleaseProbe::EstablishingReceipt(*a.client, dead.Target());
+    /* 握手前从 establishing 台账取得已交付但尚未安装的连接探针。 */
+    auto receipt = rpc::detail::LinkReleaseProbe::ForEstablishing(*a.client, dead.Target());
     CHECK(receipt.has_value());
     CHECK(!receipt->Released());
 
@@ -4745,13 +4775,15 @@ void UninstalledInboundPublishReclaim()
         << "prepr inbound publish reclaim: handshake done never installed, wait_release TimedOut while held, ok after release, probe released\n";
 }
 
-/** 握手成功但选举落败、从未安装的出站连接回收：同 peer identity 已有已安装入站
+/**
+ * 握手成功但选举落败、从未安装的出站连接回收：同 peer identity 已有已安装入站
  * 赢家（本地身份大于对端，安装选举保留入站方向），另开 endpoint 的新出站握手在
- * 对端安装前挂点之后于选举中落败——该连接从未成为 link，其单次拨号凭据留在
- * establishing 台账；提前取得该凭据副本后，物理释放被 engine 一次性屏障扣住，
+ * 对端安装前挂点之后于选举中落败——该连接从未成为 link，仍由 establishing 台账持有。
+ * engine 一次性屏障扣住它的物理释放，
  * 第一次 Close(wait_release) 以短绝对期限到期且凭据未释放；放行后第二次
  * Close(wait_release) 成功，凭据在返回点已 Released，共享 Engine 仍 Running，
- * 路由赢家保持原入站会话，触发拨号的调用以 owner 关闭收场而非拨号失败早退。 */
+ * 路由赢家保持原入站会话，触发拨号的调用以 owner 关闭收场而非拨号失败早退。
+ */
 void OutboundElectionLoserReclaim()
 {
     std::atomic<bool> barrier_entered{false};
@@ -4798,12 +4830,10 @@ void OutboundElectionLoserReclaim()
     CHECK(gate->InFlight() == 1);
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }, 3s));
 
-    /**
-     * 5. 提前取落败拨号凭据：establishing 台账按本次拨号 endpoint 持有有效单次
-     * 拨号凭据（唯一一次指向该 endpoint 的拨号，非赢家入站连接）；赢家未变。
-     */
-    auto receipt = rpc::detail::LinkReleaseProbe::EstablishingReceipt(*a.client, b.Target());
+    /* 5. 按 endpoint 锚定台账中的落败出站连接，不能误观察原入站赢家。 */
+    auto receipt = rpc::detail::LinkReleaseProbe::ForEstablishing(*a.client, b.Target());
     CHECK(receipt.has_value());
+    CHECK(receipt->Identity() != winner->Identity());
     CHECK(!receipt->Released());
     CHECK(a.client->Stats().links == 1);
     auto winner_still = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "app-b");
@@ -4984,10 +5014,13 @@ void OwnerLifetimeAfterDefaultClose()
     CHECK(gate->InFlight() == 1);
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }, 3s));
 
-    /** 共享建立结果与尚待回收的连接：establishing 记录保留、凭据未释放、
-     *  路由赢家保持原入站会话。 */
-    auto receipt = rpc::detail::LinkReleaseProbe::EstablishingReceipt(*a_client, b.Target());
+    /*
+     * 共享建立结果与尚待回收的连接：establishing 记录保留、连接未释放、
+     * 路由赢家保持原入站会话。
+     */
+    auto receipt = rpc::detail::LinkReleaseProbe::ForEstablishing(*a_client, b.Target());
     CHECK(receipt.has_value());
+    CHECK(receipt->Identity() != winner->Identity());
     CHECK(!receipt->Released());
     auto winner_still = rpc::detail::LinkReleaseProbe::ForPeer(*a_client, "app-b");
     CHECK(winner_still.has_value());
@@ -5806,6 +5839,8 @@ int RunCase(const std::string& mode)
         QuotaEstablishDial();
     } else if (mode == "v2s_quota_release_retry") {
         QuotaReleaseRetry();
+    } else if (mode == "v2s_quota_same_endpoint_after_timeout") {
+        QuotaSameEndpointAfterTimeout();
     } else if (mode == "v2s_never_started_drain_close") {
         NeverStartedDrainClose();
     } else if (mode == "v2s_queue_full_drain_stats") {

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-08",
+  "commit": "4c64c908b55ce5d55ccbc3512de374a5b65f2660",
+  "base": "6a68e6f6c2059b5dfea8c3191fd8d2228fd34b89",
+  "result": "pass",
+  "reviewer": "Hermes reviewers (sa-0-71304c9c, sa-0-9e6905d8)",
+  "summary": "删除跨层 ReclaimRecord，通过资源寿命独立审查与最终分组、排版补审。定向测试 43 项和 smoke 29 项通过。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "无连接形成前的真实读者；未交付 fd、操作与额度由 owner 收口，交付授权保留。回调期间 fd 已关但物理释放仍为假，收尾后才发布。",
+    "evidence": {
+      "reviewer": "Hermes reviewer (sa-0-71304c9c 资源寿命；sa-0-9e6905d8 最终分组与排版)",
+      "scope": "deleg_df1144b6 审查 14 个增量路径，含拨号失败、取消、交付与解绑、Connection 初值与 acquire/release 发布点；deleg_069b33ff 补审最终 df4affea..56a503c6 范围。net.reclaim_codial_timeout_undelivered 和 net.tls.release_fence 验证两端时序。"
+    }
+  }]
+}

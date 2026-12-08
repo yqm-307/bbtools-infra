@@ -37,11 +37,9 @@
 #include <bbt/infra/net/LoadBalancing.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
 #include <bbt/infra/net/detail/DriverBinder.hpp>
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
-#include <bbt/infra/net/detail/ReclaimRecord.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
@@ -150,9 +148,8 @@ std::error_code Engine::AsyncConnect(const Address& address, std::uint64_t& out_
 /**
  * ---- Co 成员入口（docs/decisions/0012-icoconn-member-interface.md）：薄转发到既有私有步骤，不新增第二路径。----
  * 判定优先级依次为门禁、终态、配置。
- * 成员形态返回 TcpResult{error, conn, reclaim}：失败不覆盖 conn，
- * reclaim 按提交阶段描述本次 socket 责任（提交前拒绝=无效，提交接纳后=
- * 有效且 Released() 与连接同终态）。
+ * 成员形态返回 TcpResult{error, conn}：失败不交付连接，成功连接通过 Released()
+ * 观察物理回收。
  */
 Engine::TcpResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
 {
@@ -166,58 +163,45 @@ Engine::TcpResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
         result.error = gate;
         return result;
     }
-    Connection conn;
+    std::shared_ptr<Connection> conn;
     result.error = CoWaitAccepted(conn, options);
     if (!result.error) {
 
-        /**
-         * reclaim 与交付连接同一真源：accept 连接在 AdoptFdOnOwner 建立的
-         * owner record 就是 Connection::Released() 的事实——reclaim 取同一
-         * 记录才满足「receipt 与连接 IsReleased 同一事实源」。
-         */
-        if (const auto record = conn.ReclaimForOwner()) {
-            result.reclaim = CoAccess::MakeReceipt(record);
-        }
-        result.connection = CoTcpConnection(std::move(conn));
+        result.connection = TcpConnectionHandle(std::move(conn));
     }
     return result;
 }
 
 Engine::TcpResult Engine::CoDial(const Address& address, const bbt::coroutine::WaitOptions& options)
 {
+    return _Dial(address, options, {});
+}
+
+Engine::TcpResult Engine::_Dial(
+    const Address& address,
+    const bbt::coroutine::WaitOptions& options,
+    PhysicalDialReservation reservation)
+{
     TcpResult result;
 
     /**
-     * gate 先于提交：非法域不创建责任记录、
-     * 不产生任何提交副作用，reclaim 保持无效（Released()=true，无责任）。
+     * gate 先于提交：非法域不产生拨号副作用。
      */
     if (const auto gate = RequireCoroutineContext()) {
         result.error = gate;
         return result;
     }
 
-    /**
-     * 提交前预分配共享释放记录：一旦接纳，无论超时/取消/未交付/Close 竞态，
-     * 记录都随提交流经 owner 各真实 close 点，描述本次物理 socket 责任。
-     */
-    auto record = std::make_shared<ReclaimRecord>(false);
     std::shared_ptr<ConnectOp> op;
-    if (const auto error = m_impl->StartConnect(address, op, true, record)) {
-        record->ConfirmReleased();
+    if (const auto error = m_impl->StartConnect(address, op, true, std::move(reservation))) {
         result.error = error;
-
-        /**
-         * 提交前拒绝：无已提交责任
-         */
-        result.reclaim = ReclaimReceipt{};
         return result;
     }
     m_impl->InvokeHook(HookPoint::AfterDialSubmitBeforeAttach);
-    Connection conn;
+    std::shared_ptr<Connection> conn;
     result.error = op->Wait(conn, options);
-    result.reclaim = CoAccess::MakeReceipt(std::move(record));
     if (!result.error) {
-        result.connection = CoTcpConnection(std::move(conn));
+        result.connection = TcpConnectionHandle(std::move(conn));
     }
     return result;
 }
@@ -227,7 +211,7 @@ result<void> Engine::CoWaitRunning(const bbt::coroutine::WaitOptions& options)
     return m_impl->CoWaitRunning(options);
 }
 
-std::error_code Engine::CoWaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options)
+std::error_code Engine::CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options)
 {
     return m_impl->CoWaitAccepted(out, options);
 }

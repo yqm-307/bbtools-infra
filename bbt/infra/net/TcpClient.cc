@@ -1,9 +1,13 @@
 #include <bbt/infra/net/TcpClient.hpp>
 
+#include <new>
 #include <stdexcept>
 #include <utility>
 
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/infra/detail/DialAccess.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
 
 namespace bbt::infra::net {
@@ -18,18 +22,41 @@ TcpClient::TcpClient(std::shared_ptr<Engine> engine)
 ConnectionResult TcpClient::Connect(const Address& address, const bbt::coroutine::WaitOptions& options)
 {
     if (const auto gate = RequireCoroutineContext())
-        return {gate, {}, {}};
-
-    /*
-     * 先分配交付视图，避免拨号成功后因类型擦除分配失败而遗失关闭责任。
-     */
-    auto connection = std::make_shared<CoTcpConnection>();
-    const auto engine = m_engine;
-    auto result = engine->CoDial(address, options);
+        return {gate, {}};
+    auto facade = std::make_shared<TcpConnectionHandle>();
+    auto result = m_engine->_Dial(address, options, {});
     if (result.error)
-        return {result.error, {}, std::move(result.reclaim)};
-    *connection = std::move(result.connection);
-    return {{}, std::move(connection), std::move(result.reclaim)};
+        return {result.error, {}};
+    *facade = std::move(result.connection);
+    return {std::error_code{}, std::move(facade)};
+}
+
+PhysicalDialResult TcpClient::ConnectPhysical(
+    const Address& address,
+    const bbt::coroutine::WaitOptions& options,
+    PhysicalDialReservation reservation)
+{
+    PhysicalDialResult result;
+    if (const auto gate = RequireCoroutineContext()) {
+        result.error = gate;
+        return result;
+    }
+    try {
+        auto facade = std::make_shared<TcpConnectionHandle>();
+        auto dial = m_engine->_Dial(address, options, std::move(reservation));
+        result.error = dial.error;
+        if (result.error)
+            return result;
+        *facade = std::move(dial.connection);
+        result.connection = std::move(facade);
+        auto tcp = std::dynamic_pointer_cast<TcpConnectionHandle>(result.connection);
+        result.transport = tcp->Raw();
+        result.reservation = tcp->Raw()->TakeDialReservation();
+    } catch (const std::bad_alloc&) {
+        result.error = std::make_error_code(std::errc::not_enough_memory);
+        result.connection.reset();
+    }
+    return result;
 }
 
 bool TcpClient::IsRunning() const noexcept
@@ -45,6 +72,22 @@ bool TcpClient::IsStopped() const noexcept
 RoleDomain TcpClient::GetDomain() const noexcept
 {
     return RoleDomain(m_engine->m_impl);
+}
+
+PhysicalDialResult DialAccess::Connect(
+    ISource& source,
+    const Address& address,
+    const bbt::coroutine::WaitOptions& options,
+    const PhysicalDialBudget& budget)
+{
+    auto* physical = dynamic_cast<IPhysicalDialSource*>(&source);
+    if (!physical)
+        return {std::make_error_code(std::errc::operation_not_supported), {}, {}, {}};
+    try {
+        return physical->ConnectPhysical(address, options, budget.Reserve());
+    } catch (const std::bad_alloc&) {
+        return {std::make_error_code(std::errc::not_enough_memory), {}, {}, {}};
+    }
 }
 
 // clang-format off

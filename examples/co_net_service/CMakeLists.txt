@@ -1,5 +1,5 @@
 # R2 推荐协程网络示例：只消费公开 target（bbt::infra_net + bbtools-coroutine）。
-add_executable(Example_co_net_service main.cc)
+add_executable(Example_co_net_service main.cc ../LoopbackHost.cc)
 target_link_libraries(Example_co_net_service PRIVATE bbt::infra_net Threads::Threads)
 target_compile_options(Example_co_net_service PRIVATE -Wall -Wextra)
 

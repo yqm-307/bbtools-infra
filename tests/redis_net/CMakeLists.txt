@@ -14,7 +14,7 @@ foreach(_case connect_failure_owned seal_during_connect_start close_invalidates_
         close_during_connect close_pending_command_once handle_destroy_late_callback
         shared_engine_isolation host_drain_no_residue set_get_remote_error
         fragmented_reply unknown_disconnect framing_and_faults
-        pool_connect pool_basic_commands pool_concurrent pool_overloaded pool_close
+        pool_connect pool_basic_commands pool_concurrent pool_overloaded pool_close pool_close_undelivered_dial
         pool_stages pool_wait_exits pool_wait_windows pool_repair_waiter pool_connect_rollback
         set_options_contract expire_ttl_contract incr_family_contract hash_contract
         handshake_auth_select pool_new_commands pool_handshake_auth hgetall_protocol_faults

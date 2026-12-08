@@ -1,28 +1,14 @@
-
 /**
- * net 物理回收观察句柄契约（ReclaimReceipt / Connection::Released / 带句柄 CoDial）。
- *
- * 覆盖（对应 httpx 独立审查 / 的 net 侧最小支撑）：
- * receipt_invalid_default 默认句柄无效即 Released；无效 Connection Released=true
- * codial_success_close_released 成功交付：句柄与连接同终态；真实 close 后才 Released；可续拨号
- * codial_timeout_undelivered 阶段屏障：已真实连接未交付时 Valid&&!Released；回收后可观察 true
- * dial_refused_released fd 已建后拒连：真实 close 先于释放标记，返回时已 Released
- * dial_pre_submit_rejections 上下文/投递失败/容量拒绝：句柄保持无效；无 fd 占位最终收口
- * released_not_before_physical_close ShutdownOwner 关 backend 前句柄/连接都未 Released
- * engine_stop_releases Engine seal：已交付连接与未交付占位都可达释放
- * driver_failed_releases driver 中止：pending 拨号责任仍收口
- *
- * 屏障语义：不靠固定 sleep 证明阶段；未交付窗口由 delivery-delay seam 与
- * 服务端真实 accept 共同证明。
+ * 真实 TCP 物理回收：区分交付、逻辑关闭与 owner 关闭原 socket。
  */
 #include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
-#include <bbt/infra/net/ConnectionResult.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/Connection.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
+#include <bbt/infra/net/detail/TestAccess.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -44,14 +30,15 @@
 
 #include <poll.h>
 #include <netinet/in.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <bbt/coroutine/coroutine.hpp>
 
 #include "ProcessRuntimeTestMain.hpp"
+#include "SocketIdentity.hpp"
 
 using namespace bbt::infra::net;
+using bbt_net_test::SocketIdentity;
 using namespace std::chrono_literals;
 
 namespace {
@@ -173,19 +160,13 @@ std::size_t CountFds()
 /**
  * ---------------- cases ----------------
  */
-void ReceiptInvalidDefault()
+void ConnectionWithoutSocket()
 {
-    ReclaimReceipt receipt;
-    CHECK(!receipt.Valid());
-
-    /**
-     * 无效句柄=没有已提交资源责任
-     */
-    CHECK(receipt.Released());
-    Connection connection;
-    CHECK(!connection.Valid());
-    CHECK(connection.Released());
-    std::cout << "receipt_invalid_default invalid_released=ok\n";
+    const Engine::TcpResult result{};
+    CHECK(!result.error && !result.connection.Valid() && result.connection.IsReleased());
+    auto connection = ConnectionTestAccess::Make(1, 4096, 4096, 8, nullptr);
+    CHECK(connection->Released());
+    std::cout << "connection_without_socket invalid_released=ok\n";
 }
 
 void CoDialSuccessCloseReleased()
@@ -198,29 +179,22 @@ void CoDialSuccessCloseReleased()
     EngineRunner runner(client, ClientConfig());
     CHECK(WaitUntil([&] { return client.Phase() == EnginePhase::Running; }, 3000ms));
     std::atomic<int> result{-2};
-    std::atomic<bool> initially_released{true};
     auto task = Task([&] {
         auto res = client.CoDial(address, Until(2000ms));
         if (res.error || !res.connection.Valid()) {
             result.store(res.error ? res.error.value() : -1);
             return;
         }
-        Connection connection = res.connection.Raw();
-        ReclaimReceipt receipt = res.reclaim;
-
-        /**
-         * 已交付连接：句柄与连接共用同一回收记录，物理 fd 仍开 → 未释放。
-         */
-        initially_released.store(receipt.Released());
-        CHECK(receipt.Valid());
-        CHECK(!receipt.Released());
-        CHECK(!connection.Released());
-        (void)connection.Close();
+        std::shared_ptr<Connection> connection = res.connection.Raw();
+        const SocketIdentity socket(EngineTestAccess::FirstConnectionFd(client));
+        CHECK(socket.IsOpen() && !connection->Released());
+        CHECK(!connection->Close());
+        CHECK(WaitUntil([&] { return connection->Released(); }, 2000ms));
+        CHECK(socket.IsClosed() && connection->Closed());
         result.store(0);
     });
     Get(task);
     CHECK(result.load() == 0);
-    CHECK(!initially_released.load());
 
     /**
      * 真实 close + owner 责任清理后才 Released；以首拨后（context fd 已稳定）
@@ -229,9 +203,7 @@ void CoDialSuccessCloseReleased()
     CHECK(WaitUntil([&] { return client.CountConnections() == 0; }, 2000ms));
     const auto fds_baseline = CountFds();
 
-    /**
-     * 收口可经句柄独立观察：再次拨号后关闭，同终态；释放后可续拨号。
-     */
+    /* 释放后可续拨号；再次检查同一个 socket 确实关闭。 */
     std::atomic<int> second{-2};
     auto task2 = Task([&] {
         auto res = client.CoDial(address, Until(2000ms));
@@ -239,12 +211,13 @@ void CoDialSuccessCloseReleased()
             second.store(res.error ? res.error.value() : -1);
             return;
         }
-        Connection connection = res.connection.Raw();
-        ReclaimReceipt receipt = res.reclaim;
+        std::shared_ptr<Connection> connection = res.connection.Raw();
+        const SocketIdentity socket(EngineTestAccess::FirstConnectionFd(client));
+        CHECK(socket.IsOpen() && !connection->Released());
         second.store(0);
-        (void)connection.Close();
-        CHECK(WaitUntil([&] { return connection.Released() && receipt.Released(); }, 2000ms));
-        CHECK(connection.Closed());
+        CHECK(!connection->Close());
+        CHECK(WaitUntil([&] { return connection->Released(); }, 2000ms));
+        CHECK(socket.IsClosed() && connection->Closed());
     });
     Get(task2);
     CHECK(second.load() == 0);
@@ -252,7 +225,21 @@ void CoDialSuccessCloseReleased()
     CHECK(WaitUntil([&] { return CountFds() <= fds_baseline; }, 2000ms));
     runner.CloseAndJoin();
     CHECK(!runner.error);
-    std::cout << "codial_success_close_released same_record=ok redial=ok\n";
+    std::cout << "codial_success_close_released fd_released=ok redial=ok\n";
+}
+
+int FindConnectedFd(std::uint16_t port)
+{
+    for (const auto& item : std::filesystem::directory_iterator("/proc/self/fd")) {
+        const int fd = std::stoi(item.path().filename().string());
+        sockaddr_in peer{};
+        socklen_t size = sizeof(peer);
+        if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size) == 0 && peer.sin_family == AF_INET
+            && ntohs(peer.sin_port) == port) {
+            return fd;
+        }
+    }
+    return -1;
 }
 
 void CoDialTimeoutUndelivered()
@@ -271,23 +258,13 @@ void CoDialTimeoutUndelivered()
     EngineTestAccess::SetConnectDeliveryDelay(client, std::chrono::milliseconds(800));
     std::atomic<int> result{-2};
 
-    /**
-     * 跨协程存活，主线程可观察
-     */
-    auto receipt = std::make_shared<ReclaimReceipt>();
     auto task = Task([&] {
         auto res = client.CoDial(address, Until(40ms));
-        *receipt = res.reclaim;
         result.store(res.error.value());
+        CHECK(!res.connection.Valid());
     });
     Get(task);
     CHECK(result.load() == std::make_error_code(std::errc::timed_out).value());
-
-    /**
-     * 阶段屏障：返回后 fd 仍在 owner 交付路径中 → 责任存活、句柄可观察。
-     */
-    CHECK(receipt->Valid());
-    CHECK(!receipt->Released());
 
     /**
      * 阶段证据：TCP 已真实建立（服务端能 accept），但从未交付给调用者。
@@ -297,14 +274,15 @@ void CoDialTimeoutUndelivered()
     NativeSocket accepted = listener.Accept(peer, accept_error);
     CHECK(!accept_error);
     CHECK(accepted.Fd() >= 0);
+    const SocketIdentity socket(FindConnectedFd(address.Port()));
+    CHECK(socket.IsOpen());
     (void)accepted.Close();
 
     /**
-     * 保留句柄可观察最终释放：交付定时器到期 → 无主回收 → close+标记。
+     * 调用方已返回后仍由 net owner 收口未交付操作。
      */
-    CHECK(WaitUntil([&] { return receipt->Released(); }, 3000ms));
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 0; }, 3000ms));
-    CHECK(WaitUntil([&] { return client.CountConnections() == 0; }, 3000ms));
+    CHECK(WaitUntil([&] { return client.CountConnections() == 0 && socket.IsClosed(); }, 3000ms));
 
     /**
      * fd 真实已关：以回收完成后的稳态为基线，正常拨号+关闭须回到基线。
@@ -347,13 +325,8 @@ void DialRefusedReleased()
     CHECK(WaitUntil([&] { return client.Phase() == EnginePhase::Running; }, 3000ms));
     std::atomic<int> result{-2};
 
-    /**
-     * 跨协程存活，主线程可观察
-     */
-    auto receipt = std::make_shared<ReclaimReceipt>();
     auto task = Task([&] {
         auto res = client.CoDial(refused, Until(2000ms));
-        *receipt = res.reclaim;
         result.store(res.error.value());
 
         /**
@@ -366,18 +339,13 @@ void DialRefusedReleased()
     /**
      * 真实拒连错误（ECONNREFUSED），不是等待超时
      */
-    CHECK(result.load() != 0);
-    CHECK(receipt->Valid());
-
-    /**
-     * fd 建立后在 SO_ERROR 真实关闭并收口：owner notify 先于领取返回，已可观察。
-     */
-    CHECK(receipt->Released());
+    CHECK(result.load() == ECONNREFUSED);
+    CHECK(EngineTestAccess::ConnectTableSize(client) == 0);
     CHECK(client.CountConnections() == 0);
     CHECK(EngineTestAccess::FirstConnectionFd(client) == -1);
     runner.CloseAndJoin();
     CHECK(!runner.error);
-    std::cout << "dial_refused_released refused_closed=ok receipt_settled=ok\n";
+    std::cout << "dial_refused_released refused_closed=ok no_connection=ok\n";
 }
 
 void DialPreSubmitRejections()
@@ -391,8 +359,6 @@ void DialPreSubmitRejections()
         EngineTestAccess::ClearConnectInjection(idle);
         auto res = idle.CoDial(Loopback(1), Until(50ms));
         CHECK(res.error == std::make_error_code(std::errc::operation_not_permitted));
-        CHECK(!res.reclaim.Valid());
-        CHECK(res.reclaim.Released());
         CHECK(!res.connection.Valid());
     }
     StartRuntime(2);
@@ -411,25 +377,23 @@ void DialPreSubmitRejections()
     auto post_task = Task([&] {
         auto res = client.CoDial(address, Until(500ms));
         post_result.store(res.error.value());
-        CHECK(!res.reclaim.Valid());
-        CHECK(res.reclaim.Released());
         CHECK(!res.connection.Valid());
     });
     Get(post_task);
     CHECK(post_result.load() == std::make_error_code(std::errc::operation_canceled).value());
     CHECK(EngineTestAccess::ConnectTableSize(client) == 0);
+    CHECK(EngineTestAccess::FirstConnectionFd(client) == -1);
 
     /**
      * 3) 容量零接纳：占位 pending 未建 fd，第二拨号拒绝且句柄无效；
-     * 占位者被 seal 收口后其句柄仍可达释放（主线程观察，不占 S 线程）。
+     * 占位者被 seal 收口后从内部操作表移除（主线程观察，不占 S 线程）。
      */
     EngineTestAccess::SetConnectLimit(client, 1);
     EngineTestAccess::SetConnectStartDelay(client, std::chrono::milliseconds(5000));
     std::atomic<int> first_result{-2};
-    auto first_receipt = std::make_shared<ReclaimReceipt>();
     auto first_task = Task([&] {
         auto res = client.CoDial(address, Until(3000ms));
-        *first_receipt = res.reclaim;
+        CHECK(!res.connection.Valid());
         first_result.store(res.error.value());
     });
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 1; }, 2000ms));
@@ -441,21 +405,14 @@ void DialPreSubmitRejections()
         /**
          * 提交前容量拒绝：无本次责任
          */
-        CHECK(!res.reclaim.Valid());
-        CHECK(res.reclaim.Released());
         CHECK(!res.connection.Valid());
     });
     Get(second_task);
     CHECK(second_result.load() == std::make_error_code(std::errc::no_buffer_space).value());
+    CHECK(EngineTestAccess::FirstConnectionFd(client) == -1);
     runner.CloseAndJoin();
     Get(first_task);
     CHECK(first_result.load() == std::make_error_code(std::errc::operation_canceled).value());
-    CHECK(first_receipt->Valid());
-
-    /**
-     * seal 取消占位（未建 fd）→ 责任即时收口可观察。
-     */
-    CHECK(WaitUntil([&] { return first_receipt->Released(); }, 3000ms));
     CHECK(EngineTestAccess::ConnectTableSize(client) == 0);
     EngineTestAccess::ClearConnectInjection(client);
     CHECK(!runner.error);
@@ -491,26 +448,30 @@ void ReleasedNotBeforePhysicalClose()
             result.store(res.error ? res.error.value() : -1);
             return;
         }
-        Connection connection = res.connection.Raw();
-        ReclaimReceipt receipt = res.reclaim;
+        std::shared_ptr<Connection> connection = res.connection.Raw();
+        const SocketIdentity socket(EngineTestAccess::FirstConnectionFd(client));
+        CHECK(socket.IsOpen());
         result.store(0);
-        (void)connection.Close();
+        CHECK(!connection->Close());
 
         /**
          * 关闭请求先于 owner 推进被屏障挡住：此刻 fd 仍开、责任未收口。
          */
-        CHECK(WaitUntil([&] { return barrier_entered.load(); }, 2000ms));
-        CHECK(EngineTestAccess::FirstConnectionFd(client) >= 0);
-        CHECK(!connection.Released());
-        CHECK(!receipt.Released());
+        try {
+            CHECK(WaitUntil([&] { return barrier_entered.load(); }, 2000ms));
+            CHECK(socket.IsOpen() && !connection->Released());
+        } catch (...) {
+            release_barrier.store(true);
+            throw;
+        }
         release_barrier.store(true);
 
         /**
          * 屏障放行后 owner 关 backend、兑现责任，随后才允许 Released。
          */
-        CHECK(WaitUntil([&] { return connection.Released(); }, 2000ms));
-        CHECK(receipt.Released());
-        CHECK(connection.Closed());
+        CHECK(WaitUntil([&] { return connection->Released(); }, 2000ms));
+        CHECK(socket.IsClosed());
+        CHECK(connection->Closed());
     });
     Get(task);
     CHECK(result.load() == 0);
@@ -532,16 +493,14 @@ void EngineStopReleases()
     CHECK(WaitUntil([&] { return client.Phase() == EnginePhase::Running; }, 3000ms));
     std::atomic<int> delivered_result{-2};
     std::atomic<int> pending_result{-2};
-    auto delivered_connection = std::make_shared<Connection>();
-    auto delivered_receipt = std::make_shared<ReclaimReceipt>();
+    std::shared_ptr<Connection> delivered_connection;
     auto delivered_task = Task([&] {
         auto res = client.CoDial(address, Until(2000ms));
         if (res.error || !res.connection.Valid()) {
             delivered_result.store(res.error ? res.error.value() : -1);
             return;
         }
-        *delivered_connection = res.connection.Raw();
-        *delivered_receipt = res.reclaim;
+        delivered_connection = res.connection.Raw();
         delivered_result.store(0);
 
         /**
@@ -550,16 +509,17 @@ void EngineStopReleases()
      */
     });
     Get(delivered_task);
-    CHECK(delivered_result.load() == 0);
+    CHECK(delivered_result.load() == 0 && delivered_connection);
+    const SocketIdentity socket(EngineTestAccess::FirstConnectionFd(client));
+    CHECK(socket.IsOpen() && !delivered_connection->Released());
 
     /**
      * 已交付连接保活到位后，再制造 5s 占位 pending。
      */
     EngineTestAccess::SetConnectStartDelay(client, std::chrono::milliseconds(5000));
-    auto pending_receipt = std::make_shared<ReclaimReceipt>();
     auto pending_task = Task([&] {
         auto res = client.CoDial(address, Until(3000ms));
-        *pending_receipt = res.reclaim;
+        CHECK(!res.connection.Valid());
         pending_result.store(res.error.value());
     });
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 1; }, 2000ms));
@@ -568,12 +528,12 @@ void EngineStopReleases()
     CHECK(pending_result.load() == std::make_error_code(std::errc::operation_canceled).value());
 
     /**
-     * Engine 收尾后主线程统一观察：已交付连接与未交付占位都可达释放。
+     * Engine 收尾后主线程统一观察：已交付连接释放，未交付操作从内部表移除。
      */
-    CHECK(pending_receipt->Valid());
     CHECK(WaitUntil(
         [&] {
-            return delivered_receipt->Released() && delivered_connection->Released() && pending_receipt->Released();
+            return delivered_connection->Released() && socket.IsClosed()
+                   && EngineTestAccess::ConnectTableSize(client) == 0;
         },
         3000ms));
     CHECK(client.Phase() == EnginePhase::Stopped);
@@ -598,12 +558,7 @@ void DriverFailedReleases()
     auto task = Task([&] {
         auto res = client.CoDial(address, Until(3000ms));
         result.store(res.error.value());
-        CHECK(res.reclaim.Valid());
-
-        /**
-         * driver 中止 → 控制域封口解绑，占位责任必须可达释放。
-         */
-        CHECK(WaitUntil([&] { return res.reclaim.Released(); }, 3000ms));
+        CHECK(!res.connection.Valid());
     });
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 1; }, 2000ms));
     CHECK(!EngineTestAccess::InjectDriverFailure(client));
@@ -625,27 +580,9 @@ void DriverFailedReleases()
     std::cout << "driver_failed_releases aborted_pending_settled=ok\n";
 }
 
-/**
- * 最后一次独立审查的真实 fd 反例：按远端端口锁定 fd，再用 inode 排除复用。
- */
-int FindConnectedFd(std::uint16_t port)
-{
-    for (const auto& item : std::filesystem::directory_iterator("/proc/self/fd")) {
-        const int fd = std::stoi(item.path().filename().string());
-        sockaddr_in peer{};
-        socklen_t size = sizeof(peer);
-        if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size) == 0 && peer.sin_family == AF_INET
-            && ntohs(peer.sin_port) == port) {
-            return fd;
-        }
-    }
-    return -1;
-}
-
 void DriverFailedWithLiveFd()
 {
     StartRuntime(2);
-    unsigned violations = 0;
     for (unsigned round = 0; round != 32; ++round) {
         Address address;
         auto listener = MakeListener(address);
@@ -654,15 +591,14 @@ void DriverFailedWithLiveFd()
         EngineRunner runner(client, ClientConfig());
         CHECK(WaitUntil([&] { return client.Phase() == EnginePhase::Running; }, 3000ms));
         EngineTestAccess::SetConnectDeliveryDelay(client, 5000ms);
-        ReclaimReceipt receipt;
         std::error_code dial_error;
         auto task = Task([&] {
             auto res = client.CoDial(address, Until(50ms));
-            receipt = res.reclaim;
             dial_error = res.error;
+            CHECK(!res.connection.Valid());
         });
         Get(task);
-        CHECK(dial_error == std::errc::timed_out && receipt.Valid() && !receipt.Released());
+        CHECK(dial_error == std::errc::timed_out);
         std::error_code error;
         Address remote;
         auto accepted = listener.Accept(remote, error);
@@ -671,40 +607,29 @@ void DriverFailedWithLiveFd()
          * 真实 TCP 已完成，不是无 fd 的占位计时器。
          */
         CHECK(!error && accepted.Fd() >= 0);
-        const int fd = FindConnectedFd(address.Port());
-        struct stat before{};
-        CHECK(fd >= 0 && ::fstat(fd, &before) == 0);
-        std::atomic<bool> marked{false}, premature{false};
+        const SocketIdentity socket(FindConnectedFd(address.Port()));
+        CHECK(socket.IsOpen());
+        std::atomic<bool> closed{false};
         std::thread observer([&] {
             const auto deadline = std::chrono::steady_clock::now() + 3s;
-            while (!receipt.Released() && std::chrono::steady_clock::now() < deadline) {
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (socket.IsClosed()) {
+                    closed = true;
+                    return;
+                }
                 std::this_thread::yield();
-            }
-            if (receipt.Released()) {
-                struct stat at_release{};
-                premature = ::fstat(fd, &at_release) == 0 && at_release.st_ino == before.st_ino;
-                marked = true;
             }
         });
         CHECK(!EngineTestAccess::InjectDriverFailure(client));
         runner.CloseAndJoin();
         observer.join();
-        CHECK(marked && runner.error && client.Phase() == EnginePhase::Stopped);
+        CHECK(closed && runner.error && client.Phase() == EnginePhase::Stopped);
         CHECK(client.CountConnections() == 0 && EngineTestAccess::ConnectTableSize(client) == 0);
-        if (premature) {
-            ++violations;
-        }
-        std::cout << "driver_fd round=" << round << " fd_open_at_first_released=" << premature.load() << '\n';
+        std::cout << "driver_fd round=" << round << " closed_after_timeout=" << closed.load() << '\n';
         CHECK(!accepted.Close() && !listener.Close());
-        CHECK(WaitUntil(
-            [&] {
-                struct stat after{};
-                return ::fstat(fd, &after) != 0 || after.st_ino != before.st_ino;
-            },
-            3000ms));
+        CHECK(WaitUntil([&] { return socket.IsClosed(); }, 3000ms));
     }
-    std::cout << "driver_fd premature_released_total=" << violations << "/32\n";
-    CHECK(violations == 0);
+    std::cout << "driver_fd all_rounds_closed=ok\n";
 }
 
 int RunCases(int argc, char** argv)
@@ -712,8 +637,8 @@ int RunCases(int argc, char** argv)
     try {
         CHECK(argc == 2);
         const std::string test = argv[1];
-        if (test == "receipt_invalid_default") {
-            ReceiptInvalidDefault();
+        if (test == "connection_without_socket") {
+            ConnectionWithoutSocket();
         } else if (test == "codial_success_close_released") {
             CoDialSuccessCloseReleased();
         } else if (test == "codial_timeout_undelivered") {

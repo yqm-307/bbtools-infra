@@ -41,13 +41,11 @@
  * 样本与内存有界：不存 per-request 数据，无逐帧 stdout；conn 任务用活动计数器
  * （condvar）记账，不积累历史 future 容器。
  */
-#include <bbt/infra/net/ConnectionResult.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/Error.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
-#include <bbt/infra/net/detail/ReceiveRing.hpp>
-#include <bbt/infra/net/detail/TestAccess.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -241,7 +239,7 @@ struct RawEchoHandler : RawHandler {
         /**
          * 身份：防 Id 复用后误删后继 slot
          */
-        Connection connection;
+        std::shared_ptr<Connection> connection;
 
         /**
          * 下一帧期望 seq（帧序完整性）
@@ -272,7 +270,7 @@ struct RawEchoHandler : RawHandler {
      */
     std::map<std::uint64_t, std::shared_ptr<Slot>> eof_pending;
 
-    void OnAccept(Connection connection) override
+    void OnAccept(std::shared_ptr<Connection> connection) override
     {
         g_metrics.accepted.fetch_add(1);
         {
@@ -282,26 +280,27 @@ struct RawEchoHandler : RawHandler {
         auto slot = std::make_shared<Slot>();
 
         /**
-         * 保留连接句柄的共享寿命，经测试值观察比对状态身份，避免 Id 复用误删后继 slot。
+         * 保留连接句柄的共享寿命：对象身份以 shared_ptr 指针比对，
+         * 避免 Id 复用后误删后继 slot。
          */
         slot->connection = connection;
         std::lock_guard<std::mutex> lk(mu);
 
         /**
          * Id 可复用：同 id 旧连接的 slot 可能仍在表（其 OnClose 未到达）——
-         * 直接覆盖是对的，旧连接的数据面已终态；旧 OnClose 到达时按 state 识别。
+         * 直接覆盖是对的，旧连接的数据面已终态；旧 OnClose 到达时按对象身份识别。
          */
-        parsers[connection.Id()] = std::move(slot);
+        parsers[connection->Id()] = std::move(slot);
     }
 
     /**
      * 尽力发 pending 头部（FIFO，遇容量满停）。false=对端终态/真实写错（调用方
      * 收尾 RequestClose）。调用方持 slot->mu；用 front() 引用发送避免移动丢失。
      */
-    bool FlushPending(Connection& connection, Slot& slot)
+    bool FlushPending(const std::shared_ptr<Connection>& connection, Slot& slot)
     {
         while (!slot.pending.empty()) {
-            const auto err = connection.AsyncWrite(slot.pending.front());
+            const auto err = connection->AsyncWrite(slot.pending.front());
             if (!err) {
                 g_metrics.bytes_out.fetch_add(slot.pending.front().size());
                 slot.pending.pop_front();
@@ -331,16 +330,16 @@ struct RawEchoHandler : RawHandler {
      * EOF 收尾：读终态后 pending 已空（或 FlushPending 排空）→ RequestClose；
      * 仍有待发 → 登记 eof_pending 由 OnWrite 排空后关。调用方持 slot->mu。
      */
-    void CloseOrDefer(Connection& connection, std::shared_ptr<Slot>& slot)
+    void CloseOrDefer(const std::shared_ptr<Connection>& connection, std::shared_ptr<Slot>& slot)
     {
         if (!slot->pending.empty()) {
             std::lock_guard<std::mutex> lk(mu);
-            eof_pending[connection.Id()] = slot;
+            eof_pending[connection->Id()] = slot;
             return;
         }
         if (!slot->close_requested) {
             slot->close_requested = true;
-            (void)connection.Close();
+            (void)connection->Close();
         }
     }
 
@@ -382,12 +381,12 @@ struct RawEchoHandler : RawHandler {
         return true;
     }
 
-    void OnRead(Connection connection) override
+    void OnRead(std::shared_ptr<Connection> connection) override
     {
         std::shared_ptr<Slot> slot;
         {
             std::lock_guard<std::mutex> lk(mu);
-            const auto it = parsers.find(connection.Id());
+            const auto it = parsers.find(connection->Id());
             if (it == parsers.end())
                 return;
             slot = it->second;
@@ -396,7 +395,7 @@ struct RawEchoHandler : RawHandler {
         bool terminal = false;
         for (;;) {
             std::string data;
-            const auto result = connection.TryRead(data);
+            const auto result = connection->TryRead(data);
             if (result.status == ReadStatus::Ok) {
                 if (data.empty())
 
@@ -407,7 +406,7 @@ struct RawEchoHandler : RawHandler {
                 g_metrics.bytes_in.fetch_add(data.size());
                 if (!DrainToPending(*slot, data.data(), data.size())) {
                     slot->close_requested = true;
-                    (void)connection.Close();
+                    (void)connection->Close();
                     return;
                 }
                 continue;
@@ -438,7 +437,7 @@ struct RawEchoHandler : RawHandler {
          */
         if (!FlushPending(connection, *slot)) {
             slot->close_requested = true;
-            (void)connection.Close();
+            (void)connection->Close();
             return;
         }
 
@@ -450,7 +449,7 @@ struct RawEchoHandler : RawHandler {
             CloseOrDefer(connection, slot);
     }
 
-    void OnWrite(Connection connection, WriteResult) override
+    void OnWrite(std::shared_ptr<Connection> connection, WriteResult) override
     {
 
         /**
@@ -459,7 +458,7 @@ struct RawEchoHandler : RawHandler {
         std::shared_ptr<Slot> slot;
         {
             std::lock_guard<std::mutex> lk(mu);
-            const auto it = parsers.find(connection.Id());
+            const auto it = parsers.find(connection->Id());
             if (it == parsers.end())
                 return;
             slot = it->second;
@@ -467,32 +466,31 @@ struct RawEchoHandler : RawHandler {
         std::lock_guard<std::mutex> data_lk(slot->mu);
         if (!FlushPending(connection, *slot)) {
             slot->close_requested = true;
-            (void)connection.Close();
+            (void)connection->Close();
             return;
         }
         if (slot->eof && slot->pending.empty() && !slot->close_requested) {
             slot->close_requested = true;
             {
                 std::lock_guard<std::mutex> lk(mu);
-                eof_pending.erase(connection.Id());
+                eof_pending.erase(connection->Id());
             }
-            (void)connection.Close();
+            (void)connection->Close();
         }
     }
 
-    void OnClose(Connection connection, std::error_code) override
+    void OnClose(std::shared_ptr<Connection> connection, std::error_code) override
     {
         std::lock_guard<std::mutex> lk(mu);
-        const auto it = parsers.find(connection.Id());
+        const auto it = parsers.find(connection->Id());
 
         /**
-         * Id 复用：迟到的 OnClose 只删属于自己 state 的 slot——同 id 已有新连接
+         * Id 复用：迟到的 OnClose 只删属于自己对象的 slot——同 id 已有新连接
          * 登记时，表中 slot 属于新连接，不得擦除（否则新连接 OnRead 提前返回，
          * echo 永远不到 → 对端 3s 超时，conns 负载尾部稳定丢 clients 个连接）。
+         * 对象身份以 shared_ptr 指针比对。
          */
-        if (it != parsers.end()
-            && ConnectionTestAccess::Inspect(it->second->connection).identity
-                   == ConnectionTestAccess::Inspect(connection).identity) {
+        if (it != parsers.end() && it->second->connection.get() == connection.get()) {
 
             /**
              * 丢弃未发出的 echo（对端已走）；如实计数不静默。
@@ -503,10 +501,8 @@ struct RawEchoHandler : RawHandler {
             }
             parsers.erase(it);
         }
-        const auto eit = eof_pending.find(connection.Id());
-        if (eit != eof_pending.end()
-            && ConnectionTestAccess::Inspect(eit->second->connection).identity
-                   == ConnectionTestAccess::Inspect(connection).identity) {
+        const auto eit = eof_pending.find(connection->Id());
+        if (eit != eof_pending.end() && eit->second->connection.get() == connection.get()) {
             eof_pending.erase(eit);
         }
         {
@@ -520,7 +516,7 @@ struct RawEchoHandler : RawHandler {
 /**
  * ---------------- co 模式：协程 echo 循环（read-timeout 周期复查 g_stop） ----------------
  */
-void CoServeConnection(Connection connection)
+void CoServeConnection(std::shared_ptr<Connection> connection)
 {
     {
         std::lock_guard<std::mutex> lk(g_active_mu);
@@ -538,16 +534,16 @@ void CoServeConnection(Connection connection)
 
     FrameParser parser;
     std::uint64_t expected_seq = 0;
-    CoTcpConnection co_conn{connection};
+    TcpConnectionHandle co_conn{connection};
     for (;;) {
         if (g_stop.load()) {
-            (void)connection.Close();
+            (void)connection->Close();
             return;
         }
         std::string data;
         bbt::coroutine::WaitOptions opts;
         opts.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_read_timeout_ms);
-        auto [read_data, read_error] = co_conn.Read(opts);
+        auto [read_data, read_error] = co_conn.CoRead(opts);
         if (bool(read_error) && read_error == std::make_error_code(std::errc::timed_out)) {
             continue;
         }
@@ -558,12 +554,12 @@ void CoServeConnection(Connection connection)
              * 产品契约：EOF 不关闭写侧——本协程的顺序 Write 在读到 EOF 前
              * 已全部终态，此处 RequestClose 是连接释放的唯一发起方。
              */
-            (void)connection.Close();
+            (void)connection->Close();
             return;
         }
         if (bool(read_error)) {
             g_metrics.errors.fetch_add(1);
-            (void)connection.Close();
+            (void)connection->Close();
             return;
         }
         read_data.AppendTo(data);
@@ -571,7 +567,7 @@ void CoServeConnection(Connection connection)
         if (!parser.Feed(data.data(), data.size())) {
             g_metrics.frames_bad.fetch_add(1);
             g_metrics.errors.fetch_add(1);
-            (void)connection.Close();
+            (void)connection->Close();
             return;
         }
         bool close_after = false;
@@ -583,23 +579,23 @@ void CoServeConnection(Connection connection)
              */
             if (parser.seq() != expected_seq) {
                 g_metrics.seq_bad.fetch_add(1);
-                (void)connection.Close();
+                (void)connection->Close();
                 return;
             }
             ++expected_seq;
             if (parser.kind() == kKindData && !parser.VerifyCurrent(frame)) {
                 g_metrics.frames_bad.fetch_add(1);
                 g_metrics.errors.fetch_add(1);
-                (void)connection.Close();
+                (void)connection->Close();
                 return;
             }
             bbt::coroutine::WaitOptions wopts;
             wopts.deadline = std::chrono::steady_clock::now() + 5000ms;
-            const auto [sent, werr] = co_conn.Write(frame, wopts);
+            const auto [sent, werr] = co_conn.CoWrite(frame, wopts);
             if (werr || sent != frame.size()) {
                 if (werr == make_error_code(NetErrc::Closed) || werr == make_error_code(NetErrc::Eof)) {
                     ++g_write_closed;
-                    (void)connection.Close();
+                    (void)connection->Close();
 
                     /**
                      * 对端先关：良性拆除，不计 errors
@@ -607,7 +603,7 @@ void CoServeConnection(Connection connection)
                     return;
                 }
                 g_metrics.errors.fetch_add(1);
-                (void)connection.Close();
+                (void)connection->Close();
                 return;
             }
             g_metrics.bytes_out.fetch_add(frame.size());
@@ -624,7 +620,7 @@ void CoServeConnection(Connection connection)
          * （上一轮 Read 的对端 EOF 路径同样显式关——EOF 不触发写侧关闭。）
          */
         if (close_after) {
-            (void)connection.Close();
+            (void)connection->Close();
             return;
         }
     }
@@ -765,7 +761,7 @@ int RunServer(int argc, char** argv)
                         continue;
                     if (res.error)
                         break;
-                    const Connection c = res.connection.Raw();
+                    const std::shared_ptr<Connection> c = res.connection.Raw();
                     g_metrics.accepted.fetch_add(1);
                     TrackTaskBegin();
                     // bbt-lint: ignore-next-line coroutine-sugar -- explicit 64 KiB stack; bbtco has no stack-size form

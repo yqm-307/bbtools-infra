@@ -21,7 +21,7 @@ result<void> Close(const CloseOptions& options = {});
 |---|---|---|
 | 封口 | 不再接纳，首因已发布 | 后续操作返回 Closed；CloseReason 只读 |
 | 用户责任结算 | 既有责任写终态、结果已发布或明确放弃 | Graceful 成功及模块责任谓词 |
-| 物理回收 | 本对象连接、监听、worker 或 lease 已真实释放 | Close(wait_release=true) 成功、Released()/ReclaimReceipt、Engine Run 返回后确认 Stopped |
+| 物理回收 | 本对象连接、监听、worker 或 lease 已真实释放 | Close(wait_release=true) 成功、已交付连接的 Released()/IsReleased()、Engine Run 返回后确认 Stopped |
 
 三者不可互相替代。非等待 Immediate 成功只说明关闭动作已提交；Graceful 成功也不独立证明 fd/worker 已释放。超时不得清台账冒充回收。
 
@@ -40,10 +40,29 @@ result<void> Close(const CloseOptions& options = {});
 | net::IAcceptor / net::TcpServer | 提供 Accept、StopAccepting 与 AcceptingStopped；不承载 CloseOptions、执行域状态或协议关闭原因 | 停止接纳并回收未交付责任；不关闭已交付连接；协议服务以 AcceptingStopped 和自身任务状态确认收口 |
 | MCP stdio transport | 已接纳请求写终态、输出队列及 writer 当前帧均结算 | reader/writer 退出、sink 卸载、O_NONBLOCK 还原；Co/native |
 | mongo::MongoClient | 不提供独立的 Graceful 阶段 | `Immediate` 封口；`wait_release=true` 等 native finalizer 完成 worker 退出、join、lease 归还；Co/native 等信号，不在 Co worker join |
-| net::Connection / ICoConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 wait_release，等待限 Co；非等待任意线程 |
+| net::Connection / net::IConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 `wait_release`；`IConnection` 的逻辑关闭等待见下表。等待限受管协程，非等待可从任意合法域发起 |
 | net::Engine | 无业务 drain，不支持 Graceful | Close 只支持 Immediate、不等待。Run 返回后以 Stopped 确认回收，仍为 Closing 则按[宿主契约](native-lifecycle-seam-contract.md#4-关闭与回收)重试 |
 
 net 返回 `std::error_code`，协议 adapter 返回 `result<void>`；不强行合并错误层。连接 `Close(options, native_reason)` 保留原生首因；连接和 Engine 在副作用前拒绝任何显式 `options.reason`（即使消息为空），返回 `invalid_argument`。Engine 无业务排空或独立 runner；`wait_release` 与现有「主任务完成才关闭宿主」存在自依赖，因此在副作用前明确拒绝该参数，不创建 reaper/runner 或隐式等待 HostGate。此能力限制须由集成方独立确认，不能把 Engine 非等待成功当作物理回收。
+
+要求物理记账的 adapter 使用 `net::DialAccess::Connect(ISource&, Address const&, WaitOptions const&, PhysicalDialBudget const&)`。来源必须通过 `IPhysicalDialSource::ConnectPhysical(Address const&, WaitOptions const&, PhysicalDialReservation)` 显式接管 move-only 预留，并在成功结果中提供真实 owner `Connection` 的 `transport`。`SupportsTransportHandoff()` 是 TLS 拨号前的能力门，返回 false 时不发起内层拨号。TCP/TLS 与显式实现该 capability 的包装器沿调用链转交预留。普通 `ISource::Connect` 保持原二元结果和行为。
+
+未交付时，预留到 net owner 实际回收才归还；失败只返回错误和空连接。物理 capability 的最外层成功交棒通过 `PhysicalDialResult::reservation` 明确归还，连接物理状态仍由 `IConnection::IsReleased()` 确认。没有 capability 的自定义来源仍可用于普通 Connect，要求物理保证的 adapter 则在拨号前拒绝，不推断包装器归属。
+
+测试可通过 detail `EngineTestAccess::ArmFault(engine, FaultPoint::ConnectOwnerAllocation)` 在 owner 已取得连接 fd、尚未构造并登记 `Connection` 时注入一次 `std::bad_alloc`。该点只匹配出站 `ConnectOp`，由 `AdoptFdOnOwner` 的同一异常出口关闭 fd、发布一次失败并完成 pending 回收，accept 不消费此故障。
+
+### TCP/TLS 连接：一次调用指定是否等待
+
+`IConnection` 不单独暴露 `WaitClosed` 成员。请求者和观察者都使用 `Close(options)`，但不能因为观察者在等，就替它发起关闭：
+
+| 调用 | 发起关闭？ | 成功返回说明什么？ |
+|---|---|---|
+| `conn.Close()` | 是 | 已请求封口，不等终态 |
+| `conn.Close(net::ConnectionCloseOptions::WaitClosed(wait))` | 是 | 已观察到逻辑关闭；无需先 `Close()` 再等待 |
+| `conn.Close(net::ConnectionCloseOptions::ObserveClosed(wait))` | 否 | 已观察到其他调用方或 owner 导致的逻辑关闭；超时不封口，不改首因 |
+| `conn.Close(options)`，其中 `options.wait_release = true` | 是 | 在原有有限绝对期限内确认底层资源已回收 |
+
+同一次主动调用等待超时或取消，不撤回已发出的关闭请求。`IsClosed()` 仍是不挂起、无副作用的状态采样；逻辑关闭不等价于物理回收。上述连接专用选项不改变 HTTP、RPC、Redis 等上层模块的关闭合同。
 
 旧 `legacy client` 与 `mongo::Collection` 保留各自的 `Close()` / `IsClosed()`，不是 owner 的第二条控制面。旧客户端仅在原生宿主等待已发布资源的物理回收，集合句柄只封自己的接纳；以各自头文件的执行域和状态承诺为准。socket `Shutdown` 是读写半关闭，不释放 fd，不替换为 Close。
 

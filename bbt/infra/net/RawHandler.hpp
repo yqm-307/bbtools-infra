@@ -1,5 +1,4 @@
 #pragma once
-#include <bbt/infra/net/ReclaimReceipt.hpp>
 
 /**
  * @file RawHandler.hpp
@@ -53,7 +52,7 @@ public:
     /**
      * @brief 连接被 owner 接纳并登记后交付稳定句柄；不会自动创建业务协程。
      */
-    virtual void OnAccept(Connection connection) { (void)connection; }
+    virtual void OnAccept(std::shared_ptr<Connection> connection) { (void)connection; }
 
     /**
      * @brief 非阻塞建连的终态，成功或失败恰好交付一次。
@@ -61,7 +60,7 @@ public:
      * 失败时 connection 无效、error 非零。operation 与 AsyncConnect 返回的操作身份相同，
      * 成功和失败都可据此关联。
      */
-    virtual void OnConnect(Connection connection, std::error_code error, std::uint64_t operation)
+    virtual void OnConnect(std::shared_ptr<Connection> connection, std::error_code error, std::uint64_t operation)
     {
         (void)connection;
         (void)error;
@@ -71,12 +70,12 @@ public:
     /**
      * @brief 只是通知，提示复查同一接收 ring 与持久读状态。多次通知可以合并，它不是数据快照。
      */
-    virtual void OnRead(Connection connection) { (void)connection; }
+    virtual void OnRead(std::shared_ptr<Connection> connection) { (void)connection; }
 
     /**
      * @brief 每个已接纳操作恰好交付一次终态。在状态发布之后、锁外、非递归地调用。
      */
-    virtual void OnWrite(Connection connection, WriteResult result)
+    virtual void OnWrite(std::shared_ptr<Connection> connection, WriteResult result)
     {
         (void)connection;
         (void)result;
@@ -87,10 +86,10 @@ public:
      *
      * reason 是 owner 发布的关闭原因。本回调只证明 fd 已关闭，并不代表本连接的全部责任已清理：
      * raw 回调或 Co 等待者可能仍在进行。物理出账的事实以 Connection::Released() 为准；
-     * 带句柄 CoDial 则以 ReclaimReceipt::Released() 为准。不得在本回调内把它当作已真。
+     * 已交付连接以 Connection::Released() 为准。不得在本回调内把它当作已真。
      * driver 进入 Failed 时冻结收口，不调用本回调。
      */
-    virtual void OnClose(Connection connection, std::error_code reason)
+    virtual void OnClose(std::shared_ptr<Connection> connection, std::error_code reason)
     {
         (void)connection;
         (void)reason;

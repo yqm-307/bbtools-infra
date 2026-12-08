@@ -25,9 +25,9 @@ using namespace std::chrono_literals;
 
 namespace {
 
-void FinishInbound(ServerState& server, const net::ICoConnection* connection)
+void FinishInbound(ServerState& server, const net::IConnection* connection)
 {
-    std::shared_ptr<net::ICoConnection> abandoned;
+    std::shared_ptr<net::IConnection> abandoned;
     {
         std::lock_guard<std::mutex> lock(server.mu);
         abandoned = server.handshakes.at(connection).conn;
@@ -64,15 +64,13 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
             bbtco_sleep(10);
             continue;
         }
-        auto accepted = server->acceptor->Accept();
-        if (accepted.error) {
+        auto [accept_error, accepted] = server->acceptor->Accept();
+        if (accept_error) {
 
             /**
-             * TLS 对端握手失败只消耗当前已接纳连接。有效回收凭据说明
-             * listener 仍正常工作，下一轮必须继续接纳新对端。
+             * TLS 对端握手失败只消耗当前已接纳连接，下一轮继续接纳新对端。
              */
-            if (accepted.reclaim.Valid()
-                && (accepted.error == std::errc::protocol_error || accepted.error == std::errc::timed_out)) {
+            if (accept_error == std::errc::protocol_error || accept_error == std::errc::timed_out) {
                 continue;
             }
 
@@ -93,7 +91,7 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
             exit_loop();
             return;
         }
-        const auto* connection = accepted.connection.get();
+        const auto* connection = accepted.get();
         bool reject;
         {
             std::lock_guard<std::mutex> lock(server->mu);
@@ -102,17 +100,17 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
                      || server->links.size() + server->handshakes.size() >= server->options.MaxConnections();
             if (!reject) {
                 try {
-                    server->handshakes.emplace(connection, ServerState::Handshake{accepted.connection});
+                    server->handshakes.emplace(connection, ServerState::Handshake{accepted});
                 } catch (...) {
                     reject = true;
                 }
             }
             if (reject) {
-                server->rejected_accept = accepted.connection;
+                server->rejected_accept = accepted;
             }
         }
         if (reject) {
-            (void)accepted.connection->Close();
+            (void)accepted->Close();
             continue;
         }
         bool registered = false;
@@ -121,7 +119,7 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
             // NOLINTNEXTLINE(coroutine-sugar) -- inbound task needs the explicit 128 KiB stack
             g_scheduler->RegistCoroutineTask(
                 128 * 1024,
-                [weak, conn = accepted.connection] {
+                [weak, conn = accepted] {
                     if (auto server = weak.lock()) {
                         try {
                             detail::ServeInbound(server, conn);
@@ -157,7 +155,7 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
 void detail::SessionOwnerSeal(const std::shared_ptr<SessionOwnerState>& owner, Error reason) noexcept
 {
     std::vector<std::shared_ptr<SessionCore>> sessions;
-    std::vector<std::shared_ptr<net::ICoConnection>> handshakes;
+    std::vector<std::shared_ptr<net::IConnection>> handshakes;
     std::vector<std::shared_ptr<SessionOwnerState::Establishing::Completion>> completions;
     {
         std::lock_guard<std::mutex> lock(owner->mu);
@@ -562,7 +560,7 @@ void detail::ServerStopAccepting(const std::shared_ptr<ServerState>& state) noex
 void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason) noexcept
 {
     std::vector<std::shared_ptr<SessionCore>> links;
-    std::vector<std::shared_ptr<net::ICoConnection>> handshakes;
+    std::vector<std::shared_ptr<net::IConnection>> handshakes;
     std::shared_ptr<AdmissionQueue> queue;
     {
         std::lock_guard<std::mutex> lock(state->mu);

@@ -8,9 +8,9 @@
  * 进程退出经 bbt_net_test::RunTestProcessExit 收口（同 tests/net 其它 runtime
  * 用例）：每 case 业务资源在 _Exit 前已显式 close/join，不把 OS 代清当证据。
  */
-#include <bbt/infra/net/CoTcpConnection.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
@@ -218,12 +218,12 @@ static EngineConfig ClientConfig()
 struct NullHandler : RawHandler {};
 
 struct EchoHandler : RawHandler {
-    void OnRead(Connection connection) override
+    void OnRead(std::shared_ptr<Connection> connection) override
     {
         std::string data;
-        auto result = connection.TryRead(data);
+        auto result = connection->TryRead(data);
         if (result.status == ReadStatus::Ok && !data.empty()) {
-            connection.AsyncWrite(data);
+            (void)connection->AsyncWrite(data);
         }
     }
 };
@@ -250,7 +250,7 @@ void StopRunningDeliveredConnRW()
      */
     std::atomic<bool> accepted_ready{false};
     std::atomic<int> accept_result{-2};
-    auto accepted_connection = std::make_shared<Connection>();
+    auto accepted_connection = std::make_shared<std::shared_ptr<Connection>>();
     auto task = Task([&] {
         auto res = engine.CoAccept(Until(5000ms));
         accept_result.store(res.error ? res.error.value() : 0);
@@ -277,15 +277,15 @@ void StopRunningDeliveredConnRW()
      */
     std::atomic<int> rw_result{-2};
     auto rw_task = Task([&] {
-        CoTcpConnection co_conn{*accepted_connection};
+        TcpConnectionHandle co_conn{*accepted_connection};
         std::string data;
-        auto [read_data, read_error] = co_conn.Read(Until(5000ms));
+        auto [read_data, read_error] = co_conn.CoRead(Until(5000ms));
         if (bool(read_error) || read_data.CopyTo() != "ping") {
             rw_result.store(read_error ? read_error.value() : -1);
             return;
         }
         data = read_data.CopyTo();
-        auto report = co_conn.Write(data, Until(3000ms));
+        auto report = co_conn.CoWrite(data, Until(3000ms));
         if (std::get<1>(report)) {
             rw_result.store(std::get<1>(report) ? std::get<1>(report).value() : -2);
             return;
@@ -320,7 +320,7 @@ void StopRunningDeliveredConnRW()
         },
         3000ms));
 
-    (void)accepted_connection->Close();
+    (void)(*accepted_connection)->Close();
     CHECK(!client.Close());
     runner.CloseAndJoin();
     CHECK(!runner.error);
@@ -349,7 +349,7 @@ void StopWakesCoAcceptWaiters()
     std::atomic<bool> waiter_registered{false};
     EngineTestAccess::SetAcceptWaiterHook(engine, [&] { waiter_registered = true; });
     std::atomic<int> result{-2};
-    Connection out;
+    std::shared_ptr<Connection> out;
     auto task = Task([&] {
         auto res = engine.CoAccept(Until(5000ms));
         result.store(res.error ? res.error.value() : -1);
@@ -365,7 +365,7 @@ void StopWakesCoAcceptWaiters()
     /**
      * out 未被覆盖
      */
-    CHECK(!out.Valid());
+    CHECK(!out);
     CHECK(WaitUntil([&] { return engine.AcceptingStopped(); }, 5000ms));
     CHECK(PortRefused(addresses[0]));
     runner.CloseAndJoin();
@@ -391,7 +391,7 @@ void StopLateCoAcceptRejected()
         CHECK(idle.AcceptingStopped());
         CHECK(idle.Phase() == EnginePhase::Idle);
         std::atomic<int> co_result{-2};
-        Connection co_out;
+        std::shared_ptr<Connection> co_out;
         auto task = Task([&] {
             auto res = idle.CoAccept(Until(1000ms));
             co_result.store(res.error ? res.error.value() : -1);
@@ -401,7 +401,7 @@ void StopLateCoAcceptRejected()
         });
         Get(task);
         CHECK(co_result.load() == static_cast<int>(std::errc::operation_not_permitted));
-        CHECK(!co_out.Valid());
+        CHECK(!co_out);
         EngineRunner runner(idle, ServerConfig(address));
         CHECK(WaitUntil([&] { return runner.returned.load(); }, 5000ms));
         runner.CloseAndJoin();
@@ -429,7 +429,7 @@ void StopLateCoAcceptRejected()
         engine.RequestStopAccepting();
         CHECK(WaitUntil([&] { return engine.AcceptingStopped(); }, 5000ms));
         std::atomic<int> co_result{-2};
-        Connection co_out;
+        std::shared_ptr<Connection> co_out;
         auto task = Task([&] {
             auto res = engine.CoAccept(Until(1000ms));
             co_result.store(res.error ? res.error.value() : -1);
@@ -439,7 +439,7 @@ void StopLateCoAcceptRejected()
         });
         Get(task);
         CHECK(co_result.load() == static_cast<int>(std::errc::operation_canceled));
-        CHECK(!co_out.Valid());
+        CHECK(!co_out);
         runner.CloseAndJoin();
         CHECK(!runner.error);
         CHECK(engine.Phase() == EnginePhase::Stopped);
@@ -496,7 +496,7 @@ void StopClientOnlyDialContinues(bool before_run = false)
     CHECK(client.AcceptingStopped());
 
     std::atomic<int> dial_result{-2}, exchange_result{-2};
-    Connection connection;
+    std::shared_ptr<Connection> connection;
     auto task = Task([&] {
         auto res = client.CoDial(address, Until(3000ms));
         dial_result.store(res.error ? res.error.value() : 0);
@@ -504,15 +504,15 @@ void StopClientOnlyDialContinues(bool before_run = false)
             return;
         }
         connection = res.connection.Raw();
-        CoTcpConnection co_conn{connection};
-        auto report = co_conn.Write("ping", Until(3000ms));
+        TcpConnectionHandle co_conn{connection};
+        auto report = co_conn.CoWrite("ping", Until(3000ms));
         if (std::get<1>(report)) {
             exchange_result.store(-1);
             return;
         }
         std::string response;
         while (response.size() < 4) {
-            auto [read_data, read_error] = co_conn.Read(Until(3000ms));
+            auto [read_data, read_error] = co_conn.CoRead(Until(3000ms));
             if (bool(read_error) || read_data.Empty()) {
                 exchange_result.store(-1);
                 return;
@@ -556,7 +556,7 @@ void StopClientOnlyDialContinues(bool before_run = false)
         3000ms));
     Get(task);
     CHECK(dial_result.load() == 0 && exchange_result.load() == 0);
-    (void)connection.Close();
+    (void)connection->Close();
     CHECK(!peer.Close() && !listener.Close());
     runner.CloseAndJoin();
     CHECK(!runner.error && client.Phase() == EnginePhase::Stopped);

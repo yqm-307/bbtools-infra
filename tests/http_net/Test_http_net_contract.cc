@@ -845,7 +845,7 @@ void LeaseOwnership()
     });
     CHECK(WaitUntil([&] { return early->IsClosed(); }));
     CHECK(empty());
-    std::shared_ptr<net::ICoConnection> exceptional;
+    std::shared_ptr<net::IConnection> exceptional;
     bool caught = false;
     try {
         host.Call([&] {

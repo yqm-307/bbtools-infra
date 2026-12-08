@@ -11,7 +11,7 @@
  *   - HTTP 4xx/5xx 是有效 Response（不是错误）；result 错误只表达传输/排队/
  *     装配失败。错误码沿用 bbt::infra::ErrorCode。
  *   - 编解码用 Beast；网络只经 bbt::infra::net 协程成员接口（ISource::Connect、
- *     ICoConnection::Read/Write），不触碰 Asio socket/native fd/net detail。
+ *     IConnection::CoRead/CoWrite），不触碰 Asio socket/native fd/net detail。
  *
  * 支持范围（未实现能力不得在注释或接口上暗示）：
  *   - 支持：GET/POST/Request（任意方法）、raw body、base_url/默认与请求级
