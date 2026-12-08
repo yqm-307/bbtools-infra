@@ -19,6 +19,7 @@
  * 本文件除公共头外只经 detail/TestAccess、detail/CoInternal、detail/EngineTestAccess
  * 注入交错与内部状态；这些接缝不回到公共面，也不被公共 consumer 引用。
  */
+#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/IConnection.hpp>
@@ -1426,7 +1427,7 @@ static void ConnectFailureCleanup()
 
     /**
      * 1) 等待对象建立失败 → not_enough_memory；同 Engine 仍可正常建连，且失败
-     * 退出路径不遗留 fd（首轮含 Asio 上下文惰性建立，故按"轮次间不增长"判定）。
+     * 退出路径不遗留 fd。
      */
     {
         Engine client{std::shared_ptr<RawHandler>()};
@@ -1434,6 +1435,37 @@ static void ConnectFailureCleanup()
         EngineRunner runner(client, ClientConfig());
         CHECK(WaitUntil([&] { return client.Phase() == EnginePhase::Running; }, 3000ms));
         EngineTestAccess::SetConnectDeliveryDelay(client, std::chrono::milliseconds(200));
+        auto wait_for_cleanup = [&] {
+            CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 0; }, 3000ms));
+            CHECK(WaitUntil([&] { return EngineTestAccess::ConnectionCount(client) == 0; }, 3000ms));
+        };
+
+        /**
+         * ClientConfig 只启动一个 reactor。先走完拨号和延迟交付，避免失败轮的
+         * 取消时机决定 Asio 惰性 fd 是否已创建；物理回收后才采样。
+         */
+        auto warmup_task = Task([&] {
+            auto res = client.CoDial(address, Until(3000ms));
+            CHECK(!res.error && res.connection.Valid());
+            auto options = bbt::infra::CloseOptions::Immediate();
+            options.wait_release = true;
+            options.deadline = Until(3000ms).deadline;
+            CHECK(!res.connection.Close(options));
+            CHECK(res.connection.IsReleased());
+        });
+        Get(warmup_task);
+        wait_for_cleanup();
+        {
+
+            /* 取走预热连接占用的 backlog；对端 fd 也必须在采样前关闭。 */
+            Address peer;
+            std::error_code error;
+            auto accepted = listener.Accept(peer, error);
+            CHECK(!error && accepted.Fd() >= 0);
+            CHECK(!accepted.Close());
+        }
+        const auto fds_baseline = CountFds();
+
         auto fail_cycle = [&] {
             EngineTestAccess::FailNextConnectWaiterCreateOnce(client);
             std::atomic<int> value{-2};
@@ -1444,21 +1476,12 @@ static void ConnectFailureCleanup()
             /**
              * 未交付路径必须归还 claim/连接责任：表项回收、连接回收。
              */
-            CHECK(WaitUntil([&] { return EngineTestAccess::ConnectTableSize(client) == 0; }, 3000ms));
-            CHECK(WaitUntil([&] { return EngineTestAccess::ConnectionCount(client) == 0; }, 3000ms));
+            wait_for_cleanup();
+            CHECK(WaitUntil([&] { return CountFds() <= fds_baseline; }, 3000ms));
         };
 
-        /**
-         * 首轮：含上下文惰性 fd
-         */
         fail_cycle();
-        const auto fds_after_first = CountFds();
-
-        /**
-         * 次轮：fd 不得增长
-         */
         fail_cycle();
-        CHECK(WaitUntil([&] { return CountFds() <= fds_after_first; }, 3000ms));
         std::atomic<int> recovered{-2};
         auto recovered_task = Task([&] {
             auto res = client.CoDial(address, Until(3000ms));

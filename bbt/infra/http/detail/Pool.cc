@@ -265,7 +265,14 @@ PoolStats ConnectionPool::Stats() const noexcept
             ++stats.idle;
             break;
         case Entry::Phase::Dialing:
-            ++stats.dialing;
+
+            /**
+             * 立即关闭后迟到的连接只能退役；内部仍保留 Dialing，直到拨号方交回条目。
+             */
+            if (state->phase == Phase::Closed)
+                ++stats.retiring;
+            else
+                ++stats.dialing;
             break;
         case Entry::Phase::Retiring:
             ++stats.retiring;
