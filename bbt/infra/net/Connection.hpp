@@ -21,7 +21,6 @@ class RawHandler;
 class ReceiveRing;
 class WaitSet;
 class TestHooks;
-struct ReclaimRecord;
 struct ConnectionSocket;
 struct WriteResult;
 
@@ -134,7 +133,6 @@ private:
         std::size_t outbound,
         std::size_t max_ops,
         std::shared_ptr<std::atomic<bool>> sealed,
-        std::shared_ptr<ReclaimRecord> record,
         std::shared_ptr<TestHooks> hooks,
         std::weak_ptr<Reactor> owner,
         std::unique_ptr<ConnectionSocket> socket,
@@ -185,7 +183,7 @@ private:
     const std::uint64_t m_id;
     const std::weak_ptr<Reactor> m_owner;
     const std::shared_ptr<TestHooks> m_testHooks;
-    const std::shared_ptr<ReclaimRecord> m_owner_released;
+    std::atomic<bool> m_owner_released;
     const std::shared_ptr<std::atomic<bool>> m_service_sealed;
     std::unique_ptr<WaitSet> m_waiters;
     std::unique_ptr<ReceiveRing> m_receive;

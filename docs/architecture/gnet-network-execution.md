@@ -220,12 +220,9 @@ C++17、`bbt::infra::net`、Boost 优先及现有构建目标保持，不新增�
 - 投递失败不等于 fd 已关：停止请求保持可达，由控制域有界节拍重交原 owner；driver Failed 的最终停止依据同步解绑后的显式关闭，不依赖清容器或异步捕获析构。`LocalAddresses` 是本代启动后的绑定快照，不是仍在监听的凭据。
 - 对应回归为 `net.stop_*`（真实地址拒连、停止后双向收发、启动前/重复/并发停止、启动竞态、driver Failed、未交付交接回收、停止唤醒 `CoAccept` 等待者）与 `net.reclaim_*` 用例。
 
-低层 `Engine::TcpResult::reclaim` 与角色层 `ConnectionResult::reclaim`（均为 `net::ReclaimReceipt`，值语义、默认无效）和 `Connection::Released()` 让「一次提交的物理 socket 责任」可观察，替代以逻辑 `Closed()` 或进程计数近似记账的做法：
+未交付的拨号由 net owner 关闭 socket 并移除操作；失败不返回连接或回收凭据。成功交付后，通过 `Connection::Released()`（角色层 `IConnection::IsReleased()`）观察物理回收。
 
-- 无效句柄（默认构造）：`Valid()=false`、`Released()=true`，没有已提交责任。提交未接纳（执行域、Idle、容量、投递失败等）句柄保持无效。
-- 有效句柄 `Released()=false`：本次建连/物理 socket 责任仍存活（排队、建连中、已连接未交付、已交付未物理收口）；`Released()=true` 表示 fd 已真实关闭且 owner 资源责任清理完毕。
-- 回收凭据只随成功交付的连接返回。`error` 非空时 `connection` 与 `reclaim` 都为空或无效，未交付的拨号与接纳责任继续由 net owner 内部管理。句柄只观察已交付连接的物理回收，不等待、不取消、不收回；寿命不延长 socket/Engine，不与 Engine 成环。
-- 内部责任流：共享释放记录（`detail/ReclaimRecord`）在拨号提交前预分配，接管 fd 时交给同一 `Connection` 实体。owner 或同步解绑后的控制域销毁 descriptor、清理该连接的责任后才确认 `Released`，不等业务丢弃最后一个引用。未交付操作的记录只在 net 内部使用，失败结果不会把它传播给调用方。
+真实连接的释放标志初始为 `false`。owner 关闭 fd 并执行 `OnClose`，回调退出并完成收尾后才发布 `true`；driver 同步解绑后则由控制域完成收尾并发布。逻辑关闭或 fd 已关都不能代替这次发布，发布也不必等业务放下最后一个连接引用。
 
 ## 8.2 测试进程退出约定与已知限制
 

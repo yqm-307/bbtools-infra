@@ -26,11 +26,6 @@ class Buffer;
 class Engine;
 
 /**
- * detail：物理回收共享释放记录
- */
-struct ReclaimRecord;
-
-/**
  * 统一执行域 gate：复用上游无创建查询 GetLocalCoroutineId，
  * 与 ICoObject::RequireCoroutine 判定同源。不为检查构造 CoObject、不缓存 TLS、
  * 不创建 Processer。非法域返回 operation_not_permitted。
@@ -68,13 +63,8 @@ struct CoAccess {
 
     /**
      * 提交：只用于无 handler 的 Engine（否则 operation_not_supported 且零提交）。
-     * reclaim 非空时由 Reactor 在 fd 物理回收后结算。
      */
-    static std::error_code SubmitConnect(
-        Engine& engine,
-        const Address& address,
-        std::uint64_t& out_connect_id,
-        const std::shared_ptr<ReclaimRecord>& reclaim = {});
+    static std::error_code SubmitConnect(Engine& engine, const Address& address, std::uint64_t& out_connect_id);
 
     /**
      * 领取：成功才写 out；任何未交付失败都由内部归还 claim 并让 owner 回收 fd。

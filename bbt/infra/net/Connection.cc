@@ -102,7 +102,6 @@ Connection::Connection(
     std::size_t outbound,
     std::size_t max_ops,
     std::shared_ptr<std::atomic<bool>> sealed,
-    std::shared_ptr<ReclaimRecord> record,
     std::shared_ptr<TestHooks> hooks,
     std::weak_ptr<Reactor> owner,
     std::unique_ptr<ConnectionSocket> socket,
@@ -110,7 +109,7 @@ Connection::Connection(
     : m_id(id)
     , m_owner(std::move(owner))
     , m_testHooks(std::move(hooks))
-    , m_owner_released(std::move(record))
+    , m_owner_released(!socket)
     , m_service_sealed(std::move(sealed))
     , m_waiters(std::make_unique<WaitSet>())
     , m_receive(std::make_unique<ReceiveRing>(inbound, *m_waiters, m_testHooks, this))
@@ -132,7 +131,7 @@ std::uint64_t Connection::Id() const noexcept
 
 bool Connection::Released() const noexcept
 {
-    return m_owner_released->Released();
+    return m_owner_released.load(std::memory_order_acquire);
 }
 
 bool Connection::Closed() const
@@ -686,7 +685,7 @@ void Connection::ShutdownOwner(std::error_code reason)
         owner->SafeHandler([&] { handler->OnClose(shared_from_this(), reason); });
     if (fault(FaultPoint::PublishOwnerReleased))
         return;
-    m_owner_released->ConfirmReleased();
+    m_owner_released.store(true, std::memory_order_release);
 }
 
 void Connection::CancelControl()
@@ -697,7 +696,7 @@ void Connection::CancelControl()
     m_observedFd.store(-1);
     PublishClose(m_shutdownReason.value_or(std::make_error_code(std::errc::operation_canceled)), false);
     m_handler.reset();
-    m_owner_released->ConfirmReleased();
+    m_owner_released.store(true, std::memory_order_release);
 }
 
 void Connection::PumpOwner()

@@ -174,12 +174,7 @@ private:
 
 class ConnectOp : public std::enable_shared_from_this<ConnectOp> {
 public:
-    ConnectOp(
-        std::uint64_t id,
-        std::weak_ptr<Reactor> owner,
-        std::shared_ptr<ReclaimRecord> record,
-        bool awaitable,
-        const std::shared_ptr<TestHooks>& hooks);
+    ConnectOp(std::uint64_t id, std::weak_ptr<Reactor> owner, bool awaitable, const std::shared_ptr<TestHooks>& hooks);
 
     std::uint64_t Id() const noexcept { return m_id; }
 
@@ -212,8 +207,7 @@ private:
 
     std::atomic<bool> m_cancel_requested{false};
 
-    /* 仅 owner 访问，driver 解绑后由控制域接手。成功接管 fd 时将回执交给 Connection。 */
-    std::shared_ptr<ReclaimRecord> m_reclaim;
+    /* 仅 owner 访问，driver 同步解绑后由控制域接手。 */
     std::unique_ptr<TcpWait> m_descriptor;
     std::unique_ptr<asio::steady_timer> m_timer;
     FdHandle m_delivery_fd;
@@ -276,11 +270,7 @@ public:
         std::vector<std::uint64_t>& sub_owners) const;
     result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& options);
     std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
-    std::error_code StartConnect(
-        const Address& address,
-        std::shared_ptr<ConnectOp>& out,
-        bool awaitable,
-        const std::shared_ptr<ReclaimRecord>& reclaim = {});
+    std::error_code StartConnect(const Address& address, std::shared_ptr<ConnectOp>& out, bool awaitable);
 
     std::shared_ptr<RawHandler> Handler() const { return handler; }
 

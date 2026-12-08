@@ -94,11 +94,6 @@ struct EngineConfig {
  */
 struct EngineImpl;
 
-/**
- * detail：物理回收共享释放记录，带句柄 CoDial 内部传递
- */
-struct ReclaimRecord;
-
 class EngineTestAccess;
 struct CoAccess;
 

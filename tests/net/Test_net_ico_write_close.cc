@@ -716,7 +716,7 @@ static void StatusProjection()
 
     /**
      * fixture 连接无 owner、无 socket 责任：released=true 从创建起为真，
-     * 与 closed=false 可合法共存（ReclaimRecord(true) 同一真源）。
+     * 与 closed=false 可合法共存。
      */
     {
         auto fixture = ConnectionTestAccess::Make(12, 4096, 4096, 8, nullptr);

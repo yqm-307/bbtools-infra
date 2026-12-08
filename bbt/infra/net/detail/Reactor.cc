@@ -40,7 +40,6 @@
 #include <bbt/infra/net/detail/DriverBinder.hpp>
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
-#include <bbt/infra/net/detail/ReclaimRecord.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
@@ -456,18 +455,12 @@ void Reactor::AdoptFdOnOwner(
     }
     const std::uint64_t id = m_impl->NextConnectionId();
 
-    /**
-     * 责任转交：带句柄 CoDial 的记录原样随连接转入 owner 责任（不提前标释放）；
-     * accept/raw 连接另建活跃记录供 Connection::Released() 观察。
-     */
-    auto owner_record = op && op->m_reclaim ? op->m_reclaim : std::make_shared<ReclaimRecord>(false);
     auto connection = std::shared_ptr<Connection>(new Connection(
         id,
         m_impl->Options().max_inbound_bytes,
         m_impl->Options().max_outbound_bytes,
         m_impl->Options().max_pending_events,
         m_impl->SealToken(),
-        std::move(owner_record),
         m_impl->Hooks(),
         weak_from_this(),
         std::make_unique<ConnectionSocket>(std::move(descriptor)),
@@ -655,7 +648,6 @@ void Reactor::DeliverConnectOnOwner(FdHandle fd, const std::shared_ptr<ConnectOp
 
 void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::error_code error)
 {
-    MarkReclaimReleased(op->m_reclaim);
     auto handler = m_impl->Handler();
     if (handler) {
 
@@ -940,7 +932,7 @@ std::error_code Reactor::FinalizeControl()
     m_listeners.clear();
 
     /**
-     * 已解绑的回调可能仍持有 ConnectOp。回收 fd 后才能发布释放回执。
+     * 已解绑的回调可能仍持有 ConnectOp，不能靠操作析构来关闭 fd。
      */
     decltype(m_connects) connects;
     {
@@ -953,7 +945,6 @@ std::error_code Reactor::FinalizeControl()
         op.m_timer.reset();
         op.m_descriptor.reset();
         (void)op.m_delivery_fd.Close();
-        MarkReclaimReleased(op.m_reclaim);
         op.Seal(true);
     }
     // 同步解绑后由控制域独占收口。每条连接实际关闭后才移除登记。

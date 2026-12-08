@@ -40,7 +40,6 @@
 #include <bbt/infra/net/detail/DriverBinder.hpp>
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
-#include <bbt/infra/net/detail/ReclaimRecord.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
@@ -178,21 +177,16 @@ Engine::TcpResult Engine::CoDial(const Address& address, const bbt::coroutine::W
     TcpResult result;
 
     /**
-     * gate 先于提交：非法域不创建责任记录、
-     * 不产生任何提交副作用，reclaim 保持无效（Released()=true，无责任）。
+     * gate 先于提交：非法域不产生拨号副作用。
      */
     if (const auto gate = RequireCoroutineContext()) {
         result.error = gate;
         return result;
     }
 
-    /* 记录由 net owner 持有到本次操作收口。成功交付后记录转入 Connection。 */
-    auto record = std::make_shared<ReclaimRecord>(false);
     std::shared_ptr<ConnectOp> op;
-    if (const auto error = m_impl->StartConnect(address, op, true, record)) {
-        record->ConfirmReleased();
+    if (const auto error = m_impl->StartConnect(address, op, true)) {
         result.error = error;
-
         return result;
     }
     m_impl->InvokeHook(HookPoint::AfterDialSubmitBeforeAttach);

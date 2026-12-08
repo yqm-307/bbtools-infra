@@ -8,7 +8,6 @@
 #include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/net/Error.hpp>
 #include <bbt/infra/net/detail/EngineState.hpp>
-#include <bbt/infra/net/detail/ReclaimRecord.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/detail/TestHooks.hpp>
@@ -106,14 +105,10 @@ std::error_code CoAccess::WaitClosed(std::shared_ptr<Connection> connection, con
     return connection ? connection->WaitClosed(options) : std::error_code{};
 }
 
-std::error_code CoAccess::SubmitConnect(
-    Engine& engine,
-    const Address& address,
-    std::uint64_t& out_connect_id,
-    const std::shared_ptr<ReclaimRecord>& reclaim)
+std::error_code CoAccess::SubmitConnect(Engine& engine, const Address& address, std::uint64_t& out_connect_id)
 {
     std::shared_ptr<ConnectOp> op;
-    if (auto error = engine.m_impl->StartConnect(address, op, true, reclaim)) {
+    if (auto error = engine.m_impl->StartConnect(address, op, true)) {
         return error;
     }
     out_connect_id = op->Id();

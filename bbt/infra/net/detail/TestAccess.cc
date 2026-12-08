@@ -20,8 +20,8 @@ std::shared_ptr<Connection> ConnectionTestAccess::Make(
     std::size_t max_ops,
     std::shared_ptr<TestHooks> hooks)
 {
-    return std::shared_ptr<Connection>(new Connection(
-        id, inbound, outbound, max_ops, {}, std::make_shared<ReclaimRecord>(true), std::move(hooks), {}, {}, {}));
+    return std::shared_ptr<Connection>(
+        new Connection(id, inbound, outbound, max_ops, {}, std::move(hooks), {}, {}, {}));
 }
 
 ReadResult ConnectionTestAccess::Receive(const std::shared_ptr<Connection>& connection, int fd, std::size_t budget)

@@ -41,7 +41,6 @@
 #include <bbt/infra/net/detail/DriverBinder.hpp>
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
-#include <bbt/infra/net/detail/ReclaimRecord.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
@@ -200,16 +199,6 @@ void EngineImpl::ClearConnectInjectionForTest()
 }
 
 constexpr std::size_t kMaxConnectOps = 1024;
-
-/**
- * 建连责任收口：仅在各真实 close 点（或确认无 fd 创建）之后调用；幂等。
- */
-void MarkReclaimReleased(const std::shared_ptr<ReclaimRecord>& record)
-{
-    if (record) {
-        record->ConfirmReleased();
-    }
-}
 
 void DetailNoteHandlerError(EngineImpl* impl)
 {
@@ -541,14 +530,12 @@ std::shared_ptr<Reactor> ReactorSet::Select(
 ConnectOp::ConnectOp(
     std::uint64_t id,
     std::weak_ptr<Reactor> owner,
-    std::shared_ptr<ReclaimRecord> record,
     bool awaitable,
     const std::shared_ptr<TestHooks>& hooks)
     : m_id(id)
     , m_reactor(std::move(owner))
     , m_testHooks(hooks)
     , m_receive_pending(awaitable)
-    , m_reclaim(std::move(record))
 {
 }
 
@@ -569,11 +556,6 @@ void ConnectOp::AuthorizeDelivery()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_owner_delivering = true;
-
-    /**
-     * Connection 已接管 fd。此后的物理回收只由连接发布。
-     */
-    m_reclaim.reset();
 }
 
 ConnectTestSnapshot ConnectOp::InspectForTest()
@@ -1833,11 +1815,7 @@ void EngineImpl::TryPostAcceptStop(const std::shared_ptr<Reactor>& main)
     }
 }
 
-std::error_code EngineImpl::StartConnect(
-    const Address& address,
-    std::shared_ptr<ConnectOp>& out,
-    bool awaitable,
-    const std::shared_ptr<ReclaimRecord>& reclaim)
+std::error_code EngineImpl::StartConnect(const Address& address, std::shared_ptr<ConnectOp>& out, bool awaitable)
 {
     if (awaitable == (handler != nullptr)) {
         return std::make_error_code(std::errc::operation_not_supported);
@@ -1861,7 +1839,7 @@ std::error_code EngineImpl::StartConnect(
         if (connect_count.load() >= connect_limit) {
             return std::make_error_code(std::errc::no_buffer_space);
         }
-        op = std::make_shared<ConnectOp>(next_connect_id++, reactor, reclaim, awaitable, test_hooks);
+        op = std::make_shared<ConnectOp>(next_connect_id++, reactor, awaitable, test_hooks);
 
         /**
          * 先登记再提交。封口必须看见已接纳但尚未执行到 owner 的操作。
@@ -1873,7 +1851,6 @@ std::error_code EngineImpl::StartConnect(
     auto impl = shared_from_this();
     if (TakeFault(FaultPoint::ConnectPost)
         || !reactor->TryPost([impl, reactor, address, op] { reactor->BeginConnectOnOwner(address, op); })) {
-        MarkReclaimReleased(reclaim);
         reactor->RemoveConnect(op->Id());
         return std::make_error_code(std::errc::operation_canceled);
     }
