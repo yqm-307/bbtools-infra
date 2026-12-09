@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-09",
+  "commit": "62d93a79fc0483ad6fa50128ca67fb3d5233af37",
+  "base": "846aa387fc62bf599a8db77e40349aa7505d45db",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-0da59149)",
+  "summary": "已确认 pub 指针对齐 main。集成差异仅含 docs-check 入口与既有审查票据；触发条件、权限、凭据策略和 result 依赖未变。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "正式独立复核通过。集成快照上的 actionlint、新旧文档检查入口和 16 项回归通过；远端 CI 不属于本票证明范围。",
+    "evidence": {
+      "reviewer": "Hermes independent reviewer (sa-0-0da59149)",
+      "scope": "deleg_c15439d1 核验原 head 846aa387 到候选树 208f9308b260bdb6f2d462ff162ca801226f91c4，以及 main 0b0a606 到集成树 c695ebda5fd25e68aef9e19c09f32afc46b8a4b3 的完整差异，核对审查包与验证日志。"
+    }
+  }]
+}
