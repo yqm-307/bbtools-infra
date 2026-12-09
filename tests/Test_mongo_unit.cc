@@ -1765,6 +1765,51 @@ BOOST_AUTO_TEST_CASE(t_owner_rejects_graceful_close_without_side_effect)
     BOOST_CHECK(db->IsClosed());
 }
 
+BOOST_AUTO_TEST_CASE(t_owner_close_waits_for_claimed_outcome_publication)
+{
+    EnsureCloseOptionsRuntime();
+    auto db = NewOwner(MakeRtCfg(1, 4, 1500));
+    auto rt = RuntimeOf(db);
+    auto op = std::make_shared<mongo_detail::MongoOp>(
+        rt, mongo_detail::MongoTarget{}, mongo_detail::MongoOp::Kind::FindOne, EmptyDoc(), Document{});
+    auto signal = bbt::coroutine::sync::CoWaiter::Create();
+    BOOST_REQUIRE(signal);
+    mongo_detail::MongoOpPublicationTest::SetSignal(*op, std::move(signal));
+
+    /**
+     * 停在完成者已认领、结果尚未发布的窗口；后端已完成但等待者还不能读取 outcome。
+     */
+    BOOST_REQUIRE(mongo_detail::MongoOpPublicationTest::Claim(*op));
+    BOOST_REQUIRE(rt->RegisterOp(op));
+    mongo_detail::MongoOpPublicationTest::SetDone(*op);
+    op->MaybeUnregister();
+
+    auto first_close = db->Close(
+        bbt::infra::CloseOptions{
+            bbt::infra::CloseMode::Immediate,
+            true,
+            {},
+            std::chrono::steady_clock::now() + std::chrono::milliseconds{50}});
+    BOOST_REQUIRE(!first_close);
+    BOOST_CHECK(first_close.error().code == ErrorCode::TimedOut);
+    BOOST_CHECK(!mongo_detail::MongoOpPublicationTest::HasOutcome(*op));
+    BOOST_CHECK(!op->IsPublished());
+    BOOST_CHECK(!db->IsClosed());
+
+    /**
+     * 迟到发布只交付一次结果；发布后同一关闭请求可以完成真实物理收口。
+     */
+    mongo_detail::MongoOpPublicationTest::Publish(*op);
+    BOOST_CHECK(mongo_detail::MongoOpPublicationTest::HasSuccessfulOutcome(*op));
+    BOOST_CHECK(op->IsPublished());
+    BOOST_REQUIRE(db->Close(
+        bbt::infra::CloseOptions{
+            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    BOOST_CHECK(db->IsClosed());
+    BOOST_CHECK_EQUAL(rt->QueuedOpsForTest(), 0);
+    BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
+}
+
 BOOST_AUTO_TEST_CASE(t_owner_close_immediate_keeps_driver_thread)
 {
     EnsureCloseOptionsRuntime();

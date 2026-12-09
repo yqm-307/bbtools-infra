@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-09",
+  "commit": "0c9acd38a7e0fe33b60759808d15d4826220c9e8",
+  "base": "0b0a606b56642bcb77f7de57bbea7bfb73c058a8",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-118af2a7)",
+  "summary": "Issue #160 的 Mongo 发布交错回归测试经独立审查通过。改动仅为测试文件，覆盖已认领未发布窗口、关闭超时、一次发布和物理收口。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "确认测试使用当前 Immediate + wait_release 契约，不恢复旧 Graceful/WaitStopped 接口；对象保活、m_ops 注册、超时与发布后的物理收口断言成立。",
+    "evidence": {
+      "reviewer": "Hermes independent reviewer (sa-0-118af2a7)",
+      "scope": "相对 0b0a606 的完整代码提交 0c9acd38a7e0fe33b60759808d15d4826220c9e8；候选树 73c8a1d5 已核对。覆盖 tests/Test_mongo_unit.cc 的 45 行新增测试。未验证远端 CI。"
+    }
+  }]
+}
