@@ -1,15 +1,23 @@
+add_executable(Test_redis_net_tls Test_redis_net_tls.cc)
+target_link_libraries(Test_redis_net_tls PRIVATE bbt::infra_redis_net bbt_infra_tls_test_support)
+add_test(NAME redis.net.tls_roundtrip COMMAND Test_redis_net_tls)
+set_tests_properties(redis.net.tls_roundtrip PROPERTIES TIMEOUT 20 LABELS "unit;tls")
+
 add_executable(Test_redis_net_contract Test_redis_net_contract.cc)
-target_link_libraries(Test_redis_net_contract PRIVATE bbt::infra_redis_net hiredis::hiredis)
+# The sibling net directories' PRIVATE OpenSSL imports are not visible here.
+find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL)
+target_link_libraries(Test_redis_net_contract PRIVATE bbt::infra_redis_net hiredis::hiredis OpenSSL::SSL)
 target_compile_options(Test_redis_net_contract PRIVATE -Wall -Wextra -Wpedantic)
 # 仅测试可执行文件观察 hiredis reader 寿命/分帧和注入 Feed 失败；无公共测试 API。
 target_link_options(Test_redis_net_contract PRIVATE
     -Wl,--wrap=redisReaderCreate -Wl,--wrap=redisReaderFree
-    -Wl,--wrap=redisReaderGetReply -Wl,--wrap=redisReaderFeed)
+    -Wl,--wrap=redisReaderGetReply -Wl,--wrap=redisReaderFeed
+    -Wl,--wrap=sendmsg)
 foreach(_case connect_failure_owned seal_during_connect_start close_invalidates_immediately close_idempotent
         close_during_connect close_pending_command_once handle_destroy_late_callback
         shared_engine_isolation host_drain_no_residue set_get_remote_error
         fragmented_reply unknown_disconnect framing_and_faults operation_settlement
-        pool_connect pool_basic_commands pool_concurrent pool_overloaded pool_close
+        pool_connect pool_basic_commands pool_concurrent pool_overloaded pool_close pool_close_undelivered_dial
         pool_stages pool_wait_exits pool_wait_windows pool_repair_waiter pool_connect_rollback
         session_single_lease session_pool_handoff session_retire_and_repair session_pipeline_wire
         raw_session_execute typed_family_live typed_family_settlement typed_family_blocking
@@ -20,7 +28,10 @@ foreach(_case connect_failure_owned seal_during_connect_start close_invalidates_
         transaction_exec_disconnect transaction_exec_timeout transaction_exec_cancel transaction_exec_close
         set_options_contract expire_ttl_contract incr_family_contract hash_contract
         handshake_auth_select pool_new_commands pool_handshake_auth hgetall_protocol_faults
-        close_during_handshake lazy_command_argument_ownership close_options)
+        close_during_handshake lazy_command_argument_ownership close_options
+        session_select_no_cross_borrow session_auth_no_cross_borrow
+        pipeline_framing_break_zero_write pipeline_truncated_write_items pipeline_close_options_admission
+        resp3_typed_live resp3_attribute_projection)
     add_test(NAME redis.net.${_case} COMMAND Test_redis_net_contract ${_case})
     set_tests_properties(redis.net.${_case} PROPERTIES TIMEOUT 30 LABELS "unit")
 endforeach()
@@ -48,6 +59,15 @@ set_tests_properties(redis.net.transaction_normal redis.net.transaction_watch_ab
 set_tests_properties(redis.net.set_get_remote_error redis.net.close_invalidates_immediately redis.net.close_during_connect redis.net.framing_and_faults redis.net.close_idempotent redis.net.shared_engine_isolation redis.net.host_drain_no_residue redis.net.pool_connect redis.net.pool_basic_commands redis.net.pool_concurrent redis.net.pool_overloaded redis.net.pool_close redis.net.set_options_contract redis.net.expire_ttl_contract redis.net.incr_family_contract redis.net.hash_contract redis.net.handshake_auth_select redis.net.pool_new_commands redis.net.pool_handshake_auth PROPERTIES LABELS "live")
 
 set_tests_properties(redis.net.typed_family_live redis.net.pubsub_live PROPERTIES LABELS "live")
+set_tests_properties(redis.net.session_select_no_cross_borrow redis.net.session_auth_no_cross_borrow
+    redis.net.resp3_typed_live PROPERTIES LABELS "live")
+
+add_test(NAME redis.net.pool_options_legacy_compile COMMAND ${CMAKE_COMMAND}
+    "-DCXX=${CMAKE_CXX_COMPILER}"
+    "-DINCLUDES=${CMAKE_CURRENT_BINARY_DIR}/async-includes.txt"
+    "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/PoolOptionsLegacyCompile.cc"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/PoolOptionsLegacyCompile.cmake")
+set_tests_properties(redis.net.pool_options_legacy_compile PROPERTIES TIMEOUT 60 LABELS "unit")
 
 find_program(BBT_SENTINEL_BASH_EXECUTABLE NAMES bash REQUIRED)
 add_test(NAME redis.net.sentinel_topology COMMAND "${BBT_SENTINEL_BASH_EXECUTABLE}"
@@ -55,30 +75,18 @@ add_test(NAME redis.net.sentinel_topology COMMAND "${BBT_SENTINEL_BASH_EXECUTABL
 add_test(NAME redis.net.sentinel_discovery_failure COMMAND "${BBT_SENTINEL_BASH_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/run-sentinel-case.sh" "" "${CMAKE_CURRENT_BINARY_DIR}" "$<TARGET_FILE:Test_redis_net_contract>" sentinel_discovery_failure)
 set_tests_properties(redis.net.sentinel_topology redis.net.sentinel_discovery_failure PROPERTIES TIMEOUT 30 LABELS "live;sentinel")
+add_test(NAME redis.net.sentinel_stale_handoff COMMAND Test_redis_net_contract sentinel_stale_handoff)
+set_tests_properties(redis.net.sentinel_stale_handoff PROPERTIES TIMEOUT 30 LABELS "unit;sentinel")
 
-if(BBT_INFRA_REDIS_TLS)
-    find_program(BBT_OPENSSL_TEST_EXECUTABLE NAMES openssl HINTS "${BBT_OPENSSL_PREFIX}/bin")
-    if(NOT BBT_OPENSSL_TEST_EXECUTABLE)
-        message(FATAL_ERROR "Redis TLS loopback tests require the openssl CLI to generate ephemeral certificates")
-    endif()
-    target_compile_definitions(Test_redis_net_contract PRIVATE BBT_INFRA_REDIS_TLS)
-    target_link_libraries(Test_redis_net_contract PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-    foreach(_case valid_sni ip_san bad_ca bad_hostname client_auth client_untrusted client_missing invalid_config
-            timeout cancel close pool_repair redaction partial_write)
-        add_test(NAME redis.net.tls_${_case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-tls-case.sh"
-            "${BBT_OPENSSL_TEST_EXECUTABLE}" "${CMAKE_CURRENT_BINARY_DIR}" $<TARGET_FILE:Test_redis_net_contract> tls_${_case})
-        set_tests_properties(redis.net.tls_${_case} PROPERTIES TIMEOUT 30 LABELS "unit;tls")
-    endforeach()
-    find_program(_redis_tls_live_server NAMES redis-server)
-    find_program(_redis_tls_live_cli NAMES redis-cli)
-    find_program(_redis_tls_live_python NAMES python3)
-    if(_redis_tls_live_server AND _redis_tls_live_cli AND _redis_tls_live_python)
-        add_test(NAME redis.net.tls_live COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-tls-case.sh"
-            "${BBT_OPENSSL_TEST_EXECUTABLE}" "${CMAKE_CURRENT_BINARY_DIR}" $<TARGET_FILE:Test_redis_net_contract>
-            tls_live "${_redis_tls_live_server}" "${_redis_tls_live_cli}" "${_redis_tls_live_python}")
-        set_tests_properties(redis.net.tls_live PROPERTIES TIMEOUT 30 LABELS "live;tls")
-    endif()
-else()
-    add_test(NAME redis.net.tls_unavailable COMMAND Test_redis_net_contract tls_unavailable)
-    set_tests_properties(redis.net.tls_unavailable PROPERTIES TIMEOUT 30 LABELS "unit;tls")
-endif()
+find_program(BBT_OPENSSL_TEST_EXECUTABLE NAMES openssl REQUIRED)
+foreach(_case valid_sni ip_san bad_ca bad_hostname client_auth client_untrusted client_missing invalid_config
+        timeout cancel close pool_repair redaction partial_write key_update)
+    add_test(NAME redis.net.tls_${_case} COMMAND "${BBT_SENTINEL_BASH_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/run-tls-case.sh" "${BBT_OPENSSL_TEST_EXECUTABLE}"
+        "${CMAKE_CURRENT_BINARY_DIR}" $<TARGET_FILE:Test_redis_net_contract> tls_${_case})
+    set_tests_properties(redis.net.tls_${_case} PROPERTIES TIMEOUT 30 LABELS "unit;tls")
+endforeach()
+add_test(NAME redis.net.tls_live COMMAND "${BBT_SENTINEL_BASH_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/run-tls-case.sh" "${BBT_OPENSSL_TEST_EXECUTABLE}"
+    "${CMAKE_CURRENT_BINARY_DIR}" $<TARGET_FILE:Test_redis_net_contract> tls_live redis-server redis-cli python3)
+set_tests_properties(redis.net.tls_live PROPERTIES TIMEOUT 30 LABELS "live;tls")

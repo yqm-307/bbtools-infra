@@ -25,7 +25,7 @@ namespace bbt::infra::redis {
  * 等待入口要求协程域并经 bbt_co_await 消费，保留 result、deadline、
  * RemoteError 与 OutcomeUnknown 语义，不隐式重放命令。
  * 并发额度由实现决定：单连接竞争立即拒绝，池可按配置有界等待。
- * Close 不关闭共享 Engine，也不证明在途任务或物理连接已排空。
+ * Close 不关闭 source 背后的共享网络执行域，也不证明在途任务或物理连接已排空。
  * 装配、握手参数、池容量和未来集群拓扑不属于接口。
  */
 class IRedisCli {
@@ -146,8 +146,7 @@ public:
     /**
      * @brief HGETALL：field/value 对按服务端顺序。
      *
-     * 嵌套数组、奇数元素、nil 元素、元素或字节超 detail::kMaxArrayElements/kMaxArrayBytes
-     * 时退役连接，命令为 OutcomeUnknown（cause=ProtocolError）。
+     * 不符合回复形状或解码预算时返回 ProtocolError，并退役当前连接。
      */
     virtual bbt_co_async(result<HashEntries>) HGetAll(std::string_view key, const CallOptions& options) = 0;
 

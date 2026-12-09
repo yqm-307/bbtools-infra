@@ -38,6 +38,9 @@ make_certificates() {
 # A generation error is observable but its OpenSSL output may include paths or subjects.
 (make_certificates) >/dev/null 2>&1 || { printf '%s\n' 'TLS fixture certificate generation failed' >&2; exit 1; }
 if [[ $4 == tls_live ]]; then
+    for tool in "$5" "$6" "$7"; do
+        command -v "$tool" >/dev/null || { printf 'Missing Redis TLS live fixture tool: %s\n' "$tool" >&2; exit 1; }
+    done
     # The only TCP listener is ephemeral loopback TLS; use the private Unix socket for readiness.
     port=$("$7" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     "$5" --bind 127.0.0.1 --port 0 --tls-port "$port" --tls-protocols TLSv1.2 --tls-auth-clients yes \

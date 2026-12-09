@@ -326,203 +326,201 @@ std::uint64_t AdmissionQueue::BytesQueued(std::size_t lane) const noexcept
  */
 bbt_co_async(result<void>) ReplyCompletion::Complete(Response response)
 {
-    return bbt_co_bind([impl = m_impl, response = std::move(response)]() mutable -> result<void> {
-        if (!impl) {
-            return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
-        }
+    const auto impl = m_impl;
+    if (!impl) {
+        bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
+    }
+
+    /**
+     * 契约要求受管协程挂起等写终态；非协程调用在 terminal/入队等任何
+     * 副作用前拒绝——「无法等待」不得伪报成写成功（写责任唯一结算由
+     * infra 完成，本条不产生任何写责任）。
+     */
+    if (!g_bbt_tls_coroutine_co) {
+        bbt_co_return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
+    }
+    if (impl->terminal.exchange(true)) {
+        bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
+    }
+    OpenReplyGuard reply_guard{impl->server};
+    auto session = impl->session.lock();
+    if (!session || session->dead.load()) {
+        bbt_co_return ErrV(ErrorCode::Closed, "session closed before reply");
+    }
+    const auto write_deadline = impl->reply_deadline;
+
+    /**
+     * 回复写窗口已过：迟到回复对调用方已无交付意义，且把过期期限交给共享
+     * stream 会在接纳后超时并把整条 link 退役。只发布本条终态，不产生写责任。
+     */
+    if (write_deadline != RpcClock::time_point::max() && write_deadline <= RpcClock::now()) {
+        bbt_co_return ErrV(ErrorCode::TimedOut, "reply deadline expired before write");
+    }
+    SessionFrame frame;
+    frame.session_epoch = session->epoch;
+    frame.has_outcome = true;
+    frame.success = true;
+    if (impl->kind == FrameKind::SendAccepted) {
+        frame.kind = FrameKind::SendAccepted;
+        frame.traffic = TrafficClass::System;
+        frame.message_id = impl->message_id;
+    } else {
 
         /**
-         * 契约要求受管协程挂起等写终态；非协程调用在 terminal/入队等任何
-         * 副作用前拒绝——「无法等待」不得伪报成写成功（写责任唯一结算由
-         * infra 完成，本条不产生任何写责任）。
+         * Response 关联字段必须与 Request 一致（ADR §2.4）；不一致
+         * ProtocolError 并改写为错误终态，不让 handler 改写他人回复。
          */
-        if (!g_bbt_tls_coroutine_co) {
-            return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
-        }
-        if (impl->terminal.exchange(true)) {
-            return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
-        }
-        OpenReplyGuard reply_guard{impl->server};
-        auto session = impl->session.lock();
-        if (!session || session->dead.load()) {
-            return ErrV(ErrorCode::Closed, "session closed before reply");
-        }
-        const auto write_deadline = impl->reply_deadline;
-
-        /**
-         * 回复写窗口已过：迟到回复对调用方已无交付意义，且把过期期限交给共享
-         * stream 会在接纳后超时并把整条 link 退役。只发布本条终态，不产生写责任。
-         */
-        if (write_deadline != RpcClock::time_point::max() && write_deadline <= RpcClock::now()) {
-            return ErrV(ErrorCode::TimedOut, "reply deadline expired before write");
-        }
-        SessionFrame frame;
-        frame.session_epoch = session->epoch;
-        frame.has_outcome = true;
-        frame.success = true;
-        if (impl->kind == FrameKind::SendAccepted) {
-            frame.kind = FrameKind::SendAccepted;
-            frame.traffic = TrafficClass::System;
-            frame.message_id = impl->message_id;
-        } else {
-
-            /**
-             * Response 关联字段必须与 Request 一致（ADR §2.4）；不一致
-             * ProtocolError 并改写为错误终态，不让 handler 改写他人回复。
-             */
-            if (response.RequestId() != impl->request_id || response.Service() != impl->service
-                || response.Method() != impl->method || response.RequestSchema() != impl->request_schema
-                || response.ResponseSchema() != impl->response_schema) {
-                frame.kind = FrameKind::Response;
-                frame.traffic = impl->lane;
-                frame.reply = ReplyMode::Required;
-                frame.request_id = impl->request_id;
-                frame.service = impl->service;
-                frame.method = impl->method;
-                frame.request_schema = impl->request_schema;
-                frame.response_schema = impl->response_schema;
-                frame.success = false;
-                frame.error = Err(ErrorCode::ProtocolError, "response correlation mismatch");
-                auto bytes = EncodeFramedSessionFrame(frame, session->owner->options.MaxFrameBytes());
-                if (bytes) {
-                    SessionCore::OutItem item;
-                    item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
-                    item.lane = impl->lane;
-                    item.deadline = write_deadline;
-                    item.settle = std::make_shared<SessionCore::OutItem::Settle>();
-                    auto settle = item.settle;
-
-                    /**
-                     * 关联错误终态同样是一条真实写责任：入队失败写责任从未
-                     * 产生（Enqueue 只在成功时 +1）；入队成功则等真实写终态
-                     * 再返回，写责任如实计入排空。
-                     */
-                    auto enqueued = session->Enqueue(std::move(item));
-                    if (enqueued) {
-                        const auto wait_deadline = write_deadline == RpcClock::time_point::max()
-                                                       ? RpcClock::now() + kReplyWriteBudget
-                                                       : std::min(write_deadline, RpcClock::now() + kReplyWriteBudget);
-                        (void)settle->Wait(wait_deadline);
-                    }
-                }
-
-                /**
-                 * 调用方面前始终保留 ProtocolError 语义（关联违规的判定，
-                 * 不描述写终态本身）。
-                 */
-                return ErrV(ErrorCode::ProtocolError, "response correlation mismatch");
-            }
-            auto built = ResponseToSessionFrame(response, session->epoch);
-            if (!built) {
-                return result<void>::err(built.error());
-            }
-            frame = std::move(built.value());
-            frame.traffic = impl->lane;
-        }
-        auto bytes = EncodeFramedSessionFrame(frame, session->owner->options.MaxFrameBytes());
-        if (!bytes) {
-            return result<void>::err(bytes.error());
-        }
-        SessionCore::OutItem item;
-        item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
-        item.lane = frame.traffic;
-        item.deadline = write_deadline;
-        item.settle = std::make_shared<SessionCore::OutItem::Settle>();
-        auto settle = item.settle;
-        auto enqueued = session->Enqueue(std::move(item));
-        if (!enqueued) {
-            return enqueued;
-        }
-
-        /**
-         * Complete 的成功终态对应 socket 真实写终态：等到 WriterLoop 结算
-         * 而非入队即返回。等待与入队共用请求的有限预算（无界时封顶 30s），
-         * 不另起计时。
-         */
-        const auto wait_deadline = write_deadline == RpcClock::time_point::max()
-                                       ? RpcClock::now() + kReplyWriteBudget
-                                       : std::min(write_deadline, RpcClock::now() + kReplyWriteBudget);
-        return settle->Wait(wait_deadline);
-    });
-}
-
-bbt_co_async(result<void>) ReplyCompletion::Fail(Error error)
-{
-    return bbt_co_bind([impl = m_impl, error = std::move(error)]() mutable -> result<void> {
-        if (!impl) {
-            return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
-        }
-        if (!g_bbt_tls_coroutine_co) {
-            return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
-        }
-        if (impl->terminal.exchange(true)) {
-            return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
-        }
-        OpenReplyGuard reply_guard{impl->server};
-        auto session = impl->session.lock();
-        if (!session || session->dead.load()) {
-            return ErrV(ErrorCode::Closed, "session closed before reply");
-        }
-        const auto write_deadline = impl->reply_deadline;
-
-        /**
-         * 回复写窗口已过：迟到回复对调用方已无交付意义，且把过期期限交给共享
-         * stream 会在接纳后超时并把整条 link 退役。只发布本条终态，不产生写责任。
-         */
-        if (write_deadline != RpcClock::time_point::max() && write_deadline <= RpcClock::now()) {
-            return ErrV(ErrorCode::TimedOut, "reply deadline expired before write");
-        }
-        SessionFrame frame;
-        frame.session_epoch = session->epoch;
-        frame.has_outcome = true;
-        frame.success = false;
-        frame.error = std::move(error);
-
-        /**
-         * wire 约束：Call/Response 必 Required
-         */
-        frame.reply = ReplyMode::Required;
-        if (impl->kind == FrameKind::SendAccepted) {
-            frame.kind = FrameKind::SendAccepted;
-            frame.traffic = TrafficClass::System;
-            frame.message_id = impl->message_id;
-
-            /**
-             * 非 Call/Response kind 必 None
-             */
-            frame.reply = ReplyMode::None;
-        } else {
+        if (response.RequestId() != impl->request_id || response.Service() != impl->service
+            || response.Method() != impl->method || response.RequestSchema() != impl->request_schema
+            || response.ResponseSchema() != impl->response_schema) {
             frame.kind = FrameKind::Response;
             frame.traffic = impl->lane;
+            frame.reply = ReplyMode::Required;
             frame.request_id = impl->request_id;
             frame.service = impl->service;
             frame.method = impl->method;
             frame.request_schema = impl->request_schema;
             frame.response_schema = impl->response_schema;
+            frame.success = false;
+            frame.error = Err(ErrorCode::ProtocolError, "response correlation mismatch");
+            auto bytes = EncodeFramedSessionFrame(frame, session->owner->options.MaxFrameBytes());
+            if (bytes) {
+                SessionCore::OutItem item;
+                item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
+                item.lane = impl->lane;
+                item.deadline = write_deadline;
+                item.settle = std::make_shared<SessionCore::OutItem::Settle>();
+                auto settle = item.settle;
+
+                /*
+                 * 关联错误终态同样是一条真实写责任：入队失败写责任从未
+                 * 产生（Enqueue 只在成功时 +1）；入队成功则等真实写终态
+                 * 再返回，写责任如实计入排空。
+                 */
+                auto enqueued = session->Enqueue(std::move(item));
+                if (enqueued) {
+                    const auto wait_deadline = write_deadline == RpcClock::time_point::max()
+                                                   ? RpcClock::now() + kReplyWriteBudget
+                                                   : std::min(write_deadline, RpcClock::now() + kReplyWriteBudget);
+                    (void)settle->Wait(wait_deadline);
+                }
+            }
+
+            /**
+             * 调用方面前始终保留 ProtocolError 语义（关联违规的判定，
+             * 不描述写终态本身）。
+             */
+            bbt_co_return ErrV(ErrorCode::ProtocolError, "response correlation mismatch");
         }
-        auto bytes = EncodeFramedSessionFrame(frame, session->owner->options.MaxFrameBytes());
-        if (!bytes) {
-            return result<void>::err(bytes.error());
+        auto built = ResponseToSessionFrame(response, session->epoch);
+        if (!built) {
+            bbt_co_return result<void>::err(built.error());
         }
-        SessionCore::OutItem item;
-        item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
-        item.lane = frame.traffic;
-        item.deadline = write_deadline;
-        item.settle = std::make_shared<SessionCore::OutItem::Settle>();
-        auto settle = item.settle;
-        auto enqueued = session->Enqueue(std::move(item));
-        if (!enqueued) {
-            return enqueued;
-        }
+        frame = std::move(built.value());
+        frame.traffic = impl->lane;
+    }
+    auto bytes = EncodeFramedSessionFrame(frame, session->owner->options.MaxFrameBytes());
+    if (!bytes) {
+        bbt_co_return result<void>::err(bytes.error());
+    }
+    SessionCore::OutItem item;
+    item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
+    item.lane = frame.traffic;
+    item.deadline = write_deadline;
+    item.settle = std::make_shared<SessionCore::OutItem::Settle>();
+    auto settle = item.settle;
+    auto enqueued = session->Enqueue(std::move(item));
+    if (!enqueued) {
+        bbt_co_return std::move(enqueued);
+    }
+
+    /**
+     * Complete 的成功终态对应 socket 真实写终态：等到 WriterLoop 结算
+     * 而非入队即返回。等待与入队共用请求的有限预算（无界时封顶 30s），
+     * 不另起计时。
+     */
+    const auto wait_deadline = write_deadline == RpcClock::time_point::max()
+                                   ? RpcClock::now() + kReplyWriteBudget
+                                   : std::min(write_deadline, RpcClock::now() + kReplyWriteBudget);
+    bbt_co_return settle->Wait(wait_deadline);
+}
+
+bbt_co_async(result<void>) ReplyCompletion::Fail(Error error)
+{
+    const auto impl = m_impl;
+    if (!impl) {
+        bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
+    }
+    if (!g_bbt_tls_coroutine_co) {
+        bbt_co_return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
+    }
+    if (impl->terminal.exchange(true)) {
+        bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
+    }
+    OpenReplyGuard reply_guard{impl->server};
+    auto session = impl->session.lock();
+    if (!session || session->dead.load()) {
+        bbt_co_return ErrV(ErrorCode::Closed, "session closed before reply");
+    }
+    const auto write_deadline = impl->reply_deadline;
+
+    /**
+     * 回复写窗口已过：迟到回复对调用方已无交付意义，且把过期期限交给共享
+     * stream 会在接纳后超时并把整条 link 退役。只发布本条终态，不产生写责任。
+     */
+    if (write_deadline != RpcClock::time_point::max() && write_deadline <= RpcClock::now()) {
+        bbt_co_return ErrV(ErrorCode::TimedOut, "reply deadline expired before write");
+    }
+    SessionFrame frame;
+    frame.session_epoch = session->epoch;
+    frame.has_outcome = true;
+    frame.success = false;
+    frame.error = std::move(error);
+
+    /**
+     * wire 约束：Call/Response 必 Required
+     */
+    frame.reply = ReplyMode::Required;
+    if (impl->kind == FrameKind::SendAccepted) {
+        frame.kind = FrameKind::SendAccepted;
+        frame.traffic = TrafficClass::System;
+        frame.message_id = impl->message_id;
 
         /**
-         * Fail 同 Complete——成功终态对应 socket 真实写终态。
+         * 非 Call/Response kind 必 None
          */
-        const auto wait_deadline = write_deadline == RpcClock::time_point::max()
-                                       ? RpcClock::now() + kReplyWriteBudget
-                                       : std::min(write_deadline, RpcClock::now() + kReplyWriteBudget);
-        return settle->Wait(wait_deadline);
-    });
+        frame.reply = ReplyMode::None;
+    } else {
+        frame.kind = FrameKind::Response;
+        frame.traffic = impl->lane;
+        frame.request_id = impl->request_id;
+        frame.service = impl->service;
+        frame.method = impl->method;
+        frame.request_schema = impl->request_schema;
+        frame.response_schema = impl->response_schema;
+    }
+    auto bytes = EncodeFramedSessionFrame(frame, session->owner->options.MaxFrameBytes());
+    if (!bytes) {
+        bbt_co_return result<void>::err(bytes.error());
+    }
+    SessionCore::OutItem item;
+    item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
+    item.lane = frame.traffic;
+    item.deadline = write_deadline;
+    item.settle = std::make_shared<SessionCore::OutItem::Settle>();
+    auto settle = item.settle;
+    auto enqueued = session->Enqueue(std::move(item));
+    if (!enqueued) {
+        bbt_co_return std::move(enqueued);
+    }
+
+    /**
+     * Fail 同 Complete——成功终态对应 socket 真实写终态。
+     */
+    const auto wait_deadline = write_deadline == RpcClock::time_point::max()
+                                   ? RpcClock::now() + kReplyWriteBudget
+                                   : std::min(write_deadline, RpcClock::now() + kReplyWriteBudget);
+    bbt_co_return settle->Wait(wait_deadline);
 }
 
 bool ReplyCompletion::IsTerminal() const noexcept

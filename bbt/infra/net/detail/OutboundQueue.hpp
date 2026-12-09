@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * owner 待发队列：贴近 gnet「静态 ring + 溢出 list」分段结构
+ * owner 待发队列：贴近 gnet「首段 + 有界溢出段表」分段结构
  * （gnet v2.10.0 pkg/buffer 的 ring/list 语义参考，MIT，见
  * docs/dependencies/gnet-2.10.0.provenance.md；未复制其实现）。
  *
@@ -17,12 +17,11 @@
 #include <cstddef>
 #include <cstring>
 #include <deque>
-#include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 namespace bbt::infra::net {
 
@@ -58,86 +57,63 @@ public:
     OutboundQueue(OutboundQueue&& other);
     OutboundQueue& operator=(OutboundQueue&& other) noexcept;
 
-    std::size_t RingCapacity() const noexcept { return ring_.size(); }
+    std::size_t RingCapacity() const noexcept { return ring_capacity_; }
 
     std::size_t MaxTotalBytes() const noexcept { return max_total_bytes_; }
 
-    /**
-     * 段语义：MaxSegments 是溢出 list 的段数上限；SegmentCount 是逻辑
-     * 总段数（ring 非空计 1 段 + 溢出段数），可达 MaxSegments()+1。
-     */
     std::size_t MaxSegments() const noexcept { return max_segments_; }
 
-    std::size_t TotalBytes() const noexcept { return ring_size_ + list_bytes_; }
+    std::size_t TotalBytes() const noexcept { return size_; }
 
-    std::size_t SegmentCount() const noexcept;
+    std::size_t SegmentCount() const noexcept { return (ring_size_ != 0) + spill_.size(); }
 
-    bool Empty() const noexcept { return TotalBytes() == 0; }
-
-    /**
-     * 拷贝追加。空数据合法且不产生任何段。无效几何、超总量界，或溢出
-     * 部分既不能合并进尾段又已达到段数界时，在修改前拒绝
-     * （no_buffer_space），已有数据不变。容量按 TotalBytes() - RevokedBytes() 计算。
-     *
-     * 保序（FIFO）：数据只能追加到逻辑队尾。ring 段是逻辑队首，仅当
-     * spill 为空（没有更早的未发数据）时新数据才可进入 ring；spill 非空
-     * 时任何新数据一律入溢出段尾（合并或新段），不得复用 ring 中已释放
-     * 的空位插到未发数据之前，否则后追加的字节会越过 spill 中尚未发送的字节。
-     *
-     * 异常边界：可能抛 bad_alloc 的溢出段提交先于 noexcept 的 ring 拷贝
-     * 提交，提交失败时队列保持原样，无半提交状态。
-     */
-    std::error_code Append(std::string_view data, std::size_t* out_begin = nullptr, std::size_t* out_end = nullptr);
-
-    std::size_t AppendCursor() const noexcept { return m_append_cursor; }
-
-    std::size_t ConsumedCursor() const noexcept { return m_consumed_cursor; }
-
-    std::size_t RevokedBytes() const noexcept { return m_revoked_bytes; }
+    bool Empty() const noexcept { return size_ == 0; }
 
     /**
-     * 接纳协程写前预留撤销槽；撤销在写锁内执行且不分配，避免等待者离开时遗留借用。
+     * 准入和实际追加共享段布局；拒绝或分配失败不提交部分数据。
      */
-    void ReserveRevocations(std::size_t active_writes);
-    void RevokeStreamRange(std::size_t begin, std::size_t end);
-
-    /**
-     * writev 浏览：按发送顺序填最多 max_views 个连续段（ring 绕环时至多
-     * 2 段 + list 各 1 段），返回实际填入数。视图仅在下一次本队列非 const
-     * 调用前有效；跨非阻塞 sendv 的部分写用 ConsumeSent 表达，0 字节进展
-     * 合法。段数不足 max_views 时调用者可循环重试，不得假定一次写完。
-     */
+    bool CanAppend(std::size_t bytes) const noexcept;
+    std::error_code Append(std::string_view data);
     std::size_t GatherViews(std::string_view* views, std::size_t max_views) const;
+    std::error_code ConsumeSent(std::size_t bytes);
 
     /**
-     * 消费已发送前缀 n 字节：先 ring（可跨绕环），再按序消费 list 段；
-     * 支持段内部分消费。队首撤销字节直接丢弃，不计入 n。n > TotalBytes() - RevokedBytes() 拒绝且不变。
+     * 写锁内按当前存活 FIFO 定位，擦除不分配；调用方已验证范围。
      */
-    std::error_code ConsumeSent(std::size_t n);
+    void Erase(std::size_t offset, std::size_t bytes) noexcept;
 
 private:
-    void ConsumeStorage(std::size_t n);
+    struct Layout {
+        std::size_t ring, spill;
+        bool merge;
+    };
 
-    std::size_t m_append_cursor{0};
-    std::size_t m_consumed_cursor{0};
-    std::size_t m_revoked_bytes{0};
-    std::vector<std::pair<std::size_t, std::size_t>> m_revoked;
+    Layout PlanAppend(std::size_t bytes) const noexcept;
+    void EnsureSpace(std::size_t bytes);
 
-    std::vector<unsigned char> ring_;
-    std::size_t ring_head_{0};
+    std::size_t Capacity() const noexcept { return extension_ ? max_total_bytes_ : primary_capacity_; }
+
+    struct Span {
+        char* data;
+        std::size_t size;
+    };
+
+    Span SpanAt(std::size_t position) const noexcept;
+    void MoveLeft(std::size_t dst, std::size_t src, std::size_t bytes) noexcept;
+    void Compact() noexcept;
+    void RemoveSegments(std::size_t offset, std::size_t bytes) noexcept;
+
+    /* 小队列使用单环；无法在预算内替换时追加最后一块，之后使用两块组成的线性空间。 */
+    std::unique_ptr<char[]> storage_;
+    std::unique_ptr<char[]> extension_;
+    std::size_t primary_capacity_{0};
+    std::size_t head_{0};
+    std::size_t size_{0};
+    std::size_t ring_capacity_{0};
     std::size_t ring_size_{0};
-
-    /**
-     * 溢出段，按发送顺序
-     */
-    std::deque<std::string> spill_;
-    std::size_t list_bytes_{0};
+    std::deque<std::size_t> spill_;
     std::size_t max_total_bytes_;
     std::size_t max_segments_;
-
-    /**
-     * 构造时几何校验结果
-     */
     bool geometry_valid_{false};
 };
 

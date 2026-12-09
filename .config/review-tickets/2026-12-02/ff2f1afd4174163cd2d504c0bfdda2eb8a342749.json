@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "commit": "ff2f1afd4174163cd2d504c0bfdda2eb8a342749",
+  "base": "4cc5540c8c2829aa71ab83599a478ed1c7c37b42",
+  "result": "pass",
+  "reviewer": "独立复审汇总（网络角色层 reviewer 与 TLS solution-review）",
+  "summary": "复核网络角色层迁移、TlsSource/TlsAcceptor、CoTlsConnection、HTTP/RPC/Redis 兼容接入、等待取消与关闭收口、物理回收语义、公共头边界和文档契约。TLS 最终复审无阻塞性问题，最终验证覆盖 5/5 criteria。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立复审覆盖基线到代码提交的网络角色层与 TLS 改动，确认生产路径、公共边界、协议兼容和资源生命周期没有阻塞性问题。",
+      "evidence": {
+        "reviewer": "独立复审汇总（Phase 1 network role reviewer、tls-review-v3-final）",
+        "scope": "4cc5540c8c2829aa71ab83599a478ed1c7c37b42..ff2f1afd4174163cd2d504c0bfdda2eb8a342749，覆盖 ISource/IAcceptor/TcpClient/TcpServer 角色迁移、HTTP/RPC/Redis/MCP/Consul 接入、TLS source/acceptor/connection、等待取消竞争、Close/WaitClosed/Released/ReclaimReceipt、公共头与 OpenSSL 边界"
+      }
+    }
+  ]
+}

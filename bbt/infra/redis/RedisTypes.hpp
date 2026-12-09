@@ -325,7 +325,7 @@ struct RedisHandshake {
     std::int64_t database = -1;
     RedisProtocol protocol = RedisProtocol::Resp2;
 
-    /* Opt in; never falls back to plaintext. */
+    /* Wraps the supplied TCP source with net TLS; omit when injecting an already configured TLS source. */
     std::optional<RedisTlsOptions> tls{};
 };
 

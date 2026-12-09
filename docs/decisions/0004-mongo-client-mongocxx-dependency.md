@@ -2,6 +2,8 @@
 
 ## 状态与范围
 
+> **当前状态（2026-12-02）**：driver 版本、私有前缀接入与有界 worker bridge 结论仍有效。公共类型名（`CoMongoCli`、`CoMongoCliImpl`、单集合客户端入口）与下文「未覆盖与已知差异」中的范围描述已被 [Mongo API 契约](../architecture/mongo-api-contract.md) 取代，仅作历史保留。
+
 日期：2026-09-19。关联 Issue：#7（拆分 #3：CoMongoCli 协程客户端与有界 worker bridge）、父任务 #3、契约文档 `0002-co-network-contract.md`。本决策记录当前 Mongo 最小切片，不限制后续主流 API 扩展。后续公共 API 应迁移到 `bbt::infra::mongo` 与 `include/bbt/infra/mongo/`；实现必须基于 bbtools-coroutine 现有等待/恢复模型，不使用 C++20 `co_await`/`Task<T>` 作为公共接口示例。配置读取、动态 watch 和分布式配置治理不属于本客户端决策，基础配置机制见 `0006-infra-foundation-and-dynamic-config.md`。
 
 ### 后续目标规格
@@ -109,7 +111,7 @@ superseded by [0002 修订记录](0002-co-network-contract.md)。本契约（进
   核验，不 sleep 猜时序。覆盖配置校验、InvalidContext、不良构 BSON、
   确定性 Overloaded、deadline/cancel 与「逻辑返回≠物理收口」、
   in-flight close drain、峰值 ≤ worker_threads、单等待位竞争。
-- 真实验收 `tests/mongo-live/`：`mongo:8.0` 容器 `cpus<=0.75`、
+- 真实验收 `tests/mongo-live/`：`mongo:8.0` 容器（历史记录；当前 `tests/mongo-live/compose.yml` 为 `mongo:7.0`）`cpus<=0.75`、
   `mem_limit<=512m`、`--wiredTigerCacheSizeGB 0.25`、动态项目名、
   固定宿主机端口（compose stop/start 会重分随机映射端口）、
   `trap down -v` 清理。PHASE=A 全功能+16 并发 smoke（单请求 ≤3s、
@@ -122,18 +124,27 @@ superseded by [0002 修订记录](0002-co-network-contract.md)。本契约（进
 
 ## 退出/替换路径
 
-- 公共头 `CoMongoCli.hpp` 不暴露 mongocxx/bsoncxx 类型；替换后端只需
+- （已取代名称：`CoMongoCli.hpp`，当前为 `bbt/infra/mongo/*.hpp`）公共头不暴露 mongocxx/bsoncxx 类型；替换后端只需
   重写 `src/mongo/` 内部（MongoDetail 转换/分类、MongoProcess 池域、
-  CoMongoCliImpl 编排），API 与语义不变。
+  CoMongoCliImpl 编排已取代，当前编排位于 `MongoRuntime` 与 `MongoCollImpl`），API 与语义不变。
 - 若未来接 `amongoc` 等异步后端，worker bridge 可由事件驱动实现替换，
   错误映射与关闭语义需在新后端等价域上重新复核。
 
 ## 未覆盖与已知差异
 
-- `ChangeStream`/事务/`insert_many`/聚合不在本切片；多集合由多 client
+- （已取代：当前均已实现，多集合共享同一 owner）原切片范围：`ChangeStream`/事务/`insert_many`/聚合不在本切片；多集合由多 client
   实例聚合。
 - `find_one` 仅下发 `maxTimeMS=socket_timeout`；其余 CRUD 无等价服务端
   选项，超时由 socket/server-selection 上界承担。
 - URI 显式给出的驱动超时项不被覆盖——调用方须自行保证有限值，否则
   阻塞上界不再由 config 保证。
-- 每 client 绑定单一 `db.collection`；跨库/集合操作不在本切片。
+- （已取代）原「每 client 绑定单一 `db.collection`；跨库/集合操作不在本切片」。当前一个 `MongoClient` 可取得多个 `Database` 与 `Collection` 句柄，共享同一 owner 资源。
+
+## 取代关系
+
+- `CoMongoCli`、`CoMongoCliImpl` 与单集合客户端入口已删除；当前对象层级、`Document`、`WriteResult` 与原始回执边界以 [Mongo API 契约](../architecture/mongo-api-contract.md) 为准。
+
+单集合客户端、legacy 入口和历史关闭签名由 [Mongo API 契约](../architecture/mongo-api-contract.md)
+及 [ADR 0023](0023-single-close.md) 取代。固定驱动版本和有界 worker bridge 仍适用。
+成功回执由驱动的池级命令监控取得，不能仅凭结构化游标或批量写结果判断原始回复是否可用；
+公开返回形态和所有权以上述 Mongo API 契约为准。

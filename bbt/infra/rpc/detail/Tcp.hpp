@@ -9,12 +9,18 @@
 #include <system_error>
 #include <utility>
 
+#include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/NetError.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Error.hpp>
-#include <tuple>
+
+namespace bbt::infra::net {
+class IConnection;
+// clang-format off
+}
+// clang-format on
 
 namespace bbt::infra::rpc {
 namespace detail {
@@ -46,12 +52,13 @@ result<void> ParseTcpEndpoint(const std::string& endpoint, std::string& out_host
 Error TcpCallError(std::error_code cause, const char* message, bool committed);
 
 /**
- * @brief 按已发前缀结算写结果。零字节未提交，部分发送为未知结果，全部发送成功。
+ * @brief 写整帧并按已发前缀结算。零字节未提交，部分发送为未知结果，全部发送成功。
  * 调用方取消保留原取消码；连接作废仍由会话负责。
  */
-result<void> TcpSettleWrite(
-    const std::tuple<std::size_t, std::error_code>& report,
-    std::size_t total,
+result<void> WriteFrameBytes(
+    net::IConnection& connection,
+    std::string bytes,
+    bbt::coroutine::Deadline deadline,
     const char* message);
 
 // clang-format off

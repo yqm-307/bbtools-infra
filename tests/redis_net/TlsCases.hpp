@@ -31,7 +31,7 @@ TlsContext MakeTlsContext(bool require_client, int version)
     CHECK(SSL_CTX_use_certificate_chain_file(ctx.get(), TlsFile("server.pem").c_str()) == 1);
     CHECK(SSL_CTX_use_PrivateKey_file(ctx.get(), TlsFile("server.key").c_str(), SSL_FILETYPE_PEM) == 1);
     if (require_client) {
-        CHECK(SSL_CTX_load_verify_file(ctx.get(), TlsFile("ca.pem").c_str()) == 1);
+        CHECK(SSL_CTX_load_verify_locations(ctx.get(), TlsFile("ca.pem").c_str(), nullptr) == 1);
         SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
     }
     return ctx;
@@ -112,7 +112,8 @@ void TlsIdentity(std::string_view mode)
             CHECK(sni && sni == kTlsName);
         }
         if (mutual) {
-            CHECK(SSL_get0_peer_certificate(ssl.get()) && SSL_get_verify_result(ssl.get()) == X509_V_OK);
+            std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get_peer_certificate(ssl.get()), &X509_free);
+            CHECK(certificate && SSL_get_verify_result(ssl.get()) == X509_V_OK);
         }
         CHECK(ReadTlsBytes(ssl.get(), kTlsPing.size()) == kTlsPing);
         SendTlsBytes(ssl.get(), "+PO");
@@ -137,7 +138,7 @@ void TlsIdentity(std::string_view mode)
         config.protocol = redis::RedisProtocol::Resp3;
         config.database = 1;
     }
-    auto made = Client::Create(host.engine, peer.address, std::move(config));
+    auto made = Client::Create(host.source, peer.address, std::move(config));
     CHECK(made);
     auto client = std::move(made.value());
     auto connected = host.Call([&] { return bbt_co_await client->Connect(Until()); });
@@ -163,7 +164,7 @@ void TlsInvalidConfig()
         if (*key) {
             config.tls->private_key_file = TlsFile(key);
         }
-        auto client = Client::Create(host.engine, Loopback(1), config);
+        auto client = Client::Create(host.source, Loopback(1), config);
         CHECK(client);
         auto connected = host.Call([&] { return bbt_co_await client.value()->Connect(Until()); });
         ExpectCode(connected, ErrorCode::InvalidArgument);
@@ -190,7 +191,7 @@ void TlsHandshakeExit(std::string_view mode)
     Host host;
     auto config = TlsHandshake();
     config.password = "auth-secret-marker";
-    auto client = Client::Create(host.engine, peer.address, std::move(config));
+    auto client = Client::Create(host.source, peer.address, std::move(config));
     CHECK(client);
     std::atomic<bbt::coroutine::detail::Coroutine*> task{nullptr};
     const auto options = mode == "timeout" ? Until(180ms) : Until();
@@ -234,7 +235,7 @@ void TlsPoolRepair()
         },
         2);
     Host host;
-    auto pool = redis::CoRedisPool::Create(host.engine, peer.address, {1, 0, TlsHandshake()});
+    auto pool = redis::CoRedisPool::Create(host.source, peer.address, {1, 0, TlsHandshake()});
     CHECK(pool);
     CHECK(host.Call([&] { return bbt_co_await pool.value()->Connect(Until()); }));
     const auto lost = host.Call([&] { return bbt_co_await pool.value()->Ping(Until()); });
@@ -264,7 +265,7 @@ void TlsAuthRedaction()
     Host host;
     auto config = TlsHandshake();
     config.password = "auth-secret-marker";
-    auto client = Client::Create(host.engine, peer.address, std::move(config));
+    auto client = Client::Create(host.source, peer.address, std::move(config));
     CHECK(client);
     auto connected = host.Call([&] { return bbt_co_await client.value()->Connect(Until()); });
     ExpectCode(connected, ErrorCode::RemoteError);
@@ -303,7 +304,7 @@ void TlsPartialWrite()
     net::Options options;
     options.socket_send_buffer = 16 * 1024;
     Host host({}, options);
-    auto client = Client::Create(host.engine, peer.address, TlsHandshake());
+    auto client = Client::Create(host.source, peer.address, TlsHandshake());
     CHECK(client);
     CHECK(host.Call([&] { return bbt_co_await client.value()->Connect(Until()); }));
     const std::string value(8 * 1024 * 1024, 'x');
@@ -329,7 +330,7 @@ void TlsLive()
     config.tls->private_key_file = TlsFile("client.key");
     config.protocol = redis::RedisProtocol::Resp3;
     config.database = 2;
-    auto client = Client::Create(host.engine, Loopback(RequiredPort("BBT_REDIS_TLS_PORT")), std::move(config));
+    auto client = Client::Create(host.source, Loopback(RequiredPort("BBT_REDIS_TLS_PORT")), std::move(config));
     CHECK(client && host.Call([&] { return bbt_co_await client.value()->Connect(Until()); }));
     auto acquired = host.Call([&] { return bbt_co_await client.value()->AcquireSession(Until()); });
     CHECK(acquired);
@@ -339,15 +340,90 @@ void TlsLive()
     payload[16 * 1024] = '\0';
     CHECK(pipeline.value().Append({"ECHO", payload}));
     CHECK(pipeline.value().Append({"PING"}));
+    const std::string echo_frame_header =
+        std::string("*2\r\n$4\r\nECHO\r\n$") + std::to_string(payload.size()) + "\r\n";
+
+    /*
+     * transferred_bytes 按本项 RESP2 编码结算（docs/guides/redis-net.md）：ECHO 帧由
+     * "*2\r\n$4\r\nECHO\r\n$<n>\r\n"、payload 与尾随 "\r\n" 组成，PING 帧即 kTlsPing。
+     */
+    const std::size_t echo_encoded = echo_frame_header.size() + payload.size() + 2;
+
     auto result = host.Call([&] { return bbt_co_await pipeline.value().Execute(Until()); });
     CHECK(result && result.value().items.size() == 2);
     const auto& items = result.value().items;
     CHECK(items[0].reply && items[0].reply->GetText() == payload);
     CHECK(items[1].reply && items[1].reply->GetText() == "PONG");
     CHECK(items[0].phase == RequestPhase::ReplyTerminal && items[1].phase == RequestPhase::ReplyTerminal);
-    CHECK(items[0].transferred_bytes == items[1].transferred_bytes);
+    CHECK(items[0].transferred_bytes == echo_encoded);
+    CHECK(items[1].transferred_bytes == kTlsPing.size());
     CHECK(acquired.value().Close());
     CloseTlsClient(host, client.value());
+    host.Finish();
+}
+
+struct KeyUpdateTrace {
+    unsigned sent_request{0};
+    unsigned received_response{0};
+
+    static void Observe(int sent, int, int type, const void* data, std::size_t size, SSL*, void* arg)
+    {
+        if (type != SSL3_RT_HANDSHAKE || size != 5) {
+            return;
+        }
+        const auto* bytes = static_cast<const unsigned char*>(data);
+        if (bytes[0] != SSL3_MT_KEY_UPDATE) {
+            return;
+        }
+        auto& trace = *static_cast<KeyUpdateTrace*>(arg);
+        if (sent && bytes[4] == SSL_KEY_UPDATE_REQUESTED) {
+            ++trace.sent_request;
+        } else if (!sent && bytes[4] == SSL_KEY_UPDATE_NOT_REQUESTED) {
+            ++trace.received_response;
+        }
+    }
+};
+
+void TlsKeyUpdate()
+{
+    auto ctx = MakeTlsContext(false, TLS1_3_VERSION);
+    Peer peer([&](int fd) {
+        KeyUpdateTrace trace;
+        auto ssl = AttachTlsPeer(ctx.get(), fd);
+        SSL_set_msg_callback(ssl.get(), KeyUpdateTrace::Observe);
+        SSL_set_msg_callback_arg(ssl.get(), &trace);
+        CHECK(SSL_accept(ssl.get()) == 1 && SSL_version(ssl.get()) == TLS1_3_VERSION);
+        CHECK(ReadTlsBytes(ssl.get(), kTlsPing.size()) == kTlsPing);
+
+        /**
+         * Send the post-handshake record while Redis is waiting for the first reply.
+         */
+        CHECK(SSL_key_update(ssl.get(), SSL_KEY_UPDATE_REQUESTED) == 1);
+        CHECK(SSL_do_handshake(ssl.get()) == 1 && trace.sent_request == 1);
+        SendTlsBytes(ssl.get(), "+PONG\r\n");
+
+        /**
+         * The client must answer the update before its next application record.
+         */
+        CHECK(ReadTlsBytes(ssl.get(), kTlsPing.size()) == kTlsPing);
+        CHECK(trace.received_response == 1);
+        SendTlsBytes(ssl.get(), "+PONG\r\n");
+        ExpectTlsEnd(ssl.get());
+    });
+
+    Host host;
+    auto made = Client::Create(host.source, peer.address, TlsHandshake());
+    CHECK(made);
+    auto client = std::move(made).value();
+    host.Connect(client);
+    for (const auto* stage : {"reply after peer KeyUpdate", "next command on updated TLS stream"}) {
+        const auto ping = host.Call([&] { return bbt_co_await client->Ping(Until()); });
+        if (!ping) {
+            throw std::runtime_error(std::string(stage) + ": " + ping.error().message);
+        }
+    }
+    CloseTlsClient(host, client);
+    peer.Join();
     host.Finish();
 }
 
@@ -362,6 +438,8 @@ void TlsCase(std::string_view mode)
         TlsAuthRedaction();
     } else if (mode == "partial_write") {
         TlsPartialWrite();
+    } else if (mode == "key_update") {
+        TlsKeyUpdate();
     } else if (mode == "live") {
         TlsLive();
     } else if (mode == "invalid_config") {

@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "commit": "d05fd1f429d71b2dbb081dd5b2d26002af30366c",
+  "base": "6c11c31cd4b929abd17a98a5f48608c5c5203eb1",
+  "result": "pass",
+  "reviewer": "OMH round-end consistency check",
+  "summary": "复核角色层迁移与 TLS 接入后的文档副本和生产调用点。同步 RPC ADR 的角色接口签名、HTTP 指南的 TLS 能力边界和网络执行架构的历史验收范围。生产代码仍只有 TCP 角色层内部调用 CoDial/CoAccept。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "完成当前文档副本、RPC 工厂签名和生产网络调用点的一致性复核，修正 3 个过时文档陈述，没有发现需要同步的其他生产调用点。",
+      "evidence": {
+        "reviewer": "OMH round-end consistency check",
+        "scope": "6c11c31cd4b929abd17a98a5f48608c5c5203eb1..d05fd1f429d71b2dbb081dd5b2d26002af30366c，覆盖 docs/architecture/gnet-network-execution.md、docs/decisions/0022-rpc-single-protocol.md、docs/guides/http-net.md，以及 bbt/infra 下 Engine/CoDial/CoAccept 和角色接口调用点"
+      }
+    }
+  ]
+}

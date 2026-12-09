@@ -350,7 +350,7 @@ jobs:
             -DBBT_HIREDIS_PREFIX="$DEPS_PREFIX/hiredis" \
             -DBBT_MONGOCXX_PREFIX="$DEPS_PREFIX/mongocxx" -DBBT_MONGOC_PREFIX="$DEPS_PREFIX/mongoc"
           cmake --build "$BUILD_DIR" --parallel "$JOBS" --target \
-            Test_redis_net_contract redis_net_example Test_mongo_live
+            Test_redis_net_contract Test_redis_resp2 Test_redis_net_tls redis_net_example Test_mongo_live
       - name: "真实 Redis live 门禁（有界 fail-closed）"
         timeout-minutes: 19
         run: bash infra/scripts/ci/live_redis_gate.sh

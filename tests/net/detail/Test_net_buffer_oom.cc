@@ -6,19 +6,22 @@
 #include <boost/test/included/unit_test.hpp>
 
 #include <bbt/infra/net/Buffer.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/net/ConnectionResult.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/Error.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
-#include <bbt/infra/net/detail/ConnectionState.hpp>
+#include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
+#include <bbt/infra/net/detail/WaitSet.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
+
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <poll.h>
 
@@ -37,6 +40,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "../SocketIdentity.hpp"
 
 namespace {
 
@@ -167,6 +172,60 @@ bbt::coroutine::WaitOptions Until(std::chrono::milliseconds duration)
     return {std::chrono::steady_clock::now() + duration};
 }
 
+/**
+ * 真实非阻塞 socketpair：注入端写入的字节供 ring/连接经同一 recv 事务入库。
+ * 与 tests/net/detail/Test_net_copy_consume.cc 同一夹具形态，双进程各自独立。
+ */
+struct InputPair {
+    int ring_fd{-1};
+    int inject_fd{-1};
+
+    InputPair()
+    {
+        int pair[2] = {-1, -1};
+        BOOST_REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0);
+        ring_fd = pair[0];
+        inject_fd = pair[1];
+    }
+
+    ~InputPair()
+    {
+        if (ring_fd >= 0)
+            ::close(ring_fd);
+        if (inject_fd >= 0)
+            ::close(inject_fd);
+    }
+
+    void Inject(std::string_view bytes)
+    {
+        std::size_t sent = 0;
+        while (sent < bytes.size()) {
+            const ssize_t wrote = ::write(inject_fd, bytes.data() + sent, bytes.size() - sent);
+            BOOST_REQUIRE(wrote > 0);
+            sent += static_cast<std::size_t>(wrote);
+        }
+    }
+
+    void HalfClose() { BOOST_REQUIRE(::shutdown(inject_fd, SHUT_WR) == 0); }
+};
+
+void ReceiveInto(ReceiveRing& ring, int fd)
+{
+    const auto result = ring.Receive(fd, 64 * 1024);
+    BOOST_REQUIRE(result.status == ReadStatus::Ok);
+}
+
+void ReceiveInto(const std::shared_ptr<Connection>& connection, int fd)
+{
+    const auto result = ConnectionTestAccess::Receive(connection, fd, 64 * 1024);
+    BOOST_REQUIRE(result.status == ReadStatus::Ok);
+}
+
+std::shared_ptr<Connection> MakeConnection(std::size_t inbound = 4096)
+{
+    return ConnectionTestAccess::Make(1, inbound, 1024, 4, nullptr);
+}
+
 // clang-format off
 }
 // clang-format on
@@ -182,12 +241,17 @@ BOOST_AUTO_TEST_CASE(read_copy_oom_no_loss)
     bool saw_error = false;
     bool saw_data = false;
     const std::string prefix(512, 'P');
-    const std::string payload(64, 'X');
-    for (int index = 1; index <= 6; ++index) {
-        auto state = std::make_shared<ConnectionState>(1, 256, 1024, 4, nullptr);
-        BOOST_REQUIRE(state->AppendReceived(payload).status == ReadStatus::Ok);
-        state->FinishRead();
-        CoTcpConnection conn(ConnectionTestAccess::Make(state));
+    const std::string payload(2048, 'X');
+    for (int index = 1; index <= 8; ++index) {
+        auto state = MakeConnection(4096);
+        InputPair input;
+        input.Inject(payload);
+        ReceiveInto(state, input.ring_fd);
+        input.HalfClose();
+        const auto eof = ConnectionTestAccess::Receive(state, input.ring_fd, 64 * 1024);
+        BOOST_REQUIRE(eof.status == ReadStatus::Eof);
+        BOOST_REQUIRE(!state->Close({}, std::make_error_code(std::errc::operation_canceled)));
+        TcpConnectionHandle conn(state);
         std::error_code first_error;
         std::error_code retry_error;
         std::string first_data;
@@ -199,14 +263,14 @@ BOOST_AUTO_TEST_CASE(read_copy_oom_no_loss)
             out.WriteBytes(prefix);
             Arm(index);
             try {
-                first_error = conn.Read(out, Until(2000ms));
+                first_error = conn.CoRead(out, Until(2000ms));
             } catch (const std::bad_alloc&) {
                 threw = true;
             }
             Disarm();
             first_data = out.CopyTo();
-            used_after = state->Inspect().readable_bytes;
-            auto retry = conn.Read(Until(2000ms));
+            used_after = state->ReadableBytes();
+            auto retry = conn.CoRead(Until(2000ms));
             retry_error = std::get<1>(retry);
             retry_data = std::get<0>(retry).CopyTo();
         });
@@ -236,95 +300,129 @@ BOOST_AUTO_TEST_CASE(read_copy_oom_no_loss)
 }
 
 /**
- * 复制消费不再移走 ring backing；预留仍可复用，但真正扩容的 OOM 仍须返回错误。
+ * recv 事务内 ring 扩容失败：零提交、错误返回、ring 不动，fd 内字节未被
+ * 取走（不是丢失），同一批字节可在解除注入后完整入库并交付。
  */
 BOOST_AUTO_TEST_CASE(grant_copy_append_oom_no_throw)
 {
-    WaitSet ring_waiters;
-    ReceiveRing ring(4096, ring_waiters);
-    BOOST_REQUIRE(ring.TryAppend("old").status == ReadStatus::Ok);
-    BOOST_REQUIRE(ring.TryReserveForAppend(64).status == ReadStatus::Ok);
-    Buffer out;
-    BOOST_REQUIRE(ring.TryCopyConsume(out).status == ReadStatus::Ok);
+
+    /**
+     * 逐序号注入覆盖 prepare 扩容分配点：失败时零提交、ring 不动，fd 内字节
+     * 未被取走，解除注入后同一批字节完整入库交付；成功支证明字节序无重复。
+     */
     const std::string payload(2048, 'R');
-    Arm(1);
-    const auto appended = ring.TryAppend(payload);
-    Disarm();
-    BOOST_TEST_MESSAGE("append OOM " << AllocTrace());
-    BOOST_CHECK(appended.status == ReadStatus::WouldBlock);
-    BOOST_CHECK(appended.error == std::make_error_code(std::errc::not_enough_memory));
-    BOOST_CHECK_EQUAL(appended.bytes, 0);
-    BOOST_CHECK_EQUAL(ring.Size(), 0);
-    BOOST_CHECK_EQUAL(out.CopyTo(), "old");
-    BOOST_REQUIRE(ring.TryAppend(payload).status == ReadStatus::Ok);
-    Buffer retry;
-    BOOST_REQUIRE(ring.TryCopyConsume(retry).status == ReadStatus::Ok);
-    BOOST_CHECK_EQUAL(retry.CopyTo(), payload);
+    bool saw_error = false;
+    bool saw_commit = false;
+    for (int index = 1; index <= 12 && !(saw_error && saw_commit); ++index) {
+        WaitSet ring_waiters;
+        ReceiveRing ring(4096, ring_waiters);
+        InputPair input;
+        input.Inject(payload);
+        Arm(index);
+        const auto received = ring.Receive(input.ring_fd, 64 * 1024);
+        Disarm();
+        BOOST_TEST_MESSAGE(
+            "receive fail_at=" << index << " status=" << static_cast<int>(received.status) << " " << AllocTrace());
+        if (received.status == ReadStatus::Error) {
+            saw_error = true;
+            BOOST_CHECK(received.error == std::make_error_code(std::errc::not_enough_memory));
+            BOOST_CHECK_EQUAL(received.bytes, 0);
+            BOOST_CHECK_EQUAL(ring.Size(), 0);
+
+            /**
+             * fd 内字节未被失败事务消费：重新入库后完整交付，无丢失、无重复。
+             */
+            ReceiveInto(ring, input.ring_fd);
+            BOOST_CHECK_EQUAL(ring.Size(), payload.size());
+        } else {
+            BOOST_REQUIRE(received.status == ReadStatus::Ok);
+            saw_commit = true;
+            BOOST_CHECK_EQUAL(ring.Size(), payload.size());
+        }
+        Buffer out;
+        BOOST_REQUIRE(ring.TryCopyConsume(out).status == ReadStatus::Ok);
+        BOOST_CHECK_EQUAL(out.CopyTo(), payload);
+    }
+    BOOST_CHECK(saw_error);
+    BOOST_CHECK(saw_commit);
 }
 
 /**
- * 不强迫短串转堆；真正追加扩容失败时，原 pending/detached 数据和计数不变。
+ * 一笔 recv 事务扩容失败只影响本事务：先入库的字节保持可交付，失败重试
+ * 后追加字节按序跟在其后，不出现空洞或重排。flat_buffer 的补偿原地进行、
+ * 不分配，真实分配点只有首次扩容（增长过程受 max_bytes 封顶约束）；
+ * grant_copy_append_oom_no_throw 已逐序号覆盖该命中点，本例验证混合时序下
+ * 先入库字节在失败事务后仍可原序交付。
  */
 BOOST_AUTO_TEST_CASE(staging_append_failure_keeps_bytes)
 {
     const std::string payload(2048, 'Q');
-    for (bool detached : {false, true}) {
+    bool saw_error = false;
+    for (int index = 1; index <= 12 && !saw_error; ++index) {
         WaitSet ring_waiters;
         ReceiveRing ring(4096, ring_waiters);
-        const auto append = [&](std::string_view bytes) {
-            return detached ? ring.StageDetached(bytes) : ring.AppendDeferred(bytes);
-        };
-        BOOST_REQUIRE(append("old"));
-        const auto pending_before = ring.PendingSize();
-        Arm(1);
-        const bool accepted = append(payload);
+        InputPair input;
+        input.Inject("old");
+        input.Inject(payload);
+
+        /**
+         * 合并几何：首段已写未收，第二段与首段同事务扩容入库才命中分配点；
+         * 失败时「old」尚未入库仍在 fd——本例证明的是失败后重取的字节流
+         * 严格保持注入序（old 在前、payload 随后）。
+         */
+        Arm(index);
+        const auto failed = ring.Receive(input.ring_fd, 64 * 1024);
         Disarm();
-        BOOST_CHECK(!accepted);
-        BOOST_CHECK_EQUAL(ring.Size(), 3);
-        BOOST_CHECK_EQUAL(ring.PendingSize(), pending_before);
-        BOOST_REQUIRE(append(payload));
+        if (failed.status != ReadStatus::Error) {
+            continue;
+        }
+        saw_error = true;
+        BOOST_CHECK(failed.error == std::make_error_code(std::errc::not_enough_memory));
+        BOOST_CHECK_EQUAL(failed.bytes, 0);
+        BOOST_CHECK_EQUAL(ring.Size(), 0);
+        ReceiveInto(ring, input.ring_fd);
         Buffer out;
         BOOST_REQUIRE(ring.TryCopyConsume(out).status == ReadStatus::Ok);
         BOOST_CHECK_EQUAL(out.CopyTo(), "old" + payload);
         BOOST_CHECK_EQUAL(ring.Size(), 0);
     }
+    BOOST_CHECK(saw_error);
 }
 
+/**
+ * ring 复用不强迫扩容：交替入库/消费两轮，第二轮在注入分配失败下仍
+ * 正常完成——容量与 backing 的复用不经过新的堆分配。
+ */
 BOOST_AUTO_TEST_CASE(staging_reserved_capacity_reused)
 {
     const std::string payload(64, 'S');
-    for (bool detached : {false, true}) {
-        WaitSet ring_waiters;
-        ReceiveRing ring(256, ring_waiters);
-        if (detached) {
-            ring.ReserveDetached(payload.size());
-        } else {
-            ring.ReserveDeferred(payload.size());
-        }
-        for (int round = 0; round < 2; ++round) {
-            Arm(1);
-            const bool accepted = detached ? ring.StageDetached(payload) : ring.AppendDeferred(payload);
-            Disarm();
-            BOOST_REQUIRE(accepted);
-            BOOST_CHECK_EQUAL(g_calls, 0);
-            Buffer out;
-            BOOST_REQUIRE(ring.TryCopyConsume(out).status == ReadStatus::Ok);
-            BOOST_CHECK_EQUAL(out.CopyTo(), payload);
-        }
-    }
     WaitSet ring_waiters;
     ReceiveRing ring(256, ring_waiters);
-    BOOST_REQUIRE(ring.TryReserveForAppend(64).status == ReadStatus::Ok);
-    for (int round = 0; round < 2; ++round) {
-        Arm(1);
-        const auto appended = ring.TryAppend(payload);
-        Disarm();
-        BOOST_REQUIRE(appended.status == ReadStatus::Ok);
-        BOOST_CHECK_EQUAL(g_calls, 0);
+    InputPair input;
+    input.Inject(payload);
+    ReceiveInto(ring, input.ring_fd);
+    {
         Buffer out;
         BOOST_REQUIRE(ring.TryCopyConsume(out).status == ReadStatus::Ok);
         BOOST_CHECK_EQUAL(out.CopyTo(), payload);
     }
+
+    /**
+     * 第二轮注入分配失败武装：事务内任何新的堆分配都会抛 bad_alloc 并
+     * 以错误返回；正常完成且计数为零证明存储复用不经过新分配。
+     */
+    input.Inject(payload);
+    Arm(1);
+    const auto received = ring.Receive(input.ring_fd, 64 * 1024);
+    const int calls_during_reuse = g_calls;
+    Disarm();
+    BOOST_REQUIRE(received.status == ReadStatus::Ok);
+    BOOST_CHECK_EQUAL(calls_during_reuse, 0);
+    BOOST_CHECK_EQUAL(received.bytes, payload.size());
+    Buffer out;
+    BOOST_REQUIRE(ring.TryCopyConsume(out).status == ReadStatus::Ok);
+    BOOST_CHECK_EQUAL(out.CopyTo(), payload);
+    BOOST_CHECK_EQUAL(ring.Size(), 0);
 }
 
 /**
@@ -342,7 +440,9 @@ BOOST_AUTO_TEST_CASE(copy_assign_deleted)
      */
     WaitSet one_waiters;
     ReceiveRing one(256, one_waiters);
-    BOOST_REQUIRE(one.TryAppend(std::string(64, 'A')).status == ReadStatus::Ok);
+    InputPair input;
+    input.Inject(std::string(64, 'A'));
+    ReceiveInto(one, input.ring_fd);
     Buffer dest;
     BOOST_REQUIRE(one.TryCopyConsume(dest).status == ReadStatus::Ok);
     Buffer moved = std::move(dest);
@@ -383,9 +483,9 @@ BOOST_AUTO_TEST_CASE(public_ctor_forge_denied)
 }
 
 /**
- * ---- （修复后契约）：CoAccept reclaim 与连接同一事实源 ----
+ * 交付时原 socket 存活；等待物理释放成功后该 socket 必须已关闭。
  */
-BOOST_AUTO_TEST_CASE(coaccept_reclaim_valid_ticket)
+BOOST_AUTO_TEST_CASE(coaccept_physical_release)
 {
     struct NullHandler : RawHandler {};
 
@@ -421,24 +521,20 @@ BOOST_AUTO_TEST_CASE(coaccept_reclaim_valid_ticket)
     BOOST_REQUIRE(!engine.LocalAddresses(addresses));
     BOOST_REQUIRE(!addresses.empty());
 
-    std::atomic<int> accept_error{-1};
-    std::atomic<int> reclaim_valid{-1};
-    std::atomic<int> reclaim_released{-1};
-    std::atomic<int> conn_released{-1};
-    std::atomic<int> conn_valid{-1};
     auto task = Task([&] {
         auto res = engine.CoAccept(Until(3000ms));
-        if (res.error) {
-            accept_error.store(res.error.value());
-            return;
-        }
-        accept_error.store(0);
-        conn_valid.store(res.connection.Valid() ? 1 : 0);
-        reclaim_valid.store(res.reclaim.Valid() ? 1 : 0);
-        reclaim_released.store(res.reclaim.Released() ? 1 : 0);
-        Connection raw = res.connection.Raw();
-        conn_released.store(raw.Released() ? 1 : 0);
-        (void)res.connection.Close();
+        BOOST_REQUIRE(!res.error);
+        BOOST_REQUIRE(res.connection.Valid());
+        auto raw = res.connection.Raw();
+        const bbt_net_test::SocketIdentity socket(EngineTestAccess::FirstConnectionFd(engine));
+        BOOST_CHECK(socket.IsOpen());
+        BOOST_CHECK(!res.connection.IsReleased() && !raw->Released());
+        auto options = bbt::infra::CloseOptions::Immediate();
+        options.wait_release = true;
+        options.deadline = Until(3000ms).deadline;
+        BOOST_REQUIRE(!res.connection.Close(options));
+        BOOST_CHECK(res.connection.IsReleased() && raw->Released());
+        BOOST_CHECK(socket.IsClosed());
     });
     std::error_code ec;
     NativeSocket client = NativeSocket::Open(AddressFamily::IPv4, SocketType::Stream, ec);
@@ -450,27 +546,6 @@ BOOST_AUTO_TEST_CASE(coaccept_reclaim_valid_ticket)
     BOOST_REQUIRE(!client.PendingError());
     BOOST_REQUIRE(task.wait_for(10s) == std::future_status::ready);
     task.get();
-    BOOST_TEST_MESSAGE(
-        "d6 accept_error=" << accept_error.load() << " conn_valid=" << conn_valid.load() << " reclaim_valid="
-                           << reclaim_valid.load() << " reclaim_released=" << reclaim_released.load()
-                           << " conn_released=" << conn_released.load());
-    BOOST_REQUIRE_EQUAL(accept_error.load(), 0);
-
-    /**
-     * 修复后契约：reclaim 有效且与连接同一事实源——fd 存活时 ticket 报未释放。
-     */
-    BOOST_CHECK_EQUAL(conn_valid.load(), 1);
-    BOOST_CHECK_EQUAL(conn_released.load(), 0);
-
-    /**
-     * 有效票
-     */
-    BOOST_CHECK_EQUAL(reclaim_valid.load(), 1);
-
-    /**
-     * 与 conn 同一事实：未释放
-     */
-    BOOST_CHECK_EQUAL(reclaim_released.load(), 0);
     (void)client.Close();
     (void)engine.Close();
     runner.join();

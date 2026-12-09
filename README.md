@@ -6,17 +6,18 @@ C++17 基础接入层：TCP 网络执行域、HTTP、Redis、RPC、Mongo 与基�
 
 | 模块 | 公开 target | 当前边界 |
 |---|---|---|
-| TCP 网络底座 | `bbt::infra_net` | Processer driver 推进；Engine + ICoConnection 的建连、收发、关闭与回收 |
+| TCP 网络底座 | `bbt::infra_net` | Processer driver 推进；Engine + IConnection 的建连、收发、关闭与回收 |
+| TLS 角色层 | `bbt::infra_net` | `TlsSource` / `TlsAcceptor`，TLS 1.2、可选 mTLS、原始回收凭据与协议错误语义；见 [TLS 指南](docs/guides/tls-net.md) |
 | HTTP Client / Server | `bbt::infra_http_net` | 唯一现役 HTTP 实现；连接池、HTTP/1.1、请求级派发（每连接 reader/parser + 请求任务 + 单顺序 writer）与流式响应；见 [HTTP 指南](docs/guides/http-net.md) |
 | Redis | `bbt::infra_redis_net` | 单连接与有界池，RESP2、KV/Hash、AUTH/SELECT（PR #95 已合入）；物理 Session、Pipeline/Transaction、RESP3 与 Pub/Sub、可选 TLS 与 Sentinel 发现在 feat-redis 工作区，未合入；见 [Redis 指南](docs/guides/redis-net.md) |
 | RPC | `bbt::infra_rpc_net` | RPC 会话（`SessionFrame` + u32be + Hello/HelloAck），锁定 protobuf 3.21.12；不依赖 HTTP 开关；见 [RPC 指南](docs/guides/rpc-net.md) |
 | Consul 注册发现 adapter | `bbt::infra_consul` | agent HTTP API 注册、注销与健康发现；专属 HTTP Client；见 [Consul 指南](docs/guides/consul-registry.md) |
-| Mongo | `bbt::infra_mongo` | bounded native worker bridge、BSON、CoMongoDb owner 与 CoMongoColl 句柄；关闭等待由同一 Close 输入控制 |
+| Mongo | `bbt::infra_mongo` | bounded native worker bridge、BSON、MongoClient owner 与 Collection 句柄；关闭等待由同一 Close 输入控制 |
 | 动态配置 | `bbt::infra_config` | 内存源、文件源与 watch；Close 控制 callback 排空和轮询退出；见 [config 指南](docs/guides/config-watch.md) |
 | RPC over TCP / MCP | 按模块开关导出 | 可选模块，不属于默认构建；接口和依赖以各模块 CMake 为准 |
 | 高层 UDP | 无 | 显式 include 拒绝；NativeSocket datagram 原语与测试保留 |
 
-旧 HTTP/TCP/UDP/transport/Redis 实现与旧扁平网络入口已移除，不保留转发兼容副本。现役 owner 的公开关闭操作统一为 `Close(CloseOptions)`；模式、支持域、物理凭据与 Engine 能力限制见 [关闭契约](docs/architecture/close-options-contract.md)。Mongo 公共入口为 `mongo/CoMongoDb.hpp`、`mongo/CoMongoColl.hpp` 和 `mongo/MongoTypes.hpp`。
+旧 HTTP/TCP/UDP/transport/Redis 实现与旧扁平网络入口已移除，不保留转发兼容副本。现役 owner 的公开关闭操作统一为 `Close(CloseOptions)`；模式、支持域、物理凭据与 Engine 能力限制见 [关闭契约](docs/architecture/close-options-contract.md)。Mongo 公共入口为 `mongo/MongoClient.hpp`、`mongo/Database.hpp`、`mongo/Collection.hpp` 和 `mongo/MongoTypes.hpp`。
 
 执行域与入口告警：受管协程内不得阻塞 OS 线程、等待 native CV/join/`future`；阻塞型第三方调用只能留在 adapter 的 native 执行域。示例与消费骨架只写 `bbtco_main`（`BBTCO_MAIN*` 生成 native main），不得自行 `g_scheduler->Start`、建 runner 线程或 `future.wait/get`；Engine 只由应用入口 native host hook 在主线程调用一次 `Run`，主任务用 `Engine::CoWaitRunning` 等 Running，`EngineLifecycle` 与其 runner/join 路径已删除。`examples/http_net` 仍待迁移到该入口，其余示例仍是旧入口，新增代码不得以其为先例。规则详见 [代码约定 §11](docs/conventions.md)。
 

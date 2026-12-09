@@ -1,22 +1,21 @@
 
 /**
- * 接收路径确定性交错用例：验证「pending 未合入前，下一次 recv 的数据会插到它前面」。
+ * 接收路径确定性交错用例：owner 遇数据锁竞争不得从 fd 取走字节；无竞争时
+ * 多段数据按注入序交付；读泵在 ring 满时暂停、消费后恢复。
  *
- * 与既有用例的关系：
- * net.b4_raw_busy_deferred_onread 只验证 Busy→保留→补投 OnRead 的可见性，
- * 不涉及「pending 存在期间继续 recv」。本文件补的正是那条缺口。
+ * 单 Connection 候选中接收是「owner 持锁 recv 直接入 ring」的单一事务，
+ * 不再有 pending/deferred 暂存层。同一真实风险以新机制建模：
+ *   - 竞争期间读锁被占：ReceiveLockBusy 触发 = owner 已尝试但零取得，
+ *     ring 字节数保持为零（fd 内字节未被取走）；释放保护后 owner 经
+ *     补投/泵醒重读，字节最终完整、按序交付。
+ *   - FIFO：A、B、C 分次注入，消费严格按注入序。
+ *   - 满暂停/恢复：ring 达上限后不再 recv（size 恒为上限），消费到
+ *     低水位以下后读泵恢复，后续字节继续入库。
  *
- * 判据（块序与全字节分别断言，不只看块首字节）：
- * out == A+B+C（逐字节 + 长度）→ 通过（修复后应如此）
- * out == A+C+B（逐字节 + 长度）→ 违反 FIFO，必须失败并打印证据
- * 其他 → 其他不一致，单独报错（不得归入上面两类）
- *
- * 线程约定：本文件不使用 std::this_thread::sleep_for —— 它在非协程上下文会
- * 进入 coroutine hook 的 UseSleep/Nanosleep 路径并触发断言。等待一律用
- * steady_clock + yield 的有界轮询（与 b4_contract.cc:1746 的既有写法一致）。
- * net 测试的退出边界（见 tests/net/ProcessRuntimeTestMain.hpp）：coroutine runtime
- * 无 Stop，正常 return 会进入静态析构窗口并可能 SIGSEGV。故本文件抑制 Boost.Test
- * 自动生成的 main，自己调用 unit_test_main 后在所有局部对象离开作用域再 _Exit。
+ * 线程约定：不使用 std::this_thread::sleep_for——它在非协程上下文会进入
+ * coroutine hook 的 UseSleep/Nanosleep 路径并触发断言。等待一律用
+ * steady_clock + yield 的有界轮询。net 测试的退出边界见
+ * tests/net/ProcessRuntimeTestMain.hpp。
  */
 #define BOOST_TEST_NO_MAIN
 #define BOOST_TEST_ALTERNATIVE_INIT_API
@@ -26,17 +25,17 @@
 #include <cstdlib>
 #include <iostream>
 
+#include <tests/net/ReadContention.hpp>
+
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 
-#include <bbt/infra/net/detail/ConnectionState.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
-#include <bbt/infra/net/detail/ReceiveRing.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
+#include <bbt/infra/net/detail/TestHooks.hpp>
 #include <bbt/coroutine/coroutine.hpp>
 
-#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -49,15 +48,13 @@
 #include <vector>
 
 #include <poll.h>
+#include <sys/socket.h>
 
 namespace {
 
 using namespace bbt::infra::net;
 using namespace std::chrono_literals;
 
-/**
- * = Engine.cc 的 kReadChunk：一段对应一次完整 recv
- */
 constexpr std::size_t kSeg = 16384;
 
 bool WaitUntil(const std::function<bool()>& predicate, std::chrono::milliseconds timeout)
@@ -67,10 +64,6 @@ bool WaitUntil(const std::function<bool()>& predicate, std::chrono::milliseconds
         if (predicate()) {
             return true;
         }
-
-        /**
-         * 不用 sleep_for：见文件头线程约定
-         */
         std::this_thread::yield();
     }
     return predicate();
@@ -100,15 +93,13 @@ EngineConfig ServerConfig(const Address& listen)
 }
 
 /**
- * 低压水线场景：把读方向总量界压到刚好容纳本例字节数。
- * ReadLowWater = max_inbound_bytes / 2。选 49152*2 使低水位 = 49152，
- * 与 A+B+C 总量相等 —— 这是「消费者读完仍不低于低水位」的最不利边界，
- * 用来验证 pending 导致的暂停能否真正解除（而不是永久卡住读泵）。
+ * 紧凑总量界：ring 上限恰为两段。A+B 注满后第三段必然被暂停挡在 fd
+ * 内侧，消费到低水位以下后读泵必须恢复——验证暂停/恢复边界不靠宽松余量。
  */
 EngineConfig TightServerConfig(const Address& listen)
 {
     EngineConfig config = ServerConfig(listen);
-    config.options.max_inbound_bytes = 49152 * 2;
+    config.options.max_inbound_bytes = 2 * kSeg;
     return config;
 }
 
@@ -186,20 +177,16 @@ struct StoreHandler : RawHandler {
     std::mutex mutex;
     std::shared_ptr<Connection> stored;
 
-    void OnAccept(Connection connection) override
+    void OnAccept(std::shared_ptr<Connection> connection) override
     {
-        accepted.fetch_add(1);
         std::lock_guard<std::mutex> lock(mutex);
-        stored = std::make_shared<Connection>(connection);
+        stored = std::move(connection);
+        accepted.fetch_add(1, std::memory_order_release);
     }
-
-    void OnRead(Connection) override {}
-
-    void OnClose(Connection, std::error_code) override {}
 };
 
 /**
- * 段内容：整段填同一标记，段首/段尾带可识别标签。
+ * 段内容：整段填同一标记，段首/段尾带可识别标签，错位立即可见。
  */
 std::string MakeSeg(char tag)
 {
@@ -211,144 +198,17 @@ std::string MakeSeg(char tag)
     return segment;
 }
 
-/**
- * 交错门：接缝回调（owner 线程）与辅助线程（真实数据锁）之间的握手状态。
- */
-struct Gate {
-    Connection connection;
-    bool expect_c{true};
-
-    /**
-     * B 的 recv、C 的 recv 各一次
-     */
-    std::atomic<int> read_hook_calls{0};
-
-    /**
-     * 每次 TryAppend 观测到 Busy 记一次
-     */
-    std::atomic<int> busy_hook_calls{0};
-    std::atomic<bool> take_lock{false};
-    std::atomic<bool> lock_held{false};
-    std::atomic<bool> c_sent{false};
-
-    /**
-     * C 的 recv 已发生（append 紧随其后）
-     */
-    std::atomic<bool> c_recv_seen{false};
-    std::atomic<bool> release{false};
-    std::atomic<bool> released{false};
-
-    /**
-     * Busy 接缝首次在「仍持锁」时触发
-     */
-    std::atomic<bool> seam_observed{false};
-    std::atomic<bool> aux_error{false};
-    std::atomic<std::size_t> pending_observed{0};
-};
-
-/**
- * 接缝回调在 owner 线程执行：绝不抛异常（抛出会终止进程，破坏可判定性）。
- * #1 = B 的 recv 之后（既有 read-append 接缝）：让 aux 取得真实数据锁并确认持有，
- * 这同时把 owner 挡在 append 之前，构成「此时才能发 C」的门。
- * docs/decisions/0002-co-network-contract.md = C 的 recv 之后：置位 c_recv_seen，让主线程知道 append 即将发生。
- */
-std::function<void()> MakeReadAppendHook(const std::shared_ptr<Gate>& gate)
-{
-    return [gate] {
-        const int calls = gate->read_hook_calls.fetch_add(1);
-        if (calls == 0) {
-            gate->take_lock.store(true);
-            if (!WaitUntil([&] { return gate->lock_held.load(); }, 6000ms)) {
-                gate->aux_error.store(true);
-            }
-            return;
-        }
-        if (calls == 1) {
-            gate->c_recv_seen.store(true);
-        }
-    };
-}
-
-/**
- * Busy 接缝：只在「TryAppend 观测 Busy、deferred 尚未提交」时被调用。
- * 首次 = B；若 C 也 Busy，则第二次出现，说明本次没构造出「C 直接入 ring」的窗口。
- */
-std::function<void()> MakeAppendBusyHook(const std::shared_ptr<Gate>& gate)
-{
-    return [gate] {
-        const int calls = gate->busy_hook_calls.fetch_add(1);
-        if (calls == 0) {
-            if (gate->lock_held.load() && !gate->released.load()) {
-                gate->seam_observed.store(true);
-            } else {
-                gate->aux_error.store(true);
-            }
-            if (gate->expect_c && !WaitUntil([&] { return gate->c_sent.load(); }, 6000ms)) {
-                gate->aux_error.store(true);
-            }
-            gate->release.store(true);
-            if (!WaitUntil([&] { return gate->released.load(); }, 6000ms)) {
-                gate->aux_error.store(true);
-            }
-        }
-    };
-}
-
-void AuxThread(std::shared_ptr<Gate> gate)
-{
-    if (!WaitUntil([&] { return gate->take_lock.load(); }, 6000ms)) {
-        gate->aux_error.store(true);
-        return;
-    }
-    bool held = false;
-    const auto hold_deadline = std::chrono::steady_clock::now() + 6000ms;
-    while (std::chrono::steady_clock::now() < hold_deadline) {
-        held = ConnectionTestAccess::ExerciseReadContention(gate->connection, [&] {
-            gate->lock_held.store(true);
-            (void)WaitUntil([&] { return gate->release.load(); }, 8000ms);
-        });
-        if (held)
-            break;
-        std::this_thread::yield();
-    }
-    if (!held) {
-        gate->aux_error.store(true);
-        return;
-    }
-    gate->released.store(true);
-    const auto pending_deadline = std::chrono::steady_clock::now() + 6000ms;
-    while (std::chrono::steady_clock::now() < pending_deadline) {
-        const std::size_t pending = ConnectionTestAccess::Inspect(gate->connection).pending_bytes;
-        if (pending != 0) {
-            gate->pending_observed.store(pending);
-            break;
-        }
-        std::this_thread::yield();
-    }
-}
-
-void DrainOnce(Connection& connection, Engine& engine, std::string& out)
-{
-    const auto view = connection.View();
-    if (view && view.Size() != 0) {
-        std::string chunk;
-        if (connection.TryRead(chunk).status == ReadStatus::Ok) {
-            out += chunk;
-        }
-        return;
-    }
-    EngineTestAccess::KickOwner(engine);
-}
-
-std::string ReadBounded(Connection& connection, Engine& engine, std::size_t expected, std::chrono::milliseconds budget)
+std::string ReadAll(Connection& connection, std::size_t expected, std::chrono::milliseconds budget)
 {
     std::string out;
     const auto deadline = std::chrono::steady_clock::now() + budget;
     while (out.size() < expected && std::chrono::steady_clock::now() < deadline) {
-        DrainOnce(connection, engine, out);
-        if (out.size() < expected) {
-            std::this_thread::yield();
+        std::string chunk;
+        if (connection.TryRead(chunk).status == ReadStatus::Ok) {
+            out += chunk;
+            continue;
         }
+        std::this_thread::yield();
     }
     return out;
 }
@@ -365,147 +225,71 @@ std::string BlockOrder(const std::string& out)
     return order;
 }
 
-std::size_t FirstDiff(const std::string& actual, const std::string& expected)
+/**
+ * 交付一条真实 loopback 连接并取出服务端句柄。
+ */
+std::shared_ptr<Connection> DeliverOne(StoreHandler& handler, const Address& address, NativeSocket& client)
 {
-    const std::size_t common = std::min(actual.size(), expected.size());
-    std::size_t index = 0;
-    while (index < common && actual[index] == expected[index]) {
-        ++index;
+    bool ok = false;
+    client = ConnectClient(address, ok);
+    BOOST_REQUIRE(ok);
+    BOOST_REQUIRE(WaitUntil([&] { return handler.accepted.load() >= 1; }, 10000ms));
+    std::shared_ptr<Connection> conn;
+    {
+        std::lock_guard<std::mutex> lock(handler.mutex);
+        conn = handler.stored;
     }
-    return index;
+    BOOST_REQUIRE(conn);
+    return conn;
 }
 
-/**
- * 一次完整交错：A 入 ring → B 走 deferred → C 单独 recv → 读回判定。
- * 返回 true 表示 FIFO 成立；false 表示观测到 A+C+B 或其他不一致。
- */
-struct Outcome {
-    bool fifo_ok{false};
-    bool reordered{false};
-    bool precondition_ok{true};
-    bool window_observed{false};
-    std::string out;
-};
-
-Outcome RunInterleave(bool send_c, bool tight = false)
+void CheckOneBytePauseRecovery()
 {
-    Outcome result;
-    StartRuntime(2);
+    struct ReadProbe : StoreHandler {
+        std::atomic<int> notifications{0};
 
-    const std::string a = MakeSeg('A');
-    const std::string b = MakeSeg('B');
-    const std::string c = MakeSeg('C');
-    const std::string abc = a + b + c;
-    const std::string acb = a + c + b;
+        void OnRead(std::shared_ptr<Connection>) override { ++notifications; }
+    };
 
-    auto handler = std::make_shared<StoreHandler>();
+    auto handler = std::make_shared<ReadProbe>();
     Engine engine(handler);
-    EngineTestAccess::ClearConnectInjection(engine);
-    EngineRunner runner(engine, tight ? TightServerConfig(Loopback(0)) : ServerConfig(Loopback(0)));
-    BOOST_REQUIRE(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 3000ms));
+    auto config = ServerConfig(Loopback(0));
+    config.options.max_inbound_bytes = 1;
+    EngineRunner runner(engine, config);
+    BOOST_REQUIRE(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 10000ms));
     std::vector<Address> addresses;
     BOOST_REQUIRE(!engine.LocalAddresses(addresses));
     BOOST_REQUIRE(!addresses.empty());
+    NativeSocket client;
+    const auto conn = DeliverOne(*handler, addresses[0], client);
 
-    bool ok = false;
-    NativeSocket client = ConnectClient(addresses[0], ok);
-    BOOST_REQUIRE(ok);
-    BOOST_REQUIRE(WaitUntil([&] { return handler->accepted.load() == 1; }, 3000ms));
-
-    std::shared_ptr<Connection> conn;
-    Connection connection;
-    {
-        std::lock_guard<std::mutex> lock(handler->mutex);
-        BOOST_REQUIRE(handler->stored && handler->stored->Valid());
-        conn = handler->stored;
-    }
-    connection = *conn;
-    BOOST_REQUIRE(connection.Valid());
+    BOOST_REQUIRE(SendAll(client, "AB", 5000ms));
+    BOOST_REQUIRE(!client.Shutdown(SHUT_WR));
 
     /**
-     * 步骤 1：A 先入 ring（owner 已从内核取走 = ring.Size 含 pending 达到 |A|）。
+     * OnRead 在本轮 recv 结束后才发布；等回调而非仅等字节入库，避免在 owner 判满前抢读。
      */
-    BOOST_REQUIRE(SendAll(client, a, 3000ms));
-    BOOST_REQUIRE(
-        WaitUntil([&] { return ConnectionTestAccess::Inspect(connection).readable_bytes == a.size(); }, 5000ms));
+    BOOST_REQUIRE(WaitUntil([&] { return handler->notifications.load() >= 1; }, 5000ms));
+    BOOST_REQUIRE_EQUAL(conn->ReadableBytes(), 1U);
+    BOOST_REQUIRE(!conn->ReadEof());
+    std::string first;
+    BOOST_REQUIRE(conn->TryRead(first).status == ReadStatus::Ok);
+    BOOST_REQUIRE_EQUAL(first, "A");
 
-    /**
-     * 步骤 2：武装两个接缝 + 辅助线程。
-     */
-    auto gate = std::make_shared<Gate>();
-    gate->connection = connection;
-    gate->expect_c = send_c;
-    EngineTestAccess::SetReadAppendHook(engine, MakeReadAppendHook(gate));
-    EngineTestAccess::SetAppendBusyHook(engine, MakeAppendBusyHook(gate));
-    std::thread aux(AuxThread, gate);
+    BOOST_REQUIRE_MESSAGE(
+        WaitUntil([&] { return handler->notifications.load() >= 2; }, 5000ms),
+        "one-byte ring drained: second byte was not delivered");
+    BOOST_REQUIRE_EQUAL(conn->ReadableBytes(), 1U);
+    std::string second;
+    BOOST_REQUIRE(conn->TryRead(second).status == ReadStatus::Ok);
+    BOOST_REQUIRE_EQUAL(second, "B");
+    BOOST_REQUIRE(WaitUntil([&] { return conn->ReadEof(); }, 5000ms));
+    std::string tail;
+    BOOST_REQUIRE(conn->TryRead(tail).status == ReadStatus::Eof);
+    BOOST_CHECK(tail.empty());
 
-    /**
-     * 步骤 3：此刻发 B → TryAppend 观测 Busy（aux 持真实数据锁）→ 接缝 docs/decisions/0002-co-network-contract.md 等待。
-     */
-    BOOST_REQUIRE(SendAll(client, b, 3000ms));
-    BOOST_REQUIRE(WaitUntil([&] { return gate->lock_held.load() || gate->aux_error.load(); }, 6000ms));
-    BOOST_TEST(!gate->aux_error.load());
-
-    /**
-     * 步骤 4：B 已 recv、append 尚未发生；此刻发 C，使其落在后续独立 recv。
-     */
-    if (send_c) {
-        BOOST_REQUIRE(SendAll(client, c, 3000ms));
-        gate->c_sent.store(true);
-    }
-
-    /**
-     * 步骤 5：等 defer 落位。aux 释放后 AppendDeferred 成功，未修路径继续 recv。
-     */
-    BOOST_REQUIRE(WaitUntil([&] { return gate->released.load(); }, 8000ms));
-    (void)WaitUntil([&] { return gate->pending_observed.load() != 0; }, 6000ms);
-
-    /**
-     * 步骤 5b：观测「缺陷窗口是否出现」，用于解释结果，不作为执行前提。
-     * window_ok=1：C 在 pending 仍在时被 recv（旧行为下即 A+C+B 的成因）
-     * window_ok=0：owner 在 pending 存在时停止了 recv（修复后的正确行为）
-     * 把 window_ok 当前置条件会把「已修好」误判成「前提未成立」——这是判据错误。
-     */
-    const bool window_ok = WaitUntil(
-        [&] {
-            return gate->read_hook_calls.load() >= 2 && gate->busy_hook_calls.load() == 1
-                   && ConnectionTestAccess::Inspect(connection).pending_bytes == b.size();
-        },
-        6000ms);
-
-    /**
-     * 步骤 6：读回全部字节。
-     */
-    const std::size_t expected_size = send_c ? abc.size() : (a.size() + b.size());
-    result.out = ReadBounded(*conn, engine, expected_size, 8000ms);
-
-    BOOST_TEST_MESSAGE(
-        "READ_HOOK_CALLS=" << gate->read_hook_calls.load() << " BUSY_HOOK_CALLS=" << gate->busy_hook_calls.load()
-                           << " SEAM_OBSERVED=" << (gate->seam_observed.load() ? 1 : 0) << " WINDOW_OK="
-                           << (window_ok ? 1 : 0) << " PENDING_OBSERVED=" << gate->pending_observed.load());
-    BOOST_TEST_MESSAGE(
-        "BLOCK_ORDER=" << BlockOrder(result.out) << " ACTUAL_SIZE=" << result.out.size()
-                       << " EXPECTED_SIZE=" << expected_size);
-
-    EngineTestAccess::SetReadAppendHook(engine, std::function<void()>());
-    EngineTestAccess::SetAppendBusyHook(engine, std::function<void()>());
-    aux.join();
-
-    /**
-     * 前提只要求「真的造出了 Busy→deferred 交错」；是否出现窗口属于被测行为，
-     * 由 fifo_ok/reordered 判定，不能拿来当前置。
-     */
-    result.precondition_ok = gate->seam_observed.load() && !gate->aux_error.load();
-    result.window_observed = window_ok;
-    result.fifo_ok = (result.out == abc) || (!send_c && result.out == a + b);
-    result.reordered = send_c && (result.out == acb);
-    if (!result.fifo_ok && !result.reordered) {
-        BOOST_TEST_MESSAGE("FIRST_BAD_OFFSET=" << FirstDiff(result.out, abc));
-    }
-
-    (void)client.Close();
     runner.CloseAndJoin();
-    return result;
+    BOOST_CHECK(!runner.error);
 }
 
 // clang-format off
@@ -515,45 +299,174 @@ Outcome RunInterleave(bool send_c, bool tight = false)
 BOOST_AUTO_TEST_SUITE(net_append_busy_hook)
 
 /**
- * 核心用例：pending 存在期间继续 recv 的数据不得越过 pending。
- * 未修产品上应观测到 A+C+B（本用例失败）；修复后必须 A+B+C。
+ * 核心用例：数据锁被持有期间 owner 不得从 fd 取走字节——竞争窗口内
+ * ReceiveLockBusy 计数增加、ring 字节数恒为零；释放保护后字节经重读完整
+ * 入库并按注入序交付，证明零取得、无丢失、无重排。
  */
 BOOST_AUTO_TEST_CASE(pending_not_flushed_before_next_recv)
 {
-    const Outcome outcome = RunInterleave(true);
-    BOOST_REQUIRE_MESSAGE(outcome.precondition_ok, "交错前提未成立（接缝/持锁/释放/deferred 落位）");
-    BOOST_TEST_MESSAGE("out == A+C+B ? " << (outcome.reordered ? "yes" : "no"));
-    BOOST_CHECK_MESSAGE(!outcome.reordered, "观测到 A+C+B：pending 未合入前的 recv 越过了它（FIFO 被破坏）");
-    BOOST_CHECK(outcome.fifo_ok);
+    StartRuntime(2);
+    const std::string a = MakeSeg('A');
+    const std::string b = MakeSeg('B');
+    const std::string c = MakeSeg('C');
+
+    auto handler = std::make_shared<StoreHandler>();
+    Engine engine(handler);
+
+    /**
+     * Idle 预装 test_hooks
+     */
+    EngineTestAccess::SetDirtyBarrierOnce(engine, [] {});
+    EngineRunner runner(engine, ServerConfig(Loopback(0)));
+    BOOST_REQUIRE(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 10000ms));
+    std::vector<Address> addresses;
+    BOOST_REQUIRE(!engine.LocalAddresses(addresses));
+    BOOST_REQUIRE(!addresses.empty());
+
+    NativeSocket client;
+    const auto conn = DeliverOne(*handler, addresses[0], client);
+
+    /* 竞争证据：owner 的 recv 事务遇锁忙计数。 */
+    std::atomic<int> busy_count{0};
+    EngineTestAccess::ArmHook(engine, HookPoint::ReceiveLockBusy, [&] { busy_count.fetch_add(1); }, false);
+
+    /**
+     * 真实读保护跨步骤持有：锁的获取、释放与通知仍由 ReceiveRing 完整执行。
+     */
+    ReadContention hold(conn);
+    BOOST_REQUIRE(bool(hold));
+
+    /**
+     * 竞争窗口内注入 B、C 并让 owner 充分有理由读 fd（数据已到内核）。
+     */
+    BOOST_REQUIRE(SendAll(client, b + c, 10000ms));
+
+    /**
+     * 目标阶段证明：owner 已尝试读取但被锁挡下——busy 命中且 ring 保持空。
+     */
+    BOOST_REQUIRE(WaitUntil([&] { return busy_count.load() >= 1; }, 10000ms));
+    BOOST_CHECK_EQUAL(conn->ReadableBytes(), 0);
+    for (int i = 0; i < 200; ++i) {
+
+        /**
+         * 竞争持续期间反复采样：任何字节都不得被取入 ring。
+         */
+        BOOST_CHECK_EQUAL(conn->ReadableBytes(), 0);
+        std::this_thread::yield();
+    }
+    const int busy_during_hold = busy_count.load();
+
+    /**
+     * 释放保护：owner 经补投/泵醒重读，B、C 完整、按序交付（FIFO 不越过）。
+     */
+    hold.Reset();
+    EngineTestAccess::ArmHook(engine, HookPoint::ReceiveLockBusy, {}, false);
+    const std::string out = ReadAll(*conn, b.size() + c.size(), 10000ms);
+    BOOST_REQUIRE_EQUAL(out.size(), b.size() + c.size());
+    BOOST_TEST_MESSAGE("BLOCK_ORDER=" << BlockOrder(out) << " BUSY_DURING_HOLD=" << busy_during_hold);
+    BOOST_CHECK(out == b + c);
+    BOOST_CHECK(busy_during_hold >= 1);
+
+    (void)client.Close();
+    runner.CloseAndJoin();
+    BOOST_CHECK(!runner.error);
 }
 
 /**
- * 对照：B 走 deferred 但不继续 recv，读回必须是 A+B。
- * 用来把变量隔离到「pending 未合入前的下一次 recv」，而不是「存在 pending」。
+ * 对照：无锁竞争时分次注入的三段严格按序交付。把变量隔离到「锁竞争」
+ * 本身，而不是「分次注入」。
  */
 BOOST_AUTO_TEST_CASE(pending_without_next_recv_is_ordered)
 {
-    const Outcome outcome = RunInterleave(false);
-    BOOST_REQUIRE_MESSAGE(outcome.precondition_ok, "交错前提未成立");
-    BOOST_CHECK(outcome.fifo_ok);
+    StartRuntime(2);
+    const std::string a = MakeSeg('A');
+    const std::string b = MakeSeg('B');
+
+    auto handler = std::make_shared<StoreHandler>();
+    Engine engine(handler);
+    EngineTestAccess::SetDirtyBarrierOnce(engine, [] {});
+    EngineRunner runner(engine, ServerConfig(Loopback(0)));
+    BOOST_REQUIRE(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 10000ms));
+    std::vector<Address> addresses;
+    BOOST_REQUIRE(!engine.LocalAddresses(addresses));
+    BOOST_REQUIRE(!addresses.empty());
+
+    NativeSocket client;
+    const auto conn = DeliverOne(*handler, addresses[0], client);
+
+    BOOST_REQUIRE(SendAll(client, a, 10000ms));
+    BOOST_REQUIRE(WaitUntil([&] { return conn->ReadableBytes() == a.size(); }, 10000ms));
+    BOOST_REQUIRE(SendAll(client, b, 10000ms));
+    BOOST_REQUIRE(WaitUntil([&] { return conn->ReadableBytes() == a.size() + b.size(); }, 10000ms));
+
+    const std::string out = ReadAll(*conn, a.size() + b.size(), 10000ms);
+    BOOST_REQUIRE_EQUAL(out.size(), a.size() + b.size());
+    BOOST_TEST_MESSAGE("BLOCK_ORDER=" << BlockOrder(out));
+    BOOST_CHECK(out == a + b);
+
+    (void)client.Close();
+    runner.CloseAndJoin();
+    BOOST_CHECK(!runner.error);
 }
 
 /**
- * 低水位边界：读方向总量界压到 49152（= A+B+C 总量），使 ReadLowWater 恰为
- * 49152。消费者读完全部数据后 ring.Size 才降到低水位，是「暂停能否解除」的
- * 最不利情况。若该场景下仍能读全 A+B+C，说明 m_read_paused 恢复路径有效，
- * 不会因 pending 暂停而永久卡住读泵。
+ * 满暂停/恢复边界：ring 上限恰为一段，第二段注入后 ring size 恒为上限
+ * （暂停期间不再 recv）；消费到低水位以下后读泵恢复，第二段完整续入，
+ * 全程 FIFO。若恢复路径失效，B 永远读不到。
  */
 BOOST_AUTO_TEST_CASE(pending_pause_recovers_at_low_water)
 {
+    StartRuntime(2);
+    const std::string a = MakeSeg('A');
+    const std::string b = MakeSeg('B');
+
+    auto handler = std::make_shared<StoreHandler>();
+    Engine engine(handler);
+    EngineTestAccess::SetDirtyBarrierOnce(engine, [] {});
+    EngineRunner runner(engine, TightServerConfig(Loopback(0)));
+    BOOST_REQUIRE(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 10000ms));
+    std::vector<Address> addresses;
+    BOOST_REQUIRE(!engine.LocalAddresses(addresses));
+    BOOST_REQUIRE(!addresses.empty());
+
+    NativeSocket client;
+    const auto conn = DeliverOne(*handler, addresses[0], client);
 
     /**
-     * tight=
+     * A+B 恰好填满 ring（上限 = 两段）：总量界生效前的最后可读窗口。
      */
-    const Outcome outcome = RunInterleave(true, true);
-    BOOST_REQUIRE_MESSAGE(outcome.precondition_ok, "交错前提未成立");
-    BOOST_TEST_MESSAGE("BLOCK_ORDER=" << BlockOrder(outcome.out) << " ACTUAL_SIZE=" << outcome.out.size());
-    BOOST_CHECK_MESSAGE(outcome.fifo_ok, "低水位边界下未读全全部字节：暂停恢复路径可能卡死读泵");
+    BOOST_REQUIRE(SendAll(client, a, 10000ms));
+    BOOST_REQUIRE(WaitUntil([&] { return conn->ReadableBytes() == kSeg; }, 10000ms));
+    BOOST_REQUIRE(SendAll(client, b, 10000ms));
+    BOOST_REQUIRE(WaitUntil([&] { return conn->ReadableBytes() == 2 * kSeg; }, 10000ms));
+
+    /*
+     * 暂停证据：ring 达上限后 C 注入，连续采样 size 恒为上限，读泵不再从
+     * fd 取字节——C 在内核缓冲中等待，未丢失也未越入 ring。
+     */
+    const std::string c_seg = MakeSeg('C');
+    BOOST_REQUIRE(SendAll(client, c_seg, 10000ms));
+    for (int i = 0; i < 500; ++i) {
+        BOOST_CHECK_EQUAL(conn->ReadableBytes(), 2 * kSeg);
+        std::this_thread::yield();
+    }
+
+    /* 消费到低水位以下：读泵恢复，C 完整续入且全程 FIFO（A、B 先于 C）。 */
+    std::string first;
+    BOOST_REQUIRE(conn->TryRead(first).status == ReadStatus::Ok);
+    BOOST_CHECK_EQUAL(first.size(), 2 * kSeg);
+    const std::string second = ReadAll(*conn, c_seg.size(), 10000ms);
+    BOOST_REQUIRE_EQUAL(second.size(), c_seg.size());
+    BOOST_TEST_MESSAGE(
+        "PAUSE_RECOVERY first_blocks=" << BlockOrder(first) << " second=" << (second.empty() ? '?' : second.front()));
+    BOOST_CHECK(first == a + b);
+    BOOST_CHECK(second == c_seg);
+
+    (void)client.Close();
+    runner.CloseAndJoin();
+    BOOST_CHECK(!runner.error);
+
+    CheckOneBytePauseRecovery();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -577,9 +490,5 @@ int main(int argc, char* argv[])
             final_code = 1;
         }
     }
-
-    /**
-     * 跳过静态析构/atexit 窗口
-     */
     std::_Exit(final_code);
 }

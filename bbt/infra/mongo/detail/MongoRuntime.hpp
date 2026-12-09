@@ -38,6 +38,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <forward_list>
+#include <bbt/infra/mongo/Cursor.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -49,121 +51,29 @@
 #include <bbt/coroutine/syntax/Async.hpp>
 
 #include <bbt/infra/CloseOptions.hpp>
-#include <bbt/infra/CoMongoCli.hpp>
-#include <bbt/infra/mongo/CoMongoDb.hpp>
+#include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/Session.hpp>
 
 #include "bbt/infra/debug/InfraDebug.hpp"
+#include "bbt/infra/mongo/detail/MongoChangeStreamState.hpp"
 #include "bbt/infra/mongo/detail/MongoDetail.hpp"
+#include "bbt/infra/mongo/detail/MongoOp.hpp"
 #include "bbt/infra/mongo/detail/MongoProcess.hpp"
+#include "bbt/infra/mongo/detail/MongoSessionCommands.hpp"
+#include "bbt/infra/mongo/detail/MongoSessionState.hpp"
 #include "bbt/infra/mongo/detail/MongoSupport.hpp"
+
+namespace bbt::infra::mongo {
+class MongoClient;
+// clang-format off
+}
+// clang-format on
 
 namespace bbt::infra::mongo_detail {
 
 class MongoRuntime;
-class MongoCollImpl;
-
-/**
- * 一次命令的堆上 operation state：晚到收口只访问它，不借用调用者栈。
- * runtime 保活 owner 资源（worker/队列/pool）；handle 保活发起句柄，
- * 句柄关闭后在途 op 仍可物理收口并向其 sig 落定。
- * sig 只承担「等待/唤醒」（CoWaiter，唯一等待位、跨线程 Notify 安全）；
- * 协议结果与终态一律落在本对象，等待者恢复后自己读 outcome。
- */
-struct MongoOp : std::enable_shared_from_this<MongoOp> {
-    enum class Kind {
-        InsertOne,
-        FindOne,
-        UpdateOne,
-        DeleteOne,
-        InsertMany,
-        Find,
-        UpdateMany,
-        DeleteMany,
-        CountDocuments,
-    };
-
-    /**
-     * kQueued 在 runtime 队列等 worker（含已登记未派发）；kRunning 已被
-     * 取出、driver 调用进行中；kDone 后端不再访问（未派发摘出 / driver 已返回）。
-     */
-    enum class Phase : int { kQueued = 0, kRunning = 1, kDone = 2 };
-
-    std::shared_ptr<MongoRuntime> runtime;
-    std::shared_ptr<MongoCollImpl> handle;
-    Kind kind;
-
-    /**
-     * insert 文档 / 谓词
-     */
-    MongoDocument doc;
-
-    /**
-     * UpdateOne/UpdateMany
-     */
-    MongoDocument update;
-
-    /**
-     * 仅 InsertMany
-     */
-    std::vector<MongoDocument> docs;
-
-    /**
-     * 仅 Find（必填）
-     */
-    std::size_t find_limit = 0;
-
-    /**
-     * 仅 Find
-     */
-    std::size_t find_skip = 0;
-
-    /**
-     * 仅 Find
-     */
-    MongoDocument find_sort;
-
-    /**
-     * 仅 Find
-     */
-    MongoDocument find_projection;
-    bbt::coroutine::sync::CoWaiter::SPtr sig;
-    std::optional<result<MongoOpOutcome>> outcome;
-
-    std::atomic<Phase> phase{Phase::kQueued};
-
-    bool IsFinishing() const noexcept { return m_publication.load() != Publication::kPending; }
-
-    bool IsPublished() const noexcept { return m_publication.load() == Publication::kPublished; }
-
-    MongoOp(
-        std::shared_ptr<MongoRuntime> rt,
-        std::shared_ptr<MongoCollImpl> h,
-        Kind k,
-        MongoDocument d,
-        MongoDocument u);
-
-    /**
-     * 可在任意线程调用：首次落定者独占 outcome 写入并唤醒等待者；
-     * 完成/deadline/owner close 竞争时先到者的逻辑终态不被覆盖。
-     * 发布路径与 phase=kDone 路径都检查反登记，不能假定谁先到达。
-     */
-    void Finish(result<MongoOpOutcome> r) noexcept;
-
-    /**
-     * 定义在 MongoRuntime 完整类型之后（UnregisterOp 需要）。
-     */
-    void MaybeUnregister();
-
-private:
-    friend struct MongoOpPublicationTest;
-
-    enum class Publication { kPending, kPublishing, kPublished };
-    std::atomic<Publication> m_publication{Publication::kPending};
-
-    bool TryClaimPublication() noexcept;
-
-    void PublishOutcome(result<MongoOpOutcome> r) noexcept;
-};
+struct MongoCursorState;
 
 /**
  * MongoRuntime：一个 owner 的资源实体——连接配置、pool lease、固定
@@ -176,7 +86,7 @@ public:
      * 唯一创建入口：finalizer 在 Start 成功前前置创建；删除器只投递收口请求，
      * 绝不在引用归零线程（可能是 Co worker）执行 join。
      */
-    static std::shared_ptr<MongoRuntime> Create(mongo::MongoRuntimeConfig config, bbt::coroutine::CoObjectInfo info);
+    static std::shared_ptr<MongoRuntime> Create(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info);
 
     /**
      * op 经 shared_ptr 保活 runtime；句柄不持 worker。~MongoRuntime 只会在
@@ -185,65 +95,76 @@ public:
     ~MongoRuntime();
 
     result<void> Start();
+    result<void> CheckHandleAdmission() const;
+
+    static std::shared_ptr<MongoRuntime> FromClientForTest(const mongo::MongoClient& client);
 
     /**
      * 命令提交（调用协程）：校验→登记→（on_registered 内）入队→挂起；
      * 返回结果载荷或提前失败错误（未接触 worker/driver 也可产生的失败）。
-     * handle 为目标集合来源；调用方须保证其处于接纳态（MongoCollImpl 已校验）。
-     * docs/find_limit/find_skip/find_sort/find_projection 为可选扩展载荷：
-     * docs 仅 InsertMany 携带，find_* 仅 Find 携带；其余 kind 保持默认。
+     * target 是句柄准入后复制的命名空间；数据库级操作不需要集合名。
      */
     result<MongoOpOutcome> Submit(
-        std::shared_ptr<MongoCollImpl> handle,
+        MongoTarget target,
         MongoOp::Kind kind,
-        MongoDocument doc,
-        MongoDocument update,
+        mongo::Document doc,
+        mongo::Document update,
         const CallOptions& options,
-        std::vector<MongoDocument> docs = {},
-        std::size_t find_limit = 0,
-        std::size_t find_skip = 0,
-        MongoDocument find_sort = {},
-        MongoDocument find_projection = {});
+        std::vector<mongo::Document> docs = {});
+
+    result<MongoOpOutcome> SubmitBulkWrite(
+        MongoTarget target,
+        std::vector<mongo::WriteModel> models,
+        mongo::BulkWriteOptions options,
+        const CallOptions& call);
+
+    result<mongo::CursorBatch> SubmitCursor(
+        const std::shared_ptr<MongoCursorState>& cursor,
+        MongoOp::Kind kind,
+        std::size_t batch_size,
+        const CallOptions& options);
+    void RequestCursorClose(MongoCursorState& cursor) noexcept;
+    result<void> WaitCursorReleased(const MongoCursorState& cursor, bbt::coroutine::Deadline deadline);
 
     /**
-     * 统一逻辑关闭入口：校验 → 封口 + 首因 + 唤醒全部挂起业务等待者（未派发 op
+     * Session / change stream 与 Cursor 同模型：创建 op 无亲和（任一 worker
+     * 接纳并固定），后续 op 携带状态的 worker 亲和；关闭/释放请求投递回固定
+     * worker。Session op 失败不释放 session（事务重试决策归调用方），只有
+     * 创建失败、封口或 owner 关闭释放；stream op 失败即视为 driver 侧不可恢复
+     * 并释放。
+     */
+    result<MongoOpOutcome> SubmitSession(
+        const std::shared_ptr<MongoSessionState>& session,
+        MongoOp::Kind kind,
+        mongo::TransactionOptions options,
+        const CallOptions& call,
+        MongoTarget target = {},
+        mongo::Document doc = {});
+    result<MongoOpOutcome> SubmitStream(
+        const std::shared_ptr<MongoChangeStreamState>& stream,
+        MongoOp::Kind kind,
+        const CallOptions& call);
+    void RequestSessionClose(MongoSessionState& session) noexcept;
+    void RequestStreamClose(MongoChangeStreamState& stream) noexcept;
+    result<void> WaitSessionReleased(const MongoSessionState& session, bbt::coroutine::Deadline deadline);
+    result<void> WaitStreamReleased(const MongoChangeStreamState& stream, bbt::coroutine::Deadline deadline);
+
+    /**
+     * 唯一公开关闭入口：校验 → 封口 + 首因 + 唤醒全部挂起业务等待者（未派发 op
      * 立即落定 Closed，已进入 driver 的调用先拿到逻辑终态，迟到结果只消费不交付）。
-     * - `Immediate`：封口即返回（`wait_release=false` 时不等任何物理事实）；
-     * - `Graceful`：等已提交 op 全部发布逻辑终态（派发后 driver 返回属物理责任）；
-     * - `wait_release=true`：在模式工作完成后等同一 absolute deadline 内的真实物理回收
+     * `Immediate` 只完成逻辑封口；`wait_release=true` 时追加等待真实物理回收
      * （worker 退出 + `JoinWorkers()` + lease 归还，由唯一 finalizer 在 native 线程完成）。
      * 受管协程按 50ms 分片挂起等待，native 宿主域有界等待；join 永不在调用线程执行。
-     * Processer 线程上不在协程内返回 InvalidContext；非法选项在副作用前返回 InvalidArgument。
+     * Mongo owner 不提供独立的优雅排空阶段，避免调用方维护第二套关闭状态。
      */
     result<void> Close(const CloseOptions& options);
-
-    /**
-     * 非阻塞封口：任意线程、幂等、发布首因；不等待在途 op，不做物理收口。
-     */
-    void RequestClose(Error reason) noexcept;
 
     /**
      * 首个关闭原因；封口前为空，封口后固定。
      */
     std::optional<Error> CloseReason() const noexcept;
 
-    /**
-     * 旧客户端入口：封口并交后台 finalizer；只有原生宿主等待物理回收。
-     * 并发宿主调用等待同一回收终态，不重复 join。需要在受管协程等待物理凭据时，
-     * owner 走带有限期限及 wait_release=true 的 Close(CloseOptions)。
-     */
-    void Close() noexcept;
-
-    /**
-     * 物理收口凭据：op 清空 + worker 全退 + join 完成 + lease 归还才返回成功。
-     * 前置是先封口（Close/RequestClose），否则 InvalidArgument；**native-only**：
-     * 本调用只等 finalizer 的事实（有界 native 等待），不自己 join；协程域改用
-     * `Close(wait_release=true)`，否则返回 InvalidContext。到期返回 TimedOut，
-     * 保留 worker/op 责任，不用 drain 超时冒充物理释放。
-     */
-    result<void> WaitStopped(bbt::coroutine::Deadline deadline);
-
-    bool IsClosed() const noexcept { return m_close.IsClosed(); }
+    bool IsClosed() const noexcept { return m_state.load() == kClosed; }
 
     /**
      * owner 是否处于 Running（Start 成功且未进入关闭）。Collection()
@@ -253,7 +174,7 @@ public:
 
     bbt::coroutine::CoObjectInfo GetObjectInfo() const;
 
-    const mongo::MongoRuntimeConfig& Config() const { return m_config; }
+    const mongo::MongoClientOptions& Config() const { return m_config; }
 
     /**
      * op 生命周期（m_ops_mtx 保护，跨线程可触达）
@@ -359,7 +280,7 @@ public:
     static FinalizerReclaimForTest ObservedFinalizerReclaimForTest() noexcept;
 
 private:
-    MongoRuntime(mongo::MongoRuntimeConfig config, bbt::coroutine::CoObjectInfo info);
+    MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info);
 
     /**
      * 非协程上下文/已关闭/未启动的公共前置校验。
@@ -367,15 +288,35 @@ private:
     result<void> PreCheck() const;
 
     /**
+     * 只负责一次逻辑封口；物理回收仍由 finalizer 完成。
+     */
+    void BeginClose(Error reason) noexcept;
+
+    /**
+     * 唤醒前置 finalizer，失败时在当前线程完成无 worker 的收口。
+     */
+    void RequestFinalization() noexcept;
+
+    /**
      * worker 线程域
      */
-    void WorkerLoop() noexcept;
+    void WorkerLoop(std::size_t worker_index) noexcept;
 
     /**
      * 在同一 worker 上 acquire/use/release client 并执行阻塞调用；
      * 全部 driver/bson 异常分类为契约 Error，不向 worker 抛出。
      */
-    result<MongoOpOutcome> RunDriverCall(const MongoOp& op) noexcept;
+    using WorkerCursors = std::forward_list<std::shared_ptr<MongoCursorState>>;
+    result<MongoOpOutcome> Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options);
+    result<MongoOpOutcome> RunDriverCall(
+        MongoOp& op,
+        WorkerCursors& cursors,
+        WorkerSessions& sessions,
+        WorkerStreams& streams) noexcept;
+    result<MongoOpOutcome> RunCursorCall(MongoOp& op, WorkerCursors& cursors);
+    void ReleaseCursor(MongoCursorState& cursor) noexcept;
+    void ReleaseSession(MongoSessionState& session) noexcept;
+    void ReleaseStream(MongoChangeStreamState& stream) noexcept;
 
     /**
      * 完成回投共享 executor 后落定；执行域不可达时 worker 直接落定。
@@ -397,11 +338,6 @@ private:
      * 排空等待；终态发布归唯一 finalizer，不在此处提前 MarkClosed。
      */
     void DrainNotify() noexcept;
-
-    /**
-     * 已登记 op 是否全部发布逻辑终态（派发中 op 的 driver 返回属物理责任）。
-     */
-    bool AllOpsPublished() const noexcept;
 
     /**
      * 逻辑发布或物理回收推进后，唤醒等待者复查各自的谓词。
@@ -434,7 +370,7 @@ private:
     void FinalizerLoop() noexcept;
 
     /**
-     * 等真实物理回收完成（m_close 已 MarkClosed，即 join + lease 归还之后）。
+     * 等真实物理回收完成（m_state 已进入 Closed，即 join + lease 归还之后）。
      * 只等前置 finalizer 的事实；没有 finalizer 上下文时封口已同步完成，
      * 不在调用线程执行 join，等待严格受 deadline 约束。
      */
@@ -448,11 +384,10 @@ private:
     static void Dispose(MongoRuntime* self) noexcept;
 
 private:
-    friend struct MongoOp;
+    friend class MongoOp;
 
-    mongo::MongoRuntimeConfig m_config;
+    mongo::MongoClientOptions m_config;
     bbt::coroutine::CoObjectInfo m_info;
-    ManagedCloseState m_close;
 
     /**
      * 完成回投域
@@ -496,8 +431,8 @@ private:
     OperationWaiterRegistry m_waiters;
 
     /*
-     * 关闭进度等待（已提交 op 发布逻辑终态 / 物理回收完成）：Co 域分片等待位 +
-     * 宿主线程条件变量。谓词读 m_ops（m_ops_mtx）与 m_close（原子），登记用
+     * 关闭进度等待（物理回收完成）：Co 域分片等待位 + 宿主线程条件变量。
+     * 谓词读 m_state 与 m_ops（m_ops_mtx），登记用
      * m_publish_mtx；事件方（Finish、Teardown、finalizer）先落定状态再唤醒，
      * 故「登记后复查谓词」即可闭合丢唤醒窗口（锁序：publish → ops，反向不存在）。
      */
@@ -543,10 +478,10 @@ private:
      */
     std::once_flag m_finalize_once;
 
-    /**
+    /*
      * 前置 finalizer 的握手（m_finalize_mtx 保护请求/完成标志）：
      * - Start 成功前创建线程并置 started；
-     * - RequestClose 置 requested；
+     * - Close 置 requested；
      * - 最后引用归零置 dispose_requested 并把 delete 责任交给 finalizer；
      * - finalizer 完成 Finalize 后置 done，若已请求 dispose 则自行 delete。
      */
@@ -579,7 +514,7 @@ private:
     bbt::infra::debug::MongoRuntimeObservation m_obs;
 #endif
 
-    enum State : int { kCreated = 0, kRunning = 1, kClosingOrClosed = 2 };
+    enum State : int { kCreated, kStarting, kRunning, kClosing, kClosed };
 };
 
 // clang-format off

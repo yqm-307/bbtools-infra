@@ -57,6 +57,7 @@
 #include <bbt/infra/mcp/McpServer.hpp>
 #include <bbt/infra/mcp/McpTypes.hpp>
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpServer.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
@@ -116,7 +117,7 @@ bool Readable(int fd, std::chrono::milliseconds patience)
 /**
  * server 装配：
  *
- * options_factory 在 engine Running、地址已知后被调用：允许测试按真实端口写
+ * options_factory 在 acceptor 运行、地址已知后被调用：允许测试按真实端口写
  * 白名单（allowed_hosts 须非空，常见形态 host[:port]）。
  * sse_queue 的单帧放大面：SSE 事件帧的自由字段只有 uri，故注册一个长 uri 资源，
  * 让单帧远大于 socket 缓冲预算（见 SseBoundedQueueAndClose）。
@@ -128,6 +129,7 @@ std::string LongResourceUri()
 
 struct McpHost {
     std::shared_ptr<net::Engine> engine{net::Engine::Create(std::shared_ptr<net::RawHandler>{})};
+    std::shared_ptr<net::TcpServer> acceptor{std::make_shared<net::TcpServer>(engine)};
     std::shared_ptr<mcp::McpServer> server;
     std::shared_ptr<mcp::McpHttpTransport> transport;
 
@@ -244,7 +246,8 @@ struct McpHost {
         std::error_code bind_error;
         config.listen_addresses = {net::Address::Ip(listen_ip, 0, bind_error)};
         CHECK(!bind_error);
-        auto made_transport = mcp::McpHttpTransport::Create(server, engine, options_factory(0));
+        CHECK(!acceptor->EnableAcceptHandoff(16));
+        auto made_transport = mcp::McpHttpTransport::Create(server, acceptor, options_factory(0));
         CHECK(made_transport);
         transport = std::move(made_transport).value();
 
@@ -262,7 +265,7 @@ struct McpHost {
         }
         CHECK(engine->Phase() == net::EnginePhase::Running);
         std::vector<net::Address> addresses;
-        CHECK(!engine->LocalAddresses(addresses) && addresses.size() == 1);
+        CHECK(!acceptor->LocalAddresses(addresses) && addresses.size() == 1);
         address = addresses[0];
         port = address.Port();
 

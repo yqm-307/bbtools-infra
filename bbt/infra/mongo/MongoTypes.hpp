@@ -1,44 +1,29 @@
 /**
  * @file MongoTypes.hpp
- * @brief Mongo 装配参数、集合目标与命令值类型。
- *
- * 归属模型：MongoRuntime 显式拥有连接配置、进程级 pool lease、有界
- * worker 组、接纳队列与关闭排空；集合句柄（CoMongoColl）只是
- * db.collection 目标值 + owner 引用，不新建线程。
- *   - 同一 owner 的 N 个集合句柄共享同一组 worker 与同一 max_queue
- *     接纳队列：worker 数不随句柄数增长，跨集合共享背压；
- *   - 不同 owner 各自持有 worker 组/队列/ops 表，资源相互隔离；
- *   - 每项 operation 在同一 worker 上 acquire/use/release pooled
- *     client；driver 同步调用不可强杀，deadline/close 只发布
- *     一次逻辑终态，物理收口由 worker 完成路径继续；
- *   - mongocxx/bsoncxx/pool/thread 细节全部隐藏于 bbt/infra/mongo/detail/ 实现，
- *     本头只出现 infra/标准库类型。
+ * @brief Mongo 客户端装配参数与集合命令的值类型。
  */
 #pragma once
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
-#include <bbt/coroutine/syntax/Async.hpp>
-
-#include <bbt/infra/CloseOptions.hpp>
-#include <bbt/infra/ICoNetwork.hpp>
-#include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mongo/Bson.hpp>
+#include <bbt/infra/mongo/Concern.hpp>
 
 namespace bbt::infra::mongo {
 
-/**
- * @brief worker 线程数上限。
+/*
+ * worker 线程数上限。
  *
  * 与 kMongoLimitsMaxQueue、kMongoLimitsMaxTimeout 同属 mongo 装配参数的公共上限：
- * owner 与 CoMongoCli 共用同一组边界，逐项大于零且不超上限，违规返回 InvalidArgument。
+ * 装配参数逐项大于零且不超上限，违规返回 InvalidArgument。
  */
 inline constexpr std::size_t kMongoLimitsMaxWorkerThreads = 8;
 
@@ -89,12 +74,12 @@ inline constexpr std::size_t kMongoLimitsMaxFindLimit = 1000;
 inline constexpr std::size_t kMongoLimitsMaxFindResultBytes = 16u * 1024u * 1024u;
 
 /**
- * @brief CoMongoDb 装配参数（owner 级资源预算）。
+ * @brief MongoClient 装配参数（owner 级资源预算）。
  *
  * 一个 owner 绑定一组 worker、一条接纳队列与一个生效 URI 的 pool lease；
  * database/collection 不属于 owner，由集合句柄携带。
  */
-struct MongoRuntimeConfig {
+struct MongoClientOptions {
 
     /**
      * @brief mongodb:// 或 mongodb+srv:// 连接串，可能含凭据。
@@ -113,8 +98,8 @@ struct MongoRuntimeConfig {
      */
     std::size_t max_queue;
 
-    /**
-     * @brief 驱动层服务器选择阻塞上界，语义同 MongoClientConfig。
+    /*
+     * @brief 驱动层服务器选择阻塞上界。
      */
     std::chrono::milliseconds server_selection_timeout;
 
@@ -132,6 +117,13 @@ struct MongoRuntimeConfig {
      * @brief pool 等待队列上界。
      */
     std::chrono::milliseconds wait_queue_timeout;
+
+    /*
+     * @brief client 默认 read/write concern 与 read preference（空字段继承
+     * driver/服务端默认）。只在 session/transaction 层未显式给出时生效，
+     * 覆盖规则见 Concern.hpp。
+     */
+    ConcernOptions concerns{};
 };
 
 /**
@@ -139,32 +131,7 @@ struct MongoRuntimeConfig {
  * @param cfg 待校验的装配参数。
  * @return 通过返回 ok；违规返回 InvalidArgument。
  */
-result<void> ValidateMongoRuntimeConfig(const MongoRuntimeConfig& cfg);
-
-/**
- * @brief 一次命令的目标集合：owner 不关心 database/collection，句柄只携带目标值。
- *
- * database/collection 语法校验仍在提交时进行，非法输入返回 InvalidArgument。
- */
-struct MongoTarget {
-
-    /**
-     * @brief 数据库名，不能为空。
-     */
-    std::string database;
-
-    /**
-     * @brief 集合名，不能为空。
-     */
-    std::string collection;
-};
-
-/**
- * @brief 校验目标集合：database 与 collection 均不得为空。
- * @param t 待校验的目标。
- * @return 通过返回 ok；空数据库名或空集合名返回 InvalidArgument。
- */
-result<void> ValidateMongoTarget(const MongoTarget& t);
+result<void> ValidateMongoClientOptions(const MongoClientOptions& cfg);
 
 /**
  * @brief 多文档 Find 的谓词选项。
@@ -172,7 +139,7 @@ result<void> ValidateMongoTarget(const MongoTarget& t);
  * limit **必填**（调用方必须显式给出），杜绝无界游标物化——limit==0 或
  * > kMongoLimitsMaxFindLimit 都在接纳前返回 InvalidArgument；skip 为分页偏移（0 起），
  * > INT64_MAX 无法交给 driver，同样在接纳前 InvalidArgument（不另设分页上限——driver 的
- * int64 表示范围即边界）。sort/projection 为可选 BSON 文档（MongoDocument），bytes 为空
+ * int64 表示范围即边界）。sort/projection 为可选 BSON 文档（Document），bytes 为空
  * 视为未设置；filter/sort/projection 任一字节数超 kMongoLimitsMaxInputDocBytes 也在
  * 接纳前 InvalidArgument。
  *
@@ -194,33 +161,33 @@ struct FindOptions {
     /**
      * @brief 可选：BSON sort 文档，bytes 为空视为未设置。
      */
-    MongoDocument sort{};
+    Document sort{};
 
     /**
      * @brief 可选：BSON projection 文档，bytes 为空视为未设置。
      */
-    MongoDocument projection{};
+    Document projection{};
 };
 
 /**
- * @brief InsertMany 的回执：有序批量插入的服务端结果。
+ * @brief 所有 Mongo 写操作共用的服务端回执。
  *
- * 部分成功契约（调用方据此观察）：
- *   - 全部成功 → ok(result)，inserted == docs.size()；
- *   - 有序插入中途失败（如重复 _id）→ err(RemoteError)，此前已成功的文档
- *     **已保留**在服务端；调用方通过错误通道观察部分成功：
- *     Error.details["inserted_count"] 携带服务端回执的已写入数（来自 raw reply 的
- *     nInserted/n，或 ordered 写入时首个 writeErrors.index，三键任一可用时给出；服务端
- *     均未给出时该键缺省），Error.details["requested_count"] 携带请求总数，
- *     Error.details["failed_index"] 携带首个失败下标（服务端给出时）；
- *     domain_code/backend_code 仍承载服务端 codeName/code。
+ * optional 计数区分未确认写入与确认后服务端返回的零值。索引映射保留批量
+ * 插入和 upsert 的请求位置。BulkWrite 保留完整服务端回复；其他写入口可能只提供驱动计数摘要。
  */
-struct MongoInsertManyResult {
+struct WriteResult {
+    bool acknowledged = false;
+    std::optional<std::uint64_t> inserted_count;
+    std::optional<std::uint64_t> matched_count;
+    std::optional<std::uint64_t> modified_count;
+    std::optional<std::uint64_t> deleted_count;
+    std::optional<std::uint64_t> upserted_count;
+    std::map<std::size_t, Bson> inserted_ids;
+    std::map<std::size_t, Bson> upserted_ids;
+    std::optional<Document> raw_reply;
 
-    /**
-     * @brief 服务端回执的已写入文档数。
-     */
-    std::uint64_t inserted = 0;
+    /* BulkWrite 后续命令的完整回复，按接收顺序；首个回复在 raw_reply。 */
+    std::vector<Document> additional_raw_replies{};
 };
 
 // clang-format off

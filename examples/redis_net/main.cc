@@ -1,3 +1,5 @@
+#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/redis/CoRedisCli.hpp>
 #include <bbt/infra/redis/CoRedisPool.hpp>
 #include <bbt/coroutine/coroutine.hpp>
@@ -73,9 +75,9 @@ unsigned short RedisPort()
  *
  * 宿主收尾由 Run() 统一执行：RequestClose、join Run、核对 Phase=Stopped。
  */
-void RunSingleConnection(std::shared_ptr<net::Engine> engine, const net::Address& address)
+void RunSingleConnection(const std::shared_ptr<net::ISource>& source, const net::Address& address)
 {
-    auto created = redis::CoRedisCli::Create(engine, address);
+    auto created = redis::CoRedisCli::Create(source, address);
     if (!created) {
         throw std::runtime_error(created.error().message);
     }
@@ -151,14 +153,14 @@ void RunSingleConnection(std::shared_ptr<net::Engine> engine, const net::Address
 /**
  * 池阶段：Connect 全池就绪后经池执行 PING/SET/GET，唯一 key 清理读回。
  */
-void RunPool(std::shared_ptr<net::Engine> engine, const net::Address& address)
+void RunPool(const std::shared_ptr<net::ISource>& source, const net::Address& address)
 
 /**
  * 3 连接，最多 10 排队。
  */
 {
     redis::CoRedisPool::PoolOptions pool_options{3, 10};
-    auto created = redis::CoRedisPool::Create(engine, address, pool_options);
+    auto created = redis::CoRedisPool::Create(source, address, pool_options);
     if (!created) {
         throw std::runtime_error(created.error().message);
     }
@@ -253,8 +255,9 @@ int Run()
         if (error) {
             throw std::runtime_error(error.message());
         }
-        RunSingleConnection(engine, address);
-        RunPool(engine, address);
+        auto source = std::make_shared<net::TcpClient>(engine);
+        RunSingleConnection(source, address);
+        RunPool(source, address);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         code = 1;

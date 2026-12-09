@@ -345,228 +345,223 @@ Client::~Client() noexcept
 
 bbt_co_async(result<void>) Client::Register(ServiceRegistration registration)
 {
-    return bbt_co_bind([owned_state = m_state, registration = std::move(registration)]() -> result<void> {
-        OpScope scope(owned_state);
-        if (!scope.entered()) {
-            return result<void>::err(scope.error());
-        }
-        const auto& state = scope.state();
-        if (auto valid = ValidateRegistration(registration); !valid) {
-            return scope.Deliver(result<void>::err(std::move(valid.error())));
-        }
-        boost::json::object payload;
-        payload["ID"] = registration.id;
-        payload["Name"] = registration.name;
-        payload["Address"] = registration.address;
-        payload["Port"] = registration.port;
-        boost::json::array tags;
-        for (const auto& tag : registration.tags) {
-            tags.emplace_back(tag);
-        }
-        payload["Tags"] = std::move(tags);
+    OpScope scope(m_state);
+    if (!scope.entered()) {
+        bbt_co_return result<void>::err(scope.error());
+    }
+    const auto& state = scope.state();
+    if (auto valid = ValidateRegistration(registration); !valid) {
+        bbt_co_return scope.Deliver(result<void>::err(std::move(valid.error())));
+    }
+    boost::json::object payload;
+    payload["ID"] = registration.id;
+    payload["Name"] = registration.name;
+    payload["Address"] = registration.address;
+    payload["Port"] = registration.port;
+    boost::json::array tags;
+    for (const auto& tag : registration.tags) {
+        tags.emplace_back(tag);
+    }
+    payload["Tags"] = std::move(tags);
 
-        /**
-         * TCP check 只证明端口可达，不宣称业务 readiness；DeregisterCriticalServiceAfter
-         * 让崩溃进程的登记不会永久残留。
-         */
-        boost::json::object check;
-        check["TCP"] = registration.address + ":" + std::to_string(registration.port);
-        check["Interval"] = "1s";
-        check["Timeout"] = "500ms";
-        check["DeregisterCriticalServiceAfter"] = "1m";
-        payload["Check"] = std::move(check);
+    /*
+     * TCP check 只证明端口可达，不宣称业务 readiness；DeregisterCriticalServiceAfter
+     * 让崩溃进程的登记不会永久残留。
+     */
+    boost::json::object check;
+    check["TCP"] = registration.address + ":" + std::to_string(registration.port);
+    check["Interval"] = "1s";
+    check["Timeout"] = "500ms";
+    check["DeregisterCriticalServiceAfter"] = "1m";
+    payload["Check"] = std::move(check);
 
-        auto response = bbt_co_await state->Send(
-            "PUT", "/v1/agent/service/register", boost::json::serialize(payload), state->options.request_timeout);
-        if (!response) {
-            return scope.Deliver(result<void>::err(std::move(response.error())));
-        }
-        return scope.Deliver(CheckStatus(response.value(), "register"));
-    });
+    auto response = bbt_co_await state->Send(
+        "PUT", "/v1/agent/service/register", boost::json::serialize(payload), state->options.request_timeout);
+    if (!response) {
+        bbt_co_return scope.Deliver(result<void>::err(std::move(response.error())));
+    }
+    bbt_co_return scope.Deliver(CheckStatus(response.value(), "register"));
 }
 
 bbt_co_async(result<void>) Client::Deregister(std::string_view id)
 {
-    return bbt_co_bind([owned_state = m_state, id = std::string(id)]() -> result<void> {
-        OpScope scope(owned_state);
-        if (!scope.entered()) {
-            return result<void>::err(scope.error());
-        }
-        if (id.empty()) {
-            return scope.Deliver(result<void>::err(InvalidArgument("deregister id must not be empty")));
-        }
-        const auto& state = scope.state();
-        auto response = bbt_co_await state->Send(
-            "PUT", "/v1/agent/service/deregister/" + PercentEncode(id), std::string{}, state->options.request_timeout);
-        if (!response) {
-            return scope.Deliver(result<void>::err(std::move(response.error())));
-        }
+    OpScope scope(m_state);
+    if (!scope.entered()) {
+        bbt_co_return result<void>::err(scope.error());
+    }
+    if (id.empty()) {
+        bbt_co_return scope.Deliver(result<void>::err(InvalidArgument("deregister id must not be empty")));
+    }
+    const auto& state = scope.state();
+    auto response = bbt_co_await state->Send(
+        "PUT", "/v1/agent/service/deregister/" + PercentEncode(id), std::string{}, state->options.request_timeout);
+    if (!response) {
+        bbt_co_return scope.Deliver(result<void>::err(std::move(response.error())));
+    }
 
-        /**
-         * agent 对已不存在的 ID 返回 404（实测 1.20.2："Unknown service ID"）。注销的
-         * 语义是「结束登记」，只有 agent 明确返回该 body 才视为目标已不存在；其它 404
-         * 仍是明确拒绝，避免把错误代理/路径误判为幂等成功。
-         */
-        if (response.value().status_code == 404
-            && response.value().body.find("Unknown service ID") != std::string::npos) {
-            return scope.Deliver(result<void>::ok());
-        }
-        return scope.Deliver(CheckStatus(response.value(), "deregister"));
-    });
+    /**
+     * agent 对已不存在的 ID 返回 404（实测 1.20.2："Unknown service ID"）。注销的
+     * 语义是「结束登记」，只有 agent 明确返回该 body 才视为目标已不存在；其它 404
+     * 仍是明确拒绝，避免把错误代理/路径误判为幂等成功。
+     */
+    if (response.value().status_code == 404 && response.value().body.find("Unknown service ID") != std::string::npos) {
+        bbt_co_return scope.Deliver(result<void>::ok());
+    }
+    bbt_co_return scope.Deliver(CheckStatus(response.value(), "deregister"));
 }
 
 bbt_co_async(result<ServiceSnapshot>) Client::HealthyInstances(std::string_view service, std::uint64_t index)
 {
-    return bbt_co_bind([owned_state = m_state, service = std::string(service), index]() -> result<ServiceSnapshot> {
-        OpScope scope(owned_state);
-        if (!scope.entered()) {
-            return result<ServiceSnapshot>::err(scope.error());
-        }
-        if (service.empty()) {
-            return scope.Deliver(result<ServiceSnapshot>::err(InvalidArgument("service name must not be empty")));
-        }
-        const auto& state = scope.state();
-        http::QueryParams params;
-        params.emplace_back("passing", "true");
-        if (!state->options.datacenter.empty()) {
-            params.emplace_back("dc", state->options.datacenter);
-        }
-        if (index != 0 && state->options.query_wait > std::chrono::milliseconds{0}) {
-            params.emplace_back("index", std::to_string(index));
+    const std::string owned_service(service);
+    OpScope scope(m_state);
+    if (!scope.entered()) {
+        bbt_co_return result<ServiceSnapshot>::err(scope.error());
+    }
+    if (owned_service.empty()) {
+        bbt_co_return scope.Deliver(result<ServiceSnapshot>::err(InvalidArgument("service name must not be empty")));
+    }
+    const auto& state = scope.state();
+    http::QueryParams params;
+    params.emplace_back("passing", "true");
+    if (!state->options.datacenter.empty()) {
+        params.emplace_back("dc", state->options.datacenter);
+    }
+    if (index != 0 && state->options.query_wait > std::chrono::milliseconds{0}) {
+        params.emplace_back("index", std::to_string(index));
 
-            /**
+        /**
              * 用 ms 表达 wait：避免秒级取整引入额外 jitter，仍是 Consul 接受的时长。
              */
-            params.emplace_back("wait", std::to_string(state->options.query_wait.count()) + "ms");
+        params.emplace_back("wait", std::to_string(state->options.query_wait.count()) + "ms");
+    }
+    auto target = "/v1/health/service/" + PercentEncode(owned_service);
+    if (!params.empty()) {
+        target.push_back('?');
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            if (i != 0) {
+                target.push_back('&');
+            }
+            target += PercentEncode(params[i].first) + "=" + PercentEncode(params[i].second);
         }
-        auto target = "/v1/health/service/" + PercentEncode(service);
-        if (!params.empty()) {
-            target.push_back('?');
-            for (std::size_t i = 0; i < params.size(); ++i) {
-                if (i != 0) {
-                    target.push_back('&');
-                }
-                target += PercentEncode(params[i].first) + "=" + PercentEncode(params[i].second);
-            }
+    }
+
+    const bool blocking = index != 0 && state->options.query_wait > std::chrono::milliseconds{0};
+    auto response = bbt_co_await state->Send("GET", target, std::string{}, state->ReadBudgetForQuery(blocking));
+    if (!response) {
+        bbt_co_return scope.Deliver(result<ServiceSnapshot>::err(std::move(response.error())));
+    }
+
+    /**
+     * 解析只产生候选终态；所有成功/错误统一在 Deliver 与 Immediate 线性化。
+     */
+    auto outcome = [&response, &owned_service]() -> result<ServiceSnapshot> {
+        const auto& message = response.value();
+        if (auto ok = CheckStatus(message, "health query"); !ok) {
+            return result<ServiceSnapshot>::err(std::move(ok.error()));
         }
 
-        const bool blocking = index != 0 && state->options.query_wait > std::chrono::milliseconds{0};
-        auto response = bbt_co_await state->Send("GET", target, std::string{}, state->ReadBudgetForQuery(blocking));
-        if (!response) {
-            return scope.Deliver(result<ServiceSnapshot>::err(std::move(response.error())));
+        const auto index_header = HeaderValue(message.headers, "X-Consul-Index");
+        if (!index_header || index_header->empty()) {
+            return result<ServiceSnapshot>::err(Protocol("health response missing X-Consul-Index"));
         }
-        /**
-         * 解析只产生候选终态；所有成功/错误统一在 Deliver 与 Immediate 线性化。
-         */
-        auto outcome = [&response, service]() -> result<ServiceSnapshot> {
-            const auto& message = response.value();
-            if (auto ok = CheckStatus(message, "health query"); !ok) {
-                return result<ServiceSnapshot>::err(std::move(ok.error()));
-            }
-
-            const auto index_header = HeaderValue(message.headers, "X-Consul-Index");
-            if (!index_header || index_header->empty()) {
-                return result<ServiceSnapshot>::err(Protocol("health response missing X-Consul-Index"));
-            }
-            std::uint64_t revision = 0;
-            const auto parsed_index =
-                std::from_chars(index_header->data(), index_header->data() + index_header->size(), revision);
-            if (parsed_index.ec != std::errc() || parsed_index.ptr != index_header->data() + index_header->size()) {
-                return result<ServiceSnapshot>::err(Protocol("health response has invalid X-Consul-Index"));
-            }
-
-            boost::system::error_code parse_error;
-            const auto document = boost::json::parse(message.body, parse_error);
-            if (parse_error) {
-                return result<ServiceSnapshot>::err(Protocol("health response is not valid json"));
-            }
-            if (!document.is_array()) {
-                return result<ServiceSnapshot>::err(Protocol("health response must be an array"));
-            }
-
-            ServiceSnapshot snapshot;
-            snapshot.index = revision;
-            for (const auto& entry : document.get_array()) {
-                if (!entry.is_object()) {
-                    return result<ServiceSnapshot>::err(Protocol("health entry must be an object"));
-                }
-                const auto& object = entry.get_object();
-                const auto* service_value = Member(object, "Service");
-                if (service_value == nullptr || !service_value->is_object()) {
-                    return result<ServiceSnapshot>::err(Protocol("health entry missing Service object"));
-                }
-                const auto& service_object = service_value->get_object();
-
-                /**
-                 * passing=true 由 agent 过滤；这里再核一遍 checks 状态，避免 agent 忽略参数
-                 * 时把 critical 实例当成可用目标（判定只是状态串，不重算健康）。
-                 */
-                const auto* checks = Member(object, "Checks");
-                if (checks != nullptr) {
-                    if (!checks->is_array()) {
-                        return result<ServiceSnapshot>::err(Protocol("health entry Checks must be an array"));
-                    }
-                    bool passing = true;
-                    for (const auto& check : checks->get_array()) {
-                        if (!check.is_object()) {
-                            return result<ServiceSnapshot>::err(Protocol("health check must be an object"));
-                        }
-                        const auto status = StringMember(check.get_object(), "Status");
-                        if (!status) {
-                            return result<ServiceSnapshot>::err(Protocol("health check missing Status"));
-                        }
-                        if (*status != "passing") {
-                            passing = false;
-                            break;
-                        }
-                    }
-                    if (!passing) {
-                        continue;
-                    }
-                }
-
-                const auto id = StringMember(service_object, "ID");
-                if (!id || id->empty()) {
-                    return result<ServiceSnapshot>::err(Protocol("health entry has empty service ID"));
-                }
-                const auto port = PortMember(service_object, "Port");
-                if (!port) {
-                    return result<ServiceSnapshot>::err(Protocol("health entry has invalid service port"));
-                }
-                std::string address;
-                if (const auto declared = StringMember(service_object, "Address"); declared && !declared->empty()) {
-                    address = *declared;
-                } else {
-                    const auto* node = Member(object, "Node");
-                    if (node == nullptr || !node->is_object()) {
-                        return result<ServiceSnapshot>::err(Protocol("health entry missing Node address"));
-                    }
-                    const auto node_address = StringMember(node->get_object(), "Address");
-                    if (!node_address || node_address->empty()) {
-                        return result<ServiceSnapshot>::err(Protocol("health entry has no usable address"));
-                    }
-                    address = *node_address;
-                }
-                if (!IsNumericIpv4(address)) {
-                    return result<ServiceSnapshot>::err(Protocol("health entry address is not numeric ipv4"));
-                }
-                Instance instance;
-                instance.id = *id;
-                instance.name = StringMember(service_object, "Service").value_or(std::string(service));
-                instance.address = std::move(address);
-                instance.port = *port;
-                snapshot.instances.push_back(std::move(instance));
-            }
-            return result<ServiceSnapshot>::ok(std::move(snapshot));
-        }();
-        if (auto pause = state->TakeHealthDeliveryPause()) {
-            pause->reached.store(true, std::memory_order_release);
-            bbt::coroutine::sync::CombinedWaitOptions wait;
-            wait.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-            (void)pause->resume->Wait(wait);
+        std::uint64_t revision = 0;
+        const auto parsed_index =
+            std::from_chars(index_header->data(), index_header->data() + index_header->size(), revision);
+        if (parsed_index.ec != std::errc() || parsed_index.ptr != index_header->data() + index_header->size()) {
+            return result<ServiceSnapshot>::err(Protocol("health response has invalid X-Consul-Index"));
         }
-        return scope.Deliver(std::move(outcome));
-    });
+
+        boost::system::error_code parse_error;
+        const auto document = boost::json::parse(message.body, parse_error);
+        if (parse_error) {
+            return result<ServiceSnapshot>::err(Protocol("health response is not valid json"));
+        }
+        if (!document.is_array()) {
+            return result<ServiceSnapshot>::err(Protocol("health response must be an array"));
+        }
+
+        ServiceSnapshot snapshot;
+        snapshot.index = revision;
+        for (const auto& entry : document.get_array()) {
+            if (!entry.is_object()) {
+                return result<ServiceSnapshot>::err(Protocol("health entry must be an object"));
+            }
+            const auto& object = entry.get_object();
+            const auto* service_value = Member(object, "Service");
+            if (service_value == nullptr || !service_value->is_object()) {
+                return result<ServiceSnapshot>::err(Protocol("health entry missing Service object"));
+            }
+            const auto& service_object = service_value->get_object();
+
+            /*
+             * passing=true 由 agent 过滤；这里再核一遍 checks 状态，避免 agent 忽略参数
+             * 时把 critical 实例当成可用目标（判定只是状态串，不重算健康）。
+             */
+            const auto* checks = Member(object, "Checks");
+            if (checks != nullptr) {
+                if (!checks->is_array()) {
+                    return result<ServiceSnapshot>::err(Protocol("health entry Checks must be an array"));
+                }
+                bool passing = true;
+                for (const auto& check : checks->get_array()) {
+                    if (!check.is_object()) {
+                        return result<ServiceSnapshot>::err(Protocol("health check must be an object"));
+                    }
+                    const auto status = StringMember(check.get_object(), "Status");
+                    if (!status) {
+                        return result<ServiceSnapshot>::err(Protocol("health check missing Status"));
+                    }
+                    if (*status != "passing") {
+                        passing = false;
+                        break;
+                    }
+                }
+                if (!passing) {
+                    continue;
+                }
+            }
+
+            const auto id = StringMember(service_object, "ID");
+            if (!id || id->empty()) {
+                return result<ServiceSnapshot>::err(Protocol("health entry has empty service ID"));
+            }
+            const auto port = PortMember(service_object, "Port");
+            if (!port) {
+                return result<ServiceSnapshot>::err(Protocol("health entry has invalid service port"));
+            }
+            std::string address;
+            if (const auto declared = StringMember(service_object, "Address"); declared && !declared->empty()) {
+                address = *declared;
+            } else {
+                const auto* node = Member(object, "Node");
+                if (node == nullptr || !node->is_object()) {
+                    return result<ServiceSnapshot>::err(Protocol("health entry missing Node address"));
+                }
+                const auto node_address = StringMember(node->get_object(), "Address");
+                if (!node_address || node_address->empty()) {
+                    return result<ServiceSnapshot>::err(Protocol("health entry has no usable address"));
+                }
+                address = *node_address;
+            }
+            if (!IsNumericIpv4(address)) {
+                return result<ServiceSnapshot>::err(Protocol("health entry address is not numeric ipv4"));
+            }
+            Instance instance;
+            instance.id = *id;
+            instance.name = StringMember(service_object, "Service").value_or(owned_service);
+            instance.address = std::move(address);
+            instance.port = *port;
+            snapshot.instances.push_back(std::move(instance));
+        }
+        return result<ServiceSnapshot>::ok(std::move(snapshot));
+    }();
+    if (auto pause = state->TakeHealthDeliveryPause()) {
+        pause->reached.store(true, std::memory_order_release);
+        bbt::coroutine::sync::CombinedWaitOptions wait;
+        wait.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        (void)pause->resume->Wait(wait);
+    }
+    bbt_co_return scope.Deliver(std::move(outcome));
 }
 
 result<void> Client::WaitUntil(

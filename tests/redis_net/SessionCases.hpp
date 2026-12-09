@@ -45,12 +45,15 @@ void RawSessionExecute()
 
 void SessionPipelineWire()
 {
+
+    /* 线上帧同时用于对端识别命令边界与逐项 transferred_bytes 断言。 */
+    const std::string ping_frame = "*1\r\n$4\r\nPING\r\n";
+    const std::string bogus_frame = "*1\r\n$5\r\nBOGUS\r\n";
     std::atomic<bool> all_commands_received{false};
     Peer peer([&](int fd) {
         std::string encoded;
-        while (encoded.find("*1\r\n$4\r\nPING\r\n") == std::string::npos
-               || encoded.find("*1\r\n$5\r\nBOGUS\r\n") == std::string::npos
-               || encoded.find("*1\r\n$4\r\nPING\r\n", encoded.find("*1\r\n$4\r\nPING\r\n") + 1) == std::string::npos) {
+        while (encoded.find(ping_frame) == std::string::npos || encoded.find(bogus_frame) == std::string::npos
+               || encoded.find(ping_frame, encoded.find(ping_frame) + 1) == std::string::npos) {
             char buffer[256];
             const auto count = ::recv(fd, buffer, sizeof(buffer), 0);
             CHECK(count > 0);
@@ -81,7 +84,13 @@ void SessionPipelineWire()
     CHECK(result.value().items[1].state == redis::RedisPipelineItem::State::Error);
     CHECK(result.value().items[1].error.has_value());
     CHECK(result.value().items[2].state == redis::RedisPipelineItem::State::Reply);
-    CHECK(result.value().items[0].transferred_bytes == result.value().items[2].transferred_bytes);
+
+    /**
+     * 每项按自身编码结算（docs/guides/redis-net.md）；两个 PING 相等源于命令相同，不是共享或累计计数。
+     */
+    CHECK(result.value().items[0].transferred_bytes == ping_frame.size());
+    CHECK(result.value().items[1].transferred_bytes == bogus_frame.size());
+    CHECK(result.value().items[2].transferred_bytes == ping_frame.size());
     CHECK(host.engine->CountConnections() == 1);
     CHECK(session.Close());
     CHECK(client->Close());

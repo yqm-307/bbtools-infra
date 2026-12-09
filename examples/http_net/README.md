@@ -1,6 +1,6 @@
 # 新 Client → 新 Server HTTP 消费示例：只链接 `bbt::infra_http_net`。
 
-本示例演示 Co-only 应用入口。`bbtco_main` 在 Engine Idle 阶段装配 Server 与 Client，再把共享 Engine 与配置发布给宿主。宿主在原生 main 线程调用一次 `Engine::Run`，主任务用 `Engine::CoWaitRunning` 等 Running。`setup_runtime` 在 Start 前冻结线程和栈配置，普通 handler/Get/Post 在协程内直接消费。
+本示例演示 Co-only 应用入口。`bbtco_main` 在 Engine Idle 阶段配置 `TcpServer` 的 handoff，将 `TcpServer` 和 `TcpClient` 作为 HTTP 接纳角色和连接来源，并验证二者属于同一网络执行域。发布共享 Engine 后等待真实 Running，再启动 Server 并用实际监听端口装配 Client。宿主在原生 main 线程调用一次 `Engine::Run`，主任务用 `Engine::CoWaitRunning` 等 Running。`setup_runtime` 在 Start 前冻结线程和栈配置，普通 handler/Get/Post 在协程内直接消费。
 
 主任务结束时，`OnMainTaskDone` 回调对共享 Engine 调用 `Close()`。`Run` 返回后由宿主检查 `Stopped`。出错且仍为 `Closing` 时，宿主调用 `FinalizeNative()` 重试一次，并保留 `Run` 失败的退出结果。参见[宿主关闭契约](../../docs/architecture/native-lifecycle-seam-contract.md#4-关闭与回收)。
 

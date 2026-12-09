@@ -2,7 +2,7 @@
  * @file CoRedisCli.hpp
  * @brief 单连接 Redis 适配：协程域内的命令等待、连接级握手配置与关闭语义。
  *
- * 只经 net::Engine 出网，不引入 Redis SDK、不自建 Engine 线程。服务端回复的边界形态
+ * 只从 net::ISource 取得连接；不拥有出站执行设施。服务端回复的边界形态
  * （nil 回复、PTTL 的 -1/-2、条件写失败）在公开面上各有明确表达，不透出协议魔数。
  */
 #pragma once
@@ -21,7 +21,7 @@
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
-#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/ISource.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/redis/RedisSession.hpp>
 #include <bbt/infra/redis/interface/IRedisCli.hpp>
@@ -31,7 +31,8 @@ namespace bbt::infra::redis {
 /**
  * @brief 单连接 Redis 客户端：至多一个活动操作，无后台队列或隐式重连。
  *
- * 所有等待入口要求协程域；宿主拥有并推进无 RawHandler 的共享 Engine，地址只接受数值 IPv4/IPv6。
+ * 所有等待入口要求协程域。source 须支持物理拨号记账；宿主拥有并推进其网络执行域。
+ * 地址只接受数值 IPv4/IPv6；上次拨号物理回收前不提交替代拨号。
  * 故障连接（broken）不会自动重建，须显式 Connect；关闭后不重开。
  */
 class CoRedisCli final : public IRedisCli {
@@ -40,25 +41,25 @@ public:
      * @brief 创建 client，只装配不联网。
      *
      * 与带 handshake 的重载等价于传入默认（不握手）配置。
-     * @param engine 宿主拥有并推进的 Engine，不得为空。
+     * @param source 宿主装配的出站连接来源，不得为空。
      * @param address 服务端地址，须为数值 IPv4/IPv6。
      * @return 成功返回 client 句柄；参数非法返回 InvalidArgument，reader 分配失败返回 InternalError。
      */
-    static result<std::shared_ptr<CoRedisCli>> Create(std::shared_ptr<net::Engine> engine, net::Address address);
+    static result<std::shared_ptr<CoRedisCli>> Create(std::shared_ptr<net::ISource> source, net::Address address);
 
     /**
      * @brief 携带连接级握手配置的装配。
      *
      * handshake 非法（database 越界）返回 InvalidArgument；配置随 State 固定，每次 Connect 内
-     * 按 AUTH 再 SELECT 执行。任一步失败：Connect 返回映射后的错误，连接退役（broken），
+     * 按 AUTH、HELLO（仅 RESP3）、SELECT 执行。任一步失败：Connect 返回映射后的错误，连接退役（broken），
      * client 仍可 Close；错误消息不含密码。
-     * @param engine 宿主拥有并推进的 Engine，不得为空。
+     * @param source 宿主装配的出站连接来源，不得为空。
      * @param address 服务端地址，须为数值 IPv4/IPv6。
      * @param handshake 连接级握手配置。
      * @return 成功返回 client 句柄；参数非法返回 InvalidArgument，reader 分配失败返回 InternalError。
      */
     static result<std::shared_ptr<CoRedisCli>> Create(
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::ISource> source,
         net::Address address,
         RedisHandshake handshake);
 

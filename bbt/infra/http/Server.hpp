@@ -18,6 +18,7 @@
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/http/Client.hpp>
+#include <bbt/infra/net/IAcceptor.hpp>
 
 namespace bbt::infra::http {
 
@@ -59,7 +60,7 @@ struct StreamStart {
  *
  * ResponseBody 是拉取源而非回调写器：Start 在响应头提交前选择 buffered 或
  * chunked；chunked 开始后 Next 逐个交还自拥 chunk（nullopt=EOF）。HTTP session
- * 经 ICoConnection::Write 写 wire chunk，调用方不持 socket/fd/序列化器。
+ * 经 IConnection::CoWrite 写 wire chunk，调用方不持 socket/fd/序列化器。
  *
  * Start/Next 由 writer 在受管协程内消费；调用方不直接驱动流源。
  */
@@ -110,13 +111,11 @@ using StreamingServerHandler = std::function<result<ServerReply>(IncomingCallCon
 /**
  * @brief 服务端装配选项。
  *
- * limits 给出连接/在飞/头/体上限与入站超时；handoff_capacity 是 accept 交给
- * session 的交接队列容量；max_target_bytes 限制请求行 target；write_timeout
+ * limits 给出连接/在飞/头/体上限与入站超时；max_target_bytes 限制请求行 target；write_timeout
  * 是单次 wire 写的期限。
  */
 struct ServerOptions {
     NetworkLimits limits{64, 64, 64 * 1024, 8 * 1024 * 1024, std::chrono::milliseconds{5000}};
-    std::size_t handoff_capacity{16};
     std::size_t max_target_bytes{8192};
     std::chrono::milliseconds write_timeout{5000};
 };
@@ -127,7 +126,7 @@ struct ServerOptions {
  * accepted/requests 是累计数；sessions 是活 session 与未物理回收的退役连接，
  * 两者共占额度；retiring 是已请求关闭但尚未真实回收的连接；inflight 覆盖授权到
  * 回复写终态或明确放弃，放弃时 handler 仍存活则额度保留到其退出；tasks 是
- * accept/reader/writer/请求执行等受管协程寿命，不含 Engine driver。
+ * accept/reader/writer/请求执行等受管协程寿命，不含 传输层 driver。
  */
 struct ServerStats {
     std::size_t accepted{0};
@@ -141,10 +140,10 @@ struct ServerStats {
 class ServerTestAccess;
 
 /**
- * @brief 原生协程 HTTP 服务端，独占 Engine 的 accept 消费。
+ * @brief 原生协程 HTTP 服务端，独占 IAcceptor 的连接消费。
  *
- * 应用拥有并推进 Engine；Server 不创建、启动或关闭 Engine，不创建线程。
- * 同一 Engine 不得另设 raw reader 或第二个 CoAccept 消费者。
+ * 应用装配并推进接纳角色；Server 不创建线程或启动传输层。
+ * 同一接纳队列不得另设 raw reader 或其他接纳消费者。
  * 封口是单向的，逻辑关闭与物理回收见 Close。
  *
  * 每连接只有一个 reader/parser 和一个 writer/sequencer。请求 handler 可重叠
@@ -161,15 +160,15 @@ public:
     Server& operator=(const Server&) = delete;
 
     /**
-     * @brief 装配一次性回复服务端；Engine 必须 Idle，只配置 handoff，不开始监听。
+     * @brief 装配一次性回复服务端；只存储应用配置好的接纳角色，不开始监听。
      *
-     * @param engine 应用拥有并推进的 net::Engine
+     * @param acceptor 应用提供的独占接纳角色
      * @param handler 一次性回复的处理函数
-     * @param options 会话/头/体上限与交接队列配置
+     * @param options 会话/头/体上限与超时
      * @return 装配失败时为错误
      */
     static result<std::shared_ptr<Server>> Create(
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::IAcceptor> acceptor,
         ServerHandler handler,
         ServerOptions options = {});
 
@@ -179,23 +178,23 @@ public:
      * StreamingOptions 校验：max_chunk_bytes 为正且不超过 kNetworkLimitsMaxBodyBytes；
      * max_stream_lifetime/stream_write_timeout 为正且不超过 24h。
      *
-     * @param engine 应用拥有并推进的 net::Engine
+     * @param acceptor 应用提供的独占接纳角色
      * @param handler 可返回流式回复的处理函数
-     * @param options 会话/头/体上限与交接队列配置
+     * @param options 会话/头/体上限与超时
      * @param streaming 流式回复的限额
      * @return 装配失败或流式限额非法时为错误
      */
     static result<std::shared_ptr<Server>> CreateStreaming(
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::IAcceptor> acceptor,
         StreamingServerHandler handler,
         ServerOptions options = {},
         StreamingOptions streaming = {});
 
     /**
-     * @brief 开始接纳：Engine Running 且有监听后调用。
+     * @brief 启动接纳任务：调度器已初始化且 acceptor 提供绑定地址后调用。
      *
-     * 一次性；登记失败封口并显式报错。
-     * @return 登记失败或状态不满足时为错误
+     * 一次性；登记失败封口并显式报错。接纳执行失败由 Accept 返回并按服务端生命周期处理。
+     * @return 调度器、绑定地址或任务登记不可用时返回错误。
      */
     result<void> Start();
 
@@ -208,7 +207,7 @@ public:
      * @brief 统一关闭入口；Immediate 不等待时任意线程可调用。
      *
      * - `Immediate`：封新、强封本 Server 连接、取消活动流源（恰好一次）、发布
-     *   首个关闭原因并唤醒等待者；不等待 handler、不关 Engine。
+     *   首个关闭原因并唤醒等待者；不等待 handler、不停止传输执行域。
      * - `Graceful`：封新并发布首个原因，然后在绝对期限前排空已授权请求
      *   （handler 返回且回复写终态/明确放弃）；到期只返回 `TimedOut` 并保留
      *   已接纳责任，不自动升级。

@@ -10,7 +10,7 @@ std::shared_ptr<redis::CoRedisPool> PeerPool(
     std::size_t size = 1,
     std::size_t waiters = 1)
 {
-    auto created = redis::CoRedisPool::Create(host.engine, address, {size, waiters});
+    auto created = redis::CoRedisPool::Create(host.source, address, {size, waiters});
     CHECK(created);
     auto pool = std::move(created).value();
     CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));
@@ -405,7 +405,7 @@ void PoolConnectRollback()
             g_bbt_tls_coroutine_co->RequestCancel();
         }
     });
-    auto created = redis::CoRedisPool::Create(host.engine, listener.address, {2, 1});
+    auto created = redis::CoRedisPool::Create(host.source, listener.address, {2, 1});
     CHECK(created);
     auto pool = std::move(created).value();
     auto connected = host.Call([&] { return bbt_co_await pool->Connect(Until()); });

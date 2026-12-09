@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "commit": "5d7619af1db250eff1f7b360ec05a1847e830f45",
+  "base": "0ccccf74baa6cd6d143d6818c8ca6712cd2f7a38",
+  "result": "pass",
+  "reviewer": "独立 reviewer（net readiness test fix）",
+  "summary": "独立审查确认 AsyncWrite 拒绝探针从短路表达式中拆出后仍保留原有 EPIPE、零发送、关闭状态和 Closed 拒绝断言，且不会入队或唤醒 owner。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立 reviewer 检查了测试 diff、RequestCloseWriteReadiness 流程、ConnectionTestAccess 以及 AsyncWrite/SubmitWrite 实现，结论为 ship。",
+      "evidence": {
+        "reviewer": "builtin:reviewer",
+        "scope": "bbtools-infra 0ccccf74baa6cd6d143d6818c8ca6712cd2f7a38..5d7619af1db250eff1f7b360ec05a1847e830f45；tests/net/Test_net_contract_regressions.cc 关闭写入就绪回归测试及其 Connection/ConnectionState 调用路径"
+      }
+    }
+  ]
+}

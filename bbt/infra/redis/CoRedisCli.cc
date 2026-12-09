@@ -13,13 +13,8 @@
 
 #include <bbt/infra/NetError.hpp>
 #include <bbt/infra/detail/CloseWait.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
-#ifdef BBT_INFRA_REDIS_TLS
-#include <bbt/infra/net/detail/TlsClientStream.hpp>
-#endif
-#include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/net/Error.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/detail/DialAccess.hpp>
+#include <bbt/infra/net/TlsSource.hpp>
 #include "detail/RedisDetail.hpp"
 
 namespace bbt::infra::redis {
@@ -74,7 +69,7 @@ const char* CauseName(ErrorCode code)
 
 /**
  * 底层分类交给公共桥 NetToError；closed/runtime_unavailable 是 Redis
- * 客户端自身事实（close 封口、engine 非 Running），桥无从知晓，仍在此覆盖。
+ * 客户端自身封口及未接纳的建连失败，由调用方补充分类。
  */
 Error NetError(std::error_code code, bool closed, bool runtime_unavailable = false)
 {
@@ -91,13 +86,12 @@ Error NetError(std::error_code code, bool closed, bool runtime_unavailable = fal
     return error;
 }
 
-#ifdef BBT_INFRA_REDIS_TLS
-result<void> TlsConnectError(Error error)
+Error UnknownOutcome(Error cause)
 {
-    error.request_phase = RequestPhase::NotStarted;
-    return result<void>::err(std::move(error));
+    cause.details.emplace_back("cause", CauseName(cause.code));
+    cause.code = ErrorCode::OutcomeUnknown;
+    return cause;
 }
-#endif
 
 /**
  * ExpectedReply 判定「回复形态是否属于该命令」。set_nil_ok 只用于带选项
@@ -163,20 +157,54 @@ bool CommandEquals(std::string_view name, std::string_view expected)
     });
 }
 
-bool BypassesReplyFraming(const std::vector<std::string>& args, RedisProtocol protocol)
+enum class CommandEffect { Ordinary, ChangesContext, BreaksFraming };
+
+CommandEffect ClassifyCommand(const std::vector<std::string>& args, RedisProtocol protocol)
 {
     const auto& command = args.front();
-    if (args.size() > 1 && CommandEquals(command, "HELLO")) {
-        return args[1] != (protocol == RedisProtocol::Resp3 ? "3" : "2");
+    const auto is = [&](std::string_view name) {
+        return CommandEquals(command, name);
+    };
+    const auto sub = [&](std::string_view name) {
+        return args.size() > 1 && CommandEquals(args[1], name);
+    };
+    if (command.find('\0') != std::string::npos
+        || (args.size() > 1 && (is("CLIENT") || is("SCRIPT")) && args[1].find('\0') != std::string::npos)) {
+        return CommandEffect::BreaksFraming;
     }
-    if (protocol == RedisProtocol::Resp3
-        && (CommandEquals(command, "RESET") || CommandEquals(command, "SYNC") || CommandEquals(command, "PSYNC"))) {
-        return true;
+    if (is("HELLO") && args.size() > 1) {
+        if (args[1] != (protocol == RedisProtocol::Resp3 ? "3" : "2")) {
+            return CommandEffect::BreaksFraming;
+        }
+        return args.size() > 2 ? CommandEffect::ChangesContext : CommandEffect::Ordinary;
     }
-    constexpr std::string_view controls[] = {
-        "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "SSUBSCRIBE", "SUNSUBSCRIBE"};
-    return std::any_of(
-        std::begin(controls), std::end(controls), [command](auto name) { return CommandEquals(command, name); });
+    if ((protocol == RedisProtocol::Resp3 && is("RESET")) || (is("CLIENT") && sub("REPLY"))
+        || (is("SCRIPT") && sub("DEBUG"))) {
+        return CommandEffect::BreaksFraming;
+    }
+    constexpr std::string_view framing[] = {
+        "SUBSCRIBE",
+        "UNSUBSCRIBE",
+        "PSUBSCRIBE",
+        "PUNSUBSCRIBE",
+        "SSUBSCRIBE",
+        "SUNSUBSCRIBE",
+        "MONITOR",
+        "SYNC",
+        "PSYNC",
+        "REPLCONF",
+        "QUIT",
+        "SHUTDOWN"};
+    if (std::any_of(std::begin(framing), std::end(framing), is)) {
+        return CommandEffect::BreaksFraming;
+    }
+    constexpr std::string_view context[] = {"AUTH", "SELECT", "RESET", "ASKING", "READONLY", "READWRITE"};
+    constexpr std::string_view client_context[] = {"SETNAME", "SETINFO", "TRACKING", "CACHING", "NO-EVICT", "NO-TOUCH"};
+    if (std::any_of(std::begin(context), std::end(context), is)
+        || (is("CLIENT") && std::any_of(std::begin(client_context), std::end(client_context), sub))) {
+        return CommandEffect::ChangesContext;
+    }
+    return CommandEffect::Ordinary;
 }
 
 const RespValue& WithoutAttributes(const RespValue& reply)
@@ -364,6 +392,7 @@ struct RedisSession::Lease {
     State status{State::Leased};
     std::weak_ptr<RedisTransaction::State> transaction;
     TransactionPhase transaction_phase{TransactionPhase::Clean};
+    bool context_changed{false};
     std::vector<std::string> subscriptions;
     PushQueue pushes;
     std::optional<Error> push_error;
@@ -390,32 +419,37 @@ struct CoRedisCli::State {
     using Lease = RedisSession::Lease;
     using LeaseState = RedisSession::State;
 
-    /**
+    /*
      * mutex 保护接纳/发布/封口；活动操作独占 reader，Close 在 busy 时不能释放它。
-     * 这一个位置同时串行化 Connect 与五个命令，锁永不跨 CoDial/Write/Read。
+     * 这一个位置同时串行化 Connect 与五个命令，锁永不跨 Connect/Write/Read。
      */
     std::mutex mutex;
-    const std::shared_ptr<net::Engine> engine;
+    const std::shared_ptr<net::ISource> source;
     const net::Address address;
     const RedisHandshake handshake;
-    net::Connection connection;
-#ifdef BBT_INFRA_REDIS_TLS
-    std::unique_ptr<net::TlsClientStream> tls;
-#endif
+    const std::error_code tls_configuration_error;
+    std::shared_ptr<net::IConnection> connection;
+    std::shared_ptr<net::IConnection> tls_handshake_transport;
     Reader reader{redisReaderCreate(), &redisReaderFree};
     std::optional<redis_detail::Resp3Reader> resp3;
     PushQueue unleased_pushes;
-    std::vector<net::ReclaimReceipt> reclaims;
+
+    /* 未交付的拨号由来源持有额度；交付后通过连接状态观察回收。 */
+    net::PhysicalDialBudget dials;
+
+    std::shared_ptr<net::IConnection> tracked_connection;
+    const bbt::coroutine::sync::CoWaiter::SPtr release_progress = bbt::coroutine::sync::CoWaiter::Create();
     std::optional<Error> close_reason;
     bool closed{false};
     bool busy{false};
     bool broken{false};
     std::weak_ptr<Lease> session;
 
-    State(std::shared_ptr<net::Engine> target, net::Address endpoint, RedisHandshake shake)
-        : engine(std::move(target))
+    State(std::shared_ptr<net::ISource> target, net::Address endpoint, RedisHandshake shake, std::error_code tls_error)
+        : source(std::move(target))
         , address(std::move(endpoint))
         , handshake(std::move(shake))
+        , tls_configuration_error(tls_error)
     {
     }
 
@@ -441,11 +475,26 @@ struct CoRedisCli::State {
         }
     };
 
+    bool PhysicalReleasedLocked() const
+    {
+        return dials.Empty() && (!tracked_connection || tracked_connection->IsReleased());
+    }
+
+    void CloseConnectionLocked()
+    {
+        if (connection) {
+            (void)connection->Close();
+        }
+        if (tls_handshake_transport) {
+            (void)tls_handshake_transport->Close();
+        }
+    }
+
     void SettleLease(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Lease>& lease)
     {
-        const bool retire = closed || broken || connection.Closed()
+        const bool retire = closed || broken || !connection || connection->IsClosed()
                             || lease->transaction_phase != TransactionPhase::Clean || !lease->subscriptions.empty()
-                            || (resp3 && resp3->HasPending());
+                            || (lease->release_slot && lease->context_changed) || (resp3 && resp3->HasPending());
         if (retire && !closed && !broken) {
             RetireStreamLocked();
         }
@@ -475,14 +524,14 @@ struct CoRedisCli::State {
         } else if (immediate && !lease->immediate) {
             lease->immediate = true;
             broken = true;
-            (void)connection.Close();
+            CloseConnectionLocked();
         }
     }
 
     void RetireStreamLocked()
     {
         broken = true;
-        (void)connection.Close();
+        CloseConnectionLocked();
         connection = {};
         ResetStream();
     }
@@ -492,9 +541,6 @@ struct CoRedisCli::State {
         reader.reset();
         resp3.reset();
         unleased_pushes.Clear();
-#ifdef BBT_INFRA_REDIS_TLS
-        tls.reset();
-#endif
     }
 
     void ApplyTransactionReply(Lease& lease, TransactionCommand command, const RespValue& reply)
@@ -517,18 +563,28 @@ struct CoRedisCli::State {
         }
     }
 
+    void NoteContextChange(Lease& lease)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        /**
+         * QUEUED 和完整错误回复都不能证明握手基线未变。
+         */
+        lease.context_changed = true;
+    }
+
     Error SettleCommandError(Error cause, RequestPhase phase, std::size_t sent = 0)
     {
         cause.request_phase = phase;
         cause.transferred_bytes = sent;
-        if (cause.code == ErrorCode::ProtocolError || phase == RequestPhase::Writing
+        if (cause.code == ErrorCode::ProtocolError || cause.code == ErrorCode::TransportError
+            || cause.code == ErrorCode::Closed || phase == RequestPhase::Writing
             || phase == RequestPhase::RequestCommitted) {
             std::lock_guard<std::mutex> lock(mutex);
             RetireStreamLocked();
         }
         if (phase == RequestPhase::RequestCommitted && cause.code != ErrorCode::ProtocolError) {
-            cause.details.emplace_back("cause", CauseName(cause.code));
-            cause.code = ErrorCode::OutcomeUnknown;
+            return UnknownOutcome(std::move(cause));
         }
         return cause;
     }
@@ -546,123 +602,163 @@ struct CoRedisCli::State {
 
     bbt_co_async(result<void>) Connect(CallOptions options)
     {
-        return bbt_co_bind([this, options]() mutable -> result<void> {
-            if (bbt::coroutine::GetLocalCoroutineId() == 0) {
-                return result<void>::err(ContextError());
+        if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+            bbt_co_return result<void>::err(ContextError());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                bbt_co_return result<void>::err(ClosedError());
             }
+
+            /**
+         * 已健康连接的幂等 Connect 不触碰 reader，也不占活动位置。
+         */
+            if (!session.expired()) {
+                bbt_co_return result<void>::err(BusyError());
+            }
+            if (!broken && connection && !connection->IsClosed()) {
+                bbt_co_return result<void>::ok();
+            }
+            if (busy) {
+                bbt_co_return result<void>::err(BusyError());
+            }
+            if (tls_configuration_error) {
+                auto error = NetError(tls_configuration_error, false);
+                error.request_phase = RequestPhase::NotStarted;
+                bbt_co_return result<void>::err(std::move(error));
+            }
+            busy = true;
+            if (connection) {
+                RetireStreamLocked();
+            }
+        }
+        Active active{*this};
+        for (;;) {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (closed) {
-                    return result<void>::err(ClosedError());
+                    bbt_co_return result<void>::err(ClosedError());
                 }
-                if (!session.expired()) {
-                    return result<void>::err(BusyError());
-                }
-
-                if (!broken && connection.Valid() && !connection.Closed()) {
-                    return result<void>::ok();
-                }
-                if (busy) {
-                    return result<void>::err(BusyError());
-                }
-                busy = true;
-                (void)connection.Close();
-                connection = {};
-                resp3.reset();
-                unleased_pushes.Clear();
-            }
-            Active active{*this};
-#ifdef BBT_INFRA_REDIS_TLS
-            std::unique_ptr<net::TlsClientStream> candidate;
-            if (handshake.tls) {
-                const auto& config = *handshake.tls;
-                if (std::chrono::steady_clock::now() >= options.deadline) {
-                    return TlsConnectError(MakeError(ErrorCode::TimedOut, "redis TLS: Connect deadline expired"));
-                }
-                auto stream = net::TlsClientStream::Create(
-                    address, {config.peer_name, config.ca_file, config.certificate_file, config.private_key_file});
-                if (!stream) {
-                    return TlsConnectError(std::move(stream.error()));
-                }
-                candidate = std::move(stream.value());
-                if (std::chrono::steady_clock::now() >= options.deadline) {
-                    return TlsConnectError(MakeError(ErrorCode::TimedOut, "redis TLS: Connect deadline expired"));
+                if (PhysicalReleasedLocked()) {
+                    tracked_connection.reset();
+                    break;
                 }
             }
-#endif
-            auto dialed = engine->CoDial(address, {options.deadline});
-            net::Connection local;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                reclaims.erase(
-                    std::remove_if(
-                        reclaims.begin(), reclaims.end(), [](const auto& receipt) { return receipt.Released(); }),
-                    reclaims.end());
-                reclaims.push_back(dialed.reclaim);
-                if (closed) {
-                    (void)dialed.connection.Close();
-                    return result<void>::err(ClosedError());
-                }
-                if (dialed.error) {
-                    return result<void>::err(
-                        NetError(dialed.error, false, engine->Phase() != net::EnginePhase::Running));
-                }
-
-                if (!reader) {
-                    reader.reset(redisReaderCreate());
-                }
-                if (!reader) {
-                    (void)dialed.connection.Close();
-                    return result<void>::err(MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
-                }
-                broken = true;
-                connection = dialed.connection.Raw();
-#ifdef BBT_INFRA_REDIS_TLS
-                tls = std::move(candidate);
-#endif
-
-                local = connection;
+            if (std::chrono::steady_clock::now() >= options.deadline) {
+                bbt_co_return result<void>::err(MakeError(ErrorCode::TimedOut, "redis: previous dial still retiring"));
             }
-
-#ifdef BBT_INFRA_REDIS_TLS
-            if (tls) {
-                net::CoTcpConnection tcp{local};
-                if (const auto error = tls->Handshake(tcp, {options.deadline})) {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    auto failure = NetError(error, closed);
-                    failure.message = "redis TLS: handshake failed";
-                    RetireStreamLocked();
-                    return TlsConnectError(std::move(failure));
-                }
+            auto waited = bbt::infra::detail::WaitCloseSlice(
+                release_progress, bbt::infra::detail::NextCloseSlice(options.deadline));
+            if (!waited) {
+                bbt_co_return result<void>::err(std::move(waited.error()));
             }
-#endif
-            if (const auto outcome = bbt_co_await RunHandshake(options, local); !outcome) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    RetireStreamLocked();
-                }
-                auto error = outcome.error();
-                if (handshake.tls && error.code == ErrorCode::RemoteError) {
-                    error.message = "redis: connection handshake rejected";
-                    error.domain_code = "redis.handshake_rejected";
-                }
-                return result<void>::err(std::move(error));
-            }
-
-            {
+        }
+        auto dial = net::DialAccess::Connect(
+            *source, address, {options.deadline}, dials, [this](const auto& transport) noexcept {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (closed) {
-                    RetireStreamLocked();
-                    return result<void>::err(ClosedError());
+                    (void)transport->Close();
+                } else {
+                    tls_handshake_transport = transport;
                 }
-                if (handshake.tls && std::chrono::steady_clock::now() >= options.deadline) {
-                    RetireStreamLocked();
-                    return result<void>::err(MakeError(ErrorCode::TimedOut, "redis TLS: Connect deadline expired"));
+            });
+        auto dial_error = dial.error;
+        auto delivered = std::move(dial.connection);
+        auto reservation = std::move(dial.reservation);
+        std::shared_ptr<net::IConnection> local;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+
+            /**
+             * 先发布物理观察句柄，再归还来源交还的额度。
+             */
+            tracked_connection = delivered;
+            broken = broken || bool(tls_handshake_transport) || bool(delivered);
+            tls_handshake_transport.reset();
+            reservation.Reset();
+            if (closed) {
+                if (delivered) {
+                    (void)delivered->Close();
                 }
-                broken = false;
+                auto error = ClosedError();
+                error.request_phase = RequestPhase::NotStarted;
+                bbt_co_return result<void>::err(std::move(error));
             }
-            return result<void>::ok();
-        });
+            if (dial_error) {
+
+                /*
+                 * A source reports runtime availability without exposing Engine. A running source
+                 * may still reject delivery after the post was attempted, which remains Cancelled.
+                 */
+                const bool unavailable = !source->IsRunning() && dial_error == std::errc::operation_canceled;
+                auto error = NetError(dial_error, false, unavailable);
+                error.request_phase = RequestPhase::NotStarted;
+                bbt_co_return result<void>::err(std::move(error));
+            }
+            if (!delivered) {
+                bbt_co_return result<void>::err(
+                    MakeError(ErrorCode::InternalError, "redis: source delivered no connection"));
+            }
+
+            /**
+         * 只有显式建连成功才恢复流；失败期间不发布任何可用连接。
+         */
+            if (!reader) {
+                reader.reset(redisReaderCreate());
+            }
+            if (!reader) {
+                (void)delivered->Close();
+                bbt_co_return result<void>::err(MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
+            }
+            connection = std::move(delivered);
+
+            /**
+         * 握手全程用锁内快照的本地句柄：Close 可能与握手 I/O 并发，不在
+         * 挂起恢复后读写共享成员 connection；句柄共享同一底层状态，
+         * Close 对成员的 RequestClose 仍会封掉这条连接的在途 I/O。
+         */
+            local = connection;
+        }
+
+        /**
+     * 连接级握手：配置后在每次建连（含显式重连）内按 AUTH 再 SELECT
+     * 顺序各等 +OK。仍占本次活动位置与同一绝对 deadline，不流水线；
+     * 锁不跨挂起——握手 I/O 在锁外执行。
+     * 失败返回原样错误（RemoteError 不回密码），随后标记 broken 使后续
+     * 命令按「显式 Connect required」处理；未配置时零动作。
+     */
+        if (const auto outcome = bbt_co_await RunHandshake(options, local); !outcome) {
+
+            /**
+         * 握手失败即退役连接：显式置 broken，后续命令按
+         * 「explicit Connect required」处理，client 仍可 Close。
+         */
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                RetireStreamLocked();
+            }
+            auto error = outcome.error();
+            if (error.code == ErrorCode::RemoteError) {
+                error.message = "redis: connection handshake rejected";
+                error.domain_code = "redis.handshake_rejected";
+            }
+            bbt_co_return result<void>::err(std::move(error));
+        }
+
+        /**
+     * 握手成功后的线性化复查：Close 在握手期间胜出时 Connect 不得返回
+     * 成功——与 Close 共用同一状态锁的线性化点，退役本次已发布连接。
+     */
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                RetireStreamLocked();
+                bbt_co_return result<void>::err(ClosedError());
+            }
+            broken = false;
+        }
+        bbt_co_return result<void>::ok();
     }
 
     /**
@@ -671,7 +767,7 @@ struct CoRedisCli::State {
      * 快照的本地句柄，握手期间不再访问共享成员 connection。
      */
 
-    bbt_co_async(result<void>) RunHandshake(const CallOptions& options, const net::Connection& local)
+    bbt_co_async(result<void>) RunHandshake(CallOptions options, std::shared_ptr<net::IConnection> local)
     {
         return bbt_co_bind([this, options, local]() -> result<void> {
             if (!handshake.password.empty()) {
@@ -755,32 +851,10 @@ struct CoRedisCli::State {
         return result<void>::ok();
     }
 
-    result<void> ReadFrames(net::CoTcpConnection& co, const bbt::coroutine::WaitOptions& wait)
+    result<void> ReadFrames(net::IConnection& stream, const bbt::coroutine::WaitOptions& wait)
     {
-#ifdef BBT_INFRA_REDIS_TLS
-        auto [data, error] = tls ? tls->Read(co, wait) : co.Read(wait);
-#else
-        auto [data, error] = co.Read(wait);
-#endif
+        auto [data, error] = stream.CoRead(wait);
         return error ? result<void>::err(CommandNetError(error)) : FeedFrames(data);
-    }
-
-    std::tuple<std::size_t, std::error_code> WriteStream(
-        net::CoTcpConnection& co,
-        std::string data,
-        const bbt::coroutine::WaitOptions& wait)
-    {
-#ifdef BBT_INFRA_REDIS_TLS
-        if (tls) {
-            const auto written = tls->Write(co, data, wait);
-            if (std::get<1>(written)) {
-                std::lock_guard<std::mutex> lock(mutex);
-                RetireStreamLocked();
-            }
-            return written;
-        }
-#endif
-        return co.Write(std::move(data), wait);
     }
 
     result<bool> RoutePush(RespValue frame, SubscriptionAcks* acks = nullptr)
@@ -809,7 +883,7 @@ struct CoRedisCli::State {
     }
 
     result<RespValue> ReadCommandReply(
-        net::CoTcpConnection& co,
+        net::IConnection& stream,
         const CallOptions& options,
         SubscriptionAcks* acks = nullptr)
     {
@@ -839,7 +913,7 @@ struct CoRedisCli::State {
                 return result<RespValue>::err(MakeError(ErrorCode::TimedOut, "redis: deadline expired before reply"));
             }
             if (!frame.value()) {
-                auto read = ReadFrames(co, wait);
+                auto read = ReadFrames(stream, wait);
                 if (!read) {
                     return result<RespValue>::err(std::move(read.error()));
                 }
@@ -871,71 +945,48 @@ struct CoRedisCli::State {
         return result<void>::ok();
     }
 
-    result<void> BeforeWrite(net::Connection local, const CallOptions& options)
+    result<void> BeforeWrite(net::IConnection& stream, const CallOptions& options)
     {
-#ifdef BBT_INFRA_REDIS_TLS
-        if (tls) {
-            net::CoTcpConnection tcp{local};
-            const bbt::coroutine::WaitOptions wait{options.deadline};
-            for (;;) {
-                if (auto drained = DrainBufferedPushes(); !drained) {
-                    return drained;
-                }
-                auto [data, error] = tls->TryRead(tcp, wait);
-                if (error == net::NetErrc::WouldBlock || error == net::NetErrc::Busy) {
-                    if (!resp3 || !resp3->HasPending()) {
-                        return result<void>::ok();
-                    }
-                    if (auto read = ReadFrames(tcp, wait); !read) {
-                        return read;
-                    }
-                } else if (error) {
-                    auto failure = CommandNetError(error);
-                    std::lock_guard<std::mutex> lock(mutex);
-                    RetireStreamLocked();
-                    return result<void>::err(std::move(failure));
-                } else if (!resp3) {
-                    return result<void>::err(ProtocolError());
-                } else if (auto fed = FeedFrames(data); !fed) {
-                    return fed;
-                }
-            }
-        }
-#endif
-        if (!resp3) {
-            return local.ReadableBytes() == 0 ? result<void>::ok() : result<void>::err(ProtocolError());
-        }
-        net::CoTcpConnection co{local};
-        const bbt::coroutine::WaitOptions wait{options.deadline};
-        while (resp3->HasPending() || local.ReadableBytes() != 0) {
-            auto drained = DrainBufferedPushes();
-            if (!drained) {
+
+        /**
+         * TLS 可能有尚未由 Status 投影的明文，必须实际尝试读取。
+         */
+        for (;;) {
+            if (auto drained = DrainBufferedPushes(); !drained) {
                 return drained;
-            }
-            if (!resp3->HasPending() && local.ReadableBytes() == 0) {
-                break;
             }
             if (std::chrono::steady_clock::now() >= options.deadline) {
                 return result<void>::err(MakeError(ErrorCode::TimedOut, "redis: deadline expired before write"));
             }
-            auto read = ReadFrames(co, wait);
-            if (!read) {
-                return read;
+            auto [data, error] = stream.TryRead();
+            if (error == net::NetErrc::WouldBlock || error == net::NetErrc::Busy) {
+                if (!resp3 || !resp3->HasPending()) {
+                    return result<void>::ok();
+                }
+                if (auto read = ReadFrames(stream, {options.deadline}); !read) {
+                    return read;
+                }
+            } else if (error) {
+                return result<void>::err(CommandNetError(error));
+            } else if (!resp3) {
+                return result<void>::err(ProtocolError());
+            } else if (auto fed = FeedFrames(data); !fed) {
+                return fed;
             }
         }
-        return result<void>::ok();
     }
 
     bbt_co_async(result<RespValue>) RedisRoundtrip(
         std::vector<std::string> args,
-        const CallOptions& options,
+        CallOptions options,
         bool set_nil_ok,
-        net::Connection local,
+        std::shared_ptr<net::IConnection> local,
         bool typed_reply = true,
         std::size_t* reply_bytes = nullptr,
         RedisSession::ReplyProjector project = {},
         SubscriptionAcks* acks = nullptr,
-        bool preserve_reply_on_overflow = true)
+        bool preserve_reply_on_overflow = true,
+        Lease* changing_context = nullptr)
     {
         return bbt_co_bind(
             [this,
@@ -947,8 +998,9 @@ struct CoRedisCli::State {
              reply_bytes,
              project = std::move(project),
              acks,
-             preserve_reply_on_overflow]() mutable -> result<RespValue> {
-                if (auto ready = BeforeWrite(local, options); !ready) {
+             preserve_reply_on_overflow,
+             changing_context]() mutable -> result<RespValue> {
+                if (auto ready = BeforeWrite(*local, options); !ready) {
                     return result<RespValue>::err(
                         SettleCommandError(std::move(ready.error()), RequestPhase::NotStarted));
                 }
@@ -970,13 +1022,15 @@ struct CoRedisCli::State {
                 std::string command(formatted, static_cast<std::size_t>(size));
                 const auto command_size = command.size();
                 const bbt::coroutine::WaitOptions wait{options.deadline};
-                net::CoTcpConnection co{local};
                 if (std::chrono::steady_clock::now() >= options.deadline) {
                     return result<RespValue>::err(SettleCommandError(
                         MakeError(ErrorCode::TimedOut, "redis: deadline expired before write"),
                         RequestPhase::NotStarted));
                 }
-                const auto [sent, write_error] = WriteStream(co, std::move(command), wait);
+                const auto [sent, write_error] = local->CoWrite(std::move(command), wait);
+                if (changing_context && sent != 0) {
+                    NoteContextChange(*changing_context);
+                }
                 if (write_error) {
                     auto cause = CommandNetError(write_error);
                     if (sent == 0 && cause.code == ErrorCode::Overloaded) {
@@ -986,7 +1040,7 @@ struct CoRedisCli::State {
                     return result<RespValue>::err(SettleCommandError(std::move(cause), phase, sent));
                 }
 
-                auto decoded = ReadCommandReply(co, options, acks);
+                auto decoded = ReadCommandReply(*local, options, acks);
                 if (!decoded) {
                     return result<RespValue>::err(
                         SettleCommandError(std::move(decoded.error()), RequestPhase::RequestCommitted, sent));
@@ -998,6 +1052,9 @@ struct CoRedisCli::State {
                                                : RequestPhase::RequestCommitted;
                         return result<RespValue>::err(SettleCommandError(std::move(drained.error()), phase, sent));
                     }
+                }
+                if (typed_reply && resp3) {
+                    redis_detail::StripReplyAttributes(decoded.value());
                 }
                 const auto& value = WithoutAttributes(decoded.value());
                 if ((typed_reply || project || acks) && IsErrorReply(value)) {
@@ -1017,9 +1074,6 @@ struct CoRedisCli::State {
                 }
                 if (reply_bytes) {
                     *reply_bytes = sent;
-                }
-                if (typed_reply && decoded.value().GetType() == RespValue::Type::Attribute) {
-                    return result<RespValue>::ok(value);
                 }
                 return decoded;
             });
@@ -1088,18 +1142,13 @@ struct CoRedisCli::State {
                             MakeError(ErrorCode::InvalidArgument, "redis: empty key or field"));
                     }
                 }
-                if (BypassesReplyFraming(args, handshake.protocol)) {
+                const auto effect = ClassifyCommand(args, handshake.protocol);
+                if (effect == CommandEffect::BreaksFraming) {
                     return result<RespValue>::err(
                         MakeError(ErrorCode::InvalidArgument, "redis: command changes connection reply framing"));
                 }
-                if (subscription_owner
-                    && (CommandEquals(args[0], "MONITOR")
-                        || (args.size() > 1 && CommandEquals(args[0], "CLIENT") && CommandEquals(args[1], "REPLY")))) {
-                    return result<RespValue>::err(
-                        MakeError(ErrorCode::InvalidArgument, "redis: command changes subscription reply framing"));
-                }
                 const auto command = lease ? ClassifyTransactionCommand(args[0]) : TransactionCommand::Other;
-                net::Connection local;
+                std::shared_ptr<net::IConnection> local;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     if (closed
@@ -1132,7 +1181,7 @@ struct CoRedisCli::State {
                             }
                         }
                     }
-                    if (broken || (connection.Valid() && connection.Closed())) {
+                    if (broken || (connection && connection->IsClosed())) {
                         RetireStreamLocked();
                         if (lease) {
                             SettleLease(lock, lease);
@@ -1140,7 +1189,7 @@ struct CoRedisCli::State {
                         return result<RespValue>::err(
                             MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
                     }
-                    if (!connection.Valid()) {
+                    if (!connection) {
                         return result<RespValue>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
                     }
                     busy = true;
@@ -1159,7 +1208,10 @@ struct CoRedisCli::State {
                     std::move(local),
                     typed_reply,
                     transaction ? &reply_bytes : nullptr,
-                    std::move(project));
+                    std::move(project),
+                    nullptr,
+                    true,
+                    effect == CommandEffect::ChangesContext ? lease.get() : nullptr);
                 if (!reply || !lease) {
                     return reply;
                 }
@@ -1225,7 +1277,7 @@ struct CoRedisCli::State {
             return result<void>::err(
                 MakeError(ErrorCode::InvalidArgument, "redis: expected distinct subscription topics"));
         }
-        if (broken || connection.Closed()) {
+        if (broken || !connection || connection->IsClosed()) {
             SettleLease(lock, lease);
             return result<void>::err(MakeError(ErrorCode::TransportError, "redis: subscription stream closed"));
         }
@@ -1247,7 +1299,7 @@ struct CoRedisCli::State {
         auto reply = bbt_co_await RedisRoundtrip(std::move(args), options, false, local, false, nullptr, {}, &acks);
         if (!subscribing) {
             std::lock_guard<std::mutex> guard(mutex);
-            if (reply && !closed && !broken && !local.Closed() && !resp3->HasPending()) {
+            if (reply && !closed && !broken && !local->IsClosed() && !resp3->HasPending()) {
                 lease->subscriptions.clear();
                 lease->unsubscribed = true;
             }
@@ -1288,7 +1340,6 @@ struct CoRedisCli::State {
         const auto local = connection;
         lock.unlock();
         Active active{*this, lease};
-        net::CoTcpConnection co{local};
         for (;;) {
             auto frame = NextFrame();
             if (!frame) {
@@ -1311,7 +1362,7 @@ struct CoRedisCli::State {
                 }
                 return result<RespValue>::ok(lease->pushes.Pop());
             }
-            if (auto read = ReadFrames(co, {options.deadline}); !read) {
+            if (auto read = ReadFrames(*local, {options.deadline}); !read) {
                 if (read.error().code != ErrorCode::TimedOut) {
                     std::lock_guard<std::mutex> guard(mutex);
                     RetireStreamLocked();
@@ -1329,38 +1380,26 @@ struct CoRedisCli::State {
         return bbt_co_bind(
             [this, commands = std::move(commands), options, lease = std::move(lease)]() mutable
                 -> result<RedisPipelineResult> {
-                RedisPipelineResult output;
-                output.items.resize(commands.size());
-                std::unique_lock<std::mutex> lock(mutex);
-                if (lease && (!lease->transaction.expired() || !lease->subscriptions.empty())) {
-                    return result<RedisPipelineResult>::err(BusyError());
+                const auto executor = bbt::coroutine::GetLocalCoroutineId();
+                if (executor == 0) {
+                    return result<RedisPipelineResult>::err(ContextError());
                 }
-                if (commands.empty()) {
-                    return result<RedisPipelineResult>::ok(std::move(output));
-                }
-                if (closed || !lease || lease->status != LeaseState::Leased || busy || broken || !connection.Valid()
-                    || connection.Closed()) {
-                    return result<RedisPipelineResult>::err(ClosedError());
-                }
-                busy = true;
-                lease->status = LeaseState::Executing;
-                lease->executor = bbt::coroutine::GetLocalCoroutineId();
-                const auto local = connection;
-                lock.unlock();
-                Active active{*this, lease};
-
                 std::string batch;
-                std::vector<std::size_t> ends;
-                ends.reserve(commands.size());
+                std::vector<std::size_t> offsets{0};
+                std::optional<std::size_t> first_context_change;
                 for (const auto& args : commands) {
-                    if (args.empty() || args.front().empty()) {
-                        auto error = MakeError(ErrorCode::InvalidArgument, "redis: empty pipeline command");
-                        output.terminal_error = error;
-                        return result<RedisPipelineResult>::err(std::move(error));
+                    if (args.empty() || args.front().empty()
+                        || args.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                        return result<RedisPipelineResult>::err(
+                            MakeError(ErrorCode::InvalidArgument, "redis: invalid pipeline command"));
                     }
-                    if (BypassesReplyFraming(args, handshake.protocol)) {
+                    const auto effect = ClassifyCommand(args, handshake.protocol);
+                    if (effect == CommandEffect::BreaksFraming) {
                         return result<RedisPipelineResult>::err(
                             MakeError(ErrorCode::InvalidArgument, "redis: command changes connection reply framing"));
+                    }
+                    if (effect == CommandEffect::ChangesContext && !first_context_change) {
+                        first_context_change = batch.size();
                     }
                     std::vector<const char*> argv;
                     std::vector<std::size_t> lengths;
@@ -1373,64 +1412,71 @@ struct CoRedisCli::State {
                         redisFormatCommandArgv(&formatted, static_cast<int>(argv.size()), argv.data(), lengths.data());
                     std::unique_ptr<char, decltype(&redisFreeCommand)> allocation(formatted, &redisFreeCommand);
                     if (size < 0 || !formatted) {
-                        auto error = MakeError(ErrorCode::InternalError, "redis: pipeline command allocation failed");
-                        output.terminal_error = error;
-                        return result<RedisPipelineResult>::err(std::move(error));
+                        return result<RedisPipelineResult>::err(
+                            MakeError(ErrorCode::InternalError, "redis: pipeline command allocation failed"));
                     }
                     batch.append(formatted, static_cast<std::size_t>(size));
-                    ends.push_back(batch.size());
+                    offsets.push_back(batch.size());
                 }
 
-                const bbt::coroutine::WaitOptions wait{options.deadline};
-                net::CoTcpConnection co{local};
-                if (auto ready = BeforeWrite(local, options); !ready) {
-                    return result<RedisPipelineResult>::err(
-                        SettleCommandError(std::move(ready.error()), RequestPhase::NotStarted));
+                RedisPipelineResult output;
+                output.items.resize(commands.size());
+                std::unique_lock<std::mutex> lock(mutex);
+                if (closed || !lease
+                    || (lease->status != LeaseState::Leased && lease->status != LeaseState::Executing)) {
+                    return result<RedisPipelineResult>::err(ClosedError());
                 }
-                const auto [sent, write_error] = WriteStream(co, std::move(batch), wait);
+                if (busy || !lease->transaction.expired() || !lease->subscriptions.empty()) {
+                    return result<RedisPipelineResult>::err(BusyError());
+                }
+                if (broken || !connection || connection->IsClosed()) {
+                    SettleLease(lock, lease);
+                    return result<RedisPipelineResult>::err(
+                        MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
+                }
+                if (commands.empty()) {
+                    return result<RedisPipelineResult>::ok(std::move(output));
+                }
+                busy = true;
+                lease->status = LeaseState::Executing;
+                lease->executor = executor;
+                const auto local = connection;
+                lock.unlock();
+                Active active{*this, lease};
+                const auto item_size = [&](std::size_t index) {
+                    return offsets[index + 1] - offsets[index];
+                };
+
+                const bbt::coroutine::WaitOptions wait{options.deadline};
+                if (auto ready = BeforeWrite(*local, options); !ready) {
+                    output.terminal_error = SettleCommandError(std::move(ready.error()), RequestPhase::NotStarted);
+                    return result<RedisPipelineResult>::ok(std::move(output));
+                }
+                const auto [sent, write_error] = local->CoWrite(std::move(batch), wait);
+                if (first_context_change && sent > *first_context_change) {
+                    NoteContextChange(*lease);
+                }
                 if (write_error) {
-                    auto cause = CommandNetError(write_error);
-                    if (sent == ends.back()) {
-                        auto error = SettleCommandError(std::move(cause), RequestPhase::RequestCommitted, sent);
-                        for (auto& item : output.items) {
-                            item.state = RedisPipelineItem::State::Unknown;
-                            item.phase = RequestPhase::RequestCommitted;
-                            item.transferred_bytes = sent;
-                            item.error = error;
-                        }
-                        output.terminal_error = std::move(error);
-                        return result<RedisPipelineResult>::ok(std::move(output));
-                    }
-                    std::size_t index = 0;
-                    while (index < ends.size() && sent >= ends[index]) {
-                        output.items[index].state = RedisPipelineItem::State::Unknown;
-                        output.items[index].phase = RequestPhase::RequestCommitted;
-                        output.items[index].transferred_bytes = ends[index];
-                        ++index;
-                    }
-                    if (index < output.items.size()) {
+                    const auto cause = CommandNetError(write_error);
+                    const auto batch_phase = sent == 0               ? RequestPhase::NotStarted
+                                             : sent < offsets.back() ? RequestPhase::Writing
+                                                                     : RequestPhase::RequestCommitted;
+                    output.terminal_error = SettleCommandError(cause, batch_phase, sent);
+                    for (std::size_t index = 0; index < output.items.size() && sent > offsets[index]; ++index) {
                         auto& item = output.items[index];
-                        item.state =
-                            sent == 0 ? RedisPipelineItem::State::NotStarted : RedisPipelineItem::State::Writing;
-                        item.phase = sent == 0 ? RequestPhase::NotStarted : RequestPhase::Writing;
-                        item.transferred_bytes = sent;
-                        item.error = std::move(cause);
+                        const bool committed = sent >= offsets[index + 1];
+                        item.state = committed ? RedisPipelineItem::State::Unknown : RedisPipelineItem::State::Writing;
+                        item.phase = committed ? RequestPhase::RequestCommitted : RequestPhase::Writing;
+                        item.transferred_bytes = std::min(sent - offsets[index], item_size(index));
+                        item.error = committed ? UnknownOutcome(cause) : cause;
                         item.error->request_phase = item.phase;
-                        item.error->transferred_bytes = sent;
-                        output.terminal_error = item.error;
-                        for (++index; index < output.items.size(); ++index) {
-                            output.items[index].state = RedisPipelineItem::State::NotStarted;
-                        }
-                    }
-                    if (sent != 0) {
-                        std::lock_guard<std::mutex> guard(mutex);
-                        RetireStreamLocked();
+                        item.error->transferred_bytes = item.transferred_bytes;
                     }
                     return result<RedisPipelineResult>::ok(std::move(output));
                 }
 
                 for (std::size_t index = 0; index < output.items.size(); ++index) {
-                    auto decoded = ReadCommandReply(co, options);
+                    auto decoded = ReadCommandReply(*local, options);
                     if (!decoded) {
                         auto error =
                             SettleCommandError(std::move(decoded.error()), RequestPhase::RequestCommitted, sent);
@@ -1438,8 +1484,9 @@ struct CoRedisCli::State {
                             auto& item = output.items[index];
                             item.state = RedisPipelineItem::State::Unknown;
                             item.phase = RequestPhase::RequestCommitted;
-                            item.transferred_bytes = sent;
+                            item.transferred_bytes = item_size(index);
                             item.error = error;
+                            item.error->transferred_bytes = item.transferred_bytes;
                         }
                         output.terminal_error = std::move(error);
                         return result<RedisPipelineResult>::ok(std::move(output));
@@ -1448,14 +1495,14 @@ struct CoRedisCli::State {
                     const auto& value = WithoutAttributes(decoded.value());
                     ApplyTransactionReply(*lease, ClassifyTransactionCommand(commands[index][0]), value);
                     item.phase = RequestPhase::ReplyTerminal;
-                    item.transferred_bytes = sent;
+                    item.transferred_bytes = item_size(index);
                     if (IsErrorReply(value)) {
                         const auto& text = value.GetText();
                         auto error = MakeError(ErrorCode::RemoteError, "redis: server error reply: " + text);
                         error.domain_code = text.substr(0, text.find(' '));
                         error.backend_category = "redis";
                         error.request_phase = item.phase;
-                        error.transferred_bytes = sent;
+                        error.transferred_bytes = item.transferred_bytes;
                         item.state = RedisPipelineItem::State::Error;
                         item.error = std::move(error);
                     } else {
@@ -1483,32 +1530,46 @@ CoRedisCli::~CoRedisCli() noexcept
     (void)Close();
 }
 
-result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(std::shared_ptr<net::Engine> engine, net::Address address)
+result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(std::shared_ptr<net::ISource> source, net::Address address)
 {
-    return Create(std::move(engine), std::move(address), RedisHandshake{});
+    return Create(std::move(source), std::move(address), RedisHandshake{});
 }
 
 result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::ISource> source,
     net::Address address,
     RedisHandshake handshake)
 {
-    if (!engine || !address.Valid()
+    if (!source || !address.Valid()
         || (address.Family() != net::AddressFamily::IPv4 && address.Family() != net::AddressFamily::IPv6)) {
         return result<std::shared_ptr<CoRedisCli>>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis: Engine and IP address required"));
+            MakeError(ErrorCode::InvalidArgument, "redis: source and IP address required"));
     }
     if (handshake.database < -1 || handshake.database > kMaxDatabase) {
         return result<std::shared_ptr<CoRedisCli>>::err(
             MakeError(ErrorCode::InvalidArgument, "redis: handshake database out of range"));
     }
-#ifndef BBT_INFRA_REDIS_TLS
+    std::error_code tls_configuration_error;
     if (handshake.tls) {
-        return result<std::shared_ptr<CoRedisCli>>::err(
-            MakeError(ErrorCode::RuntimeUnavailable, "redis TLS: support was not built"));
+        if (std::dynamic_pointer_cast<net::TlsSource>(source)) {
+            return result<std::shared_ptr<CoRedisCli>>::err(
+                MakeError(ErrorCode::InvalidArgument, "redis: TLS configured on both source and handshake"));
+        }
+        const auto& tls = *handshake.tls;
+        auto name = tls.peer_name;
+        if (name.empty()) {
+            const auto endpoint = address.ToString();
+            name = address.Family() == net::AddressFamily::IPv6 ? endpoint.substr(1, endpoint.find_first_of("%]") - 1)
+                                                                : endpoint.substr(0, endpoint.find(':'));
+        }
+        net::TlsClientOptions options{name, tls.ca_file, tls.certificate_file, tls.private_key_file};
+        options.allow_tls13 = true;
+        auto tls_source = std::make_shared<net::TlsSource>(std::move(source), std::move(options));
+        tls_configuration_error = net::DialAccess::PreflightTlsConfiguration(*tls_source);
+        source = std::move(tls_source);
     }
-#endif
-    auto state = std::make_shared<State>(std::move(engine), std::move(address), std::move(handshake));
+    auto state =
+        std::make_shared<State>(std::move(source), std::move(address), std::move(handshake), tls_configuration_error);
     if (!state->reader) {
         return result<std::shared_ptr<CoRedisCli>>::err(
             MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
@@ -1527,7 +1588,8 @@ void CoRedisCli::_CloseConnection(Error reason) noexcept
      * 与接纳和连接发布共用短锁的线性化点。
      */
     state->closed = true;
-    (void)state->connection.Close();
+    state->CloseConnectionLocked();
+    state->release_progress->Notify();
     if (!state->busy) {
         state->ResetStream();
     }
@@ -1540,7 +1602,7 @@ bool CoRedisCli::StreamHealthy() const noexcept
 {
     const auto state = state_;
     std::lock_guard<std::mutex> lock(state->mutex);
-    return !state->closed && !state->broken && state->connection.Valid() && !state->connection.Closed();
+    return !state->closed && !state->broken && state->connection && !state->connection->IsClosed();
 }
 
 bool CoRedisCli::IsClosed() const noexcept
@@ -1573,11 +1635,11 @@ result<RedisSession> CoRedisCli::LeaseConnection(
     if (state->busy || !state->session.expired()) {
         return result<RedisSession>::err(BusyError());
     }
-    if (state->broken || (state->connection.Valid() && state->connection.Closed())) {
+    if (state->broken || (state->connection && state->connection->IsClosed())) {
         state->RetireStreamLocked();
         return result<RedisSession>::err(MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
     }
-    if (!state->connection.Valid()) {
+    if (!state->connection) {
         return result<RedisSession>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
     }
     auto lease = std::make_shared<RedisSession::Lease>(state, std::move(release));
@@ -1617,6 +1679,9 @@ result<void> RedisSession::CheckPipelineAdmission() const
         return result<void>::err(ClosedError());
     }
     std::lock_guard<std::mutex> lock(lease_->owner->mutex);
+    if (lease_->owner->closed || (lease_->status != State::Leased && lease_->status != State::Executing)) {
+        return result<void>::err(ClosedError());
+    }
     return lease_->transaction.expired() && lease_->subscriptions.empty() ? result<void>::ok()
                                                                           : result<void>::err(BusyError());
 }
@@ -1636,7 +1701,7 @@ result<RedisTransaction> RedisSession::BeginTransaction()
         || !lease->subscriptions.empty()) {
         return result<RedisTransaction>::err(BusyError());
     }
-    if (owner.broken || owner.connection.Closed()) {
+    if (owner.broken || !owner.connection || owner.connection->IsClosed()) {
         owner.SettleLease(lock, lease);
         return result<RedisTransaction>::err(MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
     }
@@ -2124,9 +2189,7 @@ bool CoRedisCli::Released() const noexcept
 {
     const auto state = state_;
     std::lock_guard<std::mutex> lock(state->mutex);
-    return !state->busy && state->connection.Released()
-           && std::all_of(
-               state->reclaims.begin(), state->reclaims.end(), [](const auto& receipt) { return receipt.Released(); });
+    return !state->busy && state->PhysicalReleasedLocked();
 }
 
 std::optional<Error> CoRedisCli::CloseReason() const noexcept

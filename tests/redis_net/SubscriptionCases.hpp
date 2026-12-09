@@ -6,7 +6,7 @@ std::shared_ptr<Pool> MakeSubscriptionPool(Host& host, net::Address address, std
 {
     Pool::PoolOptions options{1, waiters};
     options.handshake = Resp3Handshake();
-    auto created = Pool::Create(host.engine, address, options);
+    auto created = Pool::Create(host.source, address, options);
     CHECK(created);
     auto pool = std::move(created).value();
     CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));

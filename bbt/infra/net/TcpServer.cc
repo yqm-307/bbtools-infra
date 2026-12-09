@@ -1,0 +1,63 @@
+#include <bbt/infra/net/TcpServer.hpp>
+
+#include <stdexcept>
+#include <utility>
+
+#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/detail/CoInternal.hpp>
+#include <bbt/infra/net/detail/EngineState.hpp>
+
+namespace bbt::infra::net {
+
+TcpServer::TcpServer(std::shared_ptr<Engine> engine)
+    : m_engine(std::move(engine))
+{
+    if (!m_engine)
+        throw std::invalid_argument("TcpServer requires an Engine");
+}
+
+std::error_code TcpServer::EnableAcceptHandoff(std::size_t capacity)
+{
+    return m_engine->EnableAcceptHandoff(capacity);
+}
+
+ConnectionResult TcpServer::Accept(const bbt::coroutine::WaitOptions& options)
+{
+    if (const auto gate = RequireCoroutineContext())
+        return {gate, {}};
+
+    /*
+     * 不能在摘取队列中的连接后才分配交付视图；此时关闭责任已转移。
+     */
+    auto connection = std::make_shared<TcpConnectionHandle>();
+    const auto engine = m_engine;
+    auto result = engine->CoAccept(options);
+    if (result.error)
+        return {result.error, {}};
+    *connection = std::move(result.connection);
+    return {std::error_code{}, std::move(connection)};
+}
+
+void TcpServer::StopAccepting() noexcept
+{
+    m_engine->RequestStopAccepting();
+}
+
+bool TcpServer::AcceptingStopped() const noexcept
+{
+    return m_engine->AcceptingStopped();
+}
+
+std::error_code TcpServer::LocalAddresses(std::vector<Address>& out) const
+{
+    return m_engine->LocalAddresses(out);
+}
+
+RoleDomain TcpServer::GetDomain() const noexcept
+{
+    return RoleDomain(m_engine->m_impl);
+}
+
+// clang-format off
+}
+// clang-format on

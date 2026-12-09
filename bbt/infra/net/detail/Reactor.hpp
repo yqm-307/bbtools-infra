@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -48,33 +49,19 @@ public:
      * 连接，也不停 driver。未绑 owner 时直接视为已停止。
      */
     void StopAcceptingOnOwner();
-    void FinishConnectCallback();
     std::error_code FinalizeControl();
     void ReleaseDriver();
 
-    /**
-     * owner：从 native fd 接管（handoff / connect 完成）。reclaim 是带句柄
-     * CoDial 的本次责任记录（accept/raw 路径为空，采用时另建活跃记录）。
-     */
-    void AdoptFdOnOwner(
-        FdHandle fd,
-        bool is_connect,
-        std::uint64_t connect_id,
-        std::shared_ptr<HandoffReservation> reservation,
-        bool delayed_delivery = false,
-        const std::shared_ptr<ReclaimRecord>& reclaim = {});
-    void BeginConnectOnOwner(
-        const Address& address,
-        std::uint64_t connect_id,
-        const std::shared_ptr<ReclaimRecord>& reclaim = {});
-    void StartConnectSocketOnOwner(
-        const Address& address,
-        std::uint64_t connect_id,
-        const std::shared_ptr<ReclaimRecord>& reclaim = {});
-    void CancelAllRequestedOnOwner();
+    void TrackConnect(const std::shared_ptr<ConnectOp>& op);
+    void RemoveConnect(std::uint64_t id);
+    void BeginConnectOnOwner(const Address& address, const std::shared_ptr<ConnectOp>& op);
+    void SealConnectWaiters();
+    void RequestConnectCancel(const std::shared_ptr<ConnectOp>& op);
+    void RetireConnect(ConnectOp& op);
+    std::shared_ptr<ConnectOp> FindConnectForTest(std::uint64_t id);
+    void InspectConnectsForTest(EngineTestSnapshot& snapshot);
 
-    void MarkDirty(const std::shared_ptr<ConnCore>& core);
-    void MarkDirty(const std::weak_ptr<ConnCore>& core);
+    void MarkDirty(const Connection& connection);
 
     void ArmHookForTest(HookPoint point, std::function<void()> hook, bool once);
 
@@ -94,16 +81,11 @@ public:
 
     void KickPumpOwner();
 
-    void CancelConnectOnOwner(std::uint64_t connect_id);
     void ResumeMainAccept();
     std::size_t DirtyCount();
-    std::size_t RecvHoldBytes();
     int FirstConnFd();
-    bool RemoveConnForTest(std::uint64_t id);
 
-    void InvokeReadAppendHook() { InvokeHook(HookPoint::AfterReceiveBeforeAppend); }
-
-    void InvokeAppendBusyHook() { InvokeHook(HookPoint::AfterAppendBusy); }
+    void InvokeReceiveCommitHook() { InvokeHook(HookPoint::AfterReceiveCommit); }
 
     /**
      * 不构造 std::function（避免回调派发前的分配/抛出）；用户异常仍隔离。
@@ -126,7 +108,17 @@ private:
     asio::io_context& Ctx() { return m_driver->Context(); }
 
     void DoAccept(const std::shared_ptr<Listener>& listener, std::shared_ptr<HandoffReservation> reservation);
-    void RemoveConn(const std::shared_ptr<ConnCore>& core);
+    void AdoptFdOnOwner(
+        FdHandle fd,
+        const std::shared_ptr<ConnectOp>& op,
+        const std::shared_ptr<HandoffReservation>& reservation = {});
+    void StartConnectSocketOnOwner(const Address& address, const std::shared_ptr<ConnectOp>& op);
+    void DeliverConnectOnOwner(FdHandle fd, const std::shared_ptr<ConnectOp>& op);
+    std::error_code RegisterConnectionOnOwner(FdHandle& fd, std::shared_ptr<Connection>& out);
+    void FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::error_code error);
+    void FinishConnectCallback(const std::shared_ptr<ConnectOp>& op);
+    void CancelConnectOnOwner(ConnectOp& op);
+    void RemoveConn(const std::shared_ptr<Connection>& core);
     void PumpOwner();
     void PumpAllConnsOwner();
     void _SealMembers();
@@ -142,19 +134,13 @@ private:
     std::atomic<bool> m_sealed{false};
     std::vector<std::shared_ptr<Listener>> m_listeners;
 
-    /**
-     * owner-only
-     */
-    std::vector<std::shared_ptr<ConnectPending>> m_pending_connects;
-
-    /**
-     * 已建连、交付定时器仍捕获的 fd；正常由 owner 消费，解绑后由控制域显式关。
-     * 不能靠 driver/context 最后一个强引用析构来证明物理关闭。
-     */
-    std::vector<std::shared_ptr<FdHandle>> m_delivery_fds;
+    /* 从提交前登记到 owner 收口且结果已领取。等待者和回调直接持有同一条操作。 */
+    std::mutex m_connect_mutex;
+    std::map<std::uint64_t, std::shared_ptr<ConnectOp>> m_connects;
+    std::atomic<bool> m_connect_cancel_pending{false};
 
     struct DispatchEntry {
-        std::shared_ptr<ConnCore> core;
+        std::shared_ptr<Connection> core;
         std::uint64_t next{0};
         bool queued{false};
     };

@@ -4,8 +4,8 @@
 
 | 目录 | 目标 | 内容 |
 |---|---|---|
-| `co_net_service/` | `Example_co_net_service` | Engine/ICoConnection TCP loopback |
-| `ico_connection/` | `Example_ico_connection` | 成员 Read/Write 与关闭观察 |
+| `co_net_service/` | `Example_co_net_service` | Engine 与 NativeSocket 的 TCP 回显 |
+| `ico_connection/` | `Example_ico_connection` | 同一 Engine 拨号与接入：CoRead、CoWrite 与逻辑关闭 |
 | `http_net/` | `http_net_example` | Client/Server GET、404、POST、连接复用与排空 |
 | `redis_net/` | `redis_net_example` | 单连接/池命令、唯一 key 清理；需要真实 Redis |
 | `rpc_net/` | `rpc_v2_session_example` | V2 双向会话双进程 consumer：Call/Send 与协作收口 |

@@ -5,11 +5,14 @@
 #include <cmath>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include <bbt/infra/redis/RedisValueCodec.hpp>
+
+#include "detail/RedisDetail.hpp"
 
 namespace bbt::infra::redis {
 namespace {
@@ -99,6 +102,10 @@ std::optional<std::monostate> Ok(RespValue& reply)
 
 std::optional<double> Score(RespValue& reply)
 {
+    if (reply.GetType() == Type::Double) {
+        const auto score = reply.GetDouble();
+        return std::isnan(score) ? std::nullopt : std::optional<double>(score);
+    }
     const auto bulk = DecodeReply<std::string>(reply);
     if (!bulk) {
         return std::nullopt;
@@ -149,7 +156,52 @@ std::optional<std::vector<Item>> FlatPairs(RespValue& reply)
 }
 
 constexpr auto Pairs = FlatPairs<HashEntries::value_type, std::string, DecodeReply<std::string>>;
-constexpr auto Scores = FlatPairs<ScoredMember, double, Score>;
+constexpr auto FlatScores = FlatPairs<ScoredMember, double, Score>;
+
+std::optional<Args> Members(RespValue& reply)
+{
+    if (reply.GetType() != Type::Set) {
+        return DecodeReply<Args>(reply);
+    }
+    auto elements = std::move(reply).GetElements();
+    Args values;
+    values.reserve(elements.size());
+    for (auto& element : elements) {
+        auto member = DecodeReply<std::string>(element);
+        if (!member) {
+            return std::nullopt;
+        }
+        values.push_back(std::move(*member));
+    }
+    return values;
+}
+
+std::optional<std::vector<ScoredMember>> RangeScores(RespValue& reply)
+{
+    if (reply.GetType() != Type::Array) {
+        return std::nullopt;
+    }
+    if (reply.GetElements().empty() || reply.GetElements().front().GetType() != Type::Array) {
+        return FlatScores(reply);
+    }
+    auto elements = std::move(reply).GetElements();
+    std::vector<ScoredMember> values;
+    values.reserve(elements.size());
+    for (auto& element : elements) {
+        if (element.GetType() != Type::Array || element.GetElements().size() != 2
+            || element.GetElements()[1].GetType() != Type::Double) {
+            return std::nullopt;
+        }
+        auto pair = std::move(element).GetElements();
+        auto member = DecodeReply<std::string>(pair[0]);
+        auto score = Score(pair[1]);
+        if (!member || !score) {
+            return std::nullopt;
+        }
+        values.push_back({std::move(*member), *score});
+    }
+    return values;
+}
 
 std::optional<ListPop> PopPair(RespValue& reply)
 {
@@ -202,15 +254,19 @@ std::optional<std::vector<StreamEntry>> ReadEntries(RespValue& reply, const std:
     if (reply.GetType() == Type::Nil) {
         return std::vector<StreamEntry>{};
     }
-    if (reply.GetType() != Type::Array || reply.GetElements().size() != 1) {
+    RespValue::Elements pair;
+    if (reply.GetType() == Type::Map && reply.GetElements().size() == 2) {
+        pair = std::move(reply).GetElements();
+    } else if (reply.GetType() == Type::Array && reply.GetElements().size() == 1) {
+        auto streams = std::move(reply).GetElements();
+        auto& stream = streams.front();
+        if (stream.GetType() != Type::Array || stream.GetElements().size() != 2) {
+            return std::nullopt;
+        }
+        pair = std::move(stream).GetElements();
+    } else {
         return std::nullopt;
     }
-    auto streams = std::move(reply).GetElements();
-    auto& stream = streams.front();
-    if (stream.GetType() != Type::Array || stream.GetElements().size() != 2) {
-        return std::nullopt;
-    }
-    auto pair = std::move(stream).GetElements();
     if (pair[0].GetType() != Type::Bulk || pair[0].GetText() != key) {
         return std::nullopt;
     }
@@ -274,6 +330,9 @@ bbt_co_async(result<T>) RedisSession::Project(Args args, const CallOptions& opti
             Projected value;
             auto reply =
                 bbt_co_await ExecuteChecked(std::move(lease), std::move(args), options, [&](RespValue& decoded) {
+                    if constexpr (!std::is_same_v<T, RespValue>) {
+                        redis_detail::StripReplyAttributes(decoded);
+                    }
                     value = projection(decoded);
                     return value.has_value();
                 });
@@ -385,7 +444,7 @@ bbt_co_async(result<std::optional<ListPop>>)
 
 bbt_co_async(result<std::vector<std::string>>) RedisSession::SMembers(std::string key, const CallOptions& options)
 {
-    return Project<std::vector<std::string>>({"SMEMBERS", std::move(key)}, options, DecodeReply<Args>);
+    return Project<std::vector<std::string>>({"SMEMBERS", std::move(key)}, options, Members);
 }
 
 bbt_co_async(result<bool>) RedisSession::SIsMember(std::string key, std::string member, const CallOptions& options)
@@ -412,7 +471,7 @@ bbt_co_async(result<std::vector<ScoredMember>>)
     RedisSession::ZRange(std::string key, std::int64_t start, std::int64_t stop, const CallOptions& options)
 {
     return Project<std::vector<ScoredMember>>(
-        {"ZRANGE", std::move(key), std::to_string(start), std::to_string(stop), "WITHSCORES"}, options, Scores);
+        {"ZRANGE", std::move(key), std::to_string(start), std::to_string(stop), "WITHSCORES"}, options, RangeScores);
 }
 
 bbt_co_async(result<bool>) RedisSession::GetBit(std::string key, std::uint32_t offset, const CallOptions& options)
@@ -570,7 +629,7 @@ bbt_co_async(result<ScanPage<ScoredMember>>)
     }
     Args args{"ZSCAN", std::move(key), std::to_string(cursor)};
     AppendScanOptions(args, std::move(scan));
-    return Project<ScanPage<ScoredMember>>(std::move(args), options, Page<ScoredMember, Scores>);
+    return Project<ScanPage<ScoredMember>>(std::move(args), options, Page<ScoredMember, FlatScores>);
 }
 
 bbt_co_async(result<std::string>) RedisSession::ScriptLoad(std::string script, const CallOptions& options)
@@ -628,11 +687,10 @@ bbt_co_async(result<RespValue>) RedisSession::FCall(
 namespace detail {
 
 struct RedisPipelineState {
-    std::shared_ptr<void> lease;
+    std::mutex mutex;
+    const std::shared_ptr<void> lease;
     std::vector<std::vector<std::string>> commands;
-    bool executing = false;
-    bool finished = false;
-    bool closed = false;
+    bool sealed = false;
 
     explicit RedisPipelineState(std::shared_ptr<void> value)
         : lease(std::move(value))
@@ -660,7 +718,11 @@ RedisPipeline::~RedisPipeline() noexcept
 
 result<void> RedisPipeline::Append(std::vector<std::string> args)
 {
-    if (!state_ || state_->closed || state_->finished) {
+    if (!state_) {
+        return result<void>::err(MakeError(ErrorCode::Closed, "redis pipeline: already finished"));
+    }
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->sealed) {
         return result<void>::err(MakeError(ErrorCode::Closed, "redis pipeline: already finished"));
     }
     if (args.empty() || args.front().empty()) {
@@ -673,22 +735,34 @@ result<void> RedisPipeline::Append(std::vector<std::string> args)
 bbt_co_async(result<RedisPipelineResult>) RedisPipeline::Execute(const CallOptions& options)
 {
     return bbt_co_bind([state = state_, options]() mutable -> result<RedisPipelineResult> {
-        if (!state || state->closed || state->finished || state->executing) {
+        if (!state) {
             return result<RedisPipelineResult>::err(MakeError(ErrorCode::Closed, "redis pipeline: already finished"));
         }
-        state->executing = true;
-        state->finished = true;
-        auto output = bbt_co_await RedisSession::ExecutePipeline(
-            std::static_pointer_cast<RedisSession::Lease>(state->lease), std::move(state->commands), options);
-        state->executing = false;
-        return output;
+        std::vector<Args> commands;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->sealed) {
+                return result<RedisPipelineResult>::err(
+                    MakeError(ErrorCode::Closed, "redis pipeline: already finished"));
+            }
+            state->sealed = true;
+            commands.swap(state->commands);
+        }
+        return bbt_co_await RedisSession::ExecutePipeline(
+            std::static_pointer_cast<RedisSession::Lease>(state->lease), std::move(commands), options);
     });
 }
 
-result<void> RedisPipeline::Close(const CloseOptions&)
+result<void> RedisPipeline::Close(const CloseOptions& options)
 {
+    if (options.mode != CloseMode::Immediate || options.wait_release) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidArgument, "redis pipeline: graceful/release waiting unsupported"));
+    }
     if (state_) {
-        state_->closed = true;
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->sealed = true;
+        state_->commands.clear();
     }
     return result<void>::ok();
 }

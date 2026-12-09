@@ -15,8 +15,8 @@ namespace bbt::infra::net {
 enum class HookPoint : std::size_t {
     BeforeCallbackAuthorization,
     AfterCallbackAuthorization,
-    AfterReceiveBeforeAppend,
-    AfterAppendBusy,
+    AfterReceiveCommit,
+    ReceiveLockBusy,
     AfterDirtyWeakLock,
     AfterDirtyUnlinkBeforeErase,
     BeforeShutdownStage,
@@ -51,11 +51,11 @@ enum class FaultPoint : std::size_t {
     AcceptStopPost,
     WaitDriverFailed,
     Unbind,
-    CloseStageHold,
     CloseBackend,
     PublishCloseState,
     DeliverCloseCallbacks,
     PublishOwnerReleased,
+    ConnectOwnerAllocation,
     Count
 };
 enum class DelayPoint : std::size_t { ConnectDelivery, ConnectStart, Seal, Install, Count };
@@ -63,7 +63,6 @@ enum class DelayPoint : std::size_t { ConnectDelivery, ConnectStart, Seal, Insta
 struct EngineTestSnapshot {
     std::size_t m_connections{0};
     std::size_t m_dirty{0};
-    std::size_t m_recvHold{0};
     std::size_t m_connects{0};
     std::size_t m_pendingConnects{0};
     int m_firstFd{-1};

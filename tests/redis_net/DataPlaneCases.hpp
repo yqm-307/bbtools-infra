@@ -31,7 +31,7 @@ int RequiredPort(const char* variable)
 
 std::shared_ptr<Client> MakeHandshake(Host& host, net::Address address, RedisHandshake handshake)
 {
-    auto value = Client::Create(host.engine, address, std::move(handshake));
+    auto value = Client::Create(host.source, address, std::move(handshake));
     CHECK(value);
     auto client = std::move(value).value();
     return client;
@@ -45,7 +45,7 @@ std::shared_ptr<Pool> MakePoolWith(
     RedisHandshake handshake = {})
 {
     Pool::PoolOptions opts{connections, max_waiters, std::move(handshake)};
-    auto value = Pool::Create(host.engine, address, opts);
+    auto value = Pool::Create(host.source, address, opts);
     CHECK(value);
     return std::move(value).value();
 }
@@ -202,13 +202,14 @@ private:
 };
 
 /**
- * db2 上受控 key 的 RAII：写后本用例仍须把 db 复位回 0，异常路径同样清理
+ * 指定库上受控 key 的 RAII：写后本用例仍须把 db 复位回 0，异常路径同样清理
  * 并读回，不把残留留给共享实例。
  */
 class ScopedDbKey {
 public:
-    ScopedDbKey(AdminRedis& admin, std::string key)
+    ScopedDbKey(AdminRedis& admin, std::string key, int db = 2)
         : m_admin(admin)
+        , m_db(std::to_string(db))
         , m_key(std::move(key))
     {
     }
@@ -218,7 +219,7 @@ public:
         try {
             Clear();
         } catch (const std::exception& e) {
-            std::cerr << "db2_cleanup_failed " << e.what() << "\n";
+            std::cerr << "db" << m_db << "_cleanup_failed " << e.what() << "\n";
         }
     }
 
@@ -226,11 +227,11 @@ public:
     ScopedDbKey& operator=(const ScopedDbKey&) = delete;
 
     /**
-     * 读回：SELECT 2 → GET → SELECT 0；调用方负责断言内容。
+     * 读回：切到目标库 → GET → SELECT 0；调用方负责断言内容。
      */
-    std::optional<std::string> ReadFromDb2()
+    std::optional<std::string> Read()
     {
-        CHECK(m_admin.Command({"SELECT", "2"})->type == REDIS_REPLY_STATUS);
+        CHECK(m_admin.Command({"SELECT", m_db})->type == REDIS_REPLY_STATUS);
         auto value = m_admin.Command({"GET", m_key});
         std::optional<std::string> text;
         if (value->type == REDIS_REPLY_STRING) {
@@ -245,7 +246,7 @@ public:
         if (m_key.empty()) {
             return;
         }
-        CHECK(m_admin.Command({"SELECT", "2"})->type == REDIS_REPLY_STATUS);
+        CHECK(m_admin.Command({"SELECT", m_db})->type == REDIS_REPLY_STATUS);
         auto removed = m_admin.Command({"DEL", m_key});
         CHECK(removed->type == REDIS_REPLY_INTEGER);
         auto left = m_admin.Command({"EXISTS", m_key});
@@ -256,6 +257,7 @@ public:
 
 private:
     AdminRedis& m_admin;
+    std::string m_db;
     std::string m_key;
 };
 
@@ -685,7 +687,7 @@ void HandshakeAuthSelect()
         CHECK(in0 && !in0.value());
         (void)reader->Close();
         reader.reset();
-        auto seen = db2.ReadFromDb2();
+        auto seen = db2.Read();
         CHECK(seen && *seen == "in-db2");
     }
 
@@ -731,9 +733,9 @@ void HandshakeAuthSelect()
      */
     {
         auto invalid =
-            Client::Create(host_ready.engine, Loopback(port), {acl.user(), acl.password(), redis::kMaxDatabase + 1});
+            Client::Create(host_ready.source, Loopback(port), {acl.user(), acl.password(), redis::kMaxDatabase + 1});
         ExpectCode(invalid, ErrorCode::InvalidArgument);
-        invalid = Client::Create(host_ready.engine, Loopback(port), {acl.user(), acl.password(), -2});
+        invalid = Client::Create(host_ready.source, Loopback(port), {acl.user(), acl.password(), -2});
         ExpectCode(invalid, ErrorCode::InvalidArgument);
         auto cli = MakeHandshake(host_ready, Loopback(port), {acl.user(), acl.password(), redis::kMaxDatabase});
         auto failed = host_ready.Call([&] { return bbt_co_await cli->Connect(Until()); });
@@ -766,7 +768,7 @@ void HandshakeAuthSelect()
          */
         host_ready.Connect(cli);
         CHECK(host_ready.Call([&] { return bbt_co_await cli->Set(key2, "after-kill", Until()); }));
-        auto seen = db2.ReadFromDb2();
+        auto seen = db2.Read();
         CHECK(seen && *seen == "after-kill");
         (void)cli->Close();
         cli.reset();
@@ -907,7 +909,7 @@ void PoolHandshakeAuth()
         CHECK(!dead);
         CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));
         CHECK(host.Call([&] { return bbt_co_await pool->Set(key2, "3", Until()); }));
-        auto seen = db2.ReadFromDb2();
+        auto seen = db2.Read();
         CHECK(seen && *seen == "3");
         (void)pool->Close();
         pool.reset();

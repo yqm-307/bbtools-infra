@@ -15,9 +15,7 @@
 #include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
 #include <bbt/infra/http/detail/ServerTestAccess.hpp>
-#include <bbt/infra/net/CoTcpConnection.hpp>
-#include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/net/ICoConnection.hpp>
+#include <bbt/infra/net/IConnection.hpp>
 
 namespace bbt::infra::http {
 namespace {
@@ -301,11 +299,11 @@ std::string EncodeChunk(std::string_view data)
 class Server::State : public std::enable_shared_from_this<Server::State> {
 public:
     static result<std::shared_ptr<Server>> Create(
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::IAcceptor> acceptor,
         ServerHandler handler,
         ServerOptions options);
     static result<std::shared_ptr<Server>> CreateStreaming(
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::IAcceptor> acceptor,
         StreamingServerHandler handler,
         ServerOptions options,
         StreamingOptions streaming);
@@ -342,7 +340,7 @@ private:
     };
 
     struct Session {
-        net::Connection connection;
+        std::shared_ptr<net::IConnection> connection;
 
         /**
          * 序号升序；front 是 writer 当前负责的序号。记录只在写终态或连接放弃时
@@ -455,7 +453,7 @@ private:
 
 private:
     /* 装配后只读；streaming_handler 非空时由它处理请求。 */
-    std::shared_ptr<net::Engine> engine;
+    std::shared_ptr<net::IAcceptor> acceptor;
     ServerHandler handler;
     StreamingServerHandler streaming_handler;
     ServerOptions options;
@@ -494,20 +492,20 @@ Server::~Server() noexcept
 }
 
 result<std::shared_ptr<Server>> Server::Create(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     ServerHandler handler,
     ServerOptions options)
 {
-    return State::Create(std::move(engine), std::move(handler), options);
+    return State::Create(std::move(acceptor), std::move(handler), options);
 }
 
 result<std::shared_ptr<Server>> Server::CreateStreaming(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     StreamingServerHandler handler,
     ServerOptions options,
     StreamingOptions streaming)
 {
-    return State::CreateStreaming(std::move(engine), std::move(handler), options, streaming);
+    return State::CreateStreaming(std::move(acceptor), std::move(handler), options, streaming);
 }
 
 result<void> Server::Start()
@@ -537,43 +535,35 @@ ServerStats Server::Stats() const noexcept
 }
 
 result<std::shared_ptr<Server>> Server::State::Create(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     ServerHandler handler,
     ServerOptions options)
 {
     using R = result<std::shared_ptr<Server>>;
     const auto valid = ValidateNetworkLimits(options.limits);
-    if (!engine || !handler || !valid || options.handoff_capacity == 0
-        || options.handoff_capacity > kNetworkLimitsMaxConnections || options.max_target_bytes == 0
+    if (!acceptor || !handler || !valid || options.max_target_bytes == 0
         || options.max_target_bytes > options.limits.max_header_bytes || options.write_timeout <= 0ms
         || options.write_timeout > kNetworkLimitsMaxIncomingTimeout) {
         return R::err(MakeError(ErrorCode::InvalidArgument, "invalid HTTP Server options"));
     }
-    if (engine->Phase() != net::EnginePhase::Idle) {
-        return R::err(MakeError(ErrorCode::InvalidContext, "Server::Create requires Idle Engine"));
-    }
     auto state = std::make_shared<State>();
-    state->engine = std::move(engine);
+    state->acceptor = std::move(acceptor);
     state->handler = std::move(handler);
     state->options = options;
     state->sessions.reserve(options.limits.max_connections);
     auto server = std::shared_ptr<Server>(new Server(state));
-    if (state->engine->EnableAcceptHandoff(options.handoff_capacity)) {
-        return R::err(MakeError(ErrorCode::InvalidContext, "accept handoff configuration failed"));
-    }
     return R::ok(std::move(server));
 }
 
 result<std::shared_ptr<Server>> Server::State::CreateStreaming(
-    std::shared_ptr<net::Engine> engine,
+    std::shared_ptr<net::IAcceptor> acceptor,
     StreamingServerHandler handler,
     ServerOptions options,
     StreamingOptions streaming)
 {
     using R = result<std::shared_ptr<Server>>;
     const auto valid = ValidateNetworkLimits(options.limits);
-    if (!engine || !handler || !valid || options.handoff_capacity == 0
-        || options.handoff_capacity > kNetworkLimitsMaxConnections || options.max_target_bytes == 0
+    if (!acceptor || !handler || !valid || options.max_target_bytes == 0
         || options.max_target_bytes > options.limits.max_header_bytes || options.write_timeout <= 0ms
         || options.write_timeout > kNetworkLimitsMaxIncomingTimeout || streaming.max_chunk_bytes == 0
         || streaming.max_chunk_bytes > kNetworkLimitsMaxBodyBytes || streaming.max_stream_lifetime <= 0ms
@@ -581,19 +571,13 @@ result<std::shared_ptr<Server>> Server::State::CreateStreaming(
         || streaming.stream_write_timeout > kNetworkLimitsMaxIncomingTimeout) {
         return R::err(MakeError(ErrorCode::InvalidArgument, "invalid HTTP Server streaming options"));
     }
-    if (engine->Phase() != net::EnginePhase::Idle) {
-        return R::err(MakeError(ErrorCode::InvalidContext, "Server::CreateStreaming requires Idle Engine"));
-    }
     auto state = std::make_shared<State>();
-    state->engine = std::move(engine);
+    state->acceptor = std::move(acceptor);
     state->streaming_handler = std::move(handler);
     state->options = options;
     state->streaming = streaming;
     state->sessions.reserve(options.limits.max_connections);
     auto server = std::shared_ptr<Server>(new Server(state));
-    if (state->engine->EnableAcceptHandoff(options.handoff_capacity)) {
-        return R::err(MakeError(ErrorCode::InvalidContext, "accept handoff configuration failed"));
-    }
     return R::ok(std::move(server));
 }
 
@@ -606,9 +590,9 @@ result<void> Server::State::Start()
             return Failure(ErrorCode::Closed, "Server already started or sealed");
         }
         std::vector<net::Address> addresses;
-        if (!g_scheduler->IsInitialized() || state->engine->Phase() != net::EnginePhase::Running
-            || state->engine->LocalAddresses(addresses) || addresses.empty()) {
-            return Failure(ErrorCode::InvalidContext, "Server::Start requires Running listening Engine");
+        if (!g_scheduler->IsInitialized() || state->acceptor->LocalAddresses(addresses) || addresses.empty()) {
+            return Failure(
+                ErrorCode::InvalidContext, "Server::Start requires a bound acceptor and initialized scheduler");
         }
         state->started = true;
     }
@@ -742,7 +726,7 @@ result<void> Server::State::WaitReleased(bbt::coroutine::Deadline deadline)
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
             Sweep();
-            if (tasks == 0 && sessions.empty() && engine->AcceptingStopped()) {
+            if (tasks == 0 && sessions.empty() && acceptor->AcceptingStopped()) {
                 return result<void>::ok();
             }
             if (Clock::now() >= deadline) {
@@ -755,7 +739,7 @@ result<void> Server::State::WaitReleased(bbt::coroutine::Deadline deadline)
         {
             std::lock_guard<std::mutex> lock(mutex);
             Sweep();
-            if (tasks == 0 && sessions.empty() && engine->AcceptingStopped()) {
+            if (tasks == 0 && sessions.empty() && acceptor->AcceptingStopped()) {
                 return result<void>::ok();
             }
         }
@@ -781,7 +765,7 @@ ServerStats Server::State::Stats() noexcept
     Sweep();
     std::size_t retiring = 0;
     for (const auto& session : sessions) {
-        if (session->task_done || session->connection.Closed()) {
+        if (session->task_done || session->connection->IsClosed()) {
             ++retiring;
         }
     }
@@ -877,7 +861,7 @@ void Server::State::Sweep()
         std::remove_if(
             sessions.begin(),
             sessions.end(),
-            [](const auto& session) { return session->task_done && session->connection.Released(); }),
+            [](const auto& session) { return session->task_done && session->connection->IsReleased(); }),
         sessions.end());
 }
 
@@ -1017,15 +1001,20 @@ void Server::State::Accept()
 
         /* 在取得连接前准备物理记账槽；接纳后不再首次分配责任记录。 */
         auto session = std::make_shared<Session>();
-        const auto accept_result = engine->CoAccept({Clock::now() + 50ms});
-        if (accept_result.error == std::errc::timed_out) {
-            continue;
-        }
-        if (accept_result.error) {
+        auto [accept_error, connection] = acceptor->Accept();
+        if (accept_error) {
+            if (accept_error == std::errc::protocol_error || accept_error == std::errc::timed_out) {
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (stopping)
+                    return;
+            }
             Stop(false);
             return;
         }
-        session->connection = accept_result.connection.Raw();
+        session->connection = std::move(connection);
 
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1036,7 +1025,7 @@ void Server::State::Accept()
              */
             sessions.push_back(session);
             if (stopping) {
-                (void)session->connection.Close();
+                (void)session->connection->Close();
                 session->reader_done = true;
                 session->writer_done = true;
                 session->task_done = true;
@@ -1167,8 +1156,7 @@ void Server::State::ReaderLoop(const std::shared_ptr<Session>& session)
                     continue;
                 }
             }
-            net::CoTcpConnection connection{session->connection};
-            auto [read_data, read_error] = connection.Read({deadline});
+            auto [read_data, read_error] = session->connection->CoRead({deadline});
             if (bool(read_error)) {
 
                 /**
@@ -1528,12 +1516,11 @@ bool Server::State::Write(
             return false;
         }
         const auto count = std::min(chunk, bytes.size() - offset);
-        net::CoTcpConnection connection{session->connection};
-        const auto [sent, error] = connection.Write(bytes.substr(offset, count), {deadline});
+        const auto [sent, error] = session->connection->CoWrite(bytes.substr(offset, count), {deadline});
 
         /**
          * 已发字节为零时可安全重试；有界减半探到 net 可接纳上限。
-         * 不在已接纳/可能发送的路径重试，也不假设 Engine 默认写额度。
+         * 不在已接纳/可能发送的路径重试，也不假设传输层默认写额度。
          */
         if (error == std::errc::no_buffer_space && sent == 0 && count > 1) {
             chunk = count / 2;
@@ -1752,7 +1739,7 @@ void Server::State::CloseSessionLocked(const std::shared_ptr<Session>& session)
     session->no_more_requests = true;
     if (!session->closed) {
         session->closed = true;
-        (void)session->connection.Close();
+        (void)session->connection->Close();
     }
 }
 
@@ -1789,7 +1776,7 @@ void Server::State::Stop(bool force, const Error* reason)
     for (const auto& source : cancels) {
         source->Cancel();
     }
-    engine->RequestStopAccepting();
+    acceptor->StopAccepting();
 }
 
 void ServerTestAccess::FailNextTask(Server& server)

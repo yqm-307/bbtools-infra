@@ -193,11 +193,16 @@ set(BBT_INFRA_PUBLIC_HEADERS
     ICoNetwork.hpp
     NetworkTypes.hpp
     Codec.hpp
-    MongoClientConfig.hpp
-    CoMongoCli.hpp
     mongo/Bson.hpp
-    mongo/CoMongoDb.hpp
-    mongo/CoMongoColl.hpp
+    mongo/MongoClient.hpp
+    mongo/Database.hpp
+    mongo/Collection.hpp
+    mongo/Index.hpp
+    mongo/Aggregate.hpp
+    mongo/Cursor.hpp
+    mongo/Concern.hpp
+    mongo/Session.hpp
+    mongo/ChangeStream.hpp
     mongo/MongoTypes.hpp
     config/Value.hpp
     config/Snapshot.hpp

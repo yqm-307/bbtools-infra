@@ -46,7 +46,8 @@
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/net/ConnectionResult.hpp>
+#include <bbt/infra/net/PhysicalDial.hpp>
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Options.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 
@@ -93,11 +94,6 @@ struct EngineConfig {
  * 定义在 Engine.cc，布局不出公共面
  */
 struct EngineImpl;
-
-/**
- * detail：物理回收共享释放记录，带句柄 CoDial 内部传递
- */
-struct ReclaimRecord;
 
 class EngineTestAccess;
 struct CoAccess;
@@ -264,21 +260,29 @@ public:
     bool AcceptingStopped() const noexcept;
 
     /**
+     * @brief 底层 TCP 交付结果；协议使用角色层的 ConnectionResult。
+     */
+    struct TcpResult {
+        std::error_code error;
+        TcpConnectionHandle connection;
+    };
+
+    /**
      * ---- Co 成员入口 ---------------------------------------------------------
      * 协程消费面以成员函数的形式提供：执行域 gate 先于
      * 一切状态判定，包括已就绪的快路径；非受管协程返回 operation_not_permitted，
      * 不创建 CoObject/Processer，也不产生网络副作用。
      * 终态（sealed/Closing/Stopped → operation_canceled）先于 Idle/Starting
-     * 与 client-only；失败不覆盖 result.connection，reclaim 按提交阶段描述本次 socket 责任。
-     * 实现落在 Engine.cc，经私有步骤 CoSubmitConnect/CoWaitConnect/CoWaitAccepted 完成。
+     * 与 client-only；失败不交付连接或未完成操作的回收凭据。
+     * CoDial 在 Reactor 接纳后直接等待本次拨号，CoAccept 从 handoff 队列领取。
      * @brief 取一条已接纳的连接。必须在受管协程内调用，可挂起。
      */
-    ConnectionResult CoAccept(const bbt::coroutine::WaitOptions& options = {});
+    TcpResult CoAccept(const bbt::coroutine::WaitOptions& options = {});
 
     /**
      * @brief 拨号并等待结果。必须在受管协程内调用，可挂起。
      */
-    ConnectionResult CoDial(const Address& address, const bbt::coroutine::WaitOptions& options = {});
+    TcpResult CoDial(const Address& address, const bbt::coroutine::WaitOptions& options = {});
 
     /**
      * @brief 受管协程内等待本代进入 Running。
@@ -293,58 +297,22 @@ public:
     result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& options);
 
 private:
-    std::error_code InjectDriverFailureForTest();
-    void RestrictConnectCapacityForTest(std::size_t limit);
-    struct EngineTestSnapshot InspectForTest();
-    struct ConnectTestSnapshot InspectConnectForTest(std::uint64_t id);
-    void DelayForTest(std::size_t point, std::chrono::milliseconds delay);
-    void ArmHookForTest(std::size_t point, std::function<void()> hook, bool once);
-    void ArmFaultForTest(std::size_t point);
-    std::size_t OccupyConnectWaitersForTest(
-        std::uint64_t id,
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep);
-    void RequestOwnerPumpForTest();
-    void OverrideWaitOnceForTest(int status);
-    void ClearConnectInjectionForTest();
-
     friend class EngineTestAccess;
+    friend class TcpClient;
+    friend class TcpServer;
     friend struct CoAccess;
-
-    /**
-     * Run 的唯一实现体（控制门已由 Run 占用）。
-     */
-
-    /**
-     * ---- Co 内部步骤（仅由 detail/CoInternal.hpp 调用）-----------------------
-     * 两段式建连是 CoDial 的内部细节：提交（登记接收意图）与领取（等待结果）。
-     * 不公开，避免把一个无法放弃的中间 ID 变成公共契约。
-     */
-    std::error_code CoSubmitConnect(const Address& address, std::uint64_t& out_connect_id);
-
-    /**
-     * 带责任记录的提交，仅供带句柄的 CoDial 使用。记录随提交经过 owner 的各个真实
-     * close/转交点；未交付的失败由 owner 的回收路径收口该记录。
-     */
-    std::error_code CoSubmitConnect(
-        const Address& address,
-        std::uint64_t& out_connect_id,
-        const std::shared_ptr<ReclaimRecord>& reclaim);
-
-    /**
-     * 领取结果。仅成功时把本次结果交付到 `out`；失败不修改 `out`。调用方必须在本函数内
-     * 归还 claim 与登记责任，并让 owner 回收未交付的 fd。
-     */
-    std::error_code CoWaitConnect(
-        std::uint64_t connect_id,
-        Connection& out,
-        const bbt::coroutine::WaitOptions& options);
 
     /**
      * 从有界 handoff 队列取已接纳的连接。配置或生命周期错误立即返回，不等待。
      * 判定优先级与 CoAccept 一致：终态（sealed/Closing/Stopped →
      * operation_canceled）先于 Idle/Starting 与 client-only 的判定。
      */
-    std::error_code CoWaitAccepted(Connection& out, const bbt::coroutine::WaitOptions& options);
+    std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
+
+    TcpResult _Dial(
+        const Address& address,
+        const bbt::coroutine::WaitOptions& options,
+        PhysicalDialReservation reservation);
 
     std::shared_ptr<EngineImpl> m_impl;
 };

@@ -1,26 +1,7 @@
 #pragma once
 
 /**
- * 并发安全接收缓冲（detail 私有部件）：复用 EventRingBuffer 的分段存储与消费，
- * 增加最小同步访问面。
- *
- * 数据/通知分类：
- *   - 数据变化（append/EOF/error/close/消费释放容量）通知 data hub + owner wake；
- *   - 仅保护释放（TryReserve/空读/一次性操作结束）只递增访问代次
- *     并通知 release hub，不通知 data hub、不唤醒 owner。Busy 等待者按代次复查，
- *     避免“自己释放保护把自己唤醒”的自激。
- *   - 所有 Notify 都在数据锁之外。
- *
- * 强保证：TryRead 与 Read 都走同一 CopyConsume：先在锁内构造独立全量
- * 快照（跨绕环），再追加到调用者 out（std::string 强异常保证），成功后才
- * Discard；任一步失败 out/ring 都不变。
- *
- * staged 责任：owner 取走内核字节后若追加遇 Busy，调用 AppendDeferred 把字节
- * 放入本 ring 的 pending 区（预分配容量，不丢）；后续任一消费者取得数据锁时
- * 先把 pending 合入 ring。关闭只置终态，pending 尾部仍可被残留 Conn 消费。
- *
- * 公共面只暴露 ReadStatus/ReadResult/ReadView（Types.hpp 与 ReadView.hpp）；
- * 本头是内部部件，不随公共契约冻结。
+ * 有界最终存储；owner 取不到数据锁时绝不从 fd 取走字节。
  */
 #include <atomic>
 #include <cstddef>
@@ -38,23 +19,17 @@
 
 #include <bbt/infra/net/Buffer.hpp>
 #include <bbt/infra/net/Error.hpp>
-#include <bbt/infra/net/ReadView.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
 #include <bbt/infra/net/Types.hpp>
-#include <bbt/infra/net/detail/EventRingBuffer.hpp>
+
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
 namespace bbt::infra::net {
 
-class OwnerWake;
+class Connection;
 
 class ReceiveRing {
 public:
-    struct AppendGrant {
-        ReadStatus status{ReadStatus::WouldBlock};
-        std::size_t granted{0};
-        std::error_code error;
-    };
-
     /**
      * waiters 和可选 ownerWake 均由调用者持有，必须覆盖本 ring 的整个寿命。
      */
@@ -62,23 +37,13 @@ public:
         std::size_t max_bytes,
         WaitSet& waiters,
         std::shared_ptr<TestHooks> hooks = std::make_shared<TestHooks>(),
-        const OwnerWake* ownerWake = nullptr);
+        const Connection* ownerWake = nullptr);
     ReceiveRing(const ReceiveRing&) = delete;
     ReceiveRing& operator=(const ReceiveRing&) = delete;
 
     std::size_t MaxBytes() const noexcept { return m_max_bytes; }
 
-    /**
-     * 逻辑大小 = ring 内 + pending 未合入。
-     */
-    std::size_t Size() const noexcept
-    {
-        return m_size.load(std::memory_order_acquire) + m_detached_size.load(std::memory_order_acquire);
-    }
-
-    bool Empty() const noexcept { return Size() == 0; }
-
-    std::size_t PendingSize() const noexcept { return m_pending_size.load(std::memory_order_acquire); }
+    std::size_t Size() const noexcept { return m_size.load(std::memory_order_acquire); }
 
     void SetNotifyFaultOnceForTest() { m_testHooks->FailOnce(FaultPoint::NotifyData); }
 
@@ -88,36 +53,9 @@ public:
     void SetAppendFaultForTest(std::function<void()> hook);
 
     /**
-     * owner：为 deferred 追加预留容量（在 StartOwner 一次完成，热路径不再分配）。
+     * WouldBlock + no_buffer_space 表示满；Busy 表示未触碰 fd。
      */
-    void ReserveDeferred(std::size_t capacity);
-
-    /**
-     * 与 ConnectionState 同寿命的关闭前暂存：owner 已 recv、但 ring 数据锁被
-     * 读者持有时，可在关闭路径无数据锁、无阻塞地提交；读者取锁时合入真源。
-     */
-    void ReserveDetached(std::size_t capacity);
-
-    bool StageDetached(std::string_view data);
-
-    /**
-     * owner：按可用额度预留可追加容量。
-     */
-    AppendGrant TryReserveForAppend(std::size_t want);
-
-    /**
-     * owner：追加已读字节；Busy 时调用者应改走 AppendDeferred（不丢字节）。
-     * 分配失败（grant→pop→append 交错下需要重新 grow backing）折成
-     * Error+not_enough_memory 返回，不向 owner 抛异常——异常会绕过
-     * SubmitReceivedOwner 的 m_recv_hold 登记分支导致已 recv 字节丢失。
-     */
-    ReadResult TryAppend(std::string_view data);
-
-    /**
-     * owner：Busy 时把已从内核取走的字节放入 pending（预分配，热路径不分配）。
-     * 返回 false 表示 pending 容量不足（调用者应在下次读前先让消费者合入）。
-     */
-    bool AppendDeferred(std::string_view data);
+    ReadResult Receive(int fd, std::size_t budget);
 
     void MarkEof();
     void MarkError(std::error_code error);
@@ -130,15 +68,6 @@ public:
     ReadResult TryCopyConsume(Buffer& out);
     std::error_code TryRead(Buffer& out);
     std::error_code Read(Buffer& out, const bbt::coroutine::WaitOptions& options);
-
-    /**
-     * 非等待只读查看。返回的 string_view 只借用当前 ring，不跨下一次操作保活。
-     */
-    ReadView TryView();
-
-    /**
-     * 仅供仓内并发测试制造 owner/消费者竞争，不属于产品读取面。
-     */
 
     /**
      * 确定性时序测试接缝（正常为空）：分别落在 Busy/WouldBlock 分支创建 waiter
@@ -176,21 +105,14 @@ public:
     bool HasReadError() const noexcept { return (m_error.load(std::memory_order_acquire) >> 32) != 0; }
 
 private:
-    friend class ConnectionState;
+    friend class ConnectionTestAccess;
     bool ExerciseReadContentionForTest(const std::function<void()>& during);
 
     /**
-     * 调用者持数据锁。先全量快照（本地、跨绕环），再 out.append（强保证），
-     * 最后 Discard；任一步失败 out/ring 均不变。
+     * 调用者持数据锁；仅在向 out 追加全部可读字节成功后才消费。
      */
     std::error_code CopyConsumeLocked(std::string& out, std::size_t& consumed);
     std::error_code CopyConsumeLocked(Buffer& out, std::size_t& consumed);
-
-    /**
-     * 调用者持数据锁：把 pending 合入 ring（已收字节，不丢）；成功 clear 但
-     * 保留 backing，使下一轮 deferred append 不首次分配。
-     */
-    void FlushPendingLocked();
 
     ReadResult TerminalLocked() const;
 
@@ -209,7 +131,7 @@ private:
     void NotifyDataChanged();
 
     std::mutex m_mutex;
-    EventRingBuffer m_ring;
+    boost::beast::flat_buffer m_ring;
     const std::size_t m_max_bytes;
     std::atomic<std::size_t> m_size{0};
     std::atomic<bool> m_eof{false};
@@ -222,23 +144,10 @@ private:
     std::atomic<std::uint64_t> m_access_generation{0};
     std::atomic<bool> m_raw_retry{false};
     WaitSet& m_waiters;
-    const OwnerWake* const m_ownerWake;
+    const Connection* const m_ownerWake;
     std::atomic<bool> m_notify_pending{false};
     std::atomic<bool> m_wake_pending{false};
     std::shared_ptr<TestHooks> m_testHooks;
-
-    /**
-     * 与 m_ring 同受 m_mutex
-     */
-    std::string m_pending;
-    std::atomic<std::size_t> m_pending_size{0};
-    std::mutex m_detached_mutex;
-
-    /**
-     * 关闭前已 recv 尾部；与 state 同寿命
-     */
-    std::string m_detached;
-    std::atomic<std::size_t> m_detached_size{0};
 };
 
 // clang-format off

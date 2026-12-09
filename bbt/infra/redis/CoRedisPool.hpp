@@ -2,7 +2,7 @@
  * @file CoRedisPool.hpp
  * @brief 固定大小 Redis 连接池：命令内部借还连接，Session 独占一个 slot。
  *
- * 只持有 CoRedisCli 句柄，不关共享 Engine；排队、借用与关闭语义见 CoRedisPool 类说明。
+ * 只持有 CoRedisCli 句柄，不关闭 source 背后的共享网络执行域；排队、借用与关闭语义见 CoRedisPool 类说明。
  */
 #pragma once
 
@@ -22,7 +22,7 @@
 #include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
-#include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/ISource.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
 namespace bbt::infra::redis {
@@ -36,7 +36,7 @@ namespace bbt::infra::redis {
  * 池满时有界 FIFO 排队：max_waiters=0 拒绝排队返回 Overloaded；借与命令执行共用同一绝对
  * deadline；超时/取消/Close 的等待者不遗失，借用 RAII 归还。
  *
- * Close 并发安全幂等不可重开：立即逻辑封口并唤醒等待者，关闭持有 client，不关共享 Engine，
+ * Close 并发安全幂等不可重开：立即逻辑封口并唤醒等待者，关闭持有 client，不关闭 source 背后的共享网络执行域，
  * 不假装物理排空；in-flight 命令按底层单连接语义保留 OutcomeUnknown。
  */
 class CoRedisPool final : public IRedisCli {
@@ -57,33 +57,19 @@ public:
         /**
          * @brief 固定连接数，Create 校验大于零。
          */
-        std::size_t connections;
+        std::size_t connections{0};
 
         /**
          * @brief 排队上限；0 表示池满立即 Overloaded。
          */
-        std::size_t max_waiters;
+        std::size_t max_waiters{0};
 
         /**
          * @brief 连接级握手配置：对池开的每条连接（含修复/重建）在 Connect 内生效；
          * 非法配置在建连时由 CoRedisCli::Create 拒绝并按 rollback 归还预算。
          */
         RedisHandshake handshake{};
-        std::optional<RedisSentinelOptions> sentinel;
-
-        PoolOptions() = delete;
-
-        PoolOptions(
-            std::size_t connection_count,
-            std::size_t waiter_count,
-            RedisHandshake connection_handshake = {},
-            std::optional<RedisSentinelOptions> sentinel_options = {})
-            : connections(connection_count)
-            , max_waiters(waiter_count)
-            , handshake(std::move(connection_handshake))
-            , sentinel(std::move(sentinel_options))
-        {
-        }
+        std::optional<RedisSentinelOptions> sentinel{};
     };
 
     /**
@@ -140,13 +126,13 @@ public:
 
     /**
      * @brief 装配连接池，只建句柄不联网。
-     * @param engine 宿主拥有并推进的 Engine。
+     * @param source 宿主装配且支持物理拨号记账的出站来源。
      * @param address 每条连接的目标地址，须为数值 IPv4/IPv6。
      * @param options 建池参数，见 PoolOptions。
      * @return 成功返回池句柄；参数非法返回 InvalidArgument。
      */
     static result<std::shared_ptr<CoRedisPool>> Create(
-        std::shared_ptr<net::Engine> engine,
+        std::shared_ptr<net::ISource> source,
         net::Address address,
         PoolOptions options);
 

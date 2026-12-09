@@ -39,45 +39,49 @@ Error InvalidArg(std::string msg)
  */
 constexpr int kMongocErrorCommandInvalidArg = 22;
 
+/* mongoc 域错误码（mongoc-error.h 枚举，MAX_TIME_MS_EXPIRED=50 之后顺延）。 */
+constexpr int kMongocErrorTransactionInvalidState = 53;
+
 // clang-format off
 }
 // clang-format on
 
-result<bsoncxx::v1::document::view> ViewOf(const MongoDocument& doc, const char* what)
+result<bsoncxx::v1::document::view> ViewOf(const mongo::Document& doc, const char* what)
 {
-    if (doc.bytes.empty())
+    if (doc.Bytes().empty())
         return result<bsoncxx::v1::document::view>::err(InvalidArg(std::string("mongo: empty ") + what + " document"));
 
     /**
      * libbson 全结构校验（长度、元素边界、终止符），不是仅看首部长度。
      */
-    if (!bsoncxx::validate(doc.bytes.data(), doc.bytes.size()))
+    if (!bsoncxx::validate(doc.Bytes().data(), doc.Bytes().size()))
         return result<bsoncxx::v1::document::view>::err(InvalidArg(std::string("mongo: malformed BSON in ") + what));
     try {
-        return result<bsoncxx::v1::document::view>::ok(bsoncxx::v1::document::view{doc.bytes.data(), doc.bytes.size()});
+        return result<bsoncxx::v1::document::view>::ok(
+            bsoncxx::v1::document::view{doc.Bytes().data(), doc.Bytes().size()});
     } catch (const bsoncxx::v1::exception&) {
         return result<bsoncxx::v1::document::view>::err(InvalidArg(std::string("mongo: invalid BSON view in ") + what));
     }
 }
 
-MongoDocument DocOf(bsoncxx::v1::document::view v)
+mongo::Document DocOf(bsoncxx::v1::document::view v)
 {
-    MongoDocument out;
+    mongo::Document out;
     if (v.data() != nullptr && v.length() > 0)
-        out.bytes.assign(v.data(), v.data() + v.length());
+        out.MutableBytes().assign(v.data(), v.data() + v.length());
     return out;
 }
 
-bool IsEmptyBson(const MongoDocument& doc) noexcept
+bool IsEmptyBson(const mongo::Document& doc) noexcept
 {
-    if (doc.bytes.empty())
+    if (doc.Bytes().empty())
         return true;
 
     /**
      * 结构良构的空文档恰好 5 字节：int32 总长 + 终止符。
      */
-    if (doc.bytes.size() == 5 && doc.bytes[0] == 5 && doc.bytes[1] == 0 && doc.bytes[2] == 0 && doc.bytes[3] == 0
-        && doc.bytes[4] == 0)
+    if (doc.Bytes().size() == 5 && doc.Bytes()[0] == 5 && doc.Bytes()[1] == 0 && doc.Bytes()[2] == 0
+        && doc.Bytes()[3] == 0 && doc.Bytes()[4] == 0)
         return true;
     return false;
 }
@@ -109,6 +113,9 @@ Error ClassifyDriverError(const mongocxx::v1::exception& e, const char* what)
                 err.backend_code = ce.get_int32().value;
             else if (ce && ce.type_id() == bsoncxx::v1::types::id::k_int64)
                 err.backend_code = ce.get_int64().value;
+            auto payload = DocOf(raw).ToRawErrorPayload();
+            if (payload)
+                err.raw_payload = std::move(payload).value();
         } catch (...) {
         }
         if (err.domain_code == "server"
@@ -160,17 +167,28 @@ Error ClassifyDriverError(const mongocxx::v1::exception& e, const char* what)
 
     /**
      * mongoc 域：URI/选项解析失败以 MONGOC_ERROR_COMMAND_INVALID_ARG 汇报，
-     * 属调用方输入错误；其余 server selection/socket/stream/pool 失败统一
-     * Unavailable。该码只在 mongoc 域内比较（mongocrypt 码空间不同，不参与）。
+     * 属调用方输入错误；事务状态机的本地拒绝（未开始/已中止后提交等）也是
+     * 调用方状态错误；其余 server selection/socket/stream/pool 失败统一
+     * Unavailable。这些码只在 mongoc 域内比较（mongocrypt 码空间不同，不参与）。
      */
-    if (ec == mongocxx::v1::source_errc::mongoc && ec.value() == kMongocErrorCommandInvalidArg) {
-        err.code = ErrorCode::InvalidArgument;
-        err.domain_code = "invalid_argument";
-        return err;
-    }
-    if (ec == mongocxx::v1::source_errc::mongoc || ec == mongocxx::v1::source_errc::mongocrypt) {
+    if (ec == mongocxx::v1::source_errc::mongoc) {
+        if (ec.value() == kMongocErrorCommandInvalidArg) {
+            err.code = ErrorCode::InvalidArgument;
+            err.domain_code = "invalid_argument";
+            return err;
+        }
+        if (ec.value() == kMongocErrorTransactionInvalidState) {
+            err.code = ErrorCode::InvalidArgument;
+            err.domain_code = "transaction_invalid_state";
+            return err;
+        }
         err.code = ErrorCode::Unavailable;
         err.domain_code = "mongoc";
+        return err;
+    }
+    if (ec == mongocxx::v1::source_errc::mongocrypt) {
+        err.code = ErrorCode::Unavailable;
+        err.domain_code = "mongocrypt";
         return err;
     }
     err.code = ErrorCode::InternalError;
@@ -304,7 +322,7 @@ Error ClassifyBsonError(const bsoncxx::v1::exception& e, const char* what)
     return err;
 }
 
-std::string EffectiveUri(const mongo::MongoRuntimeConfig& cfg)
+std::string EffectiveUri(const mongo::MongoClientOptions& cfg)
 {
     std::string uri = cfg.uri;
 

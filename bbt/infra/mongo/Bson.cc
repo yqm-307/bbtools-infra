@@ -1,14 +1,48 @@
 #include <bbt/infra/mongo/Bson.hpp>
+#include <bbt/infra/mongo/detail/MongoDetail.hpp>
 
 #include <cctype>
+#include <iterator>
 #include <utility>
 
+#include <bsoncxx/builder/basic/document.hpp>
+#include <bsoncxx/builder/basic/kvp.hpp>
 #include <bsoncxx/document/element.hpp>
 #include <bsoncxx/document/view.hpp>
 #include <bsoncxx/exception/exception.hpp>
 #include <bsoncxx/json.hpp>
 #include <bsoncxx/types.hpp>
-#include <bsoncxx/validate.hpp>
+#include <bsoncxx/types/bson_value/view.hpp>
+#include <bsoncxx/v1/element/view.hpp>
+
+namespace {
+
+constexpr char kValueKey[] = "v";
+constexpr std::string_view kRawBsonFormat = "bson";
+
+// clang-format off
+}
+// clang-format on
+
+namespace bbt::infra::mongo_detail {
+
+struct BsonAccess {
+    static mongo::Bson Own(mongo::Document envelope, bsoncxx::type type)
+    {
+        return mongo::Bson(std::move(envelope), static_cast<mongo::BsonType>(type));
+    }
+};
+
+mongo::Bson BsonOf(const bsoncxx::v1::types::view& value)
+{
+    const bsoncxx::types::bson_value::view native{value};
+    const auto envelope = bsoncxx::builder::basic::make_document(bsoncxx::builder::basic::kvp(kValueKey, native));
+    return BsonAccess::Own(DocOf(static_cast<bsoncxx::v1::document::view>(envelope.view())), native.type());
+}
+
+// clang-format off
+}
+// clang-format on
 
 namespace bbt::infra::mongo {
 
@@ -66,20 +100,6 @@ std::size_t ObjectEnd(std::string_view json, std::size_t begin)
     return std::string_view::npos;
 }
 
-/**
- * bytes → 只读视图：空/不良构 → InvalidArgument（libbson 全结构校验，
- * 与实现内部 MongoDetail::ViewOf 同一道门，driver 之前返回）。
- */
-result<bsoncxx::v_noabi::document::view> ViewOf(const MongoDocument& doc)
-{
-    if (doc.bytes.empty())
-        return result<bsoncxx::v_noabi::document::view>::err(InvalidArg("mongo: empty BSON document"));
-    if (!bsoncxx::validate(doc.bytes.data(), doc.bytes.size()))
-        return result<bsoncxx::v_noabi::document::view>::err(InvalidArg("mongo: malformed BSON document"));
-    return result<bsoncxx::v_noabi::document::view>::ok(
-        bsoncxx::v_noabi::document::view{doc.bytes.data(), doc.bytes.size()});
-}
-
 Error FieldNotFound(std::string_view field)
 {
     return MakeError(ErrorCode::NotFound, "mongo: field not found: " + std::string(field));
@@ -91,14 +111,14 @@ Error FieldTypeMismatch(std::string_view field, const char* expected)
 }
 
 /**
- * 顶层字段定位：bytes 非法 → InvalidArgument；缺失 → NotFound。
+ * 顶层字段定位：Bytes() 非法 → InvalidArgument；缺失 → NotFound。
  */
-result<bsoncxx::v_noabi::document::element> FindField(const MongoDocument& doc, std::string_view field)
+result<bsoncxx::v_noabi::document::element> FindField(const Document& doc, std::string_view field)
 {
-    auto view = ViewOf(doc);
+    auto view = mongo_detail::ViewOf(doc, "document");
     if (!view)
         return result<bsoncxx::v_noabi::document::element>::err(std::move(view).error());
-    const auto element = view.value()[field];
+    const auto element = bsoncxx::document::view{view.value()}[field];
     if (!element)
         return result<bsoncxx::v_noabi::document::element>::err(FieldNotFound(field));
     return result<bsoncxx::v_noabi::document::element>::ok(element);
@@ -108,13 +128,13 @@ result<bsoncxx::v_noabi::document::element> FindField(const MongoDocument& doc, 
 }
 // clang-format on
 
-result<MongoDocument> MongoDocument::FromJson(std::string_view json)
+result<Document> Document::FromJson(std::string_view json)
 {
     const std::size_t first = FirstNonSpace(json);
     if (first == std::string_view::npos)
-        return result<MongoDocument>::err(InvalidArg("mongo FromJson: empty JSON string"));
+        return result<Document>::err(InvalidArg("mongo FromJson: empty JSON string"));
     if (json[first] != '{')
-        return result<MongoDocument>::err(InvalidArg("mongo FromJson: top-level JSON value must be an object"));
+        return result<Document>::err(InvalidArg("mongo FromJson: top-level JSON value must be an object"));
 
     try {
         const auto parsed = bsoncxx::from_json(json);
@@ -131,12 +151,9 @@ result<MongoDocument> MongoDocument::FromJson(std::string_view json)
             /**
              * 本组件的输入完整性检查（不是库报错），故不带 backend_* 元数据。
              */
-            return result<MongoDocument>::err(InvalidArg("mongo FromJson: input must be exactly one JSON object"));
+            return result<Document>::err(InvalidArg("mongo FromJson: input must be exactly one JSON object"));
         }
-        const auto view = parsed.view();
-        MongoDocument out;
-        out.bytes.assign(view.data(), view.data() + view.length());
-        return result<MongoDocument>::ok(std::move(out));
+        return result<Document>::ok(mongo_detail::DocOf(static_cast<bsoncxx::v1::document::view>(parsed.view())));
     } catch (const bsoncxx::v_noabi::exception& e) {
 
         /**
@@ -146,19 +163,19 @@ result<MongoDocument> MongoDocument::FromJson(std::string_view json)
         Error err = InvalidArg(std::string("mongo FromJson: ") + e.what());
         err.backend_category = "bsoncxx";
         err.backend_code = e.code().value();
-        return result<MongoDocument>::err(std::move(err));
+        return result<Document>::err(std::move(err));
     }
 }
 
-result<std::string> MongoDocument::ToJson(MongoJsonMode mode) const
+result<std::string> Document::ToJson(MongoJsonMode mode) const
 {
-    auto view = ViewOf(*this);
+    auto view = mongo_detail::ViewOf(*this, "document");
     if (!view)
         return result<std::string>::err(std::move(view).error());
     try {
         return result<std::string>::ok(
             bsoncxx::to_json(
-                view.value(),
+                bsoncxx::document::view{view.value()},
                 mode == MongoJsonMode::k_relaxed ? bsoncxx::ExtendedJsonMode::k_relaxed
                                                  : bsoncxx::ExtendedJsonMode::k_canonical));
     } catch (const bsoncxx::v_noabi::exception& e) {
@@ -169,15 +186,92 @@ result<std::string> MongoDocument::ToJson(MongoJsonMode mode) const
     }
 }
 
-bool MongoDocument::Has(std::string_view field) const
+result<Document> Document::FromRawError(const Error& error)
 {
-    auto view = ViewOf(*this);
+    if (!error.raw_payload)
+        return result<Document>::err(MakeError(ErrorCode::NotFound, "mongo: error has no raw payload"));
+    if (error.raw_payload->Format() != kRawBsonFormat)
+        return result<Document>::err(MakeError(ErrorCode::TypeMismatch, "mongo: error payload is not BSON"));
+    Document out{error.raw_payload->Bytes()};
+    auto view = mongo_detail::ViewOf(out, "error payload");
     if (!view)
-        return false;
-    return static_cast<bool>(view.value()[field]);
+        return result<Document>::err(std::move(view).error());
+    return result<Document>::ok(std::move(out));
 }
 
-result<std::string> MongoDocument::GetString(std::string_view field) const
+result<std::shared_ptr<const RawErrorPayload>> Document::ToRawErrorPayload() const
+{
+    auto view = mongo_detail::ViewOf(*this, "error payload");
+    if (!view)
+        return result<std::shared_ptr<const RawErrorPayload>>::err(std::move(view).error());
+    return result<std::shared_ptr<const RawErrorPayload>>::ok(
+        std::make_shared<const RawErrorPayload>(kRawBsonFormat, Bytes()));
+}
+
+result<Bson> Document::Get(std::string_view field) const
+{
+    auto element = FindField(*this, field);
+    if (!element)
+        return result<Bson>::err(std::move(element).error());
+    const auto native = static_cast<bsoncxx::v1::element::view>(element.value());
+    return result<Bson>::ok(mongo_detail::BsonOf(native.type_view()));
+}
+
+result<Bson> Bson::FromJson(std::string_view json)
+{
+
+    /* 解析器要求顶层容器；包一层字段，保留 BSON 标量类型。 */
+    std::string wrapped = "{\"v\":";
+    wrapped.append(json);
+    wrapped += '}';
+    auto envelope = Document::FromJson(wrapped);
+    if (!envelope)
+        return result<Bson>::err(std::move(envelope).error());
+
+    auto checked = mongo_detail::ViewOf(envelope.value(), "value envelope");
+    if (!checked)
+        return result<Bson>::err(std::move(checked).error());
+    const bsoncxx::document::view view{checked.value()};
+    auto first = view.begin();
+    if (first == view.end() || first->key() != kValueKey || std::next(first) != view.end())
+        return result<Bson>::err(InvalidArg("mongo: expected exactly one BSON value"));
+    const auto type = first->type();
+    return result<Bson>::ok(mongo_detail::BsonAccess::Own(std::move(envelope).value(), type));
+}
+
+result<std::string> Bson::ToJson(MongoJsonMode mode) const
+{
+    auto wrapped = m_envelope.ToJson(mode);
+    if (!wrapped)
+        return wrapped;
+
+    /* 值之前只有固定字段名；最后一个右花括号由外层文档生成。 */
+    const auto& text = wrapped.value();
+    const auto begin = text.find_first_not_of(" \t\r\n", text.find(':') + 1);
+    const auto end = text.find_last_not_of(" \t\r\n", text.rfind('}') - 1);
+    return result<std::string>::ok(text.substr(begin, end - begin + 1));
+}
+
+result<Document> Bson::AsDocument() const
+{
+    if (Type() != BsonType::k_document)
+        return result<Document>::err(MakeError(ErrorCode::TypeMismatch, "mongo: BSON value is not a document"));
+    auto element = FindField(m_envelope, kValueKey);
+    if (!element)
+        return result<Document>::err(std::move(element).error());
+    return result<Document>::ok(
+        mongo_detail::DocOf(static_cast<bsoncxx::v1::document::view>(element.value().get_document().value)));
+}
+
+bool Document::Has(std::string_view field) const
+{
+    auto view = mongo_detail::ViewOf(*this, "document");
+    if (!view)
+        return false;
+    return static_cast<bool>(bsoncxx::document::view{view.value()}[field]);
+}
+
+template <> result<std::string> Document::Get<std::string>(std::string_view field) const
 {
     auto element = FindField(*this, field);
     if (!element)
@@ -188,7 +282,7 @@ result<std::string> MongoDocument::GetString(std::string_view field) const
     return result<std::string>::ok(std::string(value.data(), value.size()));
 }
 
-result<std::int64_t> MongoDocument::GetInt64(std::string_view field) const
+template <> result<std::int64_t> Document::Get<std::int64_t>(std::string_view field) const
 {
     auto element = FindField(*this, field);
     if (!element)
@@ -207,7 +301,7 @@ result<std::int64_t> MongoDocument::GetInt64(std::string_view field) const
     }
 }
 
-result<double> MongoDocument::GetDouble(std::string_view field) const
+template <> result<double> Document::Get<double>(std::string_view field) const
 {
     auto element = FindField(*this, field);
     if (!element)
@@ -217,7 +311,7 @@ result<double> MongoDocument::GetDouble(std::string_view field) const
     return result<double>::ok(element.value().get_double().value);
 }
 
-result<bool> MongoDocument::GetBool(std::string_view field) const
+template <> result<bool> Document::Get<bool>(std::string_view field) const
 {
     auto element = FindField(*this, field);
     if (!element)
