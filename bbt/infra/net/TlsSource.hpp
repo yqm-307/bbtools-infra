@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <bbt/infra/net/ISource.hpp>
@@ -19,11 +20,14 @@ struct TlsClientOptions {
 
     /* Maximum time allotted to the TLS handshake after TCP connect. */
     std::chrono::milliseconds handshake_timeout{std::chrono::seconds{5}};
+
+    /* TLS 1.3 is opt-in for server-authentication-only clients. */
+    bool allow_tls13{false};
 };
 
 /**
  * @brief TLS client over a source that delivers TCP connections. Verifies the required DNS name or IP
- * against the peer certificate, using system trust when ca_file is empty. Uses TLS 1.2 AEAD suites.
+ * against the peer certificate, using system trust when ca_file is empty. Defaults to TLS 1.2 AEAD suites.
  *
  * The handshake uses the existing execution domain and has a separate bounded budget. The optional client
  * identity is used for mutual TLS when configured by the server. Only a successful handshake delivers a connection.
@@ -48,6 +52,13 @@ public:
     RoleDomain GetDomain() const noexcept override { return m_source->GetDomain(); }
 
 private:
+    friend struct DialAccess;
+    PhysicalDialResult ConnectPhysical(
+        const Address& address,
+        const bbt::coroutine::WaitOptions& options,
+        PhysicalDialReservation reservation,
+        const std::function<void(const std::shared_ptr<IConnection>&)>& on_transport);
+
     std::shared_ptr<ISource> m_source;
     std::shared_ptr<const TlsContext> m_context;
 };

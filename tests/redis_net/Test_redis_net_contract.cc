@@ -1,12 +1,28 @@
 #include "TestSupport.hpp"
 #include "../net/LoopbackSocketProbe.hpp"
+#include "../net/SendBudgetGate.hpp"
 #include <bbt/infra/redis/detail/PoolTestAccess.hpp>
 #include <bbt/infra/redis/detail/RedisDetail.hpp>
+#include "SentinelCases.hpp"
 #include "../net/ProcessRuntimeTestMain.hpp"
 
 #include <bbt/coroutine/detail/Coroutine.hpp>
+#include <csignal>
+#include <openssl/ssl.h>
 
 using namespace redis_net_test;
+
+namespace bbt::infra::redis {
+struct SessionTestAccess {
+    static bbt_co_async(result<RespValue>) Ping(RedisSession& session, const CallOptions& options)
+    {
+        return session.Execute({"PING"}, options);
+    }
+};
+
+// clang-format off
+}
+// clang-format on
 
 namespace {
 const std::thread::id kControlThread = std::this_thread::get_id();
@@ -118,10 +134,19 @@ struct Endpoint {
     ~Endpoint() { ::close(fd); }
 };
 
-void CheckUnknown(const Error& error, const std::string& cause)
+using bbt::infra::RequestPhase;
+constexpr std::size_t kPingBytes = sizeof("*1\r\n$4\r\nPING\r\n") - 1;
+
+void CheckSettlement(const Error& error, ErrorCode code, RequestPhase phase, std::size_t sent)
 {
-    CHECK(error.code == ErrorCode::OutcomeUnknown);
-    CHECK(!error.request_phase);
+    CHECK(error.code == code);
+    CHECK(error.request_phase == phase);
+    CHECK(error.transferred_bytes == sent);
+}
+
+void CheckUnknown(const Error& error, const std::string& cause, std::size_t sent = kPingBytes)
+{
+    CheckSettlement(error, ErrorCode::OutcomeUnknown, RequestPhase::RequestCommitted, sent);
     CHECK(ValidateErrorDetails(error));
     CHECK(
         std::find(error.details.begin(), error.details.end(), std::make_pair(std::string("cause"), cause))
@@ -132,7 +157,8 @@ void RealCommands()
 {
     RealRedis backend;
     Host host;
-    std::shared_ptr<redis::IRedisCli> cli = host.Make();
+    auto client = host.Make();
+    std::shared_ptr<redis::IRedisCli> cli = client;
     CHECK(host.Call([&] { return bbt_co_await cli->Connect(Until()); }));
     CHECK(host.Call([&] { return bbt_co_await cli->Ping(Until()); }));
     const auto key = backend.Key(std::string("binary\0key", 10));
@@ -153,6 +179,15 @@ void RealCommands()
     CHECK(wrong.error().domain_code == "WRONGTYPE");
     CHECK(wrong.error().backend_category == "redis");
     CHECK(host.Call([&] { return bbt_co_await cli->Ping(Until()); }));
+    auto raw_session = host.Call([&] { return bbt_co_await client->AcquireSession(Until()); });
+    CHECK(raw_session);
+    auto raw_echo = host.Call([&] { return bbt_co_await raw_session.value().Execute({"ECHO", value}, Until()); });
+    CHECK(raw_echo && raw_echo.value().GetType() == redis::RespValue::Type::Bulk);
+    CHECK(raw_echo.value().GetText() == value);
+    auto raw_error = host.Call([&] { return bbt_co_await raw_session.value().Execute({"GET", list}, Until()); });
+    CHECK(raw_error && raw_error.value().GetType() == redis::RespValue::Type::Error);
+    CHECK(raw_error.value().GetText().find("WRONGTYPE") == 0);
+    CHECK(raw_session.value().Close());
     got = host.Call([&] { return bbt_co_await cli->Get(key, Until()); });
     CHECK(got && got.value() && *got.value() == value);
 
@@ -476,7 +511,8 @@ void ClosePendingOnce()
     (void)cli->Close();
     auto value = Get(pending);
     CHECK(!value);
-    CheckUnknown(value.error(), "Closed");
+    CheckUnknown(value.error(), "Closed", sizeof("*3\r\n$3\r\nSET\r\n$12\r\nfixture-only\r\n$5\r\nvalue\r\n") - 1);
+    CHECK(g_readers.load() == 0);
     send_late.store(true);
     peer.Join();
     CHECK(terminals.load() == 1);
@@ -610,22 +646,106 @@ void HostDrain()
     std::cout << "host_drain pending_api_settled=1 capture_release=1 reader_release=1 returned_closing_rejected=1\n";
 }
 
-void FramingAndFaults()
+void PartialWriteDisconnect()
 {
-    for (const std::string response : {"?bad\r\n", ":7\r\n", "+NOTPONG\r\n", "+PONG\r\n+EXTRA\r\n"}) {
+    constexpr std::size_t payload_size = 8 * 1024 * 1024;
+    constexpr std::string_view prefix = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$8388608\r\n";
+    std::atomic<bool> prefix_received{false};
+    Peer peer([&](int fd) {
+        std::string observed;
+        while (observed.size() < prefix.size()) {
+            char bytes[64];
+            const auto n = ::recv(fd, bytes, sizeof(bytes), 0);
+            CHECK(n > 0);
+            observed.append(bytes, static_cast<std::size_t>(n));
+        }
+        CHECK(observed.compare(0, prefix.size(), prefix) == 0);
+        prefix_received.store(true);
+        const linger reset{1, 0};
+        CHECK(::setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+    });
+    net::Options options;
+    options.socket_send_buffer = 4096;
+    options.max_outbound_bytes = 2 * payload_size;
+    Host host({}, options);
+    auto cli = host.Make(peer.address);
+    host.Connect(cli);
+    auto value = host.Call([&] { return bbt_co_await cli->Set("k", std::string(payload_size, 'x'), Until()); });
+    peer.Join();
+    CHECK(prefix_received.load());
+    ExpectCode(value, ErrorCode::TransportError);
+    CHECK(value.error().request_phase == RequestPhase::Writing);
+    CHECK(value.error().transferred_bytes >= prefix.size());
+    CHECK(value.error().transferred_bytes < prefix.size() + payload_size + 2);
+    CHECK(g_readers.load() == 0);
+    ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
+    cli.reset();
+    host.Finish();
+}
+
+void OperationSettlement()
+{
+    PartialWriteDisconnect();
+    {
+        Peer peer([](int fd) {
+            CHECK(Peer::ReadCommand(fd)[0] == "PING");
+            CHECK(Peer::Send(fd, "-ERR exact message\r\n"));
+            CHECK(Peer::ReadCommand(fd)[0] == "PING");
+            CHECK(Peer::Send(fd, "+PONG\r\n"));
+        });
+        net::Options options;
+        options.max_outbound_bytes = 128;
+        Host host({}, options);
+        auto cli = host.Make(peer.address);
+        host.Connect(cli);
+        const auto expired = host.Call([&] { return bbt_co_await cli->Ping(Until(0ms)); });
+        ExpectCode(expired, ErrorCode::TimedOut);
+        CheckSettlement(expired.error(), ErrorCode::TimedOut, RequestPhase::NotStarted, 0);
+        const auto oversized = host.Call([&] { return bbt_co_await cli->Set("k", std::string(1024, 'z'), Until()); });
+        ExpectCode(oversized, ErrorCode::Overloaded);
+        CheckSettlement(oversized.error(), ErrorCode::Overloaded, RequestPhase::NotStarted, 0);
+        const auto error = host.Call([&] { return bbt_co_await cli->Ping(Until()); });
+        ExpectCode(error, ErrorCode::RemoteError);
+        CheckSettlement(error.error(), ErrorCode::RemoteError, RequestPhase::ReplyTerminal, kPingBytes);
+        CHECK(error.error().domain_code == "ERR" && error.error().backend_category == "redis");
+        CHECK(error.error().message == "redis: server error reply: ERR exact message");
+        CHECK(host.Call([&] { return bbt_co_await cli->Ping(Until()); }));
+        cli.reset();
+        peer.Join();
+        host.Finish();
+    }
+    std::string too_deep;
+    for (std::size_t i = 0; i <= redis_detail::kMaxReplyDepth; ++i) {
+        too_deep += "*1\r\n";
+    }
+    too_deep += "+PONG\r\n";
+    const std::vector<std::pair<std::string, RequestPhase>> invalid_frames{
+        {"?bad\r\n", RequestPhase::RequestCommitted},
+        {":7\r\n", RequestPhase::ReplyTerminal},
+        {"+NOTPONG\r\n", RequestPhase::ReplyTerminal},
+        {"+PONG\r\n+EXTRA\r\n", RequestPhase::RequestCommitted},
+        {too_deep, RequestPhase::RequestCommitted}};
+    for (const auto& fault : invalid_frames) {
+        const auto& response = fault.first;
         Peer peer([&](int fd) {
             CHECK(Peer::ReadCommand(fd)[0] == "PING");
             CHECK(Peer::Send(fd, response));
+            char byte;
+            CHECK(::recv(fd, &byte, 1, 0) == 0);
         });
         Host host;
         auto cli = host.Make(peer.address);
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->Ping(Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, fault.second, kPingBytes);
+        CHECK(g_readers.load() == 0);
+        if (response == too_deep) {
+            CHECK(value.error().message == "redis: reply exceeds max depth");
+        }
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
-        cli.reset();
         peer.Join();
+        cli.reset();
         host.Finish();
     }
     for (const int failure : {REDIS_ERR_PROTOCOL, REDIS_ERR_OOM}) {
@@ -640,7 +760,13 @@ void FramingAndFaults()
         g_feed_error.store(failure);
         auto value = host.Call([&] { return bbt_co_await cli->Ping(Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), failure == REDIS_ERR_OOM ? "InternalError" : "ProtocolError");
+        if (failure == REDIS_ERR_OOM) {
+            CheckUnknown(value.error(), "InternalError");
+        } else {
+            CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::RequestCommitted, kPingBytes);
+        }
+        CHECK(g_readers.load() == 0);
+        ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         CHECK(value.error().backend_category == "hiredis" && value.error().backend_code == failure);
         cli.reset();
         peer.Join();
@@ -683,18 +809,22 @@ void FramingAndFaults()
         CHECK(WaitUntil([&] { return extra_sent.load() && extra_received.load(); }));
         CHECK(receive_commits.load() >= 1);
 
-        /**
+        /*
          * 入库证据之后再发下一命令：帧在 ring 中先于命令被拒，结果必须是
          * ProtocolError；Peer 端已断言其间零写。
          */
-        ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::ProtocolError);
+        const auto value = host.Call([&] { return bbt_co_await cli->Ping(Until()); });
+        ExpectCode(value, ErrorCode::ProtocolError);
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::NotStarted, 0);
+        CHECK(g_readers.load() == 0);
+        ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         Access::SetReceiveCommitHook(*host.engine, {});
         peer.Join();
         cli.reset();
         host.Finish();
         std::cout << "unsolicited_idle_frame committed_before_command=1 rejected_before_write=1\n";
     }
-    {
+    for (const bool cancel : {false, true}) {
         std::atomic<bool> received{false}, release{false};
         Peer peer([&](int fd) {
             CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"PING"}));
@@ -709,31 +839,37 @@ void FramingAndFaults()
         auto current = coroutine.get_future();
         auto pending = host.Submit([&] {
             coroutine.set_value(g_bbt_tls_coroutine_co);
-            return bbt_co_await cli->Ping(Until());
+            return bbt_co_await cli->Ping(Until(cancel ? 3s : 300ms));
         });
         auto* task = Get(current);
         CHECK(WaitUntil([&] { return received.load(); }));
-        task->RequestCancel();
+        if (cancel) {
+            task->RequestCancel();
+        }
         auto value = Get(pending);
         CHECK(!value);
-        CheckUnknown(value.error(), "Cancelled");
+        CheckUnknown(value.error(), cancel ? "Cancelled" : "TimedOut");
+        CHECK(g_readers.load() == 0);
 
         /**
          * operation_canceled 经 generic 类别上报真实类别名。
          */
-        CHECK(value.error().backend_category == "generic");
-        CHECK(value.error().backend_code == std::make_error_code(std::errc::operation_canceled).value());
+        if (cancel) {
+            CHECK(value.error().backend_category == "generic");
+            CHECK(value.error().backend_code == std::make_error_code(std::errc::operation_canceled).value());
+        }
         release.store(true);
         peer.Join();
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         cli.reset();
         host.Finish();
-        std::cout << "command_cancel full_request_received=1 cause=Cancelled retired_stream=1 no_replay=1\n";
+        std::cout << "full_request_received=1 cause=" << (cancel ? "Cancelled" : "TimedOut")
+                  << " retired_stream=1 no_replay=1\n";
     }
+}
 
-    /**
-     * 全量编码命令超出写容量时零接纳，真实 Redis 读回 missing。
-     */
+void FramingAndFaults()
+{
     RealRedis backend;
     net::Options options;
     options.max_outbound_bytes = 128;
@@ -749,8 +885,7 @@ void FramingAndFaults()
     cli.reset();
     host.Finish();
     backend.Cleanup();
-    std::cout
-        << "faults parse_bad=1 wrong_type=1 wrong_status=1 extra_frame=1 Feed_protocol=1 Feed_oom=1 oversize_zero_acceptance=1\n";
+    std::cout << "oversize_zero_acceptance=1\n";
 }
 
 /**
@@ -1204,7 +1339,14 @@ void CloseOptionsCase()
 }
 
 #include "PoolCases.hpp"
+#include "SessionCases.hpp"
+#include "TransactionCases.hpp"
+#include "TypedFamilyCases.hpp"
 #include "DataPlaneCases.hpp"
+#include "Resp3Cases.hpp"
+#include "DataPlaneQaCases.hpp"
+#include "SubscriptionCases.hpp"
+#include "TlsCases.hpp"
 
 int Run(int argc, char** argv)
 {
@@ -1258,6 +1400,8 @@ int Run(int argc, char** argv)
             HostDrain();
         } else if (name == "framing_and_faults") {
             FramingAndFaults();
+        } else if (name == "operation_settlement") {
+            OperationSettlement();
         } else if (name == "pool_stages") {
             PoolStages();
         } else if (name == "pool_wait_exits") {
@@ -1269,6 +1413,62 @@ int Run(int argc, char** argv)
             PoolRepairWaiter();
         } else if (name == "pool_connect_rollback") {
             PoolConnectRollback();
+        } else if (name == "session_single_lease") {
+            SessionSingleLease();
+        } else if (name == "session_pipeline_wire") {
+            SessionPipelineWire();
+        } else if (name == "session_pool_handoff") {
+            SessionPoolHandoff();
+        } else if (name == "session_retire_and_repair") {
+            SessionRetireAndRepair();
+        } else if (name == "raw_session_execute") {
+            RawSessionExecute();
+        } else if (name == "resp3_values") {
+            Resp3Values();
+        } else if (name == "resp3_negotiation_failure") {
+            Resp3NegotiationFailure();
+        } else if (name == "resp3_push_interleaving") {
+            Resp3PushInterleaving();
+        } else if (name == "resp3_parser_limits") {
+            Resp3ParserLimits();
+        } else if (name == "session_select_no_cross_borrow") {
+            qa_data_plane::SessionSelectNoCrossBorrow();
+        } else if (name == "session_auth_no_cross_borrow") {
+            qa_data_plane::SessionAuthNoCrossBorrow();
+        } else if (name == "pipeline_framing_break_zero_write") {
+            qa_data_plane::PipelineFramingBreakZeroWrite();
+        } else if (name == "pipeline_truncated_write_items") {
+            qa_data_plane::PipelineTruncatedWriteItems();
+        } else if (name == "pipeline_close_options_admission") {
+            qa_data_plane::PipelineCloseOptionsAdmission();
+        } else if (name == "resp3_typed_live") {
+            qa_data_plane::Resp3TypedLive();
+        } else if (name == "resp3_attribute_projection") {
+            qa_data_plane::Resp3AttributeProjection();
+        } else if (name == "pubsub_settlement") {
+            SubscriptionSettlement();
+        } else if (name == "pubsub_live") {
+            SubscriptionLive();
+        } else if (
+            name == "pubsub_ack" || name == "pubsub_cancel" || name == "pubsub_cancel_read" || name == "pubsub_overflow"
+            || name == "pubsub_overflow_after_reply" || name == "pubsub_close" || name == "pubsub_close_pending") {
+            SubscriptionFault(std::string_view(name).substr(sizeof("pubsub_") - 1));
+        } else if (
+            name == "transaction_normal" || name == "transaction_watch_abort" || name == "transaction_item_error"
+            || name == "transaction_discard") {
+            TransactionLive(std::string_view(name).substr(sizeof("transaction_") - 1));
+        } else if (name == "transaction_dirty_lease") {
+            TransactionDirtyLease();
+        } else if (
+            name == "transaction_exec_disconnect" || name == "transaction_exec_timeout"
+            || name == "transaction_exec_cancel" || name == "transaction_exec_close") {
+            TransactionExecLost(std::string_view(name).substr(sizeof("transaction_exec_") - 1));
+        } else if (name == "typed_family_live") {
+            TypedFamilyLive();
+        } else if (name == "typed_family_settlement") {
+            TypedFamilySettlement();
+        } else if (name == "typed_family_blocking") {
+            TypedFamilyBlocking();
         } else if (name == "pool_connect") {
             PoolConnect();
         } else if (name == "pool_basic_commands") {
@@ -1303,6 +1503,14 @@ int Run(int argc, char** argv)
             CloseDuringHandshake();
         } else if (name == "lazy_command_argument_ownership") {
             LazyCommandArgumentOwnership();
+        } else if (name == "sentinel_topology") {
+            SentinelTopology();
+        } else if (name == "sentinel_discovery_failure") {
+            SentinelDiscoveryFailure();
+        } else if (name == "sentinel_stale_handoff") {
+            SentinelStaleHandoff();
+        } else if (name.compare(0, 4, "tls_") == 0) {
+            TlsCase(std::string_view(name).substr(4));
         } else {
             throw std::runtime_error("unknown case: " + name);
         }

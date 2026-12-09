@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-09",
+  "commit": "8a301965047c09f024f48e8a13cefe2d58d8a016",
+  "base": "0da77ac28b9e8ef89480ceed3c0dff61d7c34b14",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-ba6da126)",
+  "summary": "#168 无冲突整合主线 7882710；保留已发布票据、共享文档检查和 Mongo 回归，未改 Redis 源码和测试。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "核对两父提交、既有票据及主线整合范围，无阻断。",
+    "evidence": {
+      "reviewer": "Hermes independent reviewer (sa-0-ba6da126)",
+      "scope": "deleg_beaeb752 对 0da77ac 至整合树 2169c99803377938ca014125d5962ebfa4ca5af7 的增量独立复核。最终依赖候选上的本地验收为 Redis 97、冒烟 29、直接耦合 37，均通过且零跳过。未验证新 head 远端 CI。"
+    }
+  }]
+}

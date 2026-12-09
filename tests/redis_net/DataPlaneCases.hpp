@@ -202,13 +202,14 @@ private:
 };
 
 /**
- * db2 上受控 key 的 RAII：写后本用例仍须把 db 复位回 0，异常路径同样清理
+ * 指定库上受控 key 的 RAII：写后本用例仍须把 db 复位回 0，异常路径同样清理
  * 并读回，不把残留留给共享实例。
  */
 class ScopedDbKey {
 public:
-    ScopedDbKey(AdminRedis& admin, std::string key)
+    ScopedDbKey(AdminRedis& admin, std::string key, int db = 2)
         : m_admin(admin)
+        , m_db(std::to_string(db))
         , m_key(std::move(key))
     {
     }
@@ -218,7 +219,7 @@ public:
         try {
             Clear();
         } catch (const std::exception& e) {
-            std::cerr << "db2_cleanup_failed " << e.what() << "\n";
+            std::cerr << "db" << m_db << "_cleanup_failed " << e.what() << "\n";
         }
     }
 
@@ -226,11 +227,11 @@ public:
     ScopedDbKey& operator=(const ScopedDbKey&) = delete;
 
     /**
-     * 读回：SELECT 2 → GET → SELECT 0；调用方负责断言内容。
+     * 读回：切到目标库 → GET → SELECT 0；调用方负责断言内容。
      */
-    std::optional<std::string> ReadFromDb2()
+    std::optional<std::string> Read()
     {
-        CHECK(m_admin.Command({"SELECT", "2"})->type == REDIS_REPLY_STATUS);
+        CHECK(m_admin.Command({"SELECT", m_db})->type == REDIS_REPLY_STATUS);
         auto value = m_admin.Command({"GET", m_key});
         std::optional<std::string> text;
         if (value->type == REDIS_REPLY_STRING) {
@@ -245,7 +246,7 @@ public:
         if (m_key.empty()) {
             return;
         }
-        CHECK(m_admin.Command({"SELECT", "2"})->type == REDIS_REPLY_STATUS);
+        CHECK(m_admin.Command({"SELECT", m_db})->type == REDIS_REPLY_STATUS);
         auto removed = m_admin.Command({"DEL", m_key});
         CHECK(removed->type == REDIS_REPLY_INTEGER);
         auto left = m_admin.Command({"EXISTS", m_key});
@@ -256,6 +257,7 @@ public:
 
 private:
     AdminRedis& m_admin;
+    std::string m_db;
     std::string m_key;
 };
 
@@ -685,7 +687,7 @@ void HandshakeAuthSelect()
         CHECK(in0 && !in0.value());
         (void)reader->Close();
         reader.reset();
-        auto seen = db2.ReadFromDb2();
+        auto seen = db2.Read();
         CHECK(seen && *seen == "in-db2");
     }
 
@@ -766,7 +768,7 @@ void HandshakeAuthSelect()
          */
         host_ready.Connect(cli);
         CHECK(host_ready.Call([&] { return bbt_co_await cli->Set(key2, "after-kill", Until()); }));
-        auto seen = db2.ReadFromDb2();
+        auto seen = db2.Read();
         CHECK(seen && *seen == "after-kill");
         (void)cli->Close();
         cli.reset();
@@ -907,7 +909,7 @@ void PoolHandshakeAuth()
         CHECK(!dead);
         CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));
         CHECK(host.Call([&] { return bbt_co_await pool->Set(key2, "3", Until()); }));
-        auto seen = db2.ReadFromDb2();
+        auto seen = db2.Read();
         CHECK(seen && *seen == "3");
         (void)pool->Close();
         pool.reset();
@@ -955,6 +957,7 @@ void PoolHandshakeAuth()
  */
 void HgetallProtocolFaults()
 {
+    constexpr std::size_t kHGetAllBytes = sizeof("*2\r\n$7\r\nHGETALL\r\n$1\r\nh\r\n") - 1;
 
     /**
      * 1) HGETALL 分帧跨段：回复被拆成多段发送，读回完整序列。
@@ -964,13 +967,13 @@ void HgetallProtocolFaults()
         Peer peer([&](int fd) {
             CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"HGETALL", "h"}));
 
-            /**
-             * "*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n" 与 "$2\r\nf2\r\n$2\r\nv2\r\n" 两段。
-             */
-            CHECK(Peer::Send(fd, "*4\r\n$2\r\nf"));
+            CHECK(Peer::Send(fd, "*4\r\n$3\r\nf"));
             first.store(true);
             CHECK(WaitUntil([&] { return release.load(); }));
-            CHECK(Peer::Send(fd, "1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n"));
+            constexpr char tail[] = "\0"
+                                    "1\r\n$3\r\nv\0"
+                                    "1\r\n$2\r\nf2\r\n$2\r\nv2\r\n";
+            CHECK(Peer::Send(fd, std::string(tail, sizeof(tail) - 1)));
         });
         Host host;
         auto cli = host.Make(peer.address);
@@ -982,7 +985,17 @@ void HgetallProtocolFaults()
         auto value = Get(call);
         peer.Join();
         CHECK(value && value.value().size() == 2);
-        CHECK(value.value()[0] == std::make_pair(std::string("f1"), std::string("v1")));
+        CHECK(
+            value.value()[0]
+            == std::make_pair(
+                std::string(
+                    "f\0"
+                    "1",
+                    3),
+                std::string(
+                    "v\0"
+                    "1",
+                    3)));
         CHECK(value.value()[1] == std::make_pair(std::string("f2"), std::string("v2")));
         cli.reset();
         host.Finish();
@@ -991,7 +1004,7 @@ void HgetallProtocolFaults()
     }
 
     /**
-     * 2) 嵌套数组 → ProtocolError + 连接退役 + 已接纳命令 OutcomeUnknown。
+     * 2) 完整 RESP 嵌套数组不符合 typed 约定，返回 ProtocolError 并退役。
      */
     {
         Peer peer([](int fd) {
@@ -1003,7 +1016,7 @@ void HgetallProtocolFaults()
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->HGetAll("h", Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::ReplyTerminal, kHGetAllBytes);
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         cli.reset();
         peer.Join();
@@ -1023,7 +1036,7 @@ void HgetallProtocolFaults()
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->HGetAll("h", Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::RequestCommitted, kHGetAllBytes);
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         cli.reset();
         peer.Join();
@@ -1031,7 +1044,7 @@ void HgetallProtocolFaults()
     }
 
     /**
-     * 4) 元素数超 kMaxArrayElements → ProtocolError + 退役 + OutcomeUnknown。
+     * 4) 超出解码节点预算：没有可信拥有值，返回 ProtocolError 并退役。
      */
     {
         const auto elements = redis_detail::kMaxArrayElements + 2;
@@ -1048,7 +1061,7 @@ void HgetallProtocolFaults()
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->HGetAll("h", Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::RequestCommitted, kHGetAllBytes);
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         cli.reset();
         peer.Join();
@@ -1068,7 +1081,7 @@ void HgetallProtocolFaults()
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->HGetAll("h", Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::ReplyTerminal, kHGetAllBytes);
         cli.reset();
         peer.Join();
         host.Finish();
@@ -1088,7 +1101,7 @@ void HgetallProtocolFaults()
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->HGetAll("h", Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::ReplyTerminal, kHGetAllBytes);
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         cli.reset();
         peer.Join();
@@ -1109,7 +1122,7 @@ void HgetallProtocolFaults()
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->HGetAll("h", Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::ReplyTerminal, kHGetAllBytes);
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         cli.reset();
         peer.Join();
@@ -1133,7 +1146,7 @@ void HgetallProtocolFaults()
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->HGetAll("h", Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::RequestCommitted, kHGetAllBytes);
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         cli.reset();
         peer.Join();
@@ -1157,7 +1170,7 @@ void HgetallProtocolFaults()
         host.Connect(cli);
         auto value = host.Call([&] { return bbt_co_await cli->HGetAll("h", Until()); });
         CHECK(!value);
-        CheckUnknown(value.error(), "ProtocolError");
+        CheckSettlement(value.error(), ErrorCode::ProtocolError, RequestPhase::RequestCommitted, kHGetAllBytes);
         ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
         cli.reset();
         peer.Join();
@@ -1198,21 +1211,15 @@ void CloseDuringHandshake()
     auto value = Get(pending);
     CHECK(!value);
 
-    /**
-     * Close 胜出：在途 AUTH 退役为 OutcomeUnknown(cause=Closed)，或复查路径
-     * 直接 Closed——两种终态都可接受，但绝不可能是 ok()。
-     */
-    const auto code = value.error().code;
-    CHECK(code == ErrorCode::OutcomeUnknown || code == ErrorCode::Closed);
+    CheckUnknown(value.error(), "Closed", sizeof("*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n") - 1);
+    CHECK(g_readers.load() == 0);
     release.store(true);
     peer.Join();
     ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::Closed);
     CHECK(cli->IsClosed());
     cli.reset();
     host.Finish();
-    std::cout << "close_during_handshake auth_on_wire=1 close_wins=1 connect_not_ok=1 "
-                 "code="
-              << static_cast<int>(code) << " ping=Closed\n";
+    std::cout << "close_during_handshake auth_on_wire=1 close_wins=1 connect=OutcomeUnknown ping=Closed\n";
 }
 
 /**

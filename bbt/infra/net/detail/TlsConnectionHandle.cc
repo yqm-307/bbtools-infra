@@ -29,7 +29,13 @@ constexpr std::size_t kPlaintext = SSL3_RT_MAX_PLAIN_LENGTH;
 constexpr std::size_t kRecordHeader = SSL3_RT_HEADER_LENGTH;
 
 /* TLS 1.2 AES-GCM uses an eight-byte explicit nonce and a sixteen-byte tag. */
-constexpr std::size_t kAppOverhead = kRecordHeader + 8 + 16;
+constexpr std::size_t kTls12Overhead = kRecordHeader + 8 + 16;
+
+/* TLS 1.3 AEAD records carry one inner content-type byte and a sixteen-byte tag. */
+constexpr std::size_t kTls13Overhead = kRecordHeader + 1 + 16;
+
+/* KeyUpdate is a handshake header plus one request byte; this SSL context adds no padding. */
+constexpr std::size_t kKeyUpdateRecordSize = kTls13Overhead + SSL3_HM_HEADER_LENGTH + 1;
 
 std::error_code TlsError()
 {
@@ -164,18 +170,34 @@ public:
             return;
         if (options.server_name.empty() || !ValidText(options.server_name) || !ValidText(options.ca_file)
             || handshake_timeout <= std::chrono::milliseconds::zero()) {
-            error = std::make_error_code(std::errc::invalid_argument);
+            RejectClientConfiguration(std::make_error_code(std::errc::invalid_argument));
             return;
         }
         name = std::move(options.server_name);
         SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+        if (options.allow_tls13 && options.certificate_chain_file.empty() && options.private_key_file.empty()) {
+            if (!SSL_CTX_set_max_proto_version(ctx.get(), TLS1_3_VERSION)
+                || !SSL_CTX_set_ciphersuites(
+                    ctx.get(), "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256")) {
+                error = TlsError();
+                return;
+            }
+
+            /**
+             * A TLS 1.3 server cannot confirm client authentication before application data.
+             */
+            SSL_CTX_set_client_cert_cb(
+                ctx.get(), [](SSL* ssl, X509**, EVP_PKEY**) { return SSL_version(ssl) == TLS1_3_VERSION ? -1 : 0; });
+        }
         if (!(options.ca_file.empty() ? SSL_CTX_set_default_verify_paths(ctx.get())
                                       : SSL_CTX_load_verify_locations(ctx.get(), options.ca_file.c_str(), nullptr))) {
-            error = TlsError();
+            RejectClientConfiguration(TlsError());
             return;
         }
-        if (!options.certificate_chain_file.empty() || !options.private_key_file.empty())
-            error = LoadIdentity(options.certificate_chain_file, options.private_key_file);
+        if (!options.certificate_chain_file.empty() || !options.private_key_file.empty()) {
+            if (const auto identity = LoadIdentity(options.certificate_chain_file, options.private_key_file))
+                RejectClientConfiguration(identity);
+        }
     }
 
     explicit TlsContext(const TlsServerOptions& options)
@@ -208,8 +230,15 @@ public:
     std::string name;
     std::chrono::milliseconds handshake_timeout{std::chrono::seconds{5}};
     std::error_code error;
+    bool client_configuration_rejected{false};
 
 private:
+    void RejectClientConfiguration(std::error_code role_error) noexcept
+    {
+        client_configuration_rejected = true;
+        error = role_error;
+    }
+
     std::error_code LoadIdentity(const std::string& chain_file, const std::string& key_file)
     {
         if (chain_file.empty() || key_file.empty() || !ValidText(chain_file) || !ValidText(key_file))
@@ -328,15 +357,26 @@ public:
             return {0, std::make_error_code(kPressure)};
         while (written != data.size()) {
             const auto count = std::min(data.size() - written, max_fragment);
-            auto error = m_connection->WaitTlsAdmission(count + kAppOverhead, options);
+            std::unique_lock<std::mutex> lock(m_mutex);
+            if (m_terminal)
+                return {written, m_terminal};
+            const bool key_update = HasPendingKeyUpdate();
+            const auto wire_size = key_update ? kKeyUpdateRecordSize : count + m_app_overhead;
+
+            /**
+             * The writer slot excludes further SSL input while admission is suspended.
+             */
+            lock.unlock();
+            auto error = m_connection->WaitTlsAdmission(wire_size, options);
             if (!error)
                 error = CheckWait(options);
-            std::unique_lock<std::mutex> lock(m_mutex);
+            lock.lock();
             if (m_terminal)
                 return {written, m_terminal};
             if (error)
                 return {written, error};
-            if (const auto encrypt = Encrypt(std::string_view(data).substr(written, count)))
+            if (const auto encrypt =
+                    key_update ? EncryptKeyUpdate() : Encrypt(std::string_view(data).substr(written, count)))
                 return {written, Retire(encrypt)};
             const auto record = m_record.Bytes();
             const auto contribution = m_record.plaintext;
@@ -368,9 +408,11 @@ public:
             return std::make_error_code(kPressure);
         if (m_terminal)
             return m_terminal;
-        if (const auto error = m_connection->TlsAdmission(data.size() + kAppOverhead))
+        const bool key_update = HasPendingKeyUpdate();
+        const auto wire_size = key_update ? kKeyUpdateRecordSize : data.size() + m_app_overhead;
+        if (const auto error = m_connection->TlsAdmission(wire_size))
             return error;
-        if (const auto error = Encrypt(data))
+        if (const auto error = key_update ? EncryptKeyUpdate() : Encrypt(data))
             return Retire(error);
         std::uint64_t id = 0;
         if (const auto error = m_connection->SubmitWrite(m_record.Bytes(), id, nullptr, true))
@@ -380,7 +422,7 @@ public:
          * Admission transfers the only record to the TCP ledger. TLS cannot advance until owner settles it.
          */
         m_record.Clear();
-        return {};
+        return key_update ? std::make_error_code(kPressure) : std::error_code{};
     }
 
     std::error_code Close(const ConnectionCloseOptions& options, std::error_code reason) override
@@ -465,7 +507,7 @@ private:
     std::size_t MaxFragment() const
     {
         const auto capacity = m_connection->MaxOutboundBytes();
-        return capacity > kAppOverhead ? std::min(kPlaintext, capacity - kAppOverhead) : 0;
+        return capacity > m_app_overhead ? std::min(kPlaintext, capacity - m_app_overhead) : 0;
     }
 
     std::error_code Retire(std::error_code error) { return Retire(error, error); }
@@ -481,11 +523,33 @@ private:
         return error;
     }
 
+    bool HasPendingKeyUpdate() const noexcept
+    {
+        return SSL_version(m_ssl.get()) == TLS1_3_VERSION
+               && SSL_get_key_update_type(m_ssl.get()) != SSL_KEY_UPDATE_NONE;
+    }
+
+    std::error_code EncryptKeyUpdate()
+    {
+
+        /**
+         * A peer-requested update is driven by the write path. A zero-length SSL_write_ex
+         * flushes the control record without passing any application data to OpenSSL.
+         */
+        ERR_clear_error();
+        std::size_t plaintext = 0;
+        if (SSL_write_ex(m_ssl.get(), "", 0, &plaintext) != 1 || plaintext != 0 || m_record.size != kKeyUpdateRecordSize
+            || m_record.size != m_record.expected) {
+            return TlsError();
+        }
+        return {};
+    }
+
     std::error_code Encrypt(std::string_view plaintext)
     {
         ERR_clear_error();
         const int count = SSL_write(m_ssl.get(), plaintext.data(), static_cast<int>(plaintext.size()));
-        if (count != static_cast<int>(plaintext.size()) || m_record.size != plaintext.size() + kAppOverhead
+        if (count != static_cast<int>(plaintext.size()) || m_record.size != plaintext.size() + m_app_overhead
             || m_record.size != m_record.expected)
             return TlsError();
         m_record.plaintext = plaintext.size();
@@ -629,8 +693,10 @@ private:
                     return std::make_error_code(std::errc::io_error);
                 m_record.Clear();
             }
-            if (result == 1)
+            if (result == 1) {
+                m_app_overhead = SSL_version(m_ssl.get()) == TLS1_3_VERSION ? kTls13Overhead : kTls12Overhead;
                 return {};
+            }
             if (ssl_error == SSL_ERROR_WANT_READ) {
                 Buffer ciphertext;
                 if (const auto error = m_tcp->CoRead(ciphertext, options))
@@ -648,6 +714,7 @@ private:
     bool m_reading{false};
     bool m_writing{false};
     std::error_code m_terminal;
+    std::size_t m_app_overhead{kTls12Overhead};
     CipherRecord m_record;
     std::unique_ptr<SSL, decltype(&SSL_free)> m_ssl{nullptr, SSL_free};
     std::array<char, kPlaintext> m_plaintext;
@@ -660,6 +727,12 @@ TlsSource::TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options)
 {
     if (!m_source)
         throw std::invalid_argument("TlsSource requires a TCP source");
+}
+
+std::error_code DialAccess::PreflightTlsConfiguration(const TlsSource& source) noexcept
+{
+    const auto& context = *source.m_context;
+    return context.client_configuration_rejected ? std::make_error_code(std::errc::invalid_argument) : context.error;
 }
 
 bool TlsSource::SupportsTransportHandoff() const noexcept
@@ -681,6 +754,15 @@ PhysicalDialResult TlsSource::ConnectPhysical(
     const WaitOptions& options,
     PhysicalDialReservation reservation)
 {
+    return ConnectPhysical(address, options, std::move(reservation), {});
+}
+
+PhysicalDialResult TlsSource::ConnectPhysical(
+    const Address& address,
+    const WaitOptions& options,
+    PhysicalDialReservation reservation,
+    const std::function<void(const std::shared_ptr<IConnection>&)>& on_transport)
+{
     PhysicalDialResult result;
     if (const auto gate = RequireCoroutineContext()) {
         result.error = gate;
@@ -701,6 +783,8 @@ PhysicalDialResult TlsSource::ConnectPhysical(
         return {std::make_error_code(std::errc::operation_not_supported), {}, {}, {}};
     }
     transport->AdoptDialReservation(std::move(tcp.reservation));
+    if (on_transport)
+        on_transport(tcp.connection);
     auto wrapped = TlsConnectionHandle::Wrap(
         {std::error_code{}, tcp.connection},
         *m_context,

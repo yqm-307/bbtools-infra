@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-09",
+  "commit": "8790a301a32d128a44f6b973cfb0caf661052d84",
+  "base": "0b0a606b56642bcb77f7de57bbea7bfb73c058a8",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-0e31d8fd)",
+  "summary": "Redis 整合相对 main 的独立审查发现的阻断已返修并定向放行。ebede600 的本地 Redis（含示例）97/97、冒烟 29/29、直接耦合 37/37，均未跳过；最终树仅调整注释排版，未另跑功能测试。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "覆盖会话隔离、Pipeline 阶段与逐项记账、RESP3、TLS、Sentinel、兼容性和测试接线；db1 清理经返修复核。最终树无新增阻断。",
+    "evidence": {
+      "reviewer": "Hermes independent reviewer (sa-0-0e31d8fd)",
+      "scope": "相对 0b0a606 的 PR 整体审查及阻断修复复核；deleg_a21a1a0b 对 ebede60029e5089ceb5e5956b69655b0cc1cac1c 放行。deleg_0c66ecf7 对最终树 0c4bafd54e85abeb3df280721074acc2dbac55e9 的 11 文件注释与留白增量复核放行，去注释预处理输出逐文件一致。远端 CI 不在本票据证明范围内。"
+    }
+  }]
+}

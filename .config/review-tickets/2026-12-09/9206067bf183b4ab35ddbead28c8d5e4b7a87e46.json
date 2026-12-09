@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-09",
+  "commit": "9206067bf183b4ab35ddbead28c8d5e4b7a87e46",
+  "base": "ae8c9e61d5a2ca486a6f56fff74c3ea69ebd6ed7",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-ba6da126)",
+  "summary": "#168 单独固定已合入的 pub 703a834；识别共同历史中原样继承的审查票据，保留新提交审查校验。本仓钩子和 toolkit 指针未变。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "依赖指针增量复核通过；核对修复来源、历史票据不变及验证日志，未验证新 head 远端 CI。",
+    "evidence": {
+      "reviewer": "Hermes independent reviewer (sa-0-ba6da126)",
+      "scope": "deleg_beaeb752 对 2169c99803377938ca014125d5962ebfa4ca5af7 至 d9aca3d76a15fa725bbeb638533e31a5e3b75604 的指针差异放行，实际代码提交仅多上一笔单独的整合票据。pub hook 96/96；旧失败的标准 pre-push 输入在修复版通过。"
+    }
+  }]
+}

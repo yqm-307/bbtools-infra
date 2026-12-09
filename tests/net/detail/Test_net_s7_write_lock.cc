@@ -49,6 +49,7 @@
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/detail/TestHooks.hpp>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -59,6 +60,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -445,6 +447,50 @@ void ArmDirtyHook(Engine& engine, HookCounters& counters)
 }
 
 /**
+ * 对端收到字节、dirty 摘链和 OnWrite 交付都可能早于写泵最后一次持锁。
+ * 等终态后才用反向字节触发同一 owner 的读提交；该接缝已离开写泵栈，
+ * 且查询在同一 owner 上连续执行，不会和另一轮写泵竞争；读屏障自身不改 retry。
+ */
+void RequireQuietWriteQueries(ConnFixture& fx, const HookCounters& counters, std::size_t expected_writes)
+{
+    BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return fx.WriteCount() >= expected_writes; }, kWait), "Write not settled");
+    BOOST_REQUIRE_MESSAGE(
+        WaitUntil([&] { return EngineTestAccess::DirtyCount(fx.engine) == 0; }, kWait), "Dirty queue not drained");
+
+    using QueryResult = std::pair<std::array<std::error_code, 4>, int>;
+    auto probe = std::make_shared<std::promise<QueryResult>>();
+    auto result = probe->get_future();
+    EngineTestAccess::ArmHook(
+        fx.engine,
+        HookPoint::AfterReceiveCommit,
+        [probe, weak_conn = std::weak_ptr<Connection>(fx.conn), &counters] {
+            const auto conn = weak_conn.lock();
+            if (!conn) {
+                const auto error = std::make_error_code(std::errc::not_connected);
+                probe->set_exception(
+                    std::make_exception_ptr(std::system_error(error, "Quiet write probe connection expired")));
+                return;
+            }
+            const int baseline = counters.dirty_wake.load();
+            std::array<std::error_code, 4> errors;
+            for (auto& error : errors) {
+                error = conn->LastWriteError(nullptr);
+            }
+            probe->set_value({errors, counters.dirty_wake.load() - baseline});
+        },
+        true);
+    const auto marker = fx.peer.Send("q", 1);
+    BOOST_REQUIRE(!marker.error);
+    BOOST_REQUIRE_EQUAL(marker.bytes, 1u);
+    const auto [errors, dirty_delta] = Take(result);
+    for (const auto& error : errors) {
+        BOOST_REQUIRE(!error);
+    }
+    BOOST_REQUIRE_MESSAGE(
+        dirty_delta == 0, "Unexpected dirty wake after " << expected_writes << " writes: " << dirty_delta);
+}
+
+/**
  * 确定性竞争编排：
  * 1. 先在线网关闭（预算 0，sendmsg 恒 EAGAIN）下提交种子写：泵受阻后挂在
  * 写就绪回调链上持续尝试，保证 holder 持锁期间 owner 泵真实到达 trylock；
@@ -644,8 +690,9 @@ BOOST_AUTO_TEST_CASE(try_busy_retry_delivers_all)
 BOOST_AUTO_TEST_CASE(uncontended_try_succeeds_after_unlock)
 {
     StartRuntime(2);
-    ConnFixture fx;
     HookCounters counters;
+    HookCounters busy_counters;
+    ConnFixture fx;
     ArmDirtyHook(fx.engine, counters);
 
     /**
@@ -655,32 +702,20 @@ BOOST_AUTO_TEST_CASE(uncontended_try_succeeds_after_unlock)
     std::string acc;
     BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, 1000, kWait));
     BOOST_REQUIRE(acc == std::string(1000, 'u'));
-    BOOST_REQUIRE(WaitUntil([&] { return fx.WriteCount() >= 1; }, kWait));
-
-    /**
-     * 等 dirty 队列排空后的安静基线。
-     */
-    BOOST_REQUIRE_MESSAGE(
-        WaitUntil([&] { return EngineTestAccess::DirtyCount(fx.engine) == 0; }, kWait), "dirty 未排空");
-    const int dirty_baseline = counters.dirty_wake.load();
 
     /**
      * 无争用 trylock 成功后，纯查询出口不产生任何唤醒：
      * 若成功路径不清 retry，本次解锁会伪造一次 dirty 唤醒。
      */
-    for (int i = 0; i < 4; ++i) {
-        BOOST_REQUIRE(!fx.conn->LastWriteError(nullptr));
-    }
-    BOOST_REQUIRE_EQUAL(counters.dirty_wake.load() - dirty_baseline, 0);
+    RequireQuietWriteQueries(fx, counters, 1);
 
     /*
      * 真实竞争：holder 持锁期间泵 trylock 失败登记 retry；交接恰一次消费。
      * 基线在种子提交完成后取（outcome.seed_dirty_baseline）：归属窗口不含
      * 种子自身的提交唤醒。
      */
-    HookCounters busy_counters;
     std::thread::id holder_id;
-    ArmWriteHooks(fx.engine, busy_counters, &holder_id);
+    ArmWriteHooks(fx.engine, busy_counters, nullptr);
     std::atomic<int> probe_error{-1};
     auto outcome = RunContention(
         fx,
@@ -705,13 +740,7 @@ BOOST_AUTO_TEST_CASE(uncontended_try_succeeds_after_unlock)
     WireOpen();
     BOOST_REQUIRE(WaitPeerBytes(fx.peer, acc, 1064, kWait));
     BOOST_REQUIRE(acc == std::string(1000, 'u') + std::string(64, 'a'));
-    BOOST_REQUIRE_MESSAGE(
-        WaitUntil([&] { return EngineTestAccess::DirtyCount(fx.engine) == 0; }, kWait), "交接后 dirty 未排空");
-    const int dirty_after = counters.dirty_wake.load();
-    for (int i = 0; i < 4; ++i) {
-        BOOST_REQUIRE(!fx.conn->LastWriteError(nullptr));
-    }
-    BOOST_REQUIRE_EQUAL(counters.dirty_wake.load() - dirty_after, 0);
+    RequireQuietWriteQueries(fx, counters, 2);
 
     /**
      * 交接后系统照常推进。

@@ -1,6 +1,6 @@
 /**
  * @file CoRedisPool.hpp
- * @brief 固定大小 Redis 连接池：业务侧无手动 Acquire，命令内部借还连接。
+ * @brief 固定大小 Redis 连接池：命令内部借还连接，Session 独占一个 slot。
  *
  * 只持有 CoRedisCli 句柄，不关闭 source 背后的共享网络执行域；排队、借用与关闭语义见 CoRedisPool 类说明。
  */
@@ -57,18 +57,19 @@ public:
         /**
          * @brief 固定连接数，Create 校验大于零。
          */
-        std::size_t connections;
+        std::size_t connections{0};
 
         /**
          * @brief 排队上限；0 表示池满立即 Overloaded。
          */
-        std::size_t max_waiters;
+        std::size_t max_waiters{0};
 
         /**
          * @brief 连接级握手配置：对池开的每条连接（含修复/重建）在 Connect 内生效；
          * 非法配置在建连时由 CoRedisCli::Create 拒绝并按 rollback 归还预算。
          */
         RedisHandshake handshake{};
+        std::optional<RedisSentinelOptions> sentinel{};
     };
 
     /**
@@ -110,7 +111,7 @@ public:
             std::shared_ptr<CoRedisCli> client,
             std::size_t index,
             std::uint64_t borrower = 0);
-        void GiveBack();
+        void GiveBack(bool force_retire = false, RedisSession::Lease* session = nullptr);
 
     private:
         std::shared_ptr<State> state_;
@@ -125,7 +126,7 @@ public:
 
     /**
      * @brief 装配连接池，只建句柄不联网。
-     * @param source 宿主装配的出站连接来源。
+     * @param source 宿主装配且支持物理拨号记账的出站来源。
      * @param address 每条连接的目标地址，须为数值 IPv4/IPv6。
      * @param options 建池参数，见 PoolOptions。
      * @return 成功返回池句柄；参数非法返回 InvalidArgument。
@@ -151,11 +152,26 @@ public:
     CoRedisPool& operator=(const CoRedisPool&) = delete;
 
     /**
+     * @brief Published master generation, incremented after a successful master switch.
+     */
+    std::uint64_t Generation() const noexcept;
+
+    /**
+     * @brief Published data endpoint for the current master generation.
+     */
+    net::Address DataAddress() const;
+
+    /**
      * @brief 显式建连/修复：全池就绪才 ok；部分失败回滚本次建连；已就绪且无坏
      * slot 时幂等零动作。并发 Connect 竞争返回 Overloaded。
      * @param options 绝对期限选项，同时约束建连各步。
      */
     bbt_co_async(result<void>) Connect(const CallOptions& options) override;
+
+    /**
+     * @brief Pin one pool slot using the same bounded FIFO as ordinary commands.
+     */
+    bbt_co_async(result<RedisSession>) AcquireSession(const CallOptions& options);
 
     /**
      * @brief 命令方法：内部借连接执行归还，业务无需手动 Acquire；与单连接 CoRedisCli

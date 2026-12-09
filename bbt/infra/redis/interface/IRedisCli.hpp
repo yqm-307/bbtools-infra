@@ -146,8 +146,7 @@ public:
     /**
      * @brief HGETALL：field/value 对按服务端顺序。
      *
-     * 嵌套数组、奇数元素、nil 元素、元素或字节超 detail::kMaxArrayElements/kMaxArrayBytes
-     * 时退役连接，命令为 OutcomeUnknown（cause=ProtocolError）。
+     * 不符合回复形状或解码预算时返回 ProtocolError，并退役当前连接。
      */
     virtual bbt_co_async(result<HashEntries>) HGetAll(std::string_view key, const CallOptions& options) = 0;
 

@@ -9,7 +9,7 @@
                        ▲ 包装
 TlsSource / TlsAcceptor ──下层必须交付──> ISource / IAcceptor（TCP 角色）──> TcpConnectionHandle
        │ 交付
-       └──> IConnection（TLS 视图）+ 成功连接的 ReclaimReceipt
+       └──> IConnection（TLS 视图，IsReleased 观察 TCP owner）
 ```
 
 ## 1. 组合
@@ -17,7 +17,7 @@ TlsSource / TlsAcceptor ──下层必须交付──> ISource / IAcceptor（TC
 - `TlsSource` 实现 `ISource`，`TlsAcceptor` 实现 `IAcceptor`。两者的构造参数是下层角色与 TLS 选项，下层为空时抛出 `std::invalid_argument`。
 - 下层必须交付 `TcpConnectionHandle`（实现中以 `dynamic_pointer_cast` 检查）。否则结果为 `operation_not_supported`，已交付的连接被关闭。
 - 生命周期与身份转发给下层：`TlsSource` 转发 `IsRunning`、`IsStopped`、`GetDomain`；`TlsAcceptor` 转发 `StopAccepting`、`AcceptingStopped`、`LocalAddresses`、`GetDomain`。`AcceptingStopped` 只用于确认 listener 的物理收口。
-- 结果中的 `ConnectionResult::reclaim` 在成功交付 TLS 连接时沿用下层 TCP 凭据。握手失败只返回错误和空连接，回收责任由下层连接 owner 收口。
+- 物理拨号中，预留在 TLS 握手前交回 TCP owner；成功交付 `IConnection` 时再归还给 adapter，握手失败则由 TCP owner 清理后释放。需要中断握手的内部 adapter 可同步登记仅用于 Close 的 TCP 句柄，不接管读写或预算。
 
 ## 2. 没有第二运行时
 
@@ -49,7 +49,7 @@ TlsSource / TlsAcceptor ──下层必须交付──> ISource / IAcceptor（TC
 - 加载 PEM 证书链与私钥，并用 `SSL_CTX_check_private_key` 校验配对。无效路径、加载失败或配对失败返回 `invalid_argument`。不支持加密私钥。
 - 客户端启用服务端证书与 SAN 校验。服务端默认不要求客户端证书，设置 `client_ca_file` 时启用并校验 mTLS 客户端证书。
 
-两端共用的协议参数：TLS 1.2 固定（`min` 与 `max` 均为 1.2），套件限定为 ECDHE 加 AES-GCM（SHA256 或 SHA384），设置 `SSL_OP_NO_RENEGOTIATION`、`SSL_OP_NO_COMPRESSION`、`SSL_OP_NO_TICKET`。代码中没有 ALPN 设置，因此不声称 HTTP/2。
+两端默认 TLS 1.2，套件限定为 ECDHE 加 AES-GCM（SHA256 或 SHA384），不启用重协商、压缩或会话恢复。仅不配置客户端证书的出站角色可用 `allow_tls13` 同时允许 TLS 1.3（AES-GCM 或 ChaCha20-Poly1305）；若 TLS 1.3 对端要求客户端证书则握手失败，不在认证未确认时交付应用连接。没有 ALPN。
 
 - 握手循环（`Handshake`）：每一轮先检查独立的 `handshake_timeout`（默认 5 秒）与调用方更早的期限。OpenSSL 需要输出的记录经同一写路径发送；需要输入时经下层 TCP `CoRead` 读取密文后喂给 OpenSSL。`TlsAcceptor` 在下层接纳时内部使用 50 ms 轮询。HTTP、RPC 使用无期限的 `Accept()` 等待，握手仍有独立的有限预算。
 
@@ -58,7 +58,7 @@ TlsSource / TlsAcceptor ──下层必须交付──> ISource / IAcceptor（TC
 - `TlsAcceptor` 将握手期间的对端重置、断管、异常 EOF 或提前 `close_notify` 归为 `protocol_error`。`TlsSource` 的错误映射沿用原行为，包括 `SSL_ERROR_ZERO_RETURN` 返回 `NetErrc::Eof`。HTTP、RPC 在 `protocol_error` 或握手超时后继续接纳。配置、内存、容量、底层接纳、运行时及显式封口错误保持独立。
 - 下层错误保留原始 `std::error_code`。
 
-失败处理（`TlsConnectionHandle::Wrap`）：TCP 已交付后，握手失败或选项错误都会以该错误关闭 TCP 连接，结果中的连接与 `reclaim` 均为空或无效。因此选项错误在 TCP 建连之后才报告，已建立的 TCP 连接随即由 owner 关闭。
+公共 TLS 来源保持先拨 TCP、再报告 TLS 配置或握手错误；已交付的 TCP 连接随即关闭，不会交付半握手的 TLS 视图。自行装配 TLS 配置的 adapter 可通过内部预检在拨号前拒绝该配置，不改变公共来源的错误分类与行为。
 
 ## 5. 写结果：加密前与加密后
 
@@ -78,7 +78,7 @@ TlsSource / TlsAcceptor ──下层必须交付──> ISource / IAcceptor（TC
 
 - `CoWrite` 的 `n` 是已完整交给内核的 TLS 记录所对应明文的字节数之和。它不含记录头、显式 nonce 与 GCM tag；部分发送的记录不计入。
 - 与普通 TCP 不同：TCP 的 `n` 是交给内核的字节前缀，TLS 的 `n` 是明文前缀。调用方不能把两者当作同一单位。
-- 单条记录的明文上限为 `min(SSL3_RT_MAX_PLAIN_LENGTH, MaxOutboundBytes() - 29)`，其中 29 字节 = 5 字节记录头 + 8 字节显式 nonce + 16 字节 GCM tag；`SSL3_RT_MAX_PLAIN_LENGTH` 在 OpenSSL 中为 16384。
+- 单条记录的明文上限为 `min(16384, MaxOutboundBytes() - overhead)`；TLS 1.2 的 overhead 是 29 字节（记录头、显式 nonce 与 AEAD tag），TLS 1.3 是 22 字节（记录头、内部类型字节与 AEAD tag）。TLS 1.3 对端请求 `KeyUpdate` 后，下一次写推进先按不含应用数据的控制记录足额占用并交付出口容量，随后在同一活动写内继续原消息；控制记录不计入 `CoWrite` 的明文字节数，`AsyncWrite` 不接纳该次调用。若 SSL 不能产出符合预期的单条记录，则退役，不把控制记录误计为应用数据。
 - `CoWrite` 按上限切片，每片一条记录。`AsyncWrite` 不切片，超过上限返回 `no_buffer_space`；与进行中的 `CoWrite` 并发时返回 `no_buffer_space`。
 
 ## 7. Owner 栅栏
@@ -99,7 +99,7 @@ TLS 绑定后，TCP 连接的写生产者槽位只属于 TLS 记录。`Connectio
 | `Close(wait_release=true)` | 同上，并在 TCP owner 上等待物理回收；要求受管协程与有限期限 | 仅接受 Immediate；其它模式（如 `Graceful`）或协议原因在封口前返回 `invalid_argument` |
 | `Close(ConnectionCloseOptions::ObserveClosed(options))` | 等待下层 TCP 的逻辑关闭终态 | 不等物理回收，不消费数据 |
 | `IsReleased()` 与 `Status().released` | 底层 fd 已真实关闭且 owner 清理完成 | 不由 逻辑关闭等待 推出 |
-| `ConnectionResult::reclaim.Released()` | 成功交付 TLS 连接的原始 TCP 物理回收凭据 | 不是等待句柄，不取消也不回收 |
+
 
 `Status()` 在 TCP 投影上叠加 TLS 状态：`readable_bytes` 为 TLS 明文缓冲，`read_eof` 与 `read_error` 来自 TLS 终态；TLS 终态且接纳仍为 Open 时，写状态显示为 Settling。
 
@@ -119,7 +119,7 @@ TLS 绑定后，TCP 连接的写生产者槽位只属于 TLS 记录。`Connectio
 
 用户已批准一项例外，并且只作用于 TLS 绑定连接的写路径：加密后的任何超时、取消、传输错误或记录未发完，都永久停用该连接。
 
-它不改变以下内容：普通 TCP 写的撤销与连接可用性，`IConnection` 对 TCP 的既有承诺，逻辑关闭等待 与 `IsReleased` 的观察含义，`ReclaimReceipt` 的物理语义。
+它不改变普通 TCP 写的撤销与连接可用性，以及逻辑关闭等待和 `IsReleased` 的观察含义。
 
 ## 12. 测试与证书归属
 
@@ -132,7 +132,7 @@ TLS 绑定后，TCP 连接的写生产者槽位只属于 TLS 记录。`Connectio
 - DNS 解析与主机名到地址的选择。
 - ALPN 与 HTTP/2。
 - QUIC、DTLS，以及 UDP 上的 TLS。
-- TLS 1.3、会话票据与恢复、重协商、压缩。
+- TLS 1.3 接纳端或客户端认证、会话恢复、重协商、压缩。
 - 同流重试与自动重连。
 - 第二执行域、独立线程或 Reactor。
 - 非 Linux 平台、sanitizer、长时压力与性能门槛。

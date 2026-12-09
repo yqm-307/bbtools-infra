@@ -24,6 +24,6 @@ cmake -S "$REPO_DIR" -B "$BUILD_DIR" -G Ninja \
     -DBBT_COROUTINE_SOURCE_DIR="$COROUTINE_DIR" \
     -DBBT_HIREDIS_PREFIX="$DEPS_PREFIX/hiredis"
 cmake --build "$BUILD_DIR" --parallel "$JOBS" --target \
-    bbt_infra_redis_net_header_selfcheck Test_redis_net_contract redis_net_example
+    bbt_infra_redis_net_header_selfcheck Test_redis_net_contract Test_redis_resp2 Test_redis_net_tls redis_net_example
 
 bash "$REPO_DIR/tests/redis-live/run.sh" "$BUILD_DIR"

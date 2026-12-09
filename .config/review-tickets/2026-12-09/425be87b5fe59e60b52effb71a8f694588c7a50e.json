@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-09",
+  "commit": "425be87b5fe59e60b52effb71a8f694588c7a50e",
+  "base": "c719218072dee0d9e7f26545283be1e788b966cf",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-f05e28a7)",
+  "summary": "S7 两处无争用采样改在同一 owner 执行，保留零额外唤醒及真实竞争恰一次的断言；失败路径不因回调保活连接。仅改测试。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "定向复核确认采样时序、原断言和回调失败路径的所有权。最终候选定向测试 18/18，原用例重复 50/50。",
+    "evidence": {
+      "reviewer": "Hermes independent reviewer (sa-0-f05e28a7)",
+      "scope": "相对 c719218 的 S7 测试差异。deleg_6a185f21 核对同步机制并发现强引用环；deleg_8d2fbf4f 对最终树 5dfb24234a203a2929785077461a314e221f52d8 放行，核对未触发可析构、连接失效立即失败的探针以及本地执行日志。未验证远端 CI。"
+    }
+  }]
+}

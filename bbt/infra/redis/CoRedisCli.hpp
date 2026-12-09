@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +23,7 @@
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/ISource.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
+#include <bbt/infra/redis/RedisSession.hpp>
 #include <bbt/infra/redis/interface/IRedisCli.hpp>
 
 namespace bbt::infra::redis {
@@ -29,7 +31,8 @@ namespace bbt::infra::redis {
 /**
  * @brief 单连接 Redis 客户端：至多一个活动操作，无后台队列或隐式重连。
  *
- * 所有等待入口要求协程域；宿主拥有并推进 source 背后的网络执行域，地址只接受数值 IPv4/IPv6。
+ * 所有等待入口要求协程域。source 须支持物理拨号记账；宿主拥有并推进其网络执行域。
+ * 地址只接受数值 IPv4/IPv6；上次拨号物理回收前不提交替代拨号。
  * 故障连接（broken）不会自动重建，须显式 Connect；关闭后不重开。
  */
 class CoRedisCli final : public IRedisCli {
@@ -48,7 +51,7 @@ public:
      * @brief 携带连接级握手配置的装配。
      *
      * handshake 非法（database 越界）返回 InvalidArgument；配置随 State 固定，每次 Connect 内
-     * 按 AUTH 再 SELECT 执行。任一步失败：Connect 返回映射后的错误，连接退役（broken），
+     * 按 AUTH、HELLO（仅 RESP3）、SELECT 执行。任一步失败：Connect 返回映射后的错误，连接退役（broken），
      * client 仍可 Close；错误消息不含密码。
      * @param source 宿主装配的出站连接来源，不得为空。
      * @param address 服务端地址，须为数值 IPv4/IPv6。
@@ -84,6 +87,11 @@ public:
      * @return 成功表示连接可用；失败见映射后的错误分类。
      */
     bbt_co_async(result<void>) Connect(const CallOptions& options) override;
+
+    /**
+     * Pin the ready connection; concurrent commands and leases are rejected.
+     */
+    bbt_co_async(result<RedisSession>) AcquireSession(const CallOptions& options);
 
     /**
      * @brief PING，期望 +PONG；其余回复形态按 ProtocolError 处理。
@@ -190,8 +198,7 @@ public:
     /**
      * @brief HGETALL：field/value 对按服务端顺序。
      *
-     * 嵌套数组、奇数元素、nil 元素、元素或字节超 detail::kMaxArrayElements/kMaxArrayBytes
-     * 时退役连接，命令为 OutcomeUnknown（cause=ProtocolError）。
+     * 嵌套数组、奇数元素、nil 元素或超出解码预算时返回 ProtocolError 并退役连接。
      */
     bbt_co_async(result<HashEntries>) HGetAll(std::string_view key, const CallOptions& options) override;
 
@@ -219,8 +226,15 @@ public:
 private:
     void _CloseConnection(Error reason) noexcept;
     friend class CoRedisPool;
+    friend class RedisSession;
     bool StreamHealthy() const noexcept;
     struct State;
+    using SessionRelease = std::function<void(RedisSession::Lease&)>;
+    static result<RedisSession> LeaseConnection(
+        const std::shared_ptr<State>& state,
+        const CallOptions& options,
+        SessionRelease release = {});
+    static void PublishPoolSessionSettlement(RedisSession::Lease& lease, bool retired) noexcept;
     explicit CoRedisCli(std::shared_ptr<State> state) noexcept;
 
 private:

@@ -7,7 +7,7 @@
 ```text
 宿主 ──装配并推进──> Engine ──owner──> Reactor / listener / NativeSocket
   └──装配──> TcpClient / TcpServer ──复用──> 同一代 Engine
-协议会话 ──依赖──> ISource / IAcceptor ──交付──> IConnection + ReclaimReceipt
+协议会话 ──依赖──> ISource / IAcceptor ──交付──> IConnection（IsReleased 观察物理回收）
 ```
 
 | 层 | 责任 |

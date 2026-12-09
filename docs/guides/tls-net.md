@@ -6,7 +6,7 @@
 
 - 包装 TCP 角色，提供 TLS 握手与记录加解密。对协议暴露的仍是 `ISource`、`IAcceptor` 与 `IConnection`。
 - 握手与读写只能在受管协程中调用。
-- 不负责 DNS 解析、重试、重连、连接池、ALPN、TLS 1.3。
+- 不负责 DNS 解析、重试、重连、连接池或 ALPN。
 
 ## 公共接口
 
@@ -18,8 +18,9 @@ struct TlsClientOptions {
     std::string certificate_chain_file; // 可选：mTLS 客户端 PEM 链
     std::string private_key_file;       // 与上项同时设置，PEM 未加密私钥
     std::chrono::milliseconds handshake_timeout{std::chrono::seconds{5}};
+    bool allow_tls13{false}; // 仅未配置客户端身份时允许 TLS 1.3
 };
-class TlsSource final : public ISource {
+class TlsSource final : public ISource, public IPhysicalDialSource {
 public:
     TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options);
     ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
@@ -55,12 +56,11 @@ client.ca_file = "/path/to/ca.pem";   // 为空则使用系统信任库
 bbt::infra::net::TlsSource source(tcp_source, client);
 
 // 在受管协程内
-auto result = source.Connect(address, options);
-if (result.error) {
-    // result.connection 为空；result.reclaim 无效（见下表）
+auto [error, conn] = source.Connect(address, options);
+if (error) {
+    // conn 为空（见下表）
     return;
 }
-auto conn = result.connection; // IConnection，读写关闭与 TCP 视图一致
 auto [n, err] = conn->CoWrite(payload, options); // n 为完整记录的明文字节数
 ```
 
@@ -77,20 +77,19 @@ auto result = acceptor.Accept(options);
 
 ## 错误
 
-所有 TCP 已交付后的失败，都会以该错误关闭 TCP 连接，结果中的连接为空，`reclaim` 无效。
+失败返回错误和空连接；如果已取得 TCP 连接，角色以该错误请求关闭。支持物理拨号的 adapter 不会因握手失败而提前归还物理额度。
 
-| 情形 | `error` | 连接 | `reclaim` |
-|---|---|---|---|
-| 非受管协程调用 `Connect` 或 `Accept` | `operation_not_permitted`（TCP 未发起） | 无 | 无效，`Released()` 为 true |
-|| 下层不交付 `TcpConnectionHandle` | `operation_not_supported` | 无 | 无效 |
-|| `server_name` 为空或含 NUL；`ca_file` 含 NUL | `invalid_argument`，TCP 建连之后报告 | 无 | 无效 |
-|| 证书或私钥路径为空或含 NUL | `invalid_argument`，TCP 接纳之后报告 | 无 | 无效 |
-|| CA、证书链或私钥加载失败 | `TlsAcceptor` 为 `invalid_argument`，`TlsSource` 为 `protocol_error` | 无 | 无效 |
-|| 证书校验失败或主机名不匹配 | `protocol_error`，不区分细节 | 无 | 无效 |
-|| 接纳时对端重置、断管、异常 EOF 或提前 `close_notify` | `protocol_error` | 无 | 无效 |
-|| 握手超时或取消 | 原等待错误码 | 无 | 无效 |
-|| 其它 OpenSSL 失败 | `protocol_error` | 无 | 无效 |
-| 下层 TCP 失败 | 原 `std::error_code` | 无 | 按 TCP 角色规则 |
+| 情形 | `error` |
+|---|---|
+| 非受管协程调用 `Connect` 或 `Accept` | `operation_not_permitted`（TCP 未发起） |
+| 下层不支持所需 TCP 交付 | `operation_not_supported` |
+| `server_name` 为空或含 NUL；`ca_file` 含 NUL | `invalid_argument` |
+| 证书链与私钥未成对配置，或路径含 NUL | `invalid_argument` |
+| 证书链或私钥无法加载，或两者不匹配 | `TlsSource` 为 `protocol_error`，`TlsAcceptor` 为 `invalid_argument` |
+| 客户端加载 CA 失败、证书校验失败或主机名不匹配 | `protocol_error`，不区分细节 |
+| 接纳时对端重置、断管、异常 EOF 或提前 `close_notify` | `protocol_error` |
+| 握手超时或取消 | 原等待错误码 |
+| 下层 TCP 失败 | 原 `std::error_code` |
 
 握手失败后不会自动重试，也不会降级为明文。HTTP、RPC 在逐连接 `protocol_error` 或握手超时后继续接纳。配置、容量、内存和底层接纳或运行时错误会结束接纳循环。需要再次尝试时，调用方应重新 `Connect` 或 `Accept`。`handshake_timeout` 默认 5 秒，独立于 `TlsAcceptor` 内部的 50 ms 接纳轮询，也受调用方更早的期限约束。
 
@@ -100,7 +99,7 @@ auto result = acceptor.Accept(options);
 - `Close` 只接受 Immediate 模式且不带协议原因；其它模式（如 `Graceful`）或带原因的调用，在封口前返回 `invalid_argument`。
 - `wait_release=true` 要求受管协程与有限期限，等待的是物理回收。
 - 用 `Close(net::ConnectionCloseOptions::WaitClosed(wait))` 发起关闭并等逻辑终态；只想观察对端或其他调用方引发的关闭，用 `ObserveClosed(wait)`，不会退役 TLS 流。两种逻辑等待都不证明物理回收。
-- `IsReleased()` 与 `reclaim.Released()` 表示 fd 已关闭且 owner 清理完成。
+- `IsReleased()` 表示 fd 已关闭且 owner 清理完成。
 - `Close()` 使用 Immediate 模式时跳过 `close_notify`。因此对端收到未认证的 TCP EOF 会得到 `protocol_error`。只有收到 TLS `close_notify`，即 `SSL_ERROR_ZERO_RETURN`，才映射为正常 `NetErrc::Eof`。
 
 ## 写入
@@ -108,13 +107,14 @@ auto result = acceptor.Accept(options);
 - `CoWrite` 的 `n` 是已完整交给内核的记录所对应的明文字节数之和，与 TCP 的字节前缀单位不同。
 - 加密前的等待失败（容量、超时、取消）不停用连接，可以重试，包括多记录 `CoWrite` 已经完整发送前面记录之后等待下一条记录的情况。
 - 加密后的任何失败，包括超时、取消、传输错误与记录未发完，都永久停用该流，不得在同一流上重试。需要新的连接时重新 `Connect` 或 `Accept`。
-- `AsyncWrite` 每次只接纳一条记录。超过单记录上限返回 `no_buffer_space`。成功只表示接纳，发送失败会使连接关闭。
+- TLS 1.3 对端请求 `KeyUpdate` 时，下一次 `CoWrite` 会先发送无应用数据的控制记录，再在原调用内继续原明文；该控制记录不计入 `n`，但同样遵守容量、取消和写退役契约。
+- `AsyncWrite` 每次只接纳一条应用记录；若下一次写推进必须先发送 `KeyUpdate`，则返回 `no_buffer_space` 并可重试。超过单记录上限返回 `no_buffer_space`。成功只表示接纳，发送失败会使连接关闭。
 
 ## 不支持，不要假设
 
 - DNS 解析与主机名选址。`Connect` 的 `address` 必须是数值地址，`server_name` 只用于证书校验与 SNI。
 - ALPN 与 HTTP/2。
-- TLS 1.3、会话票据与恢复、重协商、压缩。
+- TLS 1.3 接纳端或客户端认证、本地发起的 `KeyUpdate`、会话恢复、重协商、压缩。
 - QUIC 与 DTLS。
 - 加密私钥。
 - 同流重试与自动重连。

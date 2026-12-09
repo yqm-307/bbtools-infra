@@ -1,4 +1,5 @@
 #include <bbt/infra/net/TcpClient.hpp>
+#include <bbt/infra/net/TlsSource.hpp>
 
 #include <new>
 #include <stdexcept>
@@ -78,12 +79,18 @@ PhysicalDialResult DialAccess::Connect(
     ISource& source,
     const Address& address,
     const bbt::coroutine::WaitOptions& options,
-    const PhysicalDialBudget& budget)
+    const PhysicalDialBudget& budget,
+    const std::function<void(const std::shared_ptr<IConnection>&)>& on_tls_transport)
 {
     auto* physical = dynamic_cast<IPhysicalDialSource*>(&source);
     if (!physical)
         return {std::make_error_code(std::errc::operation_not_supported), {}, {}, {}};
     try {
+        if (on_tls_transport) {
+            if (auto* tls = dynamic_cast<TlsSource*>(&source)) {
+                return tls->ConnectPhysical(address, options, budget.Reserve(), on_tls_transport);
+            }
+        }
         return physical->ConnectPhysical(address, options, budget.Reserve());
     } catch (const std::bad_alloc&) {
         return {std::make_error_code(std::errc::not_enough_memory), {}, {}, {}};

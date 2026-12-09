@@ -1,0 +1,11 @@
+file(STRINGS "${INCLUDES}" _includes)
+set(_flags -std=c++17 -fsyntax-only)
+foreach(_include IN LISTS _includes)
+    list(APPEND _flags "-I${_include}")
+endforeach()
+execute_process(COMMAND "${CXX}" ${_flags} "${SOURCE}" RESULT_VARIABLE _positive
+    OUTPUT_VARIABLE _out ERROR_VARIABLE _error)
+if(NOT _positive EQUAL 0)
+    message(FATAL_ERROR "PoolOptions 旧聚合用法编译失败: ${_out}${_error}")
+endif()
+message(STATUS "PoolOptions 旧聚合用法可编译")
