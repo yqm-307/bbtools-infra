@@ -5,11 +5,13 @@
  *   - Boost.JSON 唯一 DOM：JsonValue.Serialize()/parse 往返转码，整数词法
  *     精确传递（9007199254740993 级别不降级为 double）。
  *   - jsoncons 类型/异常、ICU 句柄不出本文件（SchemaValidator.hpp 为唯一边界）。
- *   - pattern/patternProperties 关键词在 compile 期拦截：std::regex 可编译的
- *     保留 jsoncons 原生路径；std::regex 拒绝而 ICU 接受者（如 \p{...}）重定位
- *     为本文件 ICU 私有实现（IcuPattern），仅覆盖无条件实例位置；条件/组合/
- *     ref/$defs 位置出现 icu-only pattern 时 compile 期 Unsupported（不静默
- *     跳过，条件性沿结构向下传播，嵌套实例位置不重置回无条件）。
+ *   - pattern/patternProperties 关键词在 compile 期拦截：无条件实例位置一律
+ *     重定位到本文件 ICU 私有实现（IcuPattern），按 ECMA-262 在码点空间求值
+ *     （\d/\D/\w/\W/\s/\S/\cX 先显式化为 ECMA 集合：jsoncons 原生路径是
+ *     std::regex<char>，多字节实例按字节判长）。ICU 拒收、或 patternProperties
+ *     子 schema 无法独立编译时退回 jsoncons 原生路径；条件/组合/ref/$defs 位置
+ *     仍需要 ICU 语义的 icu-only pattern，compile 期 Unsupported（不静默跳过，
+ *     条件性沿结构向下传播，嵌套实例位置不重置回无条件）。
  *   - ICU C 句柄非线程安全：IcuPattern 不持有常驻句柄，每次 Search 从不可变
  *     pattern 文本重新 open（per-call 线程隔离）；运行期 UErrorCode 失败上报
  *     脱敏错误，不冒充「不匹配」。
@@ -128,10 +130,208 @@ bool ToUtf16(std::string_view utf8, std::u16string* out, const char** err_name)
     return true;
 }
 
+/*
+ * ECMA-262 → ICU 的形态对齐。
+ *
+ * JSON Schema 的 pattern 按 ECMA-262 求值，两边在这些地方不一致：
+ *   - \d/\w/\s 在 ICU 是 Unicode 语义（\w 含字母类、\s 含 \p{Z}），ECMA 是
+ *     ASCII 集合；
+ *   - ICU 的 `$` 允许匹配末尾换行前，ECMA 不带 multiline 时只认输入结尾；
+ *   - \A \Z \z \G \R \X \Q \E \h 在 ICU 是专有构造，ECMA 里是 identity
+ *     escape（按字面字母）；\v 在 ECMA 是 0x0B；
+ *   - \cX 只对 ASCII 字母成立，其余按字面 \c 处理。
+ * \p{...} 等 ICU 原生构造原样保留。
+ *
+ * 类外写成子模式（[0-9]、[^0-9]），类内写成集合成员/区间（0-9、\x{..}）：
+ * 同一转义在两种上下文里的合法展开不同。反斜杠转义成对跳过，`\\d` 不会被
+ * 当成字符类。
+ */
+constexpr const char* kEcmaDigit = "0-9";
+constexpr const char* kEcmaWord = "A-Za-z0-9_";
+constexpr const char* kEcmaSpace =
+    "\\t\\n\\x{0B}\\f\\r \\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}";
+constexpr const char* kEcmaNotDigit = "\\x{0}-\\x{2F}\\x{3A}-\\x{10FFFF}";
+constexpr const char* kEcmaNotWord = "\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{5E}\\x{60}\\x{7B}-\\x{10FFFF}";
+constexpr const char* kEcmaNotSpace = "\\x{0}-\\x{8}\\x{E}-\\x{1F}\\x{21}-\\x{9F}\\x{A1}-\\x{167F}\\x{1681}-\\x{1FFF}"
+                                      "\\x{200B}-\\x{2027}\\x{202A}-\\x{202E}\\x{2030}-\\x{205E}\\x{2060}-\\x{2FFF}"
+                                      "\\x{3001}-\\x{FEFE}\\x{FF00}-\\x{10FFFF}";
+
+void AppendClassMember(const char* members, bool in_class, std::string* out)
+{
+    if (in_class) {
+        out->append(members);
+        return;
+    }
+    out->push_back('[');
+    out->append(members);
+    out->push_back(']');
+}
+
+/**
+ * \cX（X 为 ASCII 字母）：控制字符 = 字母编码 & 0x1F。
+ */
+void AppendControlEscape(char letter, bool in_class, std::string* out)
+{
+    if (letter == '_') {
+        AppendClassMember("\\x{1F}", in_class, out);
+        return;
+    }
+    const char upper = (letter >= 'a' && letter <= 'z') ? static_cast<char>(letter - 'a' + 'A') : letter;
+    const int code = upper - 'A' + 1;
+    std::string escaped = "\\x{";
+    escaped += std::to_string(code);
+    escaped += '}';
+    AppendClassMember(escaped.c_str(), in_class, out);
+}
+
+/**
+ * ECMA identity escape：ICU 会把这些字母当成专有构造，按字面输出该字母。
+ */
+bool IsEcmaIdentityEscape(char letter)
+{
+    switch (letter) {
+    case 'A':
+    case 'Z':
+    case 'z':
+    case 'G':
+    case 'R':
+    case 'X':
+    case 'Q':
+    case 'E':
+    case 'h':
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsAsciiLetter(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool IsEcmaControlEscapeChar(char c)
+{
+    return IsAsciiLetter(c) || c == '_';
+}
+
+void TranslateEcmaClasses(std::string_view in, std::string* out)
+{
+    out->clear();
+    out->reserve(in.size() * 2);
+    bool in_class = false;
+    bool class_head = false;
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const char c = in[i];
+        if (c == '\\' && i + 1 < in.size()) {
+            const char next = in[i + 1];
+            switch (next) {
+            case 'd':
+                AppendClassMember(kEcmaDigit, in_class, out);
+                class_head = false;
+                ++i;
+                continue;
+            case 'D':
+                AppendClassMember(kEcmaNotDigit, in_class, out);
+                class_head = false;
+                ++i;
+                continue;
+            case 'w':
+                AppendClassMember(kEcmaWord, in_class, out);
+                class_head = false;
+                ++i;
+                continue;
+            case 'W':
+                AppendClassMember(kEcmaNotWord, in_class, out);
+                class_head = false;
+                ++i;
+                continue;
+            case 's':
+                AppendClassMember(kEcmaSpace, in_class, out);
+                class_head = false;
+                ++i;
+                continue;
+            case 'S':
+                AppendClassMember(kEcmaNotSpace, in_class, out);
+                class_head = false;
+                ++i;
+                continue;
+            case 'v':
+                AppendClassMember("\\x{0B}", in_class, out);
+                class_head = false;
+                ++i;
+                continue;
+            case 'c':
+                if (i + 2 < in.size() && IsEcmaControlEscapeChar(in[i + 2])) {
+                    AppendControlEscape(in[i + 2], in_class, out);
+                    class_head = false;
+                    i += 2;
+                    continue;
+                }
+
+                /**
+                 * 非字母：ECMA 按字面 `\c` 处理，且不消费后续字符——否则多字节
+                 * 字符会被截断，ToUtf16 失败后退回字节语义。
+                 */
+                out->append("\\\\c");
+                class_head = false;
+                ++i;
+                continue;
+            default:
+                if (IsEcmaIdentityEscape(next)) {
+                    out->push_back(next);
+                    class_head = false;
+                    ++i;
+                    continue;
+                }
+                break;
+            }
+            out->push_back(c);
+            out->push_back(next);
+            ++i;
+            class_head = false;
+            continue;
+        }
+        if (c == '[' && !in_class) {
+            in_class = true;
+            class_head = true;
+            out->push_back(c);
+            continue;
+        }
+        if (in_class && c == ']' && !class_head) {
+            in_class = false;
+            out->push_back(c);
+            continue;
+        }
+        if (in_class && class_head && c == '^') {
+            out->push_back(c);
+            continue;
+        }
+        if (!in_class && c == '^') {
+            out->append("\\A");
+            class_head = false;
+            continue;
+        }
+
+        /**
+         * ICU 的 `$` 会匹配末尾换行之前；ECMA 不带 multiline 时只认输入结尾。
+         */
+        if (!in_class && c == '$') {
+            out->append("\\z");
+            class_head = false;
+            continue;
+        }
+        class_head = false;
+        out->push_back(c);
+    }
+}
+
 bool TryCompileIcu(std::string_view utf8, const char** err_name)
 {
+    std::string ecma;
+    TranslateEcmaClasses(utf8, &ecma);
     std::u16string pat;
-    if (!ToUtf16(utf8, &pat, err_name))
+    if (!ToUtf16(ecma, &pat, err_name))
         return false;
 
     /**
@@ -160,8 +360,10 @@ public:
     explicit IcuPattern(std::string utf8)
         : utf8_(std::move(utf8))
     {
+        std::string ecma;
+        TranslateEcmaClasses(utf8_, &ecma);
         const char* err = nullptr;
-        if (!ToUtf16(utf8_, &u16_, &err) || !IcuLenOk(u16_.size()))
+        if (!ToUtf16(ecma, &u16_, &err) || !IcuLenOk(u16_.size()))
             Throw(err ? err : kIcuLenErr);
     }
 
@@ -233,7 +435,8 @@ private:
 };
 
 /**
- * std::regex（ECMAScript）可编译的 pattern 保留 jsoncons 原生路径。
+ * ICU 拒收该 pattern 时的回退判定：std::regex（ECMAScript）仍能编译就交回
+ * jsoncons 原生路径（字节语义），不因本层改判为 compile 失败。
  */
 bool StdRegexCompiles(std::string_view p)
 {
@@ -393,6 +596,14 @@ struct Walk {
      * AP 需整体重定位到 obligation 执行。
      */
     std::set<std::string> relocated_pp_nodes;
+
+    /*
+     * patternProperties 是否重定位。unevaluatedProperties/unevaluatedItems 依赖
+     * jsoncons 自己的「已求值键」标注：键被重定位后 jsoncons 看不到 PP 覆盖，
+     * unevaluated* 会把被 PP 匹配的键当未求值而误拒。文档内出现这两个关键词时
+     * 整体保留原生 PP 路径（键名回到字节语义），不靠猜测标注边界。
+     */
+    bool relocate_pp = true;
     long nodes = 0;
 };
 
@@ -469,6 +680,58 @@ void PrescanExclusions(const jsoncons::json& node, const std::string& spath, Wal
     }
 }
 
+/**
+ * patternProperties 重定位：key pattern 与子 schema 都交本文件按 UTF-16 求值。
+ *
+ * 子 schema 必须能独立编译（内部 ref 不得依赖外层文档），否则本次重定位整体
+ * 撤销——patterns/obligations/待回填 guard/排除集回到调用前状态，不留下只重定位
+ * key 却不执行子 schema 的半状态（那会让排除集指向已撤销的 pattern 下标）；调用
+ * 方随即回退 jsoncons 原生路径，行为与改动前一致。
+ *
+ * key pattern 的下标在推进子 schema 之前取定并回传：子 schema 的变换会继续向
+ * w->patterns 追加（同层排除预扫、嵌套重定位），事后按 size()-1 取会绑到别人。
+ */
+bool TryRelocatePatternProps(
+    const std::string& pk,
+    const jsoncons::json& sub,
+    int depth,
+    const std::string& spath,
+    Walk* w,
+    std::size_t* pattern_out,
+    std::shared_ptr<const SchemaValidator::Impl>* out)
+{
+    const std::size_t patterns0 = w->patterns.size();
+    const std::size_t obligations0 = w->obligations.size();
+    const std::size_t pending0 = w->pending_addprops.size();
+    const std::size_t guards0 = w->deferred_guards.size();
+    auto excl0 = w->excl;
+    auto relocated_pp0 = w->relocated_pp_nodes;
+    auto rollback = [&] {
+        w->patterns.erase(w->patterns.begin() + static_cast<std::ptrdiff_t>(patterns0), w->patterns.end());
+        w->obligations.erase(w->obligations.begin() + static_cast<std::ptrdiff_t>(obligations0), w->obligations.end());
+        w->pending_addprops.erase(
+            w->pending_addprops.begin() + static_cast<std::ptrdiff_t>(pending0), w->pending_addprops.end());
+        w->deferred_guards.erase(
+            w->deferred_guards.begin() + static_cast<std::ptrdiff_t>(guards0), w->deferred_guards.end());
+        w->excl = std::move(excl0);
+        w->relocated_pp_nodes = std::move(relocated_pp0);
+    };
+
+    w->patterns.emplace_back(pk);
+    *pattern_out = w->patterns.size() - 1;
+    try {
+        const jsoncons::json sub_t = TransformNode(sub, {}, false, depth + 1, spath + "/patternProperties/__sub", w);
+        *out = CompileDoc(sub_t, *w->opt);
+    } catch (const ResolverRejected&) {
+        rollback();
+        return false;
+    } catch (const jsoncons::jsonschema::schema_error&) {
+        rollback();
+        return false;
+    }
+    return true;
+}
+
 jsoncons::json TransformNode(
     const jsoncons::json& node,
     std::vector<PlanStep> plan,
@@ -504,29 +767,38 @@ jsoncons::json TransformNode(
                  */
                 }
                 const std::string pat(val.as_string());
+                const char* err = nullptr;
+                const bool icu_ok = TryCompileIcu(pat, &err);
+
+                /**
+                 * 实例位置一律由本文件按 UTF-16 求值：jsoncons 原生 pattern 走
+                 * std::regex<char>，多字节实例（中文、emoji）按字节判长，`.`、
+                 * 锚点与量词全部失真。ICU 拒收时退回原生路径，保持既有可编译
+                 * 形态不因本层改判失败。
+                 */
+                if (positional && icu_ok) {
+                    w->patterns.emplace_back(pat);
+                    Obligation ob;
+                    ob.kind = 0;
+                    ob.pattern = w->patterns.size() - 1;
+                    ob.plan = plan;
+                    ob.schema_path = spath + "/pattern";
+                    w->obligations.push_back(std::move(ob));
+
+                    /**
+                     * 关键词重定位，不进入 jsoncons
+                     */
+                    continue;
+                }
                 if (StdRegexCompiles(pat)) {
                     out[key] = val;
                     continue;
                 }
-                const char* err = nullptr;
-                if (!TryCompileIcu(pat, &err))
+                if (!icu_ok)
                     throw BuildError{
                         SchemaErrorCode::RegexInvalid,
                         std::string("invalid regex pattern (icu: ") + (err ? err : "?") + ")"};
-                if (!positional)
-                    throw BuildError{SchemaErrorCode::Unsupported, "icu-only pattern in conditional/ref position"};
-                w->patterns.emplace_back(pat);
-                Obligation ob;
-                ob.kind = 0;
-                ob.pattern = w->patterns.size() - 1;
-                ob.plan = plan;
-                ob.schema_path = spath + "/pattern";
-                w->obligations.push_back(std::move(ob));
-
-                /**
-                 * 关键词重定位，不进入 jsoncons
-                 */
-                continue;
+                throw BuildError{SchemaErrorCode::Unsupported, "icu-only pattern in conditional/ref position"};
             }
 
             if (key == "patternProperties") {
@@ -539,55 +811,57 @@ jsoncons::json TransformNode(
                 for (const auto& pm : val.object_range()) {
                     const std::string pk(pm.key());
                     const jsoncons::json& sub = pm.value();
-                    if (StdRegexCompiles(pk)) {
+                    const char* err = nullptr;
+                    const bool icu_ok = TryCompileIcu(pk, &err);
+                    const bool native_ok = StdRegexCompiles(pk);
+
+                    /*
+                     * 实例位置优先重定位：与 pattern 同一条 UTF-16 求值路径，
+                     * 键名含多字节字符时不再按字节判长。子 schema 无法独立编译
+                     * （内部 ref 依赖外层上下文）时整体回退原生路径，行为与
+                     * 改动前一致。
+                     *
+                     * 文档含 unevaluated* 时整体不重定位（保留 jsoncons 的已求值
+                     * 标注）。该形态下 std::regex 编不过的键只剩两条路：交回
+                     * jsoncons 编译失败，或重定位后被 unevaluated* 误判为未求值。
+                     * 两者都会出错，因此 compile 期显式拒绝（下面单独报错）。
+                     */
+                    std::shared_ptr<const SchemaValidator::Impl> sub_impl;
+                    std::size_t sub_pattern = 0;
+                    if (positional && icu_ok && w->relocate_pp
+                        && TryRelocatePatternProps(pk, sub, depth, spath, w, &sub_pattern, &sub_impl)) {
+                        Obligation ob;
+                        ob.kind = 1;
+                        ob.pattern = sub_pattern;
+                        ob.plan = plan;
+                        ob.schema_path = spath + "/patternProperties";
+                        ob.sub = std::move(sub_impl);
+                        w->obligations.push_back(std::move(ob));
+                        w->excl[spath].first.push_back(sub_pattern);
+
+                        /**
+                         * 本层 additionalProperties 覆盖判定看不到重定位键，
+                         * 该层 AP 由 guard obligation 接手。
+                         */
+                        w->relocated_pp_nodes.insert(spath);
+                        continue;
+                    }
+                    if (native_ok) {
                         kept[pk] =
                             TransformNode(sub, plan, positional, depth + 1, spath + "/patternProperties/" + pk, w);
                         any_kept = true;
                         continue;
                     }
-                    const char* err = nullptr;
-                    if (!TryCompileIcu(pk, &err))
+                    if (!icu_ok)
                         throw BuildError{
                             SchemaErrorCode::RegexInvalid,
                             std::string("invalid patternProperties regex (icu: ") + (err ? err : "?") + ")"};
-                    if (!positional)
+                    if (!w->relocate_pp)
                         throw BuildError{
-                            SchemaErrorCode::Unsupported, "icu-only patternProperties in conditional/ref position"};
-                    w->patterns.emplace_back(pk);
-                    const std::size_t idx = w->patterns.size() - 1;
-
-                    /**
-                     * 子 schema 直接作为独立根编译（无需合成 $ref 包装）：其内部
-                     * ref 依赖外层文档上下文时无法独立解析 → fail-closed Unsupported。
-                     * positional 必须为 false——PP 子 schema 不在 hpp 契约的
-                     * 无条件位置集内；此前空 plan + positional=true + 共享 Walk
-                     * 会把子树内 ICU obligation 按文档根坐标注册到根执行空间
-                     * （直属 icu pattern 静默失效、嵌套 pattern/PP 错位强制于根）。
-                     * positional=false 使子树任意深度的 icu-only pattern/PP 在
-                     * 门禁处抛 Unsupported（fail-closed，不静默）；std::regex 可
-                     * 编译的 pattern 仍保留 jsoncons 原生路径，不受影响。
-                     */
-                    jsoncons::json sub_t =
-                        TransformNode(sub, {}, false, depth + 1, spath + "/patternProperties/__sub", w);
-                    std::shared_ptr<const SchemaValidator::Impl> sub_impl;
-                    try {
-                        sub_impl = CompileDoc(sub_t, *w->opt);
-                    } catch (const ResolverRejected&) {
-                        throw BuildError{
-                            SchemaErrorCode::Unsupported, "patternProperties subschema refs outside itself"};
-                    } catch (const jsoncons::jsonschema::schema_error&) {
-                        throw BuildError{
-                            SchemaErrorCode::Unsupported, "patternProperties subschema not self-contained"};
-                    }
-                    Obligation ob;
-                    ob.kind = 1;
-                    ob.pattern = idx;
-                    ob.plan = plan;
-                    ob.schema_path = spath + "/patternProperties";
-                    ob.sub = std::move(sub_impl);
-                    w->obligations.push_back(std::move(ob));
-                    w->excl[spath].first.push_back(idx);
-                    w->relocated_pp_nodes.insert(spath);
+                            SchemaErrorCode::Unsupported,
+                            "icu-only patternProperties next to unevaluated* (annotation tracking)"};
+                    throw BuildError{
+                        SchemaErrorCode::Unsupported, "icu-only patternProperties in conditional/ref position"};
                 }
                 if (any_kept)
                     out["patternProperties"] = kept;
@@ -939,6 +1213,31 @@ std::shared_ptr<const SchemaValidator::Impl> CompileDoc(const jsoncons::json& do
 }
 
 /**
+ * 文档内是否出现 unevaluatedProperties/unevaluatedItems。
+ *
+ * 只用于决定 patternProperties 是否重定位：这两个关键词的语义依赖 jsoncons
+ * 自身维护的「已求值」标注，重定位会让标注丢键。命中时整体保留原生 PP 路径。
+ * 键名出现在非 schema 位置（如 enum 值）只会让判定偏保守，不影响正确性。
+ */
+bool HasUnevaluatedKeyword(const jsoncons::json& n)
+{
+    if (n.is_array()) {
+        for (const auto& e : n.array_range())
+            if (HasUnevaluatedKeyword(e))
+                return true;
+        return false;
+    }
+    if (!n.is_object())
+        return false;
+    if (n.contains("unevaluatedProperties") || n.contains("unevaluatedItems"))
+        return true;
+    for (const auto& m : n.object_range())
+        if (HasUnevaluatedKeyword(m.value()))
+            return true;
+    return false;
+}
+
+/**
  * ref_base 非空 = guard 编译：doc 为 AP 子 schema 的 allOf 包装，
  * fragment/文档内 $id 的本地 ref 解析基指向外层资源 transformed 文档（jsoncons
  * 对 resolver 返回文档按检索基编译并登记 #/... 指针与 $anchor 目标——与主文档
@@ -952,6 +1251,7 @@ std::shared_ptr<const SchemaValidator::Impl> CompileDocCore(
 {
     Walk w;
     w.opt = &opt;
+    w.relocate_pp = !HasUnevaluatedKeyword(doc);
 
     /**
      * 外层资源检索基由调用方注入（guard 编译时 resolver 的既有 ids
