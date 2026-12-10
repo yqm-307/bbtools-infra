@@ -16,6 +16,7 @@
 | `tests/mongo_async/`、`tests/redis_net/AsyncCompile.*`、`tests/net/consumers/` | 编译门禁/消费面 stub | 随对应模块 |
 | `tests/redis-live/`、`tests/mongo-live/` | live 容器编排脚本（`run.sh` + `compose.yml`） | 手动驱动，注入 `BBT_TEST_REDIS_ADDR` / `BBT_TEST_MONGO_URI` |
 | `tests/resource-prefix/` | 资源前缀拒绝门禁脚本 | 手动驱动 |
+| `tests/interop/` | MCP 跨语言与依赖闭包互操作 harness（独立 consumer 工程 + Python 脚本） | 手动驱动，见 `tests/interop/README.md` |
 | `tests/net/perf/` | 纯 TCP 基准 harness（server/loadgen） | `-DBBT_INFRA_PERF_BENCH=ON` |
 
 ## 测试形态：两套并存，按可执行文件选择
