@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "commit": "240851d0f4f7d1dd6f1ed5163ecbdb0ba75661ed",
+  "base": "7142798901d01b3428083fc16e1e4d1506ced5f5",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-a7be37d2)",
+  "summary": "Schema pattern 候选经独立审查和逐项定向复核，已处理此前发现的执行计划、字符类和边界语义问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "复核确认原生 patternProperties 子树不再继承父级计划；最终两项阻塞（否定空字符类和 ASCII 单词边界测试）已收口。",
+      "evidence": {
+        "reviewer": "Hermes independent reviewer (sa-0-a7be37d2)",
+        "scope": "deleg_fa1b6257：主线至 f11ae14 的审查发现四类回退；deleg_7af4f9a2：复核修正，剩两项阻塞；deleg_424c5a52：定向复核这两项并通过，未重审整包。最终提交只额外补了注释前的空行。"
+      }
+    },
+    {
+      "id": "local-verification",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "Test_mcp_schema、mcp.*、Schema required/optional 对照与 smoke profile 均通过。",
+      "evidence": {
+        "commands": [
+          "build-mcp-176/bbt_infra_mcp/mcp_tests/Test_mcp_schema",
+          "ctest --test-dir build-mcp-176 -j1 --output-on-failure -R '^mcp'",
+          "tests/interop/schema_suite.py <locked-suite> <Schema_probe>",
+          "scripts/ci/run_test_profile.sh --build-dir build-mcp-176-smoke --profile smoke --require-file scripts/ci/required_smoke.txt"
+        ],
+        "results": [
+          "mcp.schema: all checks passed",
+          "mcp.*: 19/19",
+          "required: 1300/1300",
+          "optional/ecmascript-regex.json: 74/74",
+          "optional/non-bmp-regex.json: 12/12",
+          "smoke: 29/29"
+        ]
+      }
+    }
+  ]
+}
