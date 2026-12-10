@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cctype>
 #include <cstdio>
@@ -43,6 +44,7 @@
 #include <functional>
 #include <future>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -429,6 +431,67 @@ struct Peer {
         if (found != std::string::npos)
             pending.erase(0, found + marker.size());
         return out;
+    }
+
+    std::string ReadChunkPayload(std::chrono::milliseconds patience = 3s)
+    {
+        const auto end = std::chrono::steady_clock::now() + patience;
+        const auto fill = [&] {
+            const auto left = end - std::chrono::steady_clock::now();
+            if (left <= 0ms)
+                return false;
+            pollfd pfd{fd, POLLIN, 0};
+            const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
+            if (::poll(&pfd, 1, std::max(1, ms)) != 1)
+                return false;
+            char buf[65536];
+            const auto n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0)
+                return false;
+            pending.append(buf, static_cast<std::size_t>(n));
+            return true;
+        };
+
+        while (pending.size() < 2) {
+            if (!fill())
+                return {};
+        }
+        CHECK(pending.compare(0, 2, "\r\n") == 0);
+        if (pending.compare(0, 2, "\r\n") != 0)
+            return {};
+        pending.erase(0, 2);
+
+        for (;;) {
+            const auto line_end = pending.find("\r\n");
+            if (line_end == std::string::npos) {
+                if (!fill())
+                    return {};
+                continue;
+            }
+            const std::string size_line = pending.substr(0, line_end);
+            pending.erase(0, line_end + 2);
+            CHECK(!size_line.empty());
+            if (size_line.empty())
+                return {};
+
+            std::size_t payload_size = 0;
+            const auto parsed =
+                std::from_chars(size_line.data(), size_line.data() + size_line.size(), payload_size, 16);
+            CHECK(parsed.ec == std::errc{} && parsed.ptr == size_line.data() + size_line.size());
+            if (parsed.ec != std::errc{} || parsed.ptr != size_line.data() + size_line.size() || payload_size == 0
+                || payload_size > std::numeric_limits<std::size_t>::max() - 2)
+                return {};
+            while (pending.size() < payload_size + 2) {
+                if (!fill())
+                    return {};
+            }
+            CHECK(pending.compare(payload_size, 2, "\r\n") == 0);
+            if (pending.compare(payload_size, 2, "\r\n") != 0)
+                return {};
+            std::string payload = pending.substr(0, payload_size);
+            pending.erase(0, payload_size + 2);
+            return payload;
+        }
     }
 
     bool Eof()
@@ -985,6 +1048,11 @@ void SseSubscription()
         PostModern(host, listen, {{"MCP-Protocol-Version", "2026-07-28"}, {"Mcp-Method", "subscriptions/listen"}}));
 
     /**
+     * 客户端提交完整 POST 后只关闭写端；服务端仍须完成订阅并通过读端交付 SSE。
+     */
+    CHECK(::shutdown(peer.fd, SHUT_WR) == 0);
+
+    /**
      * 头：200 + text/event-stream + chunked + X-Accel-Buffering: no。
      */
     const auto head = peer.ReadUntil("\r\n\r\n");
@@ -1026,8 +1094,8 @@ void SseSubscription()
     /**
      * keepalive：80ms tick → 「: 」注释块到达（不重置流期限）。
      */
-    const auto tick = peer.ReadUntil(":", 3s);
-    CHECK(!tick.empty());
+    const auto tick = peer.ReadChunkPayload(3s);
+    CHECK(tick == ": \n\n");
 
     /**
      * 断连驱动订阅结束：关闭 peer → 后续 PublishResourceChanged 计 0（会话已结束）。
@@ -1037,11 +1105,9 @@ void SseSubscription()
     peer.fd = -1;
     CHECK(WaitUntil(
         [&] {
-            std::size_t delivered = 0;
             const auto r = host.server->PublishResourceChanged("mem://alpha");
-            if (r)
-                delivered = r.value();
-            return delivered == 0;
+            CHECK(r);
+            return r && r.value() == 0;
         },
         5s));
 }
