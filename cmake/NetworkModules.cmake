@@ -1,0 +1,27 @@
+# CTest 先定义 BUILD_TESTING，示例和协议模块据此注册测试。
+include(CTest)
+
+if(BBT_INFRA_NETWORK_ONLY OR BBT_INFRA_NET OR BBT_INFRA_REDIS_NET OR BBT_INFRA_HTTP_NET OR BBT_INFRA_RPC_NET)
+    include("${CMAKE_CURRENT_LIST_DIR}/NetBase.cmake")
+    # 普通模式稍后由 examples/CMakeLists.txt 接入示例。
+    if(BBT_INFRA_NETWORK_ONLY)
+        add_subdirectory(examples/co_net_service)
+        add_subdirectory(examples/ico_connection)
+    endif()
+    if(BUILD_TESTING)
+        add_subdirectory(tests/net)
+    endif()
+endif()
+
+if(BBT_INFRA_REDIS_NET)
+    include("${CMAKE_CURRENT_LIST_DIR}/RedisNet.cmake")
+endif()
+if(BBT_INFRA_HTTP_NET)
+    include("${CMAKE_CURRENT_LIST_DIR}/HttpNet.cmake")
+endif()
+if(BBT_INFRA_RPC_NET)
+    include("${CMAKE_CURRENT_LIST_DIR}/RpcNet.cmake")
+endif()
+if(BBT_INFRA_CONSUL)
+    include("${CMAKE_CURRENT_LIST_DIR}/Consul.cmake")
+endif()
