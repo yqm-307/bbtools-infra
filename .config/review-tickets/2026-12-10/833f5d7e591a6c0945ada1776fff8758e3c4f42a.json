@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "commit": "833f5d7e591a6c0945ada1776fff8758e3c4f42a",
+  "base": "0761ddd6b1066817c4417e64a1961b458aec3e24",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-60c6ee00)",
+  "summary": "Redis 指南与主线公共接口、迁移要求、运行命令和 CI 口径一致，未扩大已验证范围。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "核对公开头、ADR、五个构建目标、CTest 标签与三份 JUnit 的哈希和结果，未发现阻断。",
+      "evidence": {
+        "reviewer": "Hermes independent reviewer (sa-0-60c6ee00)",
+        "scope": "deleg_4d201c72，基线 0761ddd 至候选树 0987774e8c51d9f23cab21839125107745ac6d6b；仅 docs/guides/redis-net.md。非 live 64/64、live 32/32、消费示例 1/1，零失败、零跳过；未验证新分支远端 CI。"
+      }
+    }
+  ]
+}
