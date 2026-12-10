@@ -1,0 +1,121 @@
+# 独立只读设计评审配置（不修改 .config/lint.toml，不接入 commit/push hook 或 CI 门禁）。
+# 用法示例（从仓库根，使用与快照一致的 compile_commands.json）：
+#   python3 -B third-party/bbtools-pub/tools/lint/lint.py \
+#     --root . --config .config/design-review.toml --design \
+#     --baseline origin/main --format diagnostic
+#
+# 说明：
+# - 仅启用当前已固定 third-party/bbtools-pub 兼容且在真实历史回放中低噪的检查项：
+#   2.1 私有头文件边界、2.2 禁止目标边、2.3 收紧转发层、R1 跨文件相似函数、R2 复杂度增量。
+# - design.caller-maintains-owner-state（3.3）在实跑中对本仓 PIMPL（Impl/State）内部访问
+#   命中率偏噪，未列入本配置；因 --check 仅缩小已启用规则范围，如需排查 3.3 需在独立或临时
+#   配置的 [design].rules 中显式启用该键。
+# - 不作为提交阻断门禁；缺少 compile_commands.json 或头文件未入 CDB 时保留 uncovered 缺口，
+#   不能把 uncovered 解释为通过。
+schema_version = 2
+timeout_seconds = 180
+
+[scope]
+exclude = [
+  "third-party/*",
+  "build/*",
+  "build-*/*",
+  ".worktrees/*",
+  ".ci-work/*",
+  "proto/*",
+  "*.pb.h",
+  "*.pb.cc",
+  "tests/*",
+  "examples/*",
+]
+
+[design]
+rules = [
+  "design.private-header-boundary",
+  "design.forbidden-target-edge",
+  "design.forwarding-layer",
+  "design.similar-functions",
+  "design.complexity-delta",
+]
+manual = []
+cdb = "build/compile_commands.json"
+
+[design."design.private-header-boundary"]
+private = ["bbt/infra/*/detail/*"]
+allow = []
+
+[design."design.private-header-boundary".targets]
+"bbt/infra/CloseOptions.hpp" = "infra_common"
+"bbt/infra/Codec.*" = "infra_common"
+"bbt/infra/ICoNetwork.hpp" = "infra_common"
+"bbt/infra/ICoObject.hpp" = "infra_common"
+"bbt/infra/NetworkTypes.*" = "infra_common"
+"bbt/infra/Result.*" = "infra_common"
+"bbt/infra/ValueCodec.hpp" = "infra_common"
+"bbt/infra/__TResult.hpp" = "infra_common"
+"bbt/infra/detail/BoostJson.cc" = "infra_common"
+"bbt/infra/detail/CloseWait.hpp" = "infra_common"
+"bbt/infra/detail/__TCloseWait.hpp" = "infra_common"
+"bbt/infra/NetError.*" = "infra_net"
+"bbt/infra/detail/DialAccess.hpp" = "infra_net"
+"bbt/infra/debug/*" = "infra_debug"
+"bbt/infra/net/*" = "infra_net"
+"bbt/infra/http/*" = "infra_http"
+"bbt/infra/redis/*" = "infra_redis"
+"bbt/infra/rpc/*" = "infra_rpc"
+"bbt/infra/mongo/*" = "infra_mongo"
+"bbt/infra/consul/*" = "infra_consul"
+"bbt/infra/mcp/*" = "infra_mcp"
+"bbt/infra/config/*" = "infra_config"
+
+[design."design.forbidden-target-edge".graph]
+forbidden = [
+  ["infra_common", "infra_net"],
+  ["infra_common", "infra_http"],
+  ["infra_common", "infra_redis"],
+  ["infra_common", "infra_rpc"],
+  ["infra_common", "infra_mongo"],
+  ["infra_common", "infra_consul"],
+  ["infra_common", "infra_mcp"],
+  ["infra_net", "infra_http"],
+  ["infra_net", "infra_redis"],
+  ["infra_net", "infra_rpc"],
+  ["infra_net", "infra_mongo"],
+  ["infra_net", "infra_consul"],
+  ["infra_net", "infra_mcp"],
+  ["infra_http", "infra_rpc"],
+  ["infra_http", "infra_redis"],
+  ["infra_http", "infra_mongo"],
+  ["infra_redis", "infra_rpc"],
+  ["infra_redis", "infra_http"],
+  ["infra_rpc", "infra_http"],
+  ["infra_rpc", "infra_redis"],
+  ["infra_consul", "infra_rpc"],
+  ["infra_consul", "infra_redis"],
+  ["infra_consul", "infra_mongo"],
+]
+assembly = []
+
+[design."design.forbidden-target-edge".graph.targets]
+"bbt/infra/CloseOptions.hpp" = "infra_common"
+"bbt/infra/Codec.*" = "infra_common"
+"bbt/infra/ICoNetwork.hpp" = "infra_common"
+"bbt/infra/ICoObject.hpp" = "infra_common"
+"bbt/infra/NetworkTypes.*" = "infra_common"
+"bbt/infra/Result.*" = "infra_common"
+"bbt/infra/ValueCodec.hpp" = "infra_common"
+"bbt/infra/__TResult.hpp" = "infra_common"
+"bbt/infra/detail/BoostJson.cc" = "infra_common"
+"bbt/infra/detail/CloseWait.hpp" = "infra_common"
+"bbt/infra/detail/__TCloseWait.hpp" = "infra_common"
+"bbt/infra/NetError.*" = "infra_net"
+"bbt/infra/detail/DialAccess.hpp" = "infra_net"
+"bbt/infra/debug/*" = "infra_debug"
+"bbt/infra/net/*" = "infra_net"
+"bbt/infra/http/*" = "infra_http"
+"bbt/infra/redis/*" = "infra_redis"
+"bbt/infra/rpc/*" = "infra_rpc"
+"bbt/infra/mongo/*" = "infra_mongo"
+"bbt/infra/consul/*" = "infra_consul"
+"bbt/infra/mcp/*" = "infra_mcp"
+"bbt/infra/config/*" = "infra_config"
