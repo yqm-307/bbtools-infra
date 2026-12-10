@@ -1105,7 +1105,23 @@ int main()
             {R"({"type":"string","pattern":"^\\A$"})", "\"B\"", false},
 
             /**
-             * \c 后接非字母按字面 `\c` 处理，不吃掉后续字符
+             * ECMA identity escape 与字符类内退格
+             */
+            {R"({"type":"string","pattern":"^\\a$"})", "\"a\"", true},
+            {R"({"type":"string","pattern":"^\\e$"})", "\"e\"", true},
+            {R"({"type":"string","pattern":"^[\\b]$"})", "\"\\u0008\"", true},
+            {R"({"type":"string","pattern":"^[\\b]$"})", "\"b\"", false},
+
+            /**
+             * \\b/\\B 只按 ASCII word 集求边界，不跟随 ICU Unicode word 语义
+             */
+            {R"({"type":"string","pattern":"^\\bfoo$"})", "\"foo\"", true},
+            {R"({"type":"string","pattern":"^\u00E9\\bfoo$"})", "\"\\u00E9foo\"", true},
+            {R"({"type":"string","pattern":"^\u00E9\\Bfoo$"})", "\"\\u00E9foo\"", false},
+            {R"({"type":"string","pattern":"^x\\Bfoo$"})", "\"xfoo\"", true},
+
+            /**
+             * \\c 后接非字母按字面 `\\c` 处理，不吃掉后续字符
              */
             {R"({"type":"string","pattern":"^\\c1$"})", "\"\\\\c1\"", true},
             {R"({"type":"string","pattern":"^\\c1$"})", "\"c\"", false},
@@ -1120,7 +1136,16 @@ int main()
             {R"({"type":"string","pattern":"^[\\cC]\\d$"})", "\"\\u00035\"", true},
 
             /**
-             * \c_ 在 ECMA Annex B 是 0x1F
+             * 否定类的 `^` 是类首标记，但后续 `^`/`]` 仍按 ECMA 语义解析
+             */
+            {R"({"type":"string","pattern":"^[^^]\\d$"})", "\"#7\"", true},
+            {R"({"type":"string","pattern":"^[^^]\\d$"})", "\"^7\"", false},
+            {R"({"type":"string","pattern":"^[^]$"})", "\"a\"", true},
+            {R"({"type":"string","pattern":"^[^]$"})", "\"]\"", true},
+            {R"({"type":"string","pattern":"^[^]$"})", "\"\\u00E9\"", true},
+
+            /**
+             * \\c_ 在 ECMA Annex B 是 0x1F
              */
             {R"({"type":"string","pattern":"^\\c_$"})", "\"\\u001f\"", true},
             {R"({"type":"string","pattern":"^\\c_$"})", "\"_\"", false},
@@ -1189,6 +1214,42 @@ int main()
                 &err));
         CHECK(v.Validate(V("{\"foo\":{\"bar\":1}}"), &err).ok);
         CHECK(!v.Validate(V("{\"foo\":{\"bar\":\"s\"}}"), &err).ok);
+    }
+
+    /**
+     * native patternProperties 子树不能继承外层 plan：否则子 schema 的 ICU-only
+     * pattern 会被注册成针对根值的 obligation，约束被静默放过。
+     */
+    {
+        sc::SchemaValidator v;
+        sc::SchemaError err;
+        CHECK(!sc::SchemaValidator::Compile(
+            V("{\"$defs\":{\"t\":{\"type\":\"string\"}},"
+              "\"patternProperties\":{\"^k$\":{\"pattern\":\"^\\\\p{Letter}+$\","
+              "\"anyOf\":[{\"$ref\":\"#/$defs/t\"}]}}}"),
+            sc::SchemaOptions{},
+            &v,
+            &err));
+        CHECK(err.code == sc::SchemaErrorCode::Unsupported);
+    }
+
+    /**
+     * native patternProperties 子树中的原生 pattern 仍须作用在匹配键的值上，
+     * 不能错位到根节点；unevaluatedProperties 继续由 jsoncons 维护注解。
+     */
+    {
+        sc::SchemaValidator v;
+        sc::SchemaError err;
+        CHECK(
+            sc::SchemaValidator::Compile(
+                V("{\"patternProperties\":{\"^k$\":{\"properties\":{"
+                  "\"a\":{\"pattern\":\"^zz$\"}}}},"
+                  "\"unevaluatedProperties\":false}"),
+                sc::SchemaOptions{},
+                &v,
+                &err));
+        CHECK(!v.Validate(V("{\"k\":{\"a\":\"notzz\"}}"), &err).ok);
+        CHECK(v.Validate(V("{\"k\":{\"a\":\"zz\"}}"), &err).ok);
     }
 
     /**

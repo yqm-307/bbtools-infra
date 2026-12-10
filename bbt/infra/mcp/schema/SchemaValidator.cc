@@ -155,6 +155,9 @@ constexpr const char* kEcmaNotWord = "\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{5
 constexpr const char* kEcmaNotSpace = "\\x{0}-\\x{8}\\x{E}-\\x{1F}\\x{21}-\\x{9F}\\x{A1}-\\x{167F}\\x{1681}-\\x{1FFF}"
                                       "\\x{200B}-\\x{2027}\\x{202A}-\\x{202E}\\x{2030}-\\x{205E}\\x{2060}-\\x{2FFF}"
                                       "\\x{3001}-\\x{FEFE}\\x{FF00}-\\x{10FFFF}";
+constexpr const char* kEcmaAnyChar = "[\\x{0}-\\x{10FFFF}]";
+constexpr const char* kEcmaWordBoundary = "(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))";
+constexpr const char* kEcmaNotWordBoundary = "(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))";
 
 void AppendClassMember(const char* members, bool in_class, std::string* out)
 {
@@ -199,6 +202,8 @@ bool IsEcmaIdentityEscape(char letter)
     case 'Q':
     case 'E':
     case 'h':
+    case 'a':
+    case 'e':
         return true;
     default:
         return false;
@@ -261,6 +266,24 @@ void TranslateEcmaClasses(std::string_view in, std::string* out)
                 class_head = false;
                 ++i;
                 continue;
+            case 'b':
+                if (in_class) {
+                    AppendClassMember("\\x{8}", true, out);
+                } else {
+                    out->append(kEcmaWordBoundary);
+                }
+                class_head = false;
+                ++i;
+                continue;
+            case 'B':
+                if (in_class) {
+                    AppendClassMember("B", true, out);
+                } else {
+                    out->append(kEcmaNotWordBoundary);
+                }
+                class_head = false;
+                ++i;
+                continue;
             case 'c':
                 if (i + 2 < in.size() && IsEcmaControlEscapeChar(in[i + 2])) {
                     AppendControlEscape(in[i + 2], in_class, out);
@@ -292,6 +315,12 @@ void TranslateEcmaClasses(std::string_view in, std::string* out)
             class_head = false;
             continue;
         }
+        if (!in_class && c == '[' && i + 2 < in.size() && in[i + 1] == '^' && in[i + 2] == ']') {
+            out->append(kEcmaAnyChar);
+            i += 2;
+            class_head = false;
+            continue;
+        }
         if (c == '[' && !in_class) {
             in_class = true;
             class_head = true;
@@ -305,6 +334,7 @@ void TranslateEcmaClasses(std::string_view in, std::string* out)
         }
         if (in_class && class_head && c == '^') {
             out->push_back(c);
+            class_head = false;
             continue;
         }
         if (!in_class && c == '^') {
@@ -847,8 +877,13 @@ jsoncons::json TransformNode(
                         continue;
                     }
                     if (native_ok) {
-                        kept[pk] =
-                            TransformNode(sub, plan, positional, depth + 1, spath + "/patternProperties/" + pk, w);
+
+                        /**
+                         * jsoncons owns the native PP subtree. Do not reuse the outer
+                         * instance plan: an ICU-only pattern below this subtree must
+                         * fail closed, not become an obligation against the outer value.
+                         */
+                        kept[pk] = TransformNode(sub, {}, false, depth + 1, spath + "/patternProperties/" + pk, w);
                         any_kept = true;
                         continue;
                     }
