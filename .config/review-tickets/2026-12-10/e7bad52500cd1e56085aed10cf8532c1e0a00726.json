@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "commit": "e7bad52500cd1e56085aed10cf8532c1e0a00726",
+  "base": "57b0ce6aa28a0728ecaac4b48ceb44d6c8fa9654",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-b4fdfdc1; previous full-diff review sa-0-aee7dfeb)",
+  "summary": "完整差异审查确认半关闭后的订阅交付和完全断连的清理断言；最终定向复核确认分块终止符阻断项已解决，无新增阻断。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "复核完整 POST 后仅关闭写端、同连接接收实际发布的事件、严格识别心跳分块，以及完全断连后只接受发布成功且投递数为零。",
+      "evidence": {
+        "reviewer": "Hermes independent reviewer (sa-0-b4fdfdc1; sa-0-aee7dfeb)",
+        "scope": "相对 57b0ce6 仅改 tests/mcp/Test_mcp_http_transport.cc。deleg_924f844c 完整审查候选 a3ea89e1 并指出前一分块 CRLF 假阳性；deleg_4c9c6d4c 对最终树 fc5808a91f3b3bf3837d6248399b48c14483822f 定向放行并核对本地证据。SSE 重复 20/20、MCP 专项 11/11、HTTP/TLS 直接耦合 5/5、冒烟 29/29，零失败零跳过。"
+      }
+    }
+  ]
+}
