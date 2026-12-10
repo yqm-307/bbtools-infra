@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "commit": "0a9bcaa00ca3a974ee33703053b46e6ed1163263",
+  "base": "e6910d257155ecd3d546feee2f55401001757969",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-a0823683)",
+  "summary": "版本字符串由局部对象持有至头校验结束，现有拒绝条件和分派顺序不变。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立核对临时值及邻近视图的所有权、头校验行为和本地回归证据，未发现阻断。",
+      "evidence": {
+        "reviewer": "Hermes independent reviewer (sa-0-a0823683)",
+        "scope": "deleg_0bd8f303：相对 e6910d2，候选树 0744dfa422f6b04fe129d70b00e37a9a37df89c2 仅改 HeaderGate 的局部字符串类型。MCP 11/11、HTTP/TLS 耦合 5/5、冒烟 29/29，无失败或跳过；基线常规用例也通过，不宣称由红转绿。未验证远端 CI、sanitizer、live 或全量。"
+      }
+    }
+  ]
+}
