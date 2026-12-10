@@ -866,7 +866,7 @@ struct McpHttpTransport::Impl {
         const auto name_header = SingleHeader(request, kHeaderName);
 
         if (modern) {
-            std::string_view envelope_version;
+            std::string envelope_version;
             {
                 if (parsed->params && parsed->params->IsObject()) {
                     auto meta = parsed->params->Find("_meta");
