@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "commit": "ba4a09a71bfac9dd2661f8122dfc88d8240813b0",
+  "base": "13aec89beadd8063ab30d1fa3f0525382c6c9615",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-d0ed7f85)",
+  "summary": "两种构建模式共用网络模块注册，保留既有入口、依赖闭包和测试开关行为。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立核验 CMake 接入顺序、依赖闭包、消费示例及 BUILD_TESTING 语义，逐组对照六组目标与测试注册，并回读四份本地用例实跑结果。",
+      "evidence": {
+        "reviewer": "Hermes independent reviewer (sa-0-d0ed7f85)",
+        "scope": "deleg_b5106315：对照基线 13aec89，确认候选树 0e5bfef0fc49a502374cda2b2935215ceca75d0e 仅变更三个 CMake 文件。普通模式冒烟 30/30、直接耦合 31/31；严格模式冒烟 25/25、直接耦合 29/29。零失败、零跳过；未验证远端 CI、live 或全量回归。"
+      }
+    }
+  ]
+}
