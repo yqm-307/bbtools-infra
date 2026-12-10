@@ -16,11 +16,17 @@
  *   - draft 2020-12：编译前按官方完整 metaschema（内嵌 bundle，进程级编译
  *     一次的 const validator）做全文校验（失败 InvalidSchema 脱敏）；
  *     再由 jsoncons 编译（结构非法即拒）。
- *   - pattern/patternProperties：std::regex 可编译的保持 jsoncons 原生路径；
- *     std::regex 拒绝而 ICU 接受者（如 \\p{...}）重定位到本 adapter 的 ICU
- *     私有实现，仅覆盖无条件位置（root/properties/items/prefixItems/
- *     additionalProperties/allOf）；条件或 $ref/$defs 位置需要 ICU 的 pattern
- *     在 compile 期拒绝（Unsupported，不静默跳过）。
+ *   - pattern/patternProperties 按 ECMA-262 在码点空间求值：无条件位置
+ *     （root/properties/items/prefixItems/additionalProperties/allOf）一律由本
+ *     adapter 的 ICU 实现执行，并把 ICU 与 ECMA 的差异显式对齐——\\d/\\D/\\w/
+ *     \\W/\\s/\\S/\\cX 换成 ECMA 集合，`^`/`$` 收到输入首尾，ICU 专有转义
+ *     （\\A/\\Z/\\h/\\v 等）按 ECMA 解释。jsoncons 原生路径走
+ *     std::regex<char>，多字节实例会被按字节判长。ICU 拒收或 patternProperties
+ *     子 schema 无法独立编译时退回原生路径；条件或 $ref/$defs 位置仍需 ICU
+ *     语义的 pattern 在 compile 期拒绝（Unsupported，不静默跳过）。文档含
+ *     unevaluatedProperties/unevaluatedItems 时 patternProperties 保留原生路径
+ *     （该关键词依赖 jsoncons 的已求值标注），此形态下 std::regex 编不过的键
+ *     也在 compile 期拒绝。
  *   - 线程安全：compiled 实例不可变；ICU C 句柄非线程安全，因此每次匹配从
  *     不可变 pattern 文本重新 open（per-call 隔离），无共享可变句柄。
  *   - 脱敏：ValidationIssue 只含 keyword 与路径，不回显 schema/实例值；ICU

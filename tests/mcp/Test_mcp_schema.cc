@@ -1030,6 +1030,246 @@ int main()
         CHECK(!v2.Validate(V("{\"zz\":2}"), &err).ok);
     }
 
+    /**
+     * ECMA-262 pattern 语义：pattern 在码点空间求值，字符类按 ECMA 定义。
+     * 多字节实例（中文、emoji）曾按 UTF-8 字节判长而整类失真。
+     */
+    {
+        struct PatternCase {
+            const char* schema;
+            const char* instance;
+            bool valid;
+        };
+
+        const PatternCase cases[] = {
+
+            /**
+             * "." 匹配一个码点（π 为 2 字节，不得当成 2 个字符）
+             */
+            {R"({"type":"string","pattern":"^.$"})", "\"\xCF\x80\"", true},
+            {R"({"type":"string","pattern":"^.$"})", "\"ab\"", false},
+
+            /**
+             * \s 取 ECMA 空白集合（含 NBSP 与 ZWNBSP），\S 是其补集
+             */
+            {R"({"type":"string","pattern":"^\\s$"})", "\"\\u00a0\"", true},
+            {R"({"type":"string","pattern":"^\\s$"})", "\"\\ufeff\"", true},
+            {R"({"type":"string","pattern":"^\\s$"})", "\"a\"", false},
+            {R"({"type":"string","pattern":"^\\S$"})", "\"\u2013\"", true},
+            {R"({"type":"string","pattern":"^\\S$"})", "\"\\u00a0\"", false},
+
+            /**
+             * \d/\D/\w/\W 是 ASCII 类，不随 Unicode 属性扩张
+             */
+            {R"({"type":"string","pattern":"^\\d$"})", "\"7\"", true},
+            {R"({"type":"string","pattern":"^\\d$"})", "\"\\u09ea\"", false},
+            {R"({"type":"string","pattern":"^\\D$"})", "\"\\u07c0\"", true},
+            {R"({"type":"string","pattern":"^\\D$"})", "\"7\"", false},
+            {R"({"type":"string","pattern":"^\\w$"})", "\"A\"", true},
+            {R"({"type":"string","pattern":"^\\w$"})", "\"\xC3\xA9\"", false},
+            {R"({"type":"string","pattern":"^\\W$"})", "\"\xC3\xA9\"", true},
+            {R"({"type":"string","pattern":"^\\W$"})", "\"A\"", false},
+
+            /**
+             * 类内同样展开：[\d] 只认 ASCII 数字
+             */
+            {R"({"type":"string","pattern":"^[\\d]$"})", "\"5\"", true},
+            {R"({"type":"string","pattern":"^[\\d]$"})", "\"\\u09ea\"", false},
+
+            /**
+             * \cX 控制转义
+             */
+            {R"({"type":"string","pattern":"^\\cC$"})", "\"\\u0003\"", true},
+            {R"({"type":"string","pattern":"^\\cC$"})", "\"C\"", false},
+
+            /**
+             * 星体平面字符按 UTF-16 代理对求值
+             */
+            {R"({"type":"string","pattern":"^\ud83d\udc32$"})", "\"\xF0\x9F\x90\xB2\"", true},
+            {R"({"type":"string","pattern":"^\ud83d\udc32$"})", "\"\xF0\x9F\x90\xB2\xF0\x9F\x90\xB2\"", false},
+
+            /**
+             * `$` 只认输入结尾：ICU 默认会放过末尾换行
+             */
+            {R"({"type":"string","pattern":"^abc$"})", "\"abc\\n\"", false},
+            {R"({"type":"string","pattern":"^abc$"})", "\"abc\"", true},
+
+            /**
+             * \v 是 0x0B；\h 与 \A 在 ECMA 里是 identity escape（字面字母）
+             */
+            {R"({"type":"string","pattern":"^\\v$"})", "\"\\u000b\"", true},
+            {R"({"type":"string","pattern":"^\\v$"})", "\"\\n\"", false},
+            {R"({"type":"string","pattern":"^\\h$"})", "\"h\"", true},
+            {R"({"type":"string","pattern":"^\\h$"})", "\" \"", false},
+            {R"({"type":"string","pattern":"^\\A$"})", "\"A\"", true},
+            {R"({"type":"string","pattern":"^\\A$"})", "\"B\"", false},
+
+            /**
+             * ECMA identity escape 与字符类内退格
+             */
+            {R"({"type":"string","pattern":"^\\a$"})", "\"a\"", true},
+            {R"({"type":"string","pattern":"^\\e$"})", "\"e\"", true},
+            {R"({"type":"string","pattern":"^[\\b]$"})", "\"\\u0008\"", true},
+            {R"({"type":"string","pattern":"^[\\b]$"})", "\"b\"", false},
+
+            /**
+             * \\b/\\B 只按 ASCII word 集求边界，不跟随 ICU Unicode word 语义
+             */
+            {R"({"type":"string","pattern":"^\\bfoo$"})", "\"foo\"", true},
+            {R"({"type":"string","pattern":"^\u00E9\\bfoo$"})", "\"\\u00E9foo\"", true},
+            {R"({"type":"string","pattern":"^\u00E9\\Bfoo$"})", "\"\\u00E9foo\"", false},
+            {R"({"type":"string","pattern":"^x\\Bfoo$"})", "\"xfoo\"", true},
+
+            /**
+             * \\c 后接非字母按字面 `\\c` 处理，不吃掉后续字符
+             */
+            {R"({"type":"string","pattern":"^\\c1$"})", "\"\\\\c1\"", true},
+            {R"({"type":"string","pattern":"^\\c1$"})", "\"c\"", false},
+
+            /**
+             * 类首是转义时，后面的 `]` 必须还能闭合字符类
+             */
+            {R"({"type":"string","pattern":"^[\\d]\\s$"})", "\"7 \"", true},
+            {R"({"type":"string","pattern":"^[\\d]\\s$"})", "\"77\"", false},
+            {R"({"type":"string","pattern":"^[\\w]+\\d$"})", "\"12\"", true},
+            {R"({"type":"string","pattern":"^[\\w]+\\d$"})", "\"1x\"", false},
+            {R"({"type":"string","pattern":"^[\\cC]\\d$"})", "\"\\u00035\"", true},
+
+            /**
+             * 否定类的 `^` 是类首标记，但后续 `^`/`]` 仍按 ECMA 语义解析
+             */
+            {R"({"type":"string","pattern":"^[^^]\\d$"})", "\"#7\"", true},
+            {R"({"type":"string","pattern":"^[^^]\\d$"})", "\"^7\"", false},
+            {R"({"type":"string","pattern":"^[^]$"})", "\"a\"", true},
+            {R"({"type":"string","pattern":"^[^]$"})", "\"]\"", true},
+            {R"({"type":"string","pattern":"^[^]$"})", "\"\\u00E9\"", true},
+
+            /**
+             * \\c_ 在 ECMA Annex B 是 0x1F
+             */
+            {R"({"type":"string","pattern":"^\\c_$"})", "\"\\u001f\"", true},
+            {R"({"type":"string","pattern":"^\\c_$"})", "\"_\"", false},
+        };
+        for (const auto& item : cases) {
+            sc::SchemaValidator v;
+            sc::SchemaError err;
+            const bool compiled = sc::SchemaValidator::Compile(V(item.schema), sc::SchemaOptions{}, &v, &err);
+            CHECK(compiled);
+            if (!compiled)
+                continue;
+            const auto r = v.Validate(V(item.instance), &err);
+            const bool same = r.ok == item.valid;
+            CHECK(same);
+            if (!same)
+                std::printf(
+                    "  pattern mismatch: %s vs %s (want %d): %s\n",
+                    item.schema,
+                    item.instance,
+                    item.valid ? 1 : 0,
+                    err.message.c_str());
+        }
+    }
+
+    /**
+     * patternProperties 键名同样按码点求值；本层 unevaluatedProperties 仍须
+     * 看到 PP 覆盖（该关键词存在时 PP 保留原生路径，语义不得回退）。
+     */
+    {
+        sc::SchemaValidator v;
+        sc::SchemaError err;
+        CHECK(
+            sc::SchemaValidator::Compile(
+                V("{\"patternProperties\":{\"^\xF0\x9F\x90\xB2*$\":{\"type\":\"integer\"}},"
+                  "\"unevaluatedProperties\":false}"),
+                sc::SchemaOptions{},
+                &v,
+                &err));
+        CHECK(v.Validate(V("{\"\xF0\x9F\x90\xB2\":1}"), &err).ok);
+        CHECK(!v.Validate(V("{\"\xF0\x9F\x90\xB2\":\"x\"}"), &err).ok);
+
+        sc::SchemaValidator v2;
+        CHECK(
+            sc::SchemaValidator::Compile(
+                V("{\"patternProperties\":{\"^\xF0\x9F\x90\xB2*$\":{\"type\":\"integer\"}}}"),
+                sc::SchemaOptions{},
+                &v2,
+                &err));
+        CHECK(v2.Validate(V("{\"\xF0\x9F\x90\xB2\xF0\x9F\x90\xB2\":1}"), &err).ok);
+        CHECK(!v2.Validate(V("{\"\xF0\x9F\x90\xB2\xF0\x9F\x90\xB2\":\"x\"}"), &err).ok);
+    }
+
+    /**
+     * patternProperties 的键 pattern 必须绑到自己：子 schema 的变换会继续向
+     * pattern 表追加（同层排除预扫、嵌套重定位），键下标如果在推进子 schema 之后
+     * 才取，就会绑到内层 pattern 上，外层键失配、子 schema 静默不执行。
+     */
+    {
+        sc::SchemaValidator v;
+        sc::SchemaError err;
+        CHECK(
+            sc::SchemaValidator::Compile(
+                V("{\"patternProperties\":{\"^foo\":{\"patternProperties\":{\"^bar\":{\"type\":\"integer\"}}}}}"),
+                sc::SchemaOptions{},
+                &v,
+                &err));
+        CHECK(v.Validate(V("{\"foo\":{\"bar\":1}}"), &err).ok);
+        CHECK(!v.Validate(V("{\"foo\":{\"bar\":\"s\"}}"), &err).ok);
+    }
+
+    /**
+     * native patternProperties 子树不能继承外层 plan：否则子 schema 的 ICU-only
+     * pattern 会被注册成针对根值的 obligation，约束被静默放过。
+     */
+    {
+        sc::SchemaValidator v;
+        sc::SchemaError err;
+        CHECK(!sc::SchemaValidator::Compile(
+            V("{\"$defs\":{\"t\":{\"type\":\"string\"}},"
+              "\"patternProperties\":{\"^k$\":{\"pattern\":\"^\\\\p{Letter}+$\","
+              "\"anyOf\":[{\"$ref\":\"#/$defs/t\"}]}}}"),
+            sc::SchemaOptions{},
+            &v,
+            &err));
+        CHECK(err.code == sc::SchemaErrorCode::Unsupported);
+    }
+
+    /**
+     * native patternProperties 子树中的原生 pattern 仍须作用在匹配键的值上，
+     * 不能错位到根节点；unevaluatedProperties 继续由 jsoncons 维护注解。
+     */
+    {
+        sc::SchemaValidator v;
+        sc::SchemaError err;
+        CHECK(
+            sc::SchemaValidator::Compile(
+                V("{\"patternProperties\":{\"^k$\":{\"properties\":{"
+                  "\"a\":{\"pattern\":\"^zz$\"}}}},"
+                  "\"unevaluatedProperties\":false}"),
+                sc::SchemaOptions{},
+                &v,
+                &err));
+        CHECK(!v.Validate(V("{\"k\":{\"a\":\"notzz\"}}"), &err).ok);
+        CHECK(v.Validate(V("{\"k\":{\"a\":\"zz\"}}"), &err).ok);
+    }
+
+    /**
+     * unevaluated* 让 patternProperties 整体保留原生路径（jsoncons 的已求值标注
+     * 不能被搬走）。该形态下 std::regex 编不过的键没有正确落点：交回 jsoncons
+     * 会编译失败，重定位又会被 unevaluated* 误判为未求值——一律 compile 期拒绝，
+     * 不给静默错误结果。
+     */
+    {
+        sc::SchemaValidator v;
+        sc::SchemaError err;
+        CHECK(!sc::SchemaValidator::Compile(
+            V("{\"patternProperties\":{\"^\\\\p{L}+$\":{\"type\":\"integer\"}},"
+              "\"unevaluatedProperties\":false}"),
+            sc::SchemaOptions{},
+            &v,
+            &err));
+        CHECK(err.code == sc::SchemaErrorCode::Unsupported);
+    }
+
     if (g_fail == 0)
         std::printf("mcp.schema: all checks passed\n");
     else
