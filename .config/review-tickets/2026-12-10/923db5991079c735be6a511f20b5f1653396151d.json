@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "commit": "923db5991079c735be6a511f20b5f1653396151d",
+  "base": "7142798901d01b3428083fc16e1e4d1506ced5f5",
+  "result": "pass",
+  "reviewer": "Hermes independent reviewer (sa-0-9c3aa59f)",
+  "summary": "MCP 独立 consumer 与互操作脚本的审查阻塞项已收口；最终定向复核通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "核对公共接入和关闭路径、工具校验断言与可重跑说明。最终复核了六项修正；超时余量和退出码说明还有非阻塞建议。",
+      "evidence": {
+        "reviewer": "Hermes independent reviewer (sa-0-9c3aa59f)",
+        "scope": "deleg_de535807 初审、deleg_a3643121 复审、deleg_07ffe5ad 针对 923db5991079c735be6a511f20b5f1653396151d 定向复核；未修改仓库或重跑完整测试。"
+      }
+    },
+    {
+      "id": "local-verification",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立 consumer 从干净构建目录消费合入正则修复的主线源码；三可执行目标及两公开头检查目标构建通过。",
+      "evidence": {
+        "product_source": "b6051bbdb26c40d6fc1a91df090ae5b56706935b",
+        "scope": "SDK 六场景、stdio EOF 收口、现代 HTTP wire、工具校验边界均通过；三产物无独立 RPC/protobuf/Redis/Mongo 库，ICU 三库来自锁定前缀；Schema 1300/1300、74/74、12/12，MCP 19/19，冒烟 29/29。"
+      }
+    }
+  ]
+}
