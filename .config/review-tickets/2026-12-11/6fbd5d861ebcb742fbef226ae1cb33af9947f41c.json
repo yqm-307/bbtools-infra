@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-11",
+  "commit": "6fbd5d861ebcb742fbef226ae1cb33af9947f41c",
+  "base": "ea0e5d7b652092329fb9c7ef06fd3a06c3b7dd30",
+  "result": "pass",
+  "reviewer": "Hermes reviewer（独立审查）",
+  "summary": "核对完整变更：仅将 bbtools-pub 固定到已合入其 main 的 b902f827，不改变 Git hooks、CI、默认 lint 或 toolkit 指针。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "核对上游提交范围、门禁隔离、试点报告的工具与协程依赖版本；无阻塞问题。",
+      "evidence": {
+        "reviewer": "Hermes reviewer（独立审查）",
+        "scope": "ea0e5d7b652092329fb9c7ef06fd3a06c3b7dd30..6fbd5d861ebcb742fbef226ae1cb33af9947f41c：third-party/bbtools-pub gitlink；核对上游 703a834..b902f827 变更。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
