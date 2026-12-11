@@ -1,0 +1,39 @@
+# HTTP → net 手动评审试点，不接 Git hooks 或 CI。
+# 从干净的仓根运行；COROUTINE_DIR 指向 cmake/coroutine.sha 对应的干净检出。
+# cmake -S . -B build-design -G Ninja -DCMAKE_BUILD_TYPE=Release \
+#   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF \
+#   -DBBT_INFRA_NETWORK_ONLY=ON -DBBT_INFRA_HTTP_NET=ON -DBBT_COROUTINE_SOURCE_DIR="$COROUTINE_DIR" \
+#   -DBBT_COROUTINE_PINNED_SHA="$(cat cmake/coroutine.sha)" -DBBT_REVIEW_SOURCE_SHA:STRING="$(git rev-parse HEAD)"
+# python3 -IB third-party/bbtools-pub/tools/lint/lint.py --root . --config .config/lint-design-suspension.toml \
+#   --design --check design.hidden-suspension --format json
+schema_version = 2
+timeout_seconds = 12
+
+[scope]
+exclude = [".git/*", ".worktrees/*", "third-party/*", "build*/*", "*.pb.h", "*.pb.cc"]
+
+[design]
+rules = ["design.hidden-suspension"]
+cdb = "build-design/compile_commands.json"
+
+[design."design.hidden-suspension"]
+roots = [
+  "bbt/infra/http/Client.cc",
+  "bbt/infra/http/detail/Http11.cc",
+  "bbt/infra/http/detail/Pool.cc",
+  "bbt/infra/net/TcpConnectionHandle.cc",
+]
+boundaries = ["bbt/infra/http/Client.hpp", "bbt/infra/net/IConnection.hpp"]
+coroutine_pin_file = "cmake/coroutine.sha"
+subjects = [
+  "bbt::infra::http::Client::Close",
+  "bbt::infra::http::detail::ConnectionPool::Close",
+  "bbt::infra::http::detail::Http11Connection::ReadResponse",
+  "bbt::infra::http::detail::Http11Connection::WriteRequest",
+  "bbt::infra::net::TcpConnectionHandle::AsyncWrite",
+]
+anchors = [
+  { symbol = "bbt::infra::net::IConnection::CoRead", arity = 1, declaration = "bbt/infra/net/IConnection.hpp:86", contract = "bbt/infra/net/IConnection.hpp:71" },
+  { symbol = "bbt::infra::net::IConnection::CoWrite", arity = 2, declaration = "bbt/infra/net/IConnection.hpp:131", contract = "bbt/infra/net/IConnection.hpp:116" },
+  { symbol = "bbt::infra::detail::WaitCloseSlice", arity = 2, declaration = "bbt/infra/detail/CloseWait.hpp:67", contract = "docs/architecture/close-options-contract.md:15" },
+]
