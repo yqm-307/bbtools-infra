@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-11",
+  "commit": "ddb2c15364c1e7f72ca4d55ce1f97b53e0e22fd3",
+  "base": "7a4f9c88d21c4ee51cb603fe9ee186081d7588e0",
+  "result": "pass",
+  "reviewer": "Hermes reviewer（独立审查）",
+  "summary": "独立审查了手动试点配置；提交仅包含该文件，文件摘要与审查样本一致。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "核对试点入口、翻译单元、边界、挂起锚点、依赖版本及门禁隔离，无阻塞。",
+      "evidence": {
+        "reviewer": "Hermes reviewer（独立审查）",
+        "scope": "7a4f9c88d21c4ee51cb603fe9ee186081d7588e0..ddb2c15364c1e7f72ca4d55ce1f97b53e0e22fd3：仅 .config/lint-design-suspension.toml，已审内容 SHA-256 为 420f9a60003d20d92c99484dba3bb09dd7df6131afd3c88db3bbac4b2945d2d6。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
