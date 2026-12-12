@@ -98,7 +98,7 @@ ctest --test-dir <private-build> -j1 -R '<affected-tests>' --output-on-failure -
 
 重任务启动前检查可用内存与既有任务；一次只运行一个重任务，内存不足则等待或报告阻塞，不靠反复重试、增加 swap 或清空缓存推进。纯文档修改做 `git diff --check`、链接/事实核对和适用审查，无需为文档重跑产品测试。API 文档导出用 `DOCS_OUT=<repo>/build/docs bash scripts/docs/build_docs.sh`（`DOCS_OUT` 必须在 `build/` 或 `build-*/` 下，脚本会先清空它）；格式检查 `bash scripts/ci/check_format.sh`（只读，固定 clang-format 23.1.3）。上述代码块为参数模板，未作为一条完整命令执行。
 
-新增目标或测试须核对 **构建选项 → 实际构建目标 → CTest 注册集合 → 实跑结果 → CI 执行路径**。注册、执行和预期范围须一致，跳过或缺项按验收条件处理并明确列出。没有进入 workflow 的路径，即使已有 CI 全绿也仍是未覆盖；CI 接线变更另行确认，不在文档中宣称已完成。
+新增目标或测试须核对 **构建选项 → 实际构建目标 → CTest 注册集合 → 实跑结果 → CI 执行路径**。注册、执行和预期范围须一致，跳过或缺项按验收条件处理并明确列出。没有进入 workflow 的路径，即使已有 CI 全绿也仍是未覆盖；未进入 workflow 的 CI 接线须随 PR 独立审查并经合入把关，不在文档中宣称已完成。
 
 实际 runner、依赖准备、Redis/Mongo 临时容器及清理方式以现役 workflow/脚本和精确 run 为准，不根据旧镜像印象假定后端存在。通用 CI 方法见 [CI 说明](ci.md)；Redis/Mongo 真实后端 live 编排的边界记录在对应 PR/Issue 验收评论（运行证据不入仓），新 Redis 入口的覆盖边界见[验证边界](redis-net.md#验证边界)。监视客户端 EOF 或退出码不自动等于 job 失败，须回读 run/job 实际结论。
 
@@ -106,7 +106,7 @@ ctest --test-dir <private-build> -j1 -R '<affected-tests>' --output-on-failure -
 
 关键契约、依赖及生命周期变更须由未参与实现者独立审查；不将实现者自测或自述当作审查通过。交付包含实际 build/test/consume 命令、仓库与依赖版本、选集/注册与执行结果、资源清理凭据及未覆盖项；验证强度与改动风险匹配，不重复已落盘且版本未变的证据。
 
-对外变更读回精确对象与 SHA。PR 检查使用 `gh pr checks` 核对当前 head，合并另核 state/mergedAt/merge SHA；本地通过、PR 通过、已合并和消费者切换分别报告。没有新授权不得自行合并/发布或修改 CI、基础设施；不以规则说明替代平台保护。
+对外变更读回精确对象与 SHA。PR 检查使用 `gh pr checks` 核对当前 head，合并另核 state/mergedAt/merge SHA；本地通过、PR 通过、已合并和消费者切换分别报告。未经明确批准不得自行合并 `main`、发布或变更共享基础设施；任务确需修改 CI 配置时可在功能分支内随独立审查与 PR 呈交，合入 `main` 前由用户把关；不以规则说明替代平台保护。
 
 文档使用中文，代码标识符、命令及错误保留原文。README 维护交付状态，模块文档维护当前契约和复现入口，decisions 保存稳定取舍，Issue/PR/Review 留逐次进展与验收。原始日志、构建产物、会话、凭据和私有路径不入仓；不把同一份状态在多处重复维护。未完成支持不得写成已交付事实。
 
