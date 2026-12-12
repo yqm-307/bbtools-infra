@@ -10,14 +10,15 @@ enforce_blocks = true
 # 不开 T302/T304：本仓布局以聚合头（类型/常量集合）与 detail 支撑头为约定，
 # 与两条规则「stem 对应单一类型」的前提不合，启用即整仓误报，登记豁免等于永久关闭。
 [scan]
-rules = ["coroutine-sugar", "T101", "T301", "T401", "T501", "func-naming"]
+rules = ["coroutine-sugar", "nested-type-alias", "await-in-non-async", "blocking-in-coroutine", "async-implementation-style", "type-role", "nested-struct-in-class", "T101", "T301", "T401", "T501", "func-naming"]
 
 # 确定性规则进 hook，默认级别 fatal（首错即停）；error 级会阻断但跑完其余规则统一报告。
+# coroutine-sugar / nested-type-alias / await-in-non-async / blocking-in-coroutine 采用 git-change 仅检本次新增/修改行。
 [commit]
-rules = ["whitespace", "format", "comment-form", "template-layout", "new-root", "third-party-layout", "retired-symbol", "header-implementation"]
+rules = ["whitespace", "format", "comment-form", "template-layout", "new-root", "third-party-layout", "retired-symbol", "coroutine-sugar", "nested-type-alias", "await-in-non-async", "blocking-in-coroutine", "header-implementation"]
 
 [push]
-rules = ["retired-symbol", "header-implementation", "review-ticket", "llm-review", "format", "secrets"]
+rules = ["retired-symbol", "coroutine-sugar", "nested-type-alias", "await-in-non-async", "blocking-in-coroutine", "header-implementation", "review-ticket", "llm-review", "format", "secrets"]
 
 [[retired]]
 path = "*"
@@ -36,6 +37,19 @@ exclude = ["third-party/*", "build/*", "build-*/*", ".worktrees/*", ".ci-work/*"
 binary = "clang-format"
 
 # 退役符号只登记已确认不能重新出现的标识符。
+# 变更行级协程与现代 C++17 护栏：只拦本次新增/修改行，不放大存量；error 级阻断且一次报全。
+[rules.coroutine-sugar]
+level = "error"
+
+[rules.nested-type-alias]
+level = "error"
+
+[rules.await-in-non-async]
+level = "error"
+
+[rules.blocking-in-coroutine]
+level = "error"
+
 # header-implementation 误报率高，只留一行简注。
 [rules.header-implementation]
 level = "notice"
@@ -149,3 +163,53 @@ rule = "coroutine-sugar"
 path = "tests/mcp/Test_mcp_http_transport.cc"
 symbol = "RegistCoroutineTaskOn"
 reason = "测试验证指定 Processer 的取消语义，bbtco 没有 target-Processer 形式"
+
+# 协程执行域豁免：仅覆盖测试夹具宿主线程与已登记的存量示例入口，不放开整个 examples/*。
+[[exclude]]
+rule = "blocking-in-coroutine"
+path = "tests/*"
+symbol = "*"
+reason = "测试夹具宿主线程等待不在协程 worker 路径内"
+
+[[exclude]]
+rule = "await-in-non-async"
+path = "tests/*"
+symbol = "*"
+reason = "测试入口与辅助函数常在受控协程测试体内部执行"
+
+[[exclude]]
+rule = "await-in-non-async"
+path = "examples/mongo_client/main.cc"
+symbol = "Crud"
+reason = "存量示例辅助函数在主协程体中演示调用，后续新增示例须按 R-408 声明 bbt_co_async"
+
+[[exclude]]
+rule = "await-in-non-async"
+path = "examples/mongo_client/main.cc"
+symbol = "SessionAndStream"
+reason = "存量示例辅助函数在主协程体中演示调用，后续新增示例须按 R-408 声明 bbt_co_async"
+
+# 测试与示例结构/语法豁免：夹具、fake、类型萃取与启停装配 struct 不适用生产封装或模板别名评审。
+[[exclude]]
+rule = "nested-type-alias"
+path = "tests/*"
+symbol = "*"
+reason = "测试中的类型萃取断言与夹具表达式允许直接拼写嵌套模板"
+
+[[exclude]]
+rule = "type-role"
+path = "tests/*"
+symbol = "*"
+reason = "测试夹具、fake 与类型萃取 struct 不适用生产封装评审"
+
+[[exclude]]
+rule = "type-role"
+path = "examples/rpc_net/session_main.cc"
+symbol = "Assembly"
+reason = "示例启停装配夹具 struct，不适用生产封装评审"
+
+[[exclude]]
+rule = "nested-struct-in-class"
+path = "tests/*"
+symbol = "*"
+reason = "测试支撑类内嵌记录类型不适用生产 detail/ 拆分评审"
