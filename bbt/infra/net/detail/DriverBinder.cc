@@ -4,6 +4,7 @@
 #include <utility>
 
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/infra/detail/CloseWait.hpp>
 
 namespace bbt::infra::net {
 
@@ -24,10 +25,7 @@ Scheduler* SchedulerInstance()
  */
 bool InOwnerOrManagedDomain()
 {
-    if (bbt::coroutine::GetLocalCoroutineId() != 0) {
-        return true;
-    }
-    return bbt::coroutine::detail::Processer::TryGetLocalProcesser() != nullptr;
+    return bbt::infra::detail::CurrentCloseWaitDomain() != bbt::infra::detail::CloseWaitDomain::NativeHost;
 }
 
 // clang-format off

@@ -436,7 +436,7 @@ public:
 private:
     void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "http client: closed by owner")) noexcept;
 
-    struct State;
+    class State;
     explicit Client(std::shared_ptr<State> state) noexcept;
     std::shared_ptr<State> m_state;
 };

@@ -26,10 +26,11 @@ public:
     void Notify(WaitLane lane);
 
 private:
+    using WeakWaiter = std::weak_ptr<bbt::coroutine::sync::CoWaiter>;
     static constexpr std::size_t kLaneCount = static_cast<std::size_t>(WaitLane::Count);
     std::mutex m_mutex;
-    std::array<std::weak_ptr<bbt::coroutine::sync::CoWaiter>, kLaneCount> m_first;
-    std::array<std::vector<std::weak_ptr<bbt::coroutine::sync::CoWaiter>>, kLaneCount> m_overflow;
+    std::array<WeakWaiter, kLaneCount> m_first;
+    std::array<std::vector<WeakWaiter>, kLaneCount> m_overflow;
 };
 
 enum class WaitProblem { None, CreateFailed, RegisterFull };

@@ -126,28 +126,30 @@ bbt_co_async(result<mongo::WriteResult>) MongoCollImpl::BulkWrite(
     const mongo::BulkWriteOptions& options,
     const CallOptions& call)
 {
-    return bbt_co_bind([self = shared_from_this(), models, options, call]() mutable -> result<mongo::WriteResult> {
-        auto valid = ValidateBulk(models);
-        if (!valid)
-            return result<mongo::WriteResult>::err(std::move(valid).error());
-        if (!self->Accepting())
-            return result<mongo::WriteResult>::err(MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
-        auto reply = self->Runtime()->SubmitBulkWrite(self->Target(), std::move(models), options, call);
-        if (!reply)
-            return result<mongo::WriteResult>::err(std::move(reply).error());
-        auto out = std::move(reply).value();
-        return result<mongo::WriteResult>::ok(
-            {out.acknowledged,
-             out.inserted,
-             out.matched,
-             out.modified,
-             out.deleted,
-             out.upserted,
-             std::move(out.inserted_ids),
-             std::move(out.upserted_ids),
-             std::move(out.raw_reply),
-             std::move(out.raw_replies)});
-    });
+    return bbt_co_bind(
+        [self = shared_from_this(), models = models, options, call]() mutable -> result<mongo::WriteResult> {
+            auto valid = ValidateBulk(models);
+            if (!valid)
+                return result<mongo::WriteResult>::err(std::move(valid).error());
+            if (!self->Accepting())
+                return result<mongo::WriteResult>::err(
+                    MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
+            auto reply = self->Runtime()->SubmitBulkWrite(self->Target(), std::move(models), options, call);
+            if (!reply)
+                return result<mongo::WriteResult>::err(std::move(reply).error());
+            auto out = std::move(reply).value();
+            return result<mongo::WriteResult>::ok(
+                {out.acknowledged,
+                 out.inserted,
+                 out.matched,
+                 out.modified,
+                 out.deleted,
+                 out.upserted,
+                 std::move(out.inserted_ids),
+                 std::move(out.upserted_ids),
+                 std::move(out.raw_reply),
+                 std::move(out.raw_replies)});
+        });
 }
 
 bbt_co_async(result<mongo::CreateIndexResult>)

@@ -22,6 +22,7 @@ namespace bbt::infra::mongo_detail {
 
 class MongoOp;
 class MongoRuntime;
+class MongoPoolLease;
 
 /**
  * 覆盖规则合成 driver 事务选项：explicit_opts 显式字段 > session 默认事务
@@ -48,7 +49,7 @@ result<mongocxx::v1::change_stream::options> BuildChangeStreamOptions(const mong
 result<MongoOpOutcome> RunSessionCall(
     MongoOp& op,
     MongoRuntime& runtime,
-    mongocxx::v1::pool& pool,
+    MongoPoolLease& pool,
     WorkerSessions& sessions,
     std::size_t worker_index);
 
@@ -59,7 +60,7 @@ result<MongoOpOutcome> RunSessionCall(
 result<MongoOpOutcome> RunStreamCall(
     MongoOp& op,
     MongoRuntime& runtime,
-    mongocxx::v1::pool& pool,
+    MongoPoolLease& pool,
     WorkerStreams& streams,
     std::size_t worker_index);
 

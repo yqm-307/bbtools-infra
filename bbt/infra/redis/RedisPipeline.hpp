@@ -35,7 +35,7 @@ struct RedisPipelineResult {
 };
 
 namespace detail {
-struct RedisPipelineState;
+class RedisPipelineState;
 }
 
 class RedisPipeline final {

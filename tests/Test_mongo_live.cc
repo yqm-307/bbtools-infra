@@ -416,7 +416,7 @@ public:
             return false;
         }
         try {
-            auto cli = lease.value()->pool.acquire();
+            auto cli = lease.value()->Acquire();
             auto db = cli->database(m_db);
             db.collection("c").drop();
             bool gone = true;

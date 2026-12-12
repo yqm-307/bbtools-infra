@@ -18,7 +18,6 @@ namespace bbt::infra::rpc {
 
 using namespace std::chrono_literals;
 using bbt::coroutine::WaitStatus;
-using bbt::coroutine::sync::CoWaiter;
 
 std::uint64_t SessionOwnerState::NextEpoch()
 {

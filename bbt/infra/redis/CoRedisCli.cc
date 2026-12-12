@@ -305,11 +305,19 @@ std::size_t PushCost(const RespValue& value)
     }
 }
 
-struct PushQueue {
-    static constexpr std::size_t kMaxFrames = 64;
-    static constexpr std::size_t kMaxCost = 32 * 1024 * 1024;
-    std::deque<std::pair<RespValue, std::size_t>> frames;
-    std::size_t cost{0};
+class PushQueue {
+public:
+    PushQueue() = default;
+    PushQueue(const PushQueue&) = delete;
+    PushQueue& operator=(const PushQueue&) = delete;
+
+    bool Empty() const noexcept { return frames.empty(); }
+
+    void Swap(PushQueue& other) noexcept
+    {
+        frames.swap(other.frames);
+        std::swap(cost, other.cost);
+    }
 
     bool Enqueue(RespValue value)
     {
@@ -335,6 +343,12 @@ struct PushQueue {
         frames.clear();
         cost = 0;
     }
+
+private:
+    static constexpr std::size_t kMaxFrames = 64;
+    static constexpr std::size_t kMaxCost = 32 * 1024 * 1024;
+    std::deque<std::pair<RespValue, std::size_t>> frames;
+    std::size_t cost{0};
 };
 
 std::string_view PushText(const RespValue& value)
@@ -351,10 +365,20 @@ bool IsSubscriptionAck(std::string_view kind)
            || kind == "ssubscribe" || kind == "sunsubscribe";
 }
 
-struct SubscriptionAcks {
-    std::set<std::string, std::less<>> remaining;
-    const bool subscribing;
-    std::size_t accepted{0};
+class SubscriptionAcks {
+public:
+    SubscriptionAcks(const std::vector<std::string>& topics, bool subscribing) :
+        remaining(topics.begin(), topics.end()),
+        subscribing(subscribing)
+    {
+    }
+
+    SubscriptionAcks(const SubscriptionAcks&) = delete;
+    SubscriptionAcks& operator=(const SubscriptionAcks&) = delete;
+
+    std::size_t Remaining() const noexcept { return remaining.size(); }
+
+    bool HasAccepted() const noexcept { return accepted != 0; }
 
     bool Accept(std::string_view kind, const RespValue::Elements& elements)
     {
@@ -376,6 +400,11 @@ struct SubscriptionAcks {
         ++accepted;
         return true;
     }
+
+private:
+    std::set<std::string, std::less<>> remaining;
+    const bool subscribing;
+    std::size_t accepted{0};
 };
 
 // clang-format off
@@ -415,7 +444,12 @@ struct RedisSession::Lease {
     }
 };
 
-struct CoRedisCli::State {
+class CoRedisCli::State {
+    friend class CoRedisCli;
+    friend class RedisSession;
+    friend class RedisTransaction;
+    friend class RedisSubscription;
+
     using Lease = RedisSession::Lease;
     using LeaseState = RedisSession::State;
 
@@ -440,21 +474,33 @@ struct CoRedisCli::State {
     bool broken{false};
     std::weak_ptr<Lease> session;
 
+public:
     State(
         std::shared_ptr<net::ISource> target,
         net::Address endpoint,
         RedisHandshake shake,
         std::error_code tls_error) :
         source(std::move(target)),
-        address(std::move(endpoint)),
+        address(endpoint),
         handshake(std::move(shake)),
         tls_configuration_error(tls_error)
     {
     }
 
-    struct Active {
-        State& state;
-        std::shared_ptr<Lease> lease{};
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
+
+private:
+    class Active {
+    public:
+        explicit Active(State& state, std::shared_ptr<Lease> lease = {}) :
+            state(state),
+            lease(std::move(lease))
+        {
+        }
+
+        Active(const Active&) = delete;
+        Active& operator=(const Active&) = delete;
 
         ~Active()
         {
@@ -472,6 +518,10 @@ struct CoRedisCli::State {
                 }
             }
         }
+
+    private:
+        State& state;
+        std::shared_ptr<Lease> lease;
     };
 
     void CloseConnectionLocked()
@@ -738,45 +788,43 @@ struct CoRedisCli::State {
 
     bbt_co_async(result<void>) RunHandshake(CallOptions options, std::shared_ptr<net::IConnection> local)
     {
-        return bbt_co_bind([this, options, local]() -> result<void> {
-            if (!handshake.password.empty()) {
-                std::vector<std::string> args{"AUTH"};
-                if (!handshake.username.empty()) {
-                    args.push_back(handshake.username);
-                }
-                args.push_back(handshake.password);
-                auto reply = bbt_co_await RedisRoundtrip(std::move(args), options, false, local);
-                if (!reply) {
-                    auto error = std::move(reply.error());
-                    error.message = "redis: AUTH failed";
-                    return result<void>::err(std::move(error));
-                }
+        if (!handshake.password.empty()) {
+            std::vector<std::string> args{"AUTH"};
+            if (!handshake.username.empty()) {
+                args.push_back(handshake.username);
             }
-            if (handshake.protocol == RedisProtocol::Resp3) {
-                resp3.emplace();
-                auto reply = bbt_co_await RedisRoundtrip(
-                    {"HELLO", "3"}, options, false, local, false, nullptr, ConfirmsResp3, nullptr, false);
-                if (!reply) {
-                    return result<void>::err(std::move(reply.error()));
-                }
+            args.push_back(handshake.password);
+            auto reply = bbt_co_await RedisRoundtrip(std::move(args), options, false, local);
+            if (!reply) {
+                auto error = std::move(reply.error());
+                error.message = "redis: AUTH failed";
+                bbt_co_return result<void>::err(std::move(error));
             }
-            if (handshake.database >= 0) {
-                auto reply = bbt_co_await RedisRoundtrip(
-                    {"SELECT", std::to_string(handshake.database)},
-                    options,
-                    false,
-                    local,
-                    true,
-                    nullptr,
-                    {},
-                    nullptr,
-                    false);
-                if (!reply) {
-                    return result<void>::err(std::move(reply.error()));
-                }
+        }
+        if (handshake.protocol == RedisProtocol::Resp3) {
+            resp3.emplace();
+            auto reply = bbt_co_await RedisRoundtrip(
+                {"HELLO", "3"}, options, false, local, false, nullptr, ConfirmsResp3, nullptr, false);
+            if (!reply) {
+                bbt_co_return result<void>::err(std::move(reply.error()));
             }
-            return result<void>::ok();
-        });
+        }
+        if (handshake.database >= 0) {
+            auto reply = bbt_co_await RedisRoundtrip(
+                {"SELECT", std::to_string(handshake.database)},
+                options,
+                false,
+                local,
+                true,
+                nullptr,
+                {},
+                nullptr,
+                false);
+            if (!reply) {
+                bbt_co_return result<void>::err(std::move(reply.error()));
+            }
+        }
+        bbt_co_return result<void>::ok();
     }
 
     /**
@@ -834,7 +882,7 @@ struct CoRedisCli::State {
             if (!acks || !acks->Accept(kind, elements)) {
                 return result<bool>::err(ProtocolError());
             }
-            return result<bool>::ok(acks->remaining.empty());
+            return result<bool>::ok(acks->Remaining() == 0);
         }
 
         std::lock_guard<std::mutex> lock(mutex);
@@ -865,7 +913,7 @@ struct CoRedisCli::State {
             if (frame.value()) {
                 const auto& value = WithoutAttributes(*frame.value());
                 if (value.GetType() != RespValue::Type::Push) {
-                    if (acks && (acks->accepted != 0 || !IsErrorReply(value))) {
+                    if (acks && (acks->HasAccepted() || !IsErrorReply(value))) {
                         return result<RespValue>::err(ProtocolError());
                     }
                     return result<RespValue>::ok(std::move(*frame.value()));
@@ -957,95 +1005,77 @@ struct CoRedisCli::State {
         bool preserve_reply_on_overflow = true,
         Lease* changing_context = nullptr)
     {
-        return bbt_co_bind(
-            [this,
-             args = std::move(args),
-             options,
-             set_nil_ok,
-             local,
-             typed_reply,
-             reply_bytes,
-             project = std::move(project),
-             acks,
-             preserve_reply_on_overflow,
-             changing_context]() mutable -> result<RespValue> {
-                if (auto ready = BeforeWrite(*local, options); !ready) {
-                    return result<RespValue>::err(
-                        SettleCommandError(std::move(ready.error()), RequestPhase::NotStarted));
-                }
-                std::vector<const char*> argv;
-                std::vector<std::size_t> lengths;
-                for (const auto& arg : args) {
-                    argv.push_back(arg.data());
-                    lengths.push_back(arg.size());
-                }
-                char* formatted = nullptr;
-                const auto size =
-                    redisFormatCommandArgv(&formatted, static_cast<int>(argv.size()), argv.data(), lengths.data());
-                std::unique_ptr<char, decltype(&redisFreeCommand)> allocation(formatted, &redisFreeCommand);
-                if (size < 0 || !formatted) {
-                    return result<RespValue>::err(SettleCommandError(
-                        MakeError(ErrorCode::InternalError, "redis: command allocation failed"),
-                        RequestPhase::NotStarted));
-                }
-                std::string command(formatted, static_cast<std::size_t>(size));
-                const auto command_size = command.size();
-                const bbt::coroutine::WaitOptions wait{options.deadline};
-                if (std::chrono::steady_clock::now() >= options.deadline) {
-                    return result<RespValue>::err(SettleCommandError(
-                        MakeError(ErrorCode::TimedOut, "redis: deadline expired before write"),
-                        RequestPhase::NotStarted));
-                }
-                const auto [sent, write_error] = local->CoWrite(std::move(command), wait);
-                if (changing_context && sent != 0) {
-                    NoteContextChange(*changing_context);
-                }
-                if (write_error) {
-                    auto cause = CommandNetError(write_error);
-                    if (sent == 0 && cause.code == ErrorCode::Overloaded) {
-                        return result<RespValue>::err(SettleCommandError(std::move(cause), RequestPhase::NotStarted));
-                    }
-                    const auto phase = sent == command_size ? RequestPhase::RequestCommitted : RequestPhase::Writing;
-                    return result<RespValue>::err(SettleCommandError(std::move(cause), phase, sent));
-                }
+        if (auto ready = BeforeWrite(*local, options); !ready) {
+            bbt_co_return result<RespValue>::err(
+                SettleCommandError(std::move(ready.error()), RequestPhase::NotStarted));
+        }
+        std::vector<const char*> argv;
+        std::vector<std::size_t> lengths;
+        for (const auto& arg : args) {
+            argv.push_back(arg.data());
+            lengths.push_back(arg.size());
+        }
+        char* formatted = nullptr;
+        const auto size =
+            redisFormatCommandArgv(&formatted, static_cast<int>(argv.size()), argv.data(), lengths.data());
+        std::unique_ptr<char, decltype(&redisFreeCommand)> allocation(formatted, &redisFreeCommand);
+        if (size < 0 || !formatted) {
+            bbt_co_return result<RespValue>::err(SettleCommandError(
+                MakeError(ErrorCode::InternalError, "redis: command allocation failed"), RequestPhase::NotStarted));
+        }
+        std::string command(formatted, static_cast<std::size_t>(size));
+        const auto command_size = command.size();
+        const bbt::coroutine::WaitOptions wait{options.deadline};
+        if (std::chrono::steady_clock::now() >= options.deadline) {
+            bbt_co_return result<RespValue>::err(SettleCommandError(
+                MakeError(ErrorCode::TimedOut, "redis: deadline expired before write"), RequestPhase::NotStarted));
+        }
+        const auto [sent, write_error] = local->CoWrite(std::move(command), wait);
+        if (changing_context && sent != 0) {
+            NoteContextChange(*changing_context);
+        }
+        if (write_error) {
+            auto cause = CommandNetError(write_error);
+            if (sent == 0 && cause.code == ErrorCode::Overloaded) {
+                bbt_co_return result<RespValue>::err(SettleCommandError(std::move(cause), RequestPhase::NotStarted));
+            }
+            const auto phase = sent == command_size ? RequestPhase::RequestCommitted : RequestPhase::Writing;
+            bbt_co_return result<RespValue>::err(SettleCommandError(std::move(cause), phase, sent));
+        }
 
-                auto decoded = ReadCommandReply(*local, options, acks);
-                if (!decoded) {
-                    return result<RespValue>::err(
-                        SettleCommandError(std::move(decoded.error()), RequestPhase::RequestCommitted, sent));
-                }
-                if (auto drained = DrainBufferedPushes(); !drained) {
-                    if (acks || !preserve_reply_on_overflow || drained.error().code != ErrorCode::Overloaded) {
-                        const auto phase = drained.error().code == ErrorCode::Overloaded
-                                               ? RequestPhase::ReplyTerminal
-                                               : RequestPhase::RequestCommitted;
-                        return result<RespValue>::err(SettleCommandError(std::move(drained.error()), phase, sent));
-                    }
-                }
-                if (typed_reply && resp3) {
-                    redis_detail::StripReplyAttributes(decoded.value());
-                }
-                const auto& value = WithoutAttributes(decoded.value());
-                if ((typed_reply || project || acks) && IsErrorReply(value)) {
-                    const auto& text = value.GetText();
-                    auto error = args[0] == "AUTH"
-                                     ? MakeError(ErrorCode::RemoteError, "redis: AUTH rejected")
-                                     : MakeError(ErrorCode::RemoteError, "redis: server error reply: " + text);
-                    error.domain_code = args[0] == "AUTH" ? "redis.auth_rejected" : text.substr(0, text.find(' '));
-                    error.backend_category = "redis";
-                    return result<RespValue>::err(
-                        SettleCommandError(std::move(error), RequestPhase::ReplyTerminal, sent));
-                }
-                if ((typed_reply && !ExpectedReply(args[0], value, set_nil_ok))
-                    || (project && !project(decoded.value()))) {
-                    return result<RespValue>::err(
-                        SettleCommandError(ProtocolError(), RequestPhase::ReplyTerminal, sent));
-                }
-                if (reply_bytes) {
-                    *reply_bytes = sent;
-                }
-                return decoded;
-            });
+        auto decoded = ReadCommandReply(*local, options, acks);
+        if (!decoded) {
+            bbt_co_return result<RespValue>::err(
+                SettleCommandError(std::move(decoded.error()), RequestPhase::RequestCommitted, sent));
+        }
+        if (auto drained = DrainBufferedPushes(); !drained) {
+            if (acks || !preserve_reply_on_overflow || drained.error().code != ErrorCode::Overloaded) {
+                const auto phase = drained.error().code == ErrorCode::Overloaded ? RequestPhase::ReplyTerminal
+                                                                                 : RequestPhase::RequestCommitted;
+                bbt_co_return result<RespValue>::err(SettleCommandError(std::move(drained.error()), phase, sent));
+            }
+        }
+        if (typed_reply && resp3) {
+            redis_detail::StripReplyAttributes(decoded.value());
+        }
+        const auto& value = WithoutAttributes(decoded.value());
+        if ((typed_reply || project || acks) && IsErrorReply(value)) {
+            const auto& text = value.GetText();
+            auto error = args[0] == "AUTH" ? MakeError(ErrorCode::RemoteError, "redis: AUTH rejected")
+                                           : MakeError(ErrorCode::RemoteError, "redis: server error reply: " + text);
+            error.domain_code = args[0] == "AUTH" ? "redis.auth_rejected" : text.substr(0, text.find(' '));
+            error.backend_category = "redis";
+            bbt_co_return result<RespValue>::err(
+                SettleCommandError(std::move(error), RequestPhase::ReplyTerminal, sent));
+        }
+        if ((typed_reply && !ExpectedReply(args[0], value, set_nil_ok)) || (project && !project(decoded.value()))) {
+            bbt_co_return result<RespValue>::err(
+                SettleCommandError(ProtocolError(), RequestPhase::ReplyTerminal, sent));
+        }
+        if (reply_bytes) {
+            *reply_bytes = sent;
+        }
+        bbt_co_return std::move(decoded);
     }
 
     /**
@@ -1064,147 +1094,132 @@ struct CoRedisCli::State {
         RedisSession::ReplyProjector project = {},
         bool subscription_owner = false)
     {
-        return bbt_co_bind(
-            [this,
-             args = std::move(args),
-             options,
-             set_nil_ok,
-             lease = std::move(lease),
-             typed_reply,
-             transaction = std::move(transaction),
-             step,
-             project = std::move(project),
-             subscription_owner]() mutable -> result<RespValue> {
-                if (bbt::coroutine::GetLocalCoroutineId() == 0) {
-                    return result<RespValue>::err(ContextError());
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    if (closed) {
-                        return result<RespValue>::err(ClosedError());
-                    }
-                }
+        if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+            bbt_co_return result<RespValue>::err(ContextError());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                bbt_co_return result<RespValue>::err(ClosedError());
+            }
+        }
 
-                /**
-         * 参数拥有于本调用，编码后不借用调用者的 key/value/options。
-         * args[0] 是命令名；以下参数（i>=1）才做 key/field 空值校验：
-         * - DEL/HDEL：全部后续参数为 key/field，须非空且列表非空；
-         * - HSET/HGET/HEXISTS：args[1] key 与 args[2] field 都须非空；
-         * - 其余命令：第一个参数（key）须非空，value/delta 等允许空串。
-         */
-                if (args.empty() || args[0].empty()) {
-                    return result<RespValue>::err(MakeError(ErrorCode::InvalidArgument, "redis: empty command"));
+        /**
+ * 参数拥有于本调用，编码后不借用调用者的 key/value/options。
+ * args[0] 是命令名；以下参数（i>=1）才做 key/field 空值校验：
+ * - DEL/HDEL：全部后续参数为 key/field，须非空且列表非空；
+ * - HSET/HGET/HEXISTS：args[1] key 与 args[2] field 都须非空；
+ * - 其余命令：第一个参数（key）须非空，value/delta 等允许空串。
+ */
+        if (args.empty() || args[0].empty()) {
+            bbt_co_return result<RespValue>::err(MakeError(ErrorCode::InvalidArgument, "redis: empty command"));
+        }
+        const bool list_command = typed_reply && (args[0] == "DEL" || args[0] == "HDEL");
+        if ((args.size() == 1 && list_command)
+            || args.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            bbt_co_return result<RespValue>::err(MakeError(ErrorCode::InvalidArgument, "redis: invalid key list"));
+        }
+        const bool hash_field_command = typed_reply && (args[0] == "HSET" || args[0] == "HGET" || args[0] == "HEXISTS");
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (!args[i].empty()) {
+                continue;
+            }
+            if (typed_reply && (list_command || i == 1 || (hash_field_command && i == 2))) {
+                bbt_co_return result<RespValue>::err(
+                    MakeError(ErrorCode::InvalidArgument, "redis: empty key or field"));
+            }
+        }
+        const auto effect = ClassifyCommand(args, handshake.protocol);
+        if (effect == CommandEffect::BreaksFraming) {
+            bbt_co_return result<RespValue>::err(
+                MakeError(ErrorCode::InvalidArgument, "redis: command changes connection reply framing"));
+        }
+        const auto command = lease ? ClassifyTransactionCommand(args[0]) : TransactionCommand::Other;
+        std::shared_ptr<net::IConnection> local;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (closed || (lease && lease->status != LeaseState::Leased && lease->status != LeaseState::Executing)) {
+                bbt_co_return result<RespValue>::err(ClosedError());
+            }
+            if (busy || (!lease && !session.expired())) {
+                bbt_co_return result<RespValue>::err(BusyError());
+            }
+            if (lease) {
+                if (!lease->subscriptions.empty() && (!subscription_owner || command != TransactionCommand::Other)) {
+                    bbt_co_return result<RespValue>::err(BusyError());
                 }
-                const bool list_command = typed_reply && (args[0] == "DEL" || args[0] == "HDEL");
-                if ((args.size() == 1 && list_command)
-                    || args.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-                    return result<RespValue>::err(MakeError(ErrorCode::InvalidArgument, "redis: invalid key list"));
+                const auto current = lease->transaction.lock();
+                if (transaction && current != transaction) {
+                    bbt_co_return result<RespValue>::err(ClosedError());
                 }
-                const bool hash_field_command =
-                    typed_reply && (args[0] == "HSET" || args[0] == "HGET" || args[0] == "HEXISTS");
-                for (std::size_t i = 1; i < args.size(); ++i) {
-                    if (!args[i].empty()) {
-                        continue;
-                    }
-                    if (typed_reply && (list_command || i == 1 || (hash_field_command && i == 2))) {
-                        return result<RespValue>::err(
-                            MakeError(ErrorCode::InvalidArgument, "redis: empty key or field"));
-                    }
+                if (current && !transaction) {
+                    bbt_co_return result<RespValue>::err(BusyError());
                 }
-                const auto effect = ClassifyCommand(args, handshake.protocol);
-                if (effect == CommandEffect::BreaksFraming) {
-                    return result<RespValue>::err(
-                        MakeError(ErrorCode::InvalidArgument, "redis: command changes connection reply framing"));
-                }
-                const auto command = lease ? ClassifyTransactionCommand(args[0]) : TransactionCommand::Other;
-                std::shared_ptr<net::IConnection> local;
-                {
-                    std::unique_lock<std::mutex> lock(mutex);
-                    if (closed
-                        || (lease && lease->status != LeaseState::Leased && lease->status != LeaseState::Executing)) {
-                        return result<RespValue>::err(ClosedError());
-                    }
-                    if (busy || (!lease && !session.expired())) {
-                        return result<RespValue>::err(BusyError());
-                    }
-                    if (lease) {
-                        if (!lease->subscriptions.empty()
-                            && (!subscription_owner || command != TransactionCommand::Other)) {
-                            return result<RespValue>::err(BusyError());
-                        }
-                        const auto current = lease->transaction.lock();
-                        if (transaction && current != transaction) {
-                            return result<RespValue>::err(ClosedError());
-                        }
-                        if (current && !transaction) {
-                            return result<RespValue>::err(BusyError());
-                        }
-                        if (transaction) {
-                            using Step = RedisTransaction::Step;
-                            const bool in_multi = lease->transaction_phase == TransactionPhase::Queuing;
-                            const bool needs_multi = step != Step::Watch && step != Step::Multi;
-                            if (in_multi != needs_multi || (step == Step::Watch && args.size() < 2)
-                                || (step == Step::Queue && command != TransactionCommand::Other)) {
-                                return result<RespValue>::err(MakeError(
-                                    ErrorCode::InvalidArgument, "redis: invalid command for transaction phase"));
-                            }
-                        }
-                    }
-                    if (broken || (connection && connection->IsClosed())) {
-                        RetireStreamLocked();
-                        if (lease) {
-                            SettleLease(lock, lease);
-                        }
-                        return result<RespValue>::err(
-                            MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
-                    }
-                    if (!connection) {
-                        return result<RespValue>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
-                    }
-                    busy = true;
-                    if (lease) {
-                        lease->status = LeaseState::Executing;
-                        lease->executor = bbt::coroutine::GetLocalCoroutineId();
-                    }
-                    local = connection;
-                }
-                Active active{*this, lease};
-                std::size_t reply_bytes = 0;
-                auto reply = bbt_co_await RedisRoundtrip(
-                    std::move(args),
-                    options,
-                    set_nil_ok,
-                    std::move(local),
-                    typed_reply,
-                    transaction ? &reply_bytes : nullptr,
-                    std::move(project),
-                    nullptr,
-                    true,
-                    effect == CommandEffect::ChangesContext ? lease.get() : nullptr);
-                if (!reply || !lease) {
-                    return reply;
-                }
-                const auto& value = WithoutAttributes(reply.value());
                 if (transaction) {
                     using Step = RedisTransaction::Step;
-                    if (IsErrorReply(value) && step != Step::Exec) {
-                        const auto& text = value.GetText();
-                        auto error = MakeError(ErrorCode::RemoteError, "redis: server error reply: " + text);
-                        error.domain_code = text.substr(0, text.find(' '));
-                        error.backend_category = "redis";
-                        return result<RespValue>::err(
-                            SettleCommandError(std::move(error), RequestPhase::ReplyTerminal, reply_bytes));
-                    }
-                    const bool valid = step == Step::Exec ? EndsTransaction(command, value) || IsErrorReply(value)
-                                                          : IsStatus(value, step == Step::Queue ? "QUEUED" : "OK");
-                    if (!valid) {
-                        return result<RespValue>::err(
-                            SettleCommandError(ProtocolError(), RequestPhase::ReplyTerminal, reply_bytes));
+                    const bool in_multi = lease->transaction_phase == TransactionPhase::Queuing;
+                    const bool needs_multi = step != Step::Watch && step != Step::Multi;
+                    if (in_multi != needs_multi || (step == Step::Watch && args.size() < 2)
+                        || (step == Step::Queue && command != TransactionCommand::Other)) {
+                        bbt_co_return result<RespValue>::err(
+                            MakeError(ErrorCode::InvalidArgument, "redis: invalid command for transaction phase"));
                     }
                 }
-                ApplyTransactionReply(*lease, command, value);
-                return reply;
-            });
+            }
+            if (broken || (connection && connection->IsClosed())) {
+                RetireStreamLocked();
+                if (lease) {
+                    SettleLease(lock, lease);
+                }
+                bbt_co_return result<RespValue>::err(
+                    MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
+            }
+            if (!connection) {
+                bbt_co_return result<RespValue>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
+            }
+            busy = true;
+            if (lease) {
+                lease->status = LeaseState::Executing;
+                lease->executor = bbt::coroutine::GetLocalCoroutineId();
+            }
+            local = connection;
+        }
+        Active active{*this, lease};
+        std::size_t reply_bytes = 0;
+        auto reply = bbt_co_await RedisRoundtrip(
+            std::move(args),
+            options,
+            set_nil_ok,
+            std::move(local),
+            typed_reply,
+            transaction ? &reply_bytes : nullptr,
+            std::move(project),
+            nullptr,
+            true,
+            effect == CommandEffect::ChangesContext ? lease.get() : nullptr);
+        if (!reply || !lease) {
+            bbt_co_return std::move(reply);
+        }
+        const auto& value = WithoutAttributes(reply.value());
+        if (transaction) {
+            using Step = RedisTransaction::Step;
+            if (IsErrorReply(value) && step != Step::Exec) {
+                const auto& text = value.GetText();
+                auto error = MakeError(ErrorCode::RemoteError, "redis: server error reply: " + text);
+                error.domain_code = text.substr(0, text.find(' '));
+                error.backend_category = "redis";
+                bbt_co_return result<RespValue>::err(
+                    SettleCommandError(std::move(error), RequestPhase::ReplyTerminal, reply_bytes));
+            }
+            const bool valid = step == Step::Exec ? EndsTransaction(command, value) || IsErrorReply(value)
+                                                  : IsStatus(value, step == Step::Queue ? "QUEUED" : "OK");
+            if (!valid) {
+                bbt_co_return result<RespValue>::err(
+                    SettleCommandError(ProtocolError(), RequestPhase::ReplyTerminal, reply_bytes));
+            }
+        }
+        ApplyTransactionReply(*lease, command, value);
+        bbt_co_return std::move(reply);
     }
 
     bbt_co_async(result<RespValue>)
@@ -1241,9 +1256,9 @@ struct CoRedisCli::State {
         if (!subscribing) {
             topics = lease->subscriptions;
         }
-        SubscriptionAcks acks{{topics.begin(), topics.end()}, subscribing};
+        SubscriptionAcks acks{topics, subscribing};
         if (topics.empty() || topics.size() >= static_cast<std::size_t>(std::numeric_limits<int>::max())
-            || topics.size() != acks.remaining.size()) {
+            || topics.size() != acks.Remaining()) {
             bbt_co_return result<void>::err(
                 MakeError(ErrorCode::InvalidArgument, "redis: expected distinct subscription topics"));
         }
@@ -1289,8 +1304,8 @@ struct CoRedisCli::State {
             return result<RespValue>::err(*lease->push_error);
         }
         if (subscription_owner && lease->unsubscribed && lease->status == LeaseState::Released) {
-            return lease->pushes.frames.empty() ? result<RespValue>::err(ClosedError())
-                                                : result<RespValue>::ok(lease->pushes.Pop());
+            return lease->pushes.Empty() ? result<RespValue>::err(ClosedError())
+                                         : result<RespValue>::ok(lease->pushes.Pop());
         }
         if (closed || session.lock() != lease || lease->status == LeaseState::Closing) {
             return result<RespValue>::err(ClosedError());
@@ -1301,7 +1316,7 @@ struct CoRedisCli::State {
         if (!resp3) {
             return result<RespValue>::err(MakeError(ErrorCode::InvalidArgument, "redis: Push requires RESP3"));
         }
-        if (!lease->pushes.frames.empty()) {
+        if (!lease->pushes.Empty()) {
             return result<RespValue>::ok(lease->pushes.Pop());
         }
         busy = true;
@@ -1347,146 +1362,140 @@ struct CoRedisCli::State {
         CallOptions options,
         std::shared_ptr<Lease> lease)
     {
-        return bbt_co_bind(
-            [this, commands = std::move(commands), options, lease = std::move(lease)]() mutable
-                -> result<RedisPipelineResult> {
-                const auto executor = bbt::coroutine::GetLocalCoroutineId();
-                if (executor == 0) {
-                    return result<RedisPipelineResult>::err(ContextError());
-                }
-                std::string batch;
-                std::vector<std::size_t> offsets{0};
-                std::optional<std::size_t> first_context_change;
-                for (const auto& args : commands) {
-                    if (args.empty() || args.front().empty()
-                        || args.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-                        return result<RedisPipelineResult>::err(
-                            MakeError(ErrorCode::InvalidArgument, "redis: invalid pipeline command"));
-                    }
-                    const auto effect = ClassifyCommand(args, handshake.protocol);
-                    if (effect == CommandEffect::BreaksFraming) {
-                        return result<RedisPipelineResult>::err(
-                            MakeError(ErrorCode::InvalidArgument, "redis: command changes connection reply framing"));
-                    }
-                    if (effect == CommandEffect::ChangesContext && !first_context_change) {
-                        first_context_change = batch.size();
-                    }
-                    std::vector<const char*> argv;
-                    std::vector<std::size_t> lengths;
-                    for (const auto& arg : args) {
-                        argv.push_back(arg.data());
-                        lengths.push_back(arg.size());
-                    }
-                    char* formatted = nullptr;
-                    const auto size =
-                        redisFormatCommandArgv(&formatted, static_cast<int>(argv.size()), argv.data(), lengths.data());
-                    std::unique_ptr<char, decltype(&redisFreeCommand)> allocation(formatted, &redisFreeCommand);
-                    if (size < 0 || !formatted) {
-                        return result<RedisPipelineResult>::err(
-                            MakeError(ErrorCode::InternalError, "redis: pipeline command allocation failed"));
-                    }
-                    batch.append(formatted, static_cast<std::size_t>(size));
-                    offsets.push_back(batch.size());
-                }
+        const auto executor = bbt::coroutine::GetLocalCoroutineId();
+        if (executor == 0) {
+            bbt_co_return result<RedisPipelineResult>::err(ContextError());
+        }
+        std::string batch;
+        std::vector<std::size_t> offsets{0};
+        std::optional<std::size_t> first_context_change;
+        for (const auto& args : commands) {
+            if (args.empty() || args.front().empty()
+                || args.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                bbt_co_return result<RedisPipelineResult>::err(
+                    MakeError(ErrorCode::InvalidArgument, "redis: invalid pipeline command"));
+            }
+            const auto effect = ClassifyCommand(args, handshake.protocol);
+            if (effect == CommandEffect::BreaksFraming) {
+                bbt_co_return result<RedisPipelineResult>::err(
+                    MakeError(ErrorCode::InvalidArgument, "redis: command changes connection reply framing"));
+            }
+            if (effect == CommandEffect::ChangesContext && !first_context_change) {
+                first_context_change = batch.size();
+            }
+            std::vector<const char*> argv;
+            std::vector<std::size_t> lengths;
+            for (const auto& arg : args) {
+                argv.push_back(arg.data());
+                lengths.push_back(arg.size());
+            }
+            char* formatted = nullptr;
+            const auto size =
+                redisFormatCommandArgv(&formatted, static_cast<int>(argv.size()), argv.data(), lengths.data());
+            std::unique_ptr<char, decltype(&redisFreeCommand)> allocation(formatted, &redisFreeCommand);
+            if (size < 0 || !formatted) {
+                bbt_co_return result<RedisPipelineResult>::err(
+                    MakeError(ErrorCode::InternalError, "redis: pipeline command allocation failed"));
+            }
+            batch.append(formatted, static_cast<std::size_t>(size));
+            offsets.push_back(batch.size());
+        }
 
-                RedisPipelineResult output;
-                output.items.resize(commands.size());
-                std::unique_lock<std::mutex> lock(mutex);
-                if (closed || !lease
-                    || (lease->status != LeaseState::Leased && lease->status != LeaseState::Executing)) {
-                    return result<RedisPipelineResult>::err(ClosedError());
-                }
-                if (busy || !lease->transaction.expired() || !lease->subscriptions.empty()) {
-                    return result<RedisPipelineResult>::err(BusyError());
-                }
-                if (broken || !connection || connection->IsClosed()) {
-                    SettleLease(lock, lease);
-                    return result<RedisPipelineResult>::err(
-                        MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
-                }
-                if (commands.empty()) {
-                    return result<RedisPipelineResult>::ok(std::move(output));
-                }
-                busy = true;
-                lease->status = LeaseState::Executing;
-                lease->executor = executor;
-                const auto local = connection;
-                lock.unlock();
-                Active active{*this, lease};
-                const auto item_size = [&](std::size_t index) {
-                    return offsets[index + 1] - offsets[index];
-                };
+        RedisPipelineResult output;
+        output.items.resize(commands.size());
+        std::unique_lock<std::mutex> lock(mutex);
+        if (closed || !lease || (lease->status != LeaseState::Leased && lease->status != LeaseState::Executing)) {
+            bbt_co_return result<RedisPipelineResult>::err(ClosedError());
+        }
+        if (busy || !lease->transaction.expired() || !lease->subscriptions.empty()) {
+            bbt_co_return result<RedisPipelineResult>::err(BusyError());
+        }
+        if (broken || !connection || connection->IsClosed()) {
+            SettleLease(lock, lease);
+            bbt_co_return result<RedisPipelineResult>::err(
+                MakeError(ErrorCode::TransportError, "redis: explicit Connect required"));
+        }
+        if (commands.empty()) {
+            bbt_co_return result<RedisPipelineResult>::ok(std::move(output));
+        }
+        busy = true;
+        lease->status = LeaseState::Executing;
+        lease->executor = executor;
+        const auto local = connection;
+        lock.unlock();
+        Active active{*this, lease};
+        const auto item_size = [&](std::size_t index) {
+            return offsets[index + 1] - offsets[index];
+        };
 
-                const bbt::coroutine::WaitOptions wait{options.deadline};
-                if (auto ready = BeforeWrite(*local, options); !ready) {
-                    output.terminal_error = SettleCommandError(std::move(ready.error()), RequestPhase::NotStarted);
-                    return result<RedisPipelineResult>::ok(std::move(output));
-                }
-                const auto [sent, write_error] = local->CoWrite(std::move(batch), wait);
-                if (first_context_change && sent > *first_context_change) {
-                    NoteContextChange(*lease);
-                }
-                if (write_error) {
-                    const auto cause = CommandNetError(write_error);
-                    const auto batch_phase = sent == 0               ? RequestPhase::NotStarted
-                                             : sent < offsets.back() ? RequestPhase::Writing
-                                                                     : RequestPhase::RequestCommitted;
-                    output.terminal_error = SettleCommandError(cause, batch_phase, sent);
-                    for (std::size_t index = 0; index < output.items.size() && sent > offsets[index]; ++index) {
-                        auto& item = output.items[index];
-                        const bool committed = sent >= offsets[index + 1];
-                        item.state = committed ? RedisPipelineItem::State::Unknown : RedisPipelineItem::State::Writing;
-                        item.phase = committed ? RequestPhase::RequestCommitted : RequestPhase::Writing;
-                        item.transferred_bytes = std::min(sent - offsets[index], item_size(index));
-                        item.error = committed ? UnknownOutcome(cause) : cause;
-                        item.error->request_phase = item.phase;
-                        item.error->transferred_bytes = item.transferred_bytes;
-                    }
-                    return result<RedisPipelineResult>::ok(std::move(output));
-                }
+        const bbt::coroutine::WaitOptions wait{options.deadline};
+        if (auto ready = BeforeWrite(*local, options); !ready) {
+            output.terminal_error = SettleCommandError(std::move(ready.error()), RequestPhase::NotStarted);
+            bbt_co_return result<RedisPipelineResult>::ok(std::move(output));
+        }
+        const auto [sent, write_error] = local->CoWrite(std::move(batch), wait);
+        if (first_context_change && sent > *first_context_change) {
+            NoteContextChange(*lease);
+        }
+        if (write_error) {
+            const auto cause = CommandNetError(write_error);
+            const auto batch_phase = sent == 0               ? RequestPhase::NotStarted
+                                     : sent < offsets.back() ? RequestPhase::Writing
+                                                             : RequestPhase::RequestCommitted;
+            output.terminal_error = SettleCommandError(cause, batch_phase, sent);
+            for (std::size_t index = 0; index < output.items.size() && sent > offsets[index]; ++index) {
+                auto& item = output.items[index];
+                const bool committed = sent >= offsets[index + 1];
+                item.state = committed ? RedisPipelineItem::State::Unknown : RedisPipelineItem::State::Writing;
+                item.phase = committed ? RequestPhase::RequestCommitted : RequestPhase::Writing;
+                item.transferred_bytes = std::min(sent - offsets[index], item_size(index));
+                item.error = committed ? UnknownOutcome(cause) : cause;
+                item.error->request_phase = item.phase;
+                item.error->transferred_bytes = item.transferred_bytes;
+            }
+            bbt_co_return result<RedisPipelineResult>::ok(std::move(output));
+        }
 
-                for (std::size_t index = 0; index < output.items.size(); ++index) {
-                    auto decoded = ReadCommandReply(*local, options);
-                    if (!decoded) {
-                        auto error =
-                            SettleCommandError(std::move(decoded.error()), RequestPhase::RequestCommitted, sent);
-                        for (; index < output.items.size(); ++index) {
-                            auto& item = output.items[index];
-                            item.state = RedisPipelineItem::State::Unknown;
-                            item.phase = RequestPhase::RequestCommitted;
-                            item.transferred_bytes = item_size(index);
-                            item.error = error;
-                            item.error->transferred_bytes = item.transferred_bytes;
-                        }
-                        output.terminal_error = std::move(error);
-                        return result<RedisPipelineResult>::ok(std::move(output));
-                    }
+        for (std::size_t index = 0; index < output.items.size(); ++index) {
+            auto decoded = ReadCommandReply(*local, options);
+            if (!decoded) {
+                auto error = SettleCommandError(std::move(decoded.error()), RequestPhase::RequestCommitted, sent);
+                for (; index < output.items.size(); ++index) {
                     auto& item = output.items[index];
-                    const auto& value = WithoutAttributes(decoded.value());
-                    ApplyTransactionReply(*lease, ClassifyTransactionCommand(commands[index][0]), value);
-                    item.phase = RequestPhase::ReplyTerminal;
+                    item.state = RedisPipelineItem::State::Unknown;
+                    item.phase = RequestPhase::RequestCommitted;
                     item.transferred_bytes = item_size(index);
-                    if (IsErrorReply(value)) {
-                        const auto& text = value.GetText();
-                        auto error = MakeError(ErrorCode::RemoteError, "redis: server error reply: " + text);
-                        error.domain_code = text.substr(0, text.find(' '));
-                        error.backend_category = "redis";
-                        error.request_phase = item.phase;
-                        error.transferred_bytes = item.transferred_bytes;
-                        item.state = RedisPipelineItem::State::Error;
-                        item.error = std::move(error);
-                    } else {
-                        item.state = RedisPipelineItem::State::Reply;
-                    }
-                    item.reply = std::move(decoded.value());
+                    item.error = error;
+                    item.error->transferred_bytes = item.transferred_bytes;
                 }
-                if (auto drained = DrainBufferedPushes(); !drained) {
-                    const auto phase = drained.error().code == ErrorCode::Overloaded ? RequestPhase::ReplyTerminal
-                                                                                     : RequestPhase::RequestCommitted;
-                    output.terminal_error = SettleCommandError(std::move(drained.error()), phase, sent);
-                }
-                return result<RedisPipelineResult>::ok(std::move(output));
-            });
+                output.terminal_error = std::move(error);
+                bbt_co_return result<RedisPipelineResult>::ok(std::move(output));
+            }
+            auto& item = output.items[index];
+            const auto& value = WithoutAttributes(decoded.value());
+            ApplyTransactionReply(*lease, ClassifyTransactionCommand(commands[index][0]), value);
+            item.phase = RequestPhase::ReplyTerminal;
+            item.transferred_bytes = item_size(index);
+            if (IsErrorReply(value)) {
+                const auto& text = value.GetText();
+                auto error = MakeError(ErrorCode::RemoteError, "redis: server error reply: " + text);
+                error.domain_code = text.substr(0, text.find(' '));
+                error.backend_category = "redis";
+                error.request_phase = item.phase;
+                error.transferred_bytes = item.transferred_bytes;
+                item.state = RedisPipelineItem::State::Error;
+                item.error = std::move(error);
+            } else {
+                item.state = RedisPipelineItem::State::Reply;
+            }
+            item.reply = std::move(decoded.value());
+        }
+        if (auto drained = DrainBufferedPushes(); !drained) {
+            const auto phase = drained.error().code == ErrorCode::Overloaded ? RequestPhase::ReplyTerminal
+                                                                             : RequestPhase::RequestCommitted;
+            output.terminal_error = SettleCommandError(std::move(drained.error()), phase, sent);
+        }
+        bbt_co_return result<RedisPipelineResult>::ok(std::move(output));
     }
 };
 
@@ -1502,7 +1511,7 @@ CoRedisCli::~CoRedisCli() noexcept
 
 result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(std::shared_ptr<net::ISource> source, net::Address address)
 {
-    return Create(std::move(source), std::move(address), RedisHandshake{});
+    return Create(std::move(source), address, RedisHandshake{});
 }
 
 result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(
@@ -1540,8 +1549,7 @@ result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(
     if (const auto* tls = dynamic_cast<const net::TlsSource*>(source.get())) {
         tls_configuration_error = net::TlsDialHook::PreflightConfig(*tls);
     }
-    auto state =
-        std::make_shared<State>(std::move(source), std::move(address), std::move(handshake), tls_configuration_error);
+    auto state = std::make_shared<State>(std::move(source), address, std::move(handshake), tls_configuration_error);
     if (!state->reader) {
         return result<std::shared_ptr<CoRedisCli>>::err(
             MakeError(ErrorCode::InternalError, "redis: reader allocation failed"));
@@ -1614,7 +1622,7 @@ result<RedisSession> CoRedisCli::LeaseConnection(
         return result<RedisSession>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
     }
     auto lease = std::make_shared<RedisSession::Lease>(state, std::move(release));
-    lease->pushes = std::exchange(state->unleased_pushes, PushQueue{});
+    lease->pushes.Swap(state->unleased_pushes);
     state->session = lease;
     return result<RedisSession>::ok(RedisSession(std::move(lease)));
 }

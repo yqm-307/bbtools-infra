@@ -34,7 +34,7 @@ ConnectionResult TcpServer::Accept(const bbt::coroutine::WaitOptions& options)
     auto result = engine->CoAccept(options);
     if (result.error)
         return {result.error, {}};
-    *connection = std::move(result.connection);
+    *connection = result.connection;
     return {std::error_code{}, std::move(connection)};
 }
 

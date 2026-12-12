@@ -296,7 +296,8 @@ class SessionOwnerState {
 public:
     struct Establishing {
         struct Completion {
-            std::optional<result<std::shared_ptr<SessionCore>>> outcome;
+            using Outcome = result<std::shared_ptr<SessionCore>>;
+            std::optional<Outcome> outcome;
             bbt::coroutine::sync::CoSignal ready;
         };
 

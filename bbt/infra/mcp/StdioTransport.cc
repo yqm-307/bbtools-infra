@@ -31,7 +31,7 @@
 #include "mcp/detail/StdioTestAccess.hpp"
 
 #include <fcntl.h>
-#include <signal.h>
+#include <csignal>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -89,13 +89,21 @@ Deadline DeadlineAfter(std::chrono::milliseconds delta) noexcept
 }
 // clang-format on
 
-struct McpStdioTransport::Impl {
+class McpStdioTransport::Impl {
+    friend class McpStdioTransport;
+    friend struct StdioTestAccess;
+
+public:
     Impl(std::shared_ptr<McpServer> server, StdioOptions options) :
         m_server(std::move(server)),
         m_options(options)
     {
     }
 
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+private:
     /**
      * transport 持 core 强引用
      */
@@ -522,11 +530,21 @@ struct McpStdioTransport::Impl {
             ++m_admitted;
         }
 
-        struct AdmittedScope {
-            Impl* self;
+        class AdmittedScope {
+        public:
+            explicit AdmittedScope(Impl& self) :
+                m_self(self)
+            {
+            }
 
-            ~AdmittedScope() { self->FinishAdmitted(); }
-        } admitted_scope{this};
+            AdmittedScope(const AdmittedScope&) = delete;
+            AdmittedScope& operator=(const AdmittedScope&) = delete;
+
+            ~AdmittedScope() { m_self.FinishAdmitted(); }
+
+        private:
+            Impl& m_self;
+        } admitted_scope{*this};
 
         auto outcome = m_session->HandleFrame(
             oversized ? std::string_view(raw).substr(0, m_options.max_line_bytes)

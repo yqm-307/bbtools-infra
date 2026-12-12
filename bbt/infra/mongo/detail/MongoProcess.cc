@@ -151,8 +151,13 @@ namespace bbt::infra::mongo_detail {
 
 MongoPoolLease::MongoPoolLease(std::shared_ptr<mongocxx::v1::instance> inst, mongocxx::v1::uri u) :
     instance(std::move(inst)),
-    pool(std::move(u), ReplyMonitoringOptions())
+    pool(u, ReplyMonitoringOptions())
 {
+}
+
+mongocxx::v1::pool::entry MongoPoolLease::Acquire()
+{
+    return pool.acquire();
 }
 
 // clang-format off

@@ -438,12 +438,16 @@ public:
     }
 
 private:
-    struct Activity {
+    class Activity {
+    public:
         Activity(TlsConnectionHandle& connection, bool& flag) :
             connection(connection),
             flag(flag)
         {
         }
+
+        Activity(const Activity&) = delete;
+        Activity& operator=(const Activity&) = delete;
 
         ~Activity()
         {
@@ -454,6 +458,7 @@ private:
             connection.m_waiters.Notify(WaitLane::Release);
         }
 
+    private:
         TlsConnectionHandle& connection;
         bool& flag;
     };

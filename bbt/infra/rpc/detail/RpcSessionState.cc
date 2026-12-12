@@ -67,11 +67,10 @@ Error SettleCloseReason(const std::optional<Error>& reason, const char* default_
 
 std::error_code CheckCall(bbt::coroutine::Deadline deadline)
 {
-    const auto current = g_bbt_tls_coroutine_co;
-    if (!current) {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
         return std::make_error_code(std::errc::operation_not_permitted);
     }
-    if (current->IsCancelRequested()) {
+    if (bbt::infra::detail::IsCurrentCoroutineCancelRequested()) {
         return std::make_error_code(std::errc::operation_canceled);
     }
     if (RpcClock::now() >= deadline) {

@@ -359,8 +359,9 @@ void ConnectionPool::State::AdmitHandedLocked(const std::shared_ptr<Waiter>& wai
         RetireLocked(*entry);
         return;
     }
-    for (auto next : waiters) {
-        if (next->origin == entry->origin) {
+    for (const auto& candidate : waiters) {
+        if (candidate->origin == entry->origin) {
+            auto next = candidate;
 
             /**
              * 责任转交下一个等待者，仍算在途。
@@ -658,11 +659,6 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
     }
 }
 
-Error ConnectionPool::ClosedError()
-{
-    return MakeError(ErrorCode::Closed, "http pool: closed");
-}
-
 void ConnectionPool::Lease::Release(bool healthy) noexcept
 {
 
@@ -688,8 +684,9 @@ void ConnectionPool::Lease::Release(bool healthy) noexcept
         state->RetireLocked(*entry);
         return;
     }
-    for (auto waiter : state->waiters) {
-        if (waiter->origin == entry->origin) {
+    for (const auto& candidate : state->waiters) {
+        if (candidate->origin == entry->origin) {
+            auto waiter = candidate;
 
             /**
              * 连接转交等待者；其在途名额仍属于自己的 Acquire，未领取前不造 Lease。

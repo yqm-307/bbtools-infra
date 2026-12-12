@@ -45,7 +45,7 @@ private:
     void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "redis pool: closed by owner")) noexcept;
 
     friend struct PoolTestAccess;
-    struct State;
+    class State;
 
 public:
     /**
@@ -288,7 +288,7 @@ private:
     /**
      * @brief 池内借出一条连接（快路径或 FIFO 等待 handoff），命令包装共用。
      */
-    static bbt_co_async(result<Borrow>) Acquire(const std::shared_ptr<State>& state, const CallOptions& options);
+    static bbt_co_async(result<Borrow>) Acquire(std::shared_ptr<State> state, const CallOptions& options);
 
     /**
      * 命令包装共用样板（定义在 .cc，仅本翻译单元实例化）：借还语义与 Acquire/

@@ -188,7 +188,7 @@ public:
     bool IsClosed() const noexcept;
 
 private:
-    struct Impl;
+    class Impl;
     explicit McpHttpTransport(std::shared_ptr<Impl> impl) noexcept;
     std::shared_ptr<Impl> m_impl;
 };

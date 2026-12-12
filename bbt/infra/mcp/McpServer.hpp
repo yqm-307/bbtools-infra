@@ -247,7 +247,7 @@ private:
     /**
      * @brief 内部实现（定义在 bbt/infra/mcp/detail/Server.hpp）
      */
-    struct Impl;
+    class Impl;
     explicit McpServer(ServerOptions options);
     std::shared_ptr<Impl> m_impl;
 };

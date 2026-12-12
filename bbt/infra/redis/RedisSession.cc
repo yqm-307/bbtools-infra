@@ -686,16 +686,22 @@ bbt_co_async(result<RespValue>) RedisSession::FCall(
 
 namespace detail {
 
-struct RedisPipelineState {
+class RedisPipelineState {
+    friend class bbt::infra::redis::RedisPipeline;
+
     std::mutex mutex;
     const std::shared_ptr<void> lease;
     std::vector<std::vector<std::string>> commands;
     bool sealed = false;
 
+public:
     explicit RedisPipelineState(std::shared_ptr<void> value) :
         lease(std::move(value))
     {
     }
+
+    RedisPipelineState(const RedisPipelineState&) = delete;
+    RedisPipelineState& operator=(const RedisPipelineState&) = delete;
 };
 
 // clang-format off

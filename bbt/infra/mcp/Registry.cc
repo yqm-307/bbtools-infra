@@ -353,7 +353,7 @@ void McpServer::Impl::Close() noexcept
          */
         std::lock_guard<std::mutex> owners_lock(m_owners_mutex);
         for (auto& entry : m_request_owners) {
-            entry.second->abort->store(true, std::memory_order_release);
+            entry.second->RequestAbort();
             entry.second->TryFinish(RequestOwner::Terminal::kClosed);
         }
         m_request_owners.clear();
@@ -740,7 +740,7 @@ result<DispatchOutcome> McpSession::HandleFrame(std::string_view raw)
                 JsonValue data = JsonValue::Object();
                 data.Set("kind", JsonValue("deadline_exceeded"));
                 return result<DispatchOutcome>::ok(ErrorOutcome(
-                    owner->request_id,
+                    owner->Id(),
                     ProtocolFailure{
                         JsonRpcErrorCode::InternalError,
                         "Request deadline exceeded: result discarded",
@@ -898,10 +898,10 @@ result<DispatchOutcome> McpServer::Impl::DispatchModern(
         request.id,
         accepted.protocol_version,
         accepted.client_capabilities,
-        CancellationView(owner ? owner->abort : m_close_signal),
+        CancellationView(owner ? owner->AbortSignal() : m_close_signal),
         std::move(retry.input_responses),
         std::move(retry.request_state),
-        owner ? owner->deadline : std::chrono::steady_clock::time_point{});
+        owner ? owner->Deadline() : std::chrono::steady_clock::time_point{});
 
     /**
      * modern 与 BuildCapabilities 同一冻结注册事实——未 advertise 能力的业务
@@ -950,10 +950,10 @@ result<DispatchOutcome> McpServer::Impl::DispatchLegacy(
         request.id,
         negotiated.value_or(std::string()),
         session.ClientCapabilities(),
-        CancellationView(owner ? owner->abort : m_close_signal),
+        CancellationView(owner ? owner->AbortSignal() : m_close_signal),
         {},
         {},
-        owner ? owner->deadline : std::chrono::steady_clock::time_point{});
+        owner ? owner->Deadline() : std::chrono::steady_clock::time_point{});
     return DispatchBusiness(context, request, false);
 }
 
@@ -1798,13 +1798,7 @@ result<std::shared_ptr<RequestOwner>> McpServer::Impl::RegisterRequestOwner(
     bool dedup_id)
 {
     using R = result<std::shared_ptr<RequestOwner>>;
-    auto owner = std::make_shared<RequestOwner>(id);
-    owner->deadline = deadline;
-
-    /**
-     * 会话归属（cancel 会话域路由的判据）
-     */
-    owner->session = &session;
+    auto owner = std::make_shared<RequestOwner>(id, session, deadline);
     std::lock_guard<std::mutex> state_lock(m_mutex);
     if (m_closed)
         return R::err(ClosedCoreError());
@@ -1817,7 +1811,7 @@ result<std::shared_ptr<RequestOwner>> McpServer::Impl::RegisterRequestOwner(
          */
         auto range = m_request_owners.equal_range(id.Key());
         for (auto it = range.first; it != range.second; ++it)
-            if (it->second->session == &session)
+            if (it->second->BelongsTo(session))
                 return R::ok(nullptr);
     }
     m_request_owners.emplace(id.Key(), owner);
@@ -1829,7 +1823,7 @@ void McpServer::Impl::RetireOwner(const RequestOwner* owner)
     if (!owner)
         return;
     std::lock_guard<std::mutex> lock(m_owners_mutex);
-    auto range = m_request_owners.equal_range(owner->request_id.Key());
+    auto range = m_request_owners.equal_range(owner->Id().Key());
     for (auto it = range.first; it != range.second; ++it) {
         if (it->second.get() == owner) {
             m_request_owners.erase(it);
@@ -1851,7 +1845,7 @@ void McpServer::Impl::CancelInflightForSession(const McpSession& session, const 
         std::lock_guard<std::mutex> lock(m_owners_mutex);
         auto range = m_request_owners.equal_range(id.Key());
         for (auto it = range.first; it != range.second;) {
-            if (it->second->session == &session) {
+            if (it->second->BelongsTo(session)) {
                 victims.push_back(it->second);
                 it = m_request_owners.erase(it);
             } else {
@@ -1864,7 +1858,7 @@ void McpServer::Impl::CancelInflightForSession(const McpSession& session, const 
         /**
          * 协作式退出位立即可见
          */
-        victim->abort->store(true, std::memory_order_release);
+        victim->RequestAbort();
 
         /**
          * 恰一次；竞争失败=空壳

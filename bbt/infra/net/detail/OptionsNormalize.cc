@@ -6,7 +6,6 @@
  */
 #include <cstdint>
 #include <limits>
-#include <utility>
 
 namespace bbt::infra::net {
 namespace {
@@ -135,7 +134,7 @@ std::error_code NormalizeOptions(const Options& options, NormalizedOptions& out)
     /**
      * 全部通过才提交；失败路径 out 不变。
      */
-    out = std::move(normalized);
+    out = normalized;
     return {};
 }
 

@@ -224,7 +224,7 @@ private:
     friend class CoRedisPool;
     friend class RedisSession;
     bool StreamHealthy() const noexcept;
-    struct State;
+    class State;
     using SessionRelease = std::function<void(RedisSession::Lease&)>;
     static result<RedisSession> LeaseConnection(
         const std::shared_ptr<State>& state,

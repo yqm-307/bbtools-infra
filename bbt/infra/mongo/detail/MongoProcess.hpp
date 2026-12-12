@@ -61,11 +61,17 @@ private:
  * pool lease：共享所有权的进程级 pool。成员顺序即析构顺序——
  * pool 先于 instance 释放，满足 mongoc 清理约束。
  */
-struct MongoPoolLease {
+class MongoPoolLease {
+public:
+    MongoPoolLease(std::shared_ptr<mongocxx::v1::instance> inst, mongocxx::v1::uri u);
+    MongoPoolLease(const MongoPoolLease&) = delete;
+    MongoPoolLease& operator=(const MongoPoolLease&) = delete;
+
+    mongocxx::v1::pool::entry Acquire();
+
+private:
     std::shared_ptr<mongocxx::v1::instance> instance;
     mongocxx::v1::pool pool;
-
-    MongoPoolLease(std::shared_ptr<mongocxx::v1::instance> inst, mongocxx::v1::uri u);
 };
 
 /**

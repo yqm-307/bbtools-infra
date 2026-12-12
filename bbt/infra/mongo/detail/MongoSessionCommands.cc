@@ -16,13 +16,13 @@
 #include <mongocxx/v1/collection.hpp>
 #include <mongocxx/v1/database.hpp>
 #include <mongocxx/v1/pipeline.hpp>
-#include <mongocxx/v1/pool.hpp>
 #include <mongocxx/v1/read_concern.hpp>
 #include <mongocxx/v1/read_preference.hpp>
 #include <mongocxx/v1/write_concern.hpp>
 
 #include <bbt/infra/mongo/detail/MongoDetail.hpp>
 #include <bbt/infra/mongo/detail/MongoRuntime.hpp>
+#include <bbt/infra/mongo/detail/MongoProcess.hpp>
 
 namespace bbt::infra::mongo_detail {
 namespace {
@@ -169,7 +169,7 @@ result<mongocxx::v1::change_stream::options> BuildChangeStreamOptions(const mong
 result<MongoOpOutcome> RunSessionCall(
     MongoOp& op,
     MongoRuntime& runtime,
-    mongocxx::v1::pool& pool,
+    MongoPoolLease& pool,
     WorkerSessions& sessions,
     std::size_t worker_index)
 {
@@ -197,7 +197,7 @@ result<MongoOpOutcome> RunSessionCall(
         const auto resolved_default =
             ResolveConcernPrecedence(state.options.default_transaction, runtime.Config().concerns);
         opts.default_transaction_opts(BuildTransactionOptions(mongo::TransactionOptions{}, resolved_default));
-        state.lease.emplace(pool.acquire());
+        state.lease.emplace(pool.Acquire());
         state.session.emplace((*state.lease)->start_session(opts));
         return result<MongoOpOutcome>::ok(std::move(out));
     }
@@ -243,7 +243,7 @@ result<MongoOpOutcome> RunSessionCall(
 result<MongoOpOutcome> RunStreamCall(
     MongoOp& op,
     MongoRuntime& runtime,
-    mongocxx::v1::pool& pool,
+    MongoPoolLease& pool,
     WorkerStreams& streams,
     std::size_t worker_index)
 {
@@ -269,7 +269,7 @@ result<MongoOpOutcome> RunStreamCall(
         const auto opts = BuildChangeStreamOptions(state.options);
         if (!opts)
             return result<MongoOpOutcome>::err(std::move(opts).error());
-        state.lease.emplace(pool.acquire());
+        state.lease.emplace(pool.Acquire());
         const auto& target = op.GetTarget();
         const auto& driver_opts = opts.value();
         if (target.database.empty()) {

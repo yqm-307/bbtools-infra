@@ -11,13 +11,25 @@ namespace bbt::infra::detail {
 
 CloseWaitDomain CurrentCloseWaitDomain() noexcept
 {
-    if (bbt::coroutine::GetLocalCoroutineId() != 0) {
+    if (bbt::coroutine::IsInCoroutineContext()) {
         return CloseWaitDomain::Co;
     }
     if (bbt::coroutine::detail::Processer::TryGetLocalProcesser() == nullptr) {
         return CloseWaitDomain::NativeHost;
     }
     return CloseWaitDomain::Invalid;
+}
+
+bool IsCurrentCoroutineCancelRequested() noexcept
+{
+    const auto* current = g_bbt_tls_coroutine_co;
+    return current && current->IsCancelRequested();
+}
+
+std::uint64_t CurrentRuntimeWorkerId() noexcept
+{
+    const auto local = bbt::coroutine::detail::Processer::TryGetLocalProcesser();
+    return local ? local->GetId() : 0;
 }
 
 bbt::coroutine::Deadline NextCloseSlice(bbt::coroutine::Deadline deadline) noexcept

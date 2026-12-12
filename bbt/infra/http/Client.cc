@@ -401,7 +401,10 @@ RequestOptions& RequestOptions::DisablePoolTimeout() noexcept
 /**
  * State：公开句柄复制 state 后挂起，恢复后不再访问公开对象（仓内同范式）。
  */
-struct Client::State {
+class Client::State {
+    friend class Client;
+
+public:
     State(std::shared_ptr<net::ISource> source, ClientOptions options_arg) :
         options(std::move(options_arg)),
         pool(std::move(source), options.limits, options.max_body_bytes, options.max_header_bytes)
@@ -415,6 +418,10 @@ struct Client::State {
         const RequestOptions& options);
     static bbt_co_async(result<Response>) Send(std::shared_ptr<State> state, PreparedRequest request, CallOptions call);
 
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
+
+private:
     const ClientOptions options;
     detail::ConnectionPool pool;
 };

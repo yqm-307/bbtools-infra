@@ -4,6 +4,7 @@
 #include <bbt/infra/rpc/SessionCodec.hpp>
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 #include <bbt/infra/rpc/detail/SessionCodecInternal.hpp>
@@ -47,7 +48,7 @@ private:
 };
 
 SessionFrameDecoder::SessionFrameDecoder(std::size_t max_frame_bytes) :
-    m_impl(new Impl(max_frame_bytes))
+    m_impl(std::make_unique<Impl>(max_frame_bytes))
 {
 }
 
@@ -67,7 +68,7 @@ std::size_t SessionFrameDecoder::PendingBytes() const noexcept
 
 std::vector<std::uint8_t> SessionFrameDecoder::TakePending()
 {
-    return std::move(m_impl->buffer);
+    return std::exchange(m_impl->buffer, {});
 }
 
 result<void> SessionFrameDecoder::Feed(const std::uint8_t* data, std::size_t size)

@@ -9,10 +9,7 @@
 #include <new>
 #include <system_error>
 
-#include <bbt/coroutine/detail/LocalThread.hpp>
-#include <bbt/coroutine/detail/Processer.hpp>
-#include <bbt/coroutine/detail/Scheduler.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
+#include <bbt/coroutine/coroutine.hpp>
 
 /**
  * 关闭等待的执行域与协程分片
@@ -329,7 +326,7 @@ std::shared_ptr<MongoRuntime> MongoRuntime::FromClientForTest(const mongo::Mongo
 
 result<void> MongoRuntime::PreCheck() const
 {
-    if (g_bbt_tls_coroutine_co == nullptr)
+    if (!bbt::coroutine::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "mongo command must run in coroutine context"));
     return CheckHandleAdmission();
 }
@@ -598,7 +595,7 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
             streams.remove(op->m_stream);
         }
         op->m_phase.store(MongoOp::Phase::kDone);
-        Publish(std::move(op), std::move(r));
+        Publish(op, std::move(r));
     }
 
     /**
@@ -776,7 +773,7 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
                     return result<MongoOpOutcome>::err(std::move(view).error());
                 options.hint(mongocxx::v1::hint{bsoncxx::v1::document::value{view.value()}});
             }
-            state.lease.emplace(m_pool->pool.acquire());
+            state.lease.emplace(m_pool->Acquire());
             auto coll = (**state.lease)[op.m_target.database].collection(op.m_target.collection);
             state.cursor = std::make_unique<mongocxx::v1::cursor>(coll.aggregate(pipeline, options));
         } else {
@@ -806,7 +803,7 @@ result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& c
                     return result<MongoOpOutcome>::err(std::move(view).error());
                 options.projection(bsoncxx::v1::document::value{view.value()});
             }
-            state.lease.emplace(m_pool->pool.acquire());
+            state.lease.emplace(m_pool->Acquire());
             auto coll = (**state.lease)[op.m_target.database].collection(op.m_target.collection);
             state.cursor = std::make_unique<mongocxx::v1::cursor>(coll.find(filter, options));
         }
@@ -864,10 +861,21 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
     /**
      * 运行中 driver 调用记账（验收「峰值 ≤ worker_threads」）。
      */
-    struct RunningGuard {
-        MongoRuntime* self;
+    class RunningGuard {
+    public:
+        explicit RunningGuard(bbt::infra::debug::MongoRuntimeObservation& observation) :
+            m_observation(observation)
+        {
+            m_observation.EnterDriverCall();
+        }
 
-        ~RunningGuard() { self->m_obs.running_calls.fetch_sub(1); }
+        RunningGuard(const RunningGuard&) = delete;
+        RunningGuard& operator=(const RunningGuard&) = delete;
+
+        ~RunningGuard() { m_observation.ExitDriverCall(); }
+
+    private:
+        bbt::infra::debug::MongoRuntimeObservation& m_observation;
     };
 #endif
     try {
@@ -914,11 +922,7 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
         }
 
 #ifdef BBT_INFRA_STRINGENT_DEBUG
-        const auto running = m_obs.running_calls.fetch_add(1) + 1;
-        RunningGuard guard{this};
-        std::size_t peak = m_obs.peak_calls.load();
-        while (running > peak && !m_obs.peak_calls.compare_exchange_weak(peak, running)) {
-        }
+        RunningGuard guard{m_obs};
 #endif
 
         /**
@@ -952,11 +956,11 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
         if (op.m_cursor)
             return RunCursorCall(op, cursors);
         if (op.m_session)
-            return RunSessionCall(op, *this, m_pool->pool, sessions, g_worker_index);
+            return RunSessionCall(op, *this, *m_pool, sessions, g_worker_index);
         if (op.m_stream)
-            return RunStreamCall(op, *this, m_pool->pool, streams, g_worker_index);
+            return RunStreamCall(op, *this, *m_pool, streams, g_worker_index);
 
-        auto entry = m_pool->pool.acquire();
+        auto entry = m_pool->Acquire();
 #ifdef BBT_INFRA_STRINGENT_DEBUG
         acquired = true;
         evidence.acquire_thread = std::this_thread::get_id();

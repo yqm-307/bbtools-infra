@@ -471,8 +471,6 @@ private:
     bool stopping{false};
     bool closing{false};
 
-    /* StopAccepting 只封新；Graceful 与 Immediate 分别置 draining、closing。 */
-    bool draining{false};
     std::optional<Error> close_reason;
 
     std::size_t accepted{0}, requests{0}, inflight{0}, tasks{0};
@@ -1209,12 +1207,27 @@ bool Server::State::Dispatch(
      * 真实执行中的 handler 归还。放在任务体内而不是捕获列表里，避免
      * std::function 复制临时闭包时提前触发析构结算。
      */
-    struct HandlerExitGuard {
+    class HandlerExitGuard {
+    public:
+        HandlerExitGuard(
+            std::shared_ptr<State> state,
+            std::shared_ptr<Session> session,
+            std::shared_ptr<RequestRecord> record) :
+            state(std::move(state)),
+            session(std::move(session)),
+            record(std::move(record))
+        {
+        }
+
+        HandlerExitGuard(const HandlerExitGuard&) = delete;
+        HandlerExitGuard& operator=(const HandlerExitGuard&) = delete;
+
+        ~HandlerExitGuard() { state->HandlerExit(session, record); }
+
+    private:
         std::shared_ptr<State> state;
         std::shared_ptr<Session> session;
         std::shared_ptr<RequestRecord> record;
-
-        ~HandlerExitGuard() { state->HandlerExit(session, record); }
     };
 
     bool registered = false;

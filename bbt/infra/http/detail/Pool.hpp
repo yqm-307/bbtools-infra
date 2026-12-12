@@ -72,7 +72,7 @@ struct Origin {
  * 安全活过池句柄析构；物理回收由 net 的真实 Released 出账证明。
  */
 class ConnectionPool {
-    struct State;
+    class State;
 
 public:
     /**
@@ -187,13 +187,21 @@ private:
         bool in_queue{false};
     };
 
-    struct State {
+    class State {
+        friend class ConnectionPool;
+        friend class Lease;
+        friend struct ConnectionPoolTestAccess;
+
+    public:
         State(
             std::shared_ptr<net::ISource> source_arg,
             PoolLimits limits_arg,
             std::uint64_t body,
             std::optional<std::uint64_t> header);
+        State(const State&) = delete;
+        State& operator=(const State&) = delete;
 
+    private:
         const std::shared_ptr<net::ISource> source;
         const PoolLimits limits;
         const std::uint64_t body_limit;
@@ -300,8 +308,6 @@ private:
         const std::shared_ptr<State>& state,
         Entry* dial_entry,
         const PhaseDeadlines& deadlines);
-
-    static Error ClosedError();
 
     std::shared_ptr<State> m_state;
 };

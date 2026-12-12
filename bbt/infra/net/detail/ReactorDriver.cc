@@ -1,6 +1,6 @@
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
 
-#include <bbt/coroutine/detail/Processer.hpp>
+#include <bbt/infra/detail/CloseWait.hpp>
 
 namespace bbt::infra::net {
 
@@ -111,16 +111,21 @@ bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::RunBounded(
 }
 
 namespace {
-struct OwnerCallGuard {
-    std::atomic<int>* depth;
-
-    explicit OwnerCallGuard(std::atomic<int>* d) :
-        depth(d)
+class OwnerCallGuard {
+public:
+    explicit OwnerCallGuard(std::atomic<int>& depth) :
+        m_depth(depth)
     {
-        depth->fetch_add(1, std::memory_order_acq_rel);
+        m_depth.fetch_add(1, std::memory_order_acq_rel);
     }
 
-    ~OwnerCallGuard() { depth->fetch_sub(1, std::memory_order_acq_rel); }
+    OwnerCallGuard(const OwnerCallGuard&) = delete;
+    OwnerCallGuard& operator=(const OwnerCallGuard&) = delete;
+
+    ~OwnerCallGuard() { m_depth.fetch_sub(1, std::memory_order_acq_rel); }
+
+private:
+    std::atomic<int>& m_depth;
 };
 
 // clang-format off
@@ -129,7 +134,7 @@ struct OwnerCallGuard {
 
 bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::OnTick(bbt::coroutine::detail::ProcesserDriverPhase phase)
 {
-    OwnerCallGuard owner_guard{&m_owner_call_depth};
+    OwnerCallGuard owner_guard{m_owner_call_depth};
     if (m_inject_tick_failure.exchange(false, std::memory_order_acq_rel)) {
         throw std::runtime_error("ReactorDriver injected tick failure");
     }
@@ -138,11 +143,7 @@ bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::OnTick(bbt::corouti
         std::lock_guard<std::mutex> lock(m_observe_mutex);
         m_last_tick_thread = std::this_thread::get_id();
     }
-    if (auto local = bbt::coroutine::detail::Processer::TryGetLocalProcesser()) {
-        m_last_tick_processer_id.store(local->GetId(), std::memory_order_relaxed);
-    } else {
-        m_last_tick_processer_id.store(0, std::memory_order_relaxed);
-    }
+    m_last_tick_processer_id.store(bbt::infra::detail::CurrentRuntimeWorkerId(), std::memory_order_relaxed);
 
     /**
      * AfterSchedule 只计数：真正推进 context 只在每轮调度前一次。
@@ -167,7 +168,7 @@ bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::OnTick(bbt::corouti
 
 bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::Wait(std::chrono::microseconds timeout)
 {
-    OwnerCallGuard owner_guard{&m_owner_call_depth};
+    OwnerCallGuard owner_guard{m_owner_call_depth};
     m_waits.fetch_add(1, std::memory_order_relaxed);
     const auto budget = std::chrono::duration_cast<std::chrono::steady_clock::duration>(timeout);
 

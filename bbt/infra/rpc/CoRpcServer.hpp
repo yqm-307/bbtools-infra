@@ -162,7 +162,7 @@ public:
      * 逐 peer/epoch 观测缺口见 docs/decisions/0014-app-session.md。
      */
     ServerStats Stats() const noexcept;
-    ~CoRpcServer() noexcept;
+    ~CoRpcServer() noexcept override;
     CoRpcServer(const CoRpcServer&) = delete;
     CoRpcServer& operator=(const CoRpcServer&) = delete;
 
