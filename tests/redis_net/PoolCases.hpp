@@ -393,22 +393,19 @@ void PoolRepairWaiter()
 
     /**
      * 修复连接的首次 handoff 新增一笔借用；不能因旧连接退役已归零而越过它。
+     * Shutdown 只停止接纳新工作，已借出的命令仍须自行完成，故首次窗口超时。
      */
-    ExpectCode(
-        host.Call([&] {
-            return pool->Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{30}));
-        }),
-        ErrorCode::TimedOut);
+    ExpectCode(host.Call([&] { return pool->Shutdown(Until(30ms).deadline); }), ErrorCode::TimedOut);
     CHECK(pool->IsClosed());
     release.store(true);
     CHECK(Get(b));
     CHECK(PoolAccess::Queued(*pool) == 0);
-    CHECK(host.Call([&] {
-        auto options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{2});
-        options.wait_release = true;
-        return pool->Close(options);
-    }));
+
+    /**
+     * 借用归还后，同一 Shutdown 才能结算池内剩余连接；物理回收仍由 host.Finish 的
+     * Engine::Run() 返回兜底。
+     */
+    CHECK(host.Call([&] { return pool->Shutdown(Until().deadline); }));
     pool.reset();
     peer.Join();
     host.Finish();

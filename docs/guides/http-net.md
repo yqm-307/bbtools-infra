@@ -4,11 +4,11 @@
 >
 > 应用根持有共享 Engine，入口 native host hook 在主线程调用一次 `Engine::Run`，主任务用 `Engine::CoWaitRunning` 等 Running。Engine 的共享、关闭与两向退出见 [Engine 主线程宿主与共享所有权契约](../architecture/native-lifecycle-seam-contract.md) 与 coroutine `core-runtime-contract.md` §12.2。
 >
-> 关闭控制面（`http::Server/Client`、`rpc::CoRpcServer/CoRpcClient`、`redis::CoRedisPool` 的 `Close(CloseOptions)` + `Close(Immediate)` + `Close(wait_release=true)`）与 **HTTP 请求级派发**已在 infra 落地；请求级责任、响应顺序与 inflight 结算的冻结语义见 [关闭控制面契约](../architecture/close-options-contract.md) §4，本文只写实现口径与验证入口。
+> HTTP 的 `Close(reason)` 立即封口；`Shutdown(deadline, reason)` 限时排空逻辑责任。请求级派发、响应顺序与 inflight 结算见[关闭控制面契约](../architecture/close-options-contract.md) §4。
 
 ## 定位
 
-`bbt::infra::http` 是 HTTPX（0.28.1）AsyncClient 语义到本仓原生有栈协程 + `bbt::infra::net` 的映射：单一协程 `Client`、内建连接池，普通用户只面对 URL/params/headers/body/timeout 与 `result<Response>`，不接触 Engine Run/Ready/Close(wait_release=true)。Beast 只承担 HTTP 编解码；网络只经 `bbt::infra::net` 协程成员接口（`ISource::Connect`、`IAcceptor::Accept` 与 `IConnection::CoRead`/`CoWrite`），不触碰 Asio socket/native fd/net detail。宿主用 `net::TcpClient` 和 `net::TcpServer` 把既有 Engine 接入；HTTP 不接管底座生命周期。详见 [TCP 连接角色层](../architecture/tcp-role-layer.md)。旧网络栈已退役，本模块是唯一现役 HTTP 实现；旧消费者须迁移到 `Client/Server`，关闭按本模块契约执行。
+`bbt::infra::http` 是 HTTPX（0.28.1）AsyncClient 语义到本仓原生有栈协程 + `bbt::infra::net` 的映射：单一协程 `Client`、内建连接池，普通用户只面对 URL/params/headers/body/timeout 与 `result<Response>`，不接触 Engine 的启动与关闭。Beast 只承担 HTTP 编解码；网络只经 `bbt::infra::net` 协程成员接口（`ISource::Connect`、`IAcceptor::Accept` 与 `IConnection::CoRead`/`CoWrite`），不触碰 Asio socket/native fd/net detail。宿主用 `net::TcpClient` 和 `net::TcpServer` 把既有 Engine 接入；HTTP 不接管底座生命周期。详见 [TCP 连接角色层](../architecture/tcp-role-layer.md)。旧网络栈已退役，本模块是唯一现役 HTTP 实现；旧消费者须迁移到 `Client/Server`，关闭按本模块契约执行。
 
 ## 构建与消费
 
@@ -85,11 +85,10 @@ if (!response) {
     Use(response.value().status_code, response.value().body);
 }
 
-// 4) 收口：关闭是统一控制面（幂等、不可重开）。
-//    Graceful：封口拒新并在绝对期限前排空已借出/在途；到期只返回 TimedOut 并保留责任。
-auto drained = client->Close(bbt::infra::CloseOptions::Graceful(
-    std::chrono::steady_clock::now() + std::chrono::seconds(5)));
-//    Immediate：只封口、发布首因、令在飞/排队请求失败；不等待业务完成。
+// 4) 收口：先选 Shutdown 排空，或直接 Close 封口。
+//    Shutdown 拒新并限时排空；到期只返回 TimedOut，不自动升级。
+auto drained = client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+//    Close 只封口并请求取消，不等待业务完成。
 client->Close();
 //    Engine 的收口：主任务结束后由 host hook 的 OnMainTaskDone 调用一次
 //    engine->Close()；Run 返回后由宿主检查 Phase() 是否为 Stopped。
@@ -121,9 +120,8 @@ auto server = std::move(made).value();
 auto started = server->Start(); // 必须检查；一次性，登记失败显式回滚并封口
 // 原生控制域或受管协程中收口（每个 result 均须检查）：
 // 优雅：封口 + 排空已授权请求；到期只报 TimedOut，不自动升级。
-auto drained = server->Close(CloseOptions::Graceful(deadline));
-// 立即：server->Close(CloseOptions::Immediate(reason)) 只封口、取消流源、令 session 失败，不等 handler。
-auto stopped = server->Close({CloseMode::Immediate, true, {}, deadline}); // 物理收口
+auto drained = server->Shutdown(deadline);
+// 立即：server->Close(reason) 封口、取消流源，不等 handler。
 // 最后由 host hook 在 OnMainTaskDone 中调用 engine->Close()；
 // Run 返回后由宿主检查 Phase() 是否为 Stopped。
 ```
@@ -131,13 +129,13 @@ auto stopped = server->Close({CloseMode::Immediate, true, {}, deadline}); // 物
 - `IAcceptor` 的接纳队列专用于本 Server；不得并置第二个消费者或 raw reader。`Create` 不启动底座、监听或创建线程；`Start` 只要求调度器已初始化且 acceptor 能提供绑定地址，接纳执行失败由 `Accept` 返回。需要 source 和 acceptor 共用同一执行域时，宿主用 `source->GetDomain().SameDomain(acceptor->GetDomain())` 校验装配。应用 handler 是 `std::function<result<Response>(IncomingCallContext, IncomingRequest)>`，request 全部 owning；未认证 `peer_principal` 恒空，不用 IP 冒充身份。
 - 一 accept 协程；每连接固定 **reader/parser + 请求执行任务 + 单 writer/sequencer**，不同连接并发。reader 唯一解析并按读顺序分配连接内序号；请求任务重叠执行 handler；writer 是唯一写 socket、唯一调用流式 `ResponseBody::Start/Next` 的角色，按序号升序写，前序未完成时后续已完成响应只能在有界队列等待。writer 是独立受管协程，不占用 handler 执行身份。网络只用公开 `IAcceptor::Accept` 与 `IConnection::CoRead`/`CoWrite`；支持分片、chunked、HEAD、204/304、对端 FIN 后完整请求回复。HTTP/1.1 origin-form；路由分派由独立的 `http::Router` 承担（见下节），Server 本身不做路径匹配。响应顺序=请求顺序，handler 执行顺序不保证（pipeline 中后序请求可能先产生副作用）。
 - StopAccepting 与请求接纳在同一短锁内仲裁；不持锁调用 handler 或挂起。封口后 reader 停止接纳（封口后到达的 pipeline 请求不再授权），已接纳序号继续由 writer 排空；无已接纳责任的 idle/半包连接立即关闭，并通过 `IAcceptor::StopAccepting()` 停止接纳，不关闭共享底座。
-- `Close(CloseOptions)` 是唯一逻辑关闭控制面（Co 受管协程或 native 宿主调用）：`Graceful` 封口并等在途序号全部到写终态/明确放弃（所有已接纳 pipeline 响应仍按序写完，只有最后一条宣告 connection close），`Immediate` 强封连接、取消活动流源并把全部在途序号明确失败并**立即结算 inflight**；二者都发布首个关闭原因。到期只返回 `TimedOut` 并保留已接纳责任，不自动升级；`Graceful → Immediate` 升级由任一次 Immediate/`Close(Immediate)` 触发。`Close(CloseOptions::Immediate(reason))` 是任意域非阻塞的立即封口。本 Server 已接纳的 reader/writer/handler 任务内调用 `Close`/`Close(wait_release=true)` 是自等待，在副作用前返回 `InvalidContext`。首因固定；`CloseReason()` 在封口后即可观察。强杀任意 C++ handler 不在承诺内，关闭不撤销远端副作用。
-- `wait_release=true` 时同一 `Close` 调用在模式工作完成（Immediate 封口 / Graceful 排空）后继续等本 Server 各连接的 `ReclaimReceipt::Released()` 与 callback 销毁到同一绝对期限；`false` 时物理事实仍只由 `Close(wait_release=true)` 证明。响应字节/头上限在**发布入队前**校验：超限结果不进入队列，整条连接按协议放弃（writer 侧保留同一防御性检查）。
-- `Close(options)（wait_release=true，有限 deadline）` 是物理收口凭据，同时检查 accept 任务、reader/writer、请求任务全部销毁和全部连接的 `ReclaimReceipt::Released()`；共享 Engine 可以仍 Running。Co 域按绝对期限以 50ms 分片等待，native 宿主域用同一谓词的有界等待。Stats 的 sessions 包含逻辑已关但未物理回收的 retiring，额度只在 task_done + Released 后复用；不是计数 0 假装 fd 已释放。超时保留共享状态和任务责任，宿主须继续驱动；永久不让出的 handler 无强杀保证。
+- `Shutdown(deadline, reason)` 封口并限时等在途序号全部写完或明确放弃。已接纳的 pipeline 响应仍按序写，只有最后一条宣告 connection close。到期返回 `TimedOut`，责任保留，不自动升级；已接纳的 reader/writer/handler 自等待在副作用前返回 `InvalidContext`。若排空中被 `Close` 打断，本次 `Shutdown` 返回首因；在 `Close` 后新发起的 `Shutdown` 仍可限时等任务结算。
+- `Close(reason)` 可从任意线程立即封口，强封连接、取消活动流源，不等 handler；可打断正在进行的优雅排空。首因固定，`CloseReason()` 在封口后可读。强杀任意 C++ handler 不在承诺内，关闭不撤销远端副作用。响应字节/头上限在入队前校验，超限结果不入队，整条连接按协议放弃。
+- `Shutdown` 只等 accept、session 和请求任务的逻辑结算。连接名额在相应任务退出后复用，不依赖 fd 回收。需验证物理回收时，由宿主关闭 Engine 并等待 `Run()` 返回、状态为 `Stopped`。
 - ServerOptions 复用 NetworkLimits；连接/header/body/target 有界；TCP handoff 容量由宿主单独配置。每个已接纳请求恰好占一个全局 `max_inflight` 名额（连接内待处理槽与全局额度共用同一预算），额度不足时 reader 暂停读 socket 与解析（TCP 背压），不丢已读字节、不越过额度继续解析。已完成未写响应数因此不超过 `max_inflight`，缓冲字节上界为 `max_inflight × max_body_bytes`（每个响应体另有单响应上限），流式每 chunk 受 `max_chunk_bytes` 限制。incoming_timeout/write_timeout 都有限且至多 24h；总期限从每个请求开始解析前起算，覆盖读取、handler 与回复写终态。超时或坏流明确断开，不承诺生成 4xx。
 - handler 异常或错误 result 隔离为 500（仍算一个响应）；非法状态（仅接受 200–599）、CR/LF/控制字节头及用户 Content-Length/Transfer-Encoding/Connection/Upgrade/Trailer 明确断开。Beast 负责 framing；HEAD 保留表示长度但不发 body，204/304 不发 body。大响应以有界块 `conn.Write`，只有 `err == no_buffer_space && n == 0` 才减半重试，不重放已发前缀；每块复查期限与 Close 并让出。
 - HTTP/1.1 要求唯一合法 Host；当前 Host 接受 ASCII DNS 标签/数值 host（IPv6 必须方括号，可选十进制 port），拒绝 userinfo、空白、路径和畸形端口。target 校验 origin-form URI 字符及百分号转义。CONNECT、Upgrade、Expect 明确拒绝并关连接，Expect 在读完 header、等待 body 之前拒绝。
-- 本地 `Test_http_net_server` 覆盖 wire（分片/chunked/pipeline/HEAD/204/304/FIN）、停止授权及 idle/半包、回复写屏障 Drain、Close 超时责任、入站期限晚返、安全、Start/登记失败、inflight 背压及 owner 扣留物理回收额度；`server_pipeline_*` 用真实 TCP pipeline 覆盖「B 先完成仍按 A→B 回复」、慢首响应、Immediate/迟到结果、解析失败与断连。每例在进程退出前验证 HTTP 任务/连接、listener、Run/join 及 socket 基线归还。私有注入仅用于确定性阶段，不替代真实 TCP 字节。
+- 本地 `Test_http_net_server` 覆盖 wire（分片/chunked/pipeline/HEAD/204/304/FIN）、停止授权及 idle/半包、回复写屏障 Drain、Close 超时责任、入站期限晚返、安全、Start/登记失败、inflight 背压及 物理回收延迟时可复用的逻辑额度；`server_pipeline_*` 用真实 TCP pipeline 覆盖「B 先完成仍按 A→B 回复」、慢首响应、Immediate/迟到结果、解析失败与断连。每例在进程退出前验证 HTTP 任务/连接、listener、Run/join 及 socket 基线归还。私有注入仅用于确定性阶段，不替代真实 TCP 字节。
 - TLS、HTTP/2、客户端流式、代理、DNS 解析、DI/OpenAPI 等完整路由框架能力、永久阻塞 handler 的抢占以及跨平台/sanitizer/压力验证不在本批。
 
 ## Server 端响应流（streaming）
@@ -148,8 +146,8 @@ auto stopped = server->Close({CloseMode::Immediate, true, {}, deadline}); // 物
 - **状态机**：连接级 `ReadingRequest*（reader 并行解析）`；单条回复 `Dispatching → WaitingStreamStart → WritingBuffered | Streaming → Settled`。序列由 writer 按序号推进：前序流未结束时后序响应在 queue 等待；流 EOF 且 keep-alive 时继续写下一条。
 - **commit 边界**：`Start` err 或异常在头提交前→普通 500 错误响应；commit 后 `Next` err/超时/取消/peer EOF→`Cancel()` 源一次 + 关闭连接，不重发、不补终止块。
 - **双 deadline**：头提交前受请求总期限（`limits.incoming_timeout`）约束；commit 后切到 `min(stream_start + max_stream_lifetime, 剩余总期限)`，每次写再取 `stream_write_timeout` 较早者。两档都必须有限正值且 ≤24h（`CreateStreaming` 校验）。期限已尽时连 500 也无法写出，按超限明确断开。
-- **背压**：拉取模型天然有界——writer 一次只挂起一个 `Next`，后序完成响应只在 queue 等待；写路径复用「no_buffer_space 且 n=0 时减半重试、已发前缀不重放」规则；`Close`/`StopAccepting` 语义与 buffered 相同，Graceful 排空覆盖到最终 chunk 写终态或明确放弃，`Close(wait_release=true)` 仍要求 listener 停止 + 任务销毁 + 连接的 `ReclaimReceipt::Released()`。
-- 本地 `Test_http_net_streaming`（`http.net.stream_*`）覆盖：chunk wire 字节与复用、variant 三路、HEAD/204/304、commit 前后错误分界、peer RST、slow-reader 写超时（带 `elapsed ≥ stream_write_timeout` 阶段证据）、流总期限、Start 期限、Close-during-handler 源取消、StopAccepting/Drain/Close/Close(wait_release=true) 全收口；`stream_pipeline_order` 证明流未结束时后序已完成响应不抢写、终止块先于后序响应。
+- **背压**：拉取模型天然有界——writer 一次只挂起一个 `Next`，后序完成响应只在 queue 等待；写路径复用「no_buffer_space 且 n=0 时减半重试、已发前缀不重放」规则；`Shutdown` 排空到最终 chunk 写完或明确放弃，`Close` 主动取消源，不等任务或 socket 回收。
+- 本地 `Test_http_net_streaming`（`http.net.stream_*`）覆盖：chunk wire 字节与复用、variant 三路、HEAD/204/304、commit 前后错误分界、peer RST、slow-reader 写超时（带 `elapsed ≥ stream_write_timeout` 阶段证据）、流总期限、Start 期限、Close-during-handler 源取消、Shutdown 超时、Close 取消与宿主收口；`stream_pipeline_order` 证明流未结束时后序已完成响应不抢写、终止块先于后序响应。
 
 ## Router 路由装配
 
@@ -169,7 +167,7 @@ auto stopped = server->Close({CloseMode::Immediate, true, {}, deadline}); // 物
 上层宿主组件（framework 的 `HttpServerComponent`）按以下时序使用本节接口，infra 不再为其改动：
 
 - **组件按值持有 Router**：Router 默认可拷贝/可移动，装配完成的 Router 可直接移入组件 Options；OnInstall 校验 Options 后调用 `Build()` 取得 `ServerHandler`，随即 `Server::Create` 并保留 owner。Build 快照自拥有路由表，原 Router 之后销毁或继续装配均不影响在线 handler。
-- **启动/关闭由宿主编排**：宿主负责网络角色的配置与唯一一次 `Run`；组件在 Engine Running 且有监听后调用 `Server::Start`，成功后立即返回，不阻塞后续启动。`OnStop` 把同一个 `CloseOptions` 原样转发给 `Server::Close`；组件不 Run，也不关闭 source/acceptor 背后的共享网络执行域。
+- **启动/关闭由宿主编排**：宿主负责网络角色的配置与唯一一次 `Run`；组件在 Engine Running 且有监听后调用 `Server::Start`，成功后立即返回，不阻塞后续启动。`OnStop` 按宿主策略调用 `Server::Close(reason)` 或 `Server::Shutdown(deadline, reason)`；组件不 Run，也不关闭 source/acceptor 背后的共享网络执行域。
 - **同一接纳队列只存在一个消费者**：`Server::Create` 要求独占接纳消费（Server.hpp 的 Create 契约）；接入默认宿主时须把既有 HTTP Server 所有权迁入组件，不能并行创建第二个 Server 抢同一 accept 队列。
 - **业务门走外层中间件 + Include**：未就绪/停止中的拒绝逻辑注册为外层 Router 的 `Use` 中间件（先于路由匹配运行，覆盖 Router 生成的 404），受管业务路由经 `Include` 挂入；Router 只认识 `Request/Reply`，不承载 App 状态或 Service 类型。后续 framework 可在组件边界组装自己的 dependency provider，不需要把 App/Service 反向引入 infra。
 
@@ -177,12 +175,12 @@ auto stopped = server->Close({CloseMode::Immediate, true, {}, deadline}); // 物
 
 - **超时**：直接在 `ClientOptions` / `RequestOptions` 上用 `SetTimeout(duration)` 设置四个阶段，或用 `SetConnectTimeout/SetReadTimeout/SetWriteTimeout/SetPoolTimeout(duration)` 只设置某一阶段；时长使用 `std::chrono::milliseconds`，须为正，分别由 `Create` / `BuildRequest` 校验。Client 默认四档均 5s；请求未设置的阶段自动继承 Client。`DisableTimeout()` 禁用全部阶段超时，`DisableConnectTimeout/DisableReadTimeout/DisableWriteTimeout/DisablePoolTimeout()` 只禁用相应阶段，但仍受总期限约束。底层字段为 `connect_timeout/read_timeout/write_timeout/pool_timeout`：Client 和 PreparedRequest 保存时长（`milliseconds::max()` 表示无阶段上限），RequestOptions 用 `optional<milliseconds>`，`reset()` 恢复继承。总绝对 deadline 单一真源是 `CallOptions.deadline`；各阶段期限 = min(总 deadline, 实际阶段开始时刻 + 阶段时长)。pool 等待不消耗后续 connect/write/read 预算；read 从每次 `conn.Read` 开始起算，总 deadline 不因读到字节重置。拨号/写入/读取及缓存快路径前预检总 deadline 和协程取消。
 - **连接池**：origin（scheme/host/port）匹配；HTTP/1.1 一条连接一次一个活动请求。`PoolLimits{max_connections, max_keepalive_connections, keepalive_expiry, max_queue}` 为全局配额。完整响应且 keepalive 才回池；写失败或超时/读中断/取消/协议错一律退役；合法 EOF 定界响应正常返回但不复用，不自动重放请求。空闲 stale 检查只用公开观察（`Closed/ReadEof/ReadError/ReadableBytes>0`），keepalive 过期惰性判定（Acquire/Release/Stats 的 sweep 内执行，无后台 reaper）。
-- **物理记账**：Dialing/Active/Idle/Retiring 同列表，`entries.size()` 是本池资源预算。池只对实现 `IPhysicalDialSource` 的来源启用物理预算，能力检测失败在拨号前返回 `operation_not_supported`。已交付连接以 `IsReleased()` 出账；未交付 fd 仍占用池预算，直到 owner 实际回收并归还显式预留。逻辑关闭不能代替物理释放。`PoolStats`（active/idle/dialing/retiring/waiting/budget）是公开观测面。
-- **租借责任**：内部 Lease 不可复制、可移动，独占一次在途归还责任；移动源和重复归还不结算。完整响应后显式确认可复用才回池，早退、异常和未确认健康的析构默认退役；析构不挂起。Lease 持有共享池状态而非池句柄引用，等待者只持有待领取连接，领取成功才生成 Lease，避免复制归还责任和形成状态引用环。物理额度仍仅在 `Released()` 后出账。
-- **排队**：有界 `max_queue`，满即 `Overloaded`；CoWaiter 登记→锁内复查→Notify，锁永不跨挂起；Notify 不等于获得，恢复后锁内领取，孤儿 handoff 回池。分配行为：快路径先扫同 origin 空闲；归还把名额交队首同 origin 等待者；异 origin 被空闲连接占满预算时，退役一条异 origin 空闲连接，真实回收后再拨号。不承诺严格 FIFO 公平。排队者唤醒源：同 origin 完整归还、封口、池超时，以及 20ms 有界重试切片（预算释放没有事件源，切片保证活性）。
+- **逻辑预算**：Dialing、Active、Idle 共用 `entries.size()` 预算。拨号失败或连接逻辑退役即可归还名额，不要求 source 支持物理拨号凭据。`PoolStats`（active/idle/dialing/waiting/budget）是公开观测面；兼容字段 `retiring` 恒为零。
+- **租借责任**：内部 Lease 不可复制、可移动，独占一次在途归还责任；移动源和重复归还不结算。完整响应后显式确认可复用才回池，早退、异常和未确认健康的析构默认退役；析构不挂起。Lease 持有共享池状态而非池句柄引用，等待者只持有待领取连接，领取成功才生成 Lease，避免复制归还责任和形成状态引用环。
+- **排队**：有界 `max_queue`，满即 `Overloaded`；CoWaiter 登记→锁内复查→Notify，锁永不跨挂起；Notify 不等于获得，恢复后锁内领取，孤儿 handoff 回池。优先复用同 origin 空闲连接；预算被异 origin 空闲连接占满时，退役一条即可拨号，不等物理回收。不承诺严格 FIFO。归还、逻辑名额释放和封口均可唤醒等待者，等待者也按有界切片复查。
 - **错误面**：沿用 `bbt::infra::ErrorCode`——未提交前的排队/连接/期限超时 `TimedOut`、排队满 `Overloaded`、建连失败 `TransportError`、坏流 `ProtocolError`、封口 `Closed`、协程取消 `Cancelled`（保留请求阶段事实）；请求字节完整写出后的读超时/连接中断按 `OutcomeUnknown`（`Error.request_phase=RequestCommitted`，请求可能已生效）。底层写返回最终 `(n, err)`：n=0 按未提交映射，部分发送按未知结果（取消保留原码）；失败连接仍退役，不自动重试。
-- **关闭**：状态单向前 `Open → Draining → Closed`。`Close(CloseOptions)` 是唯一逻辑控制面（Co 分片 50ms / native 有界）：`Graceful` 封口、拒绝新请求（以首个原因或 `Closed` 失败）、唤醒排队者并在期限前排空已借出 Lease+在途；`Immediate` 立即封口、发布首因并令在飞/排队请求失败，不等待在飞请求。`TimedOut` 只表示期限已到并保留责任，不自动升级；显式 `Immediate` 可将 `Graceful` 升级，首因固定。`CloseReason()` 在封口后可读；析构发起 `Immediate` 关闭。
-- `wait_release=true` 时同一 `Close` 在模式工作完成后继续等池条目按真实回收出账（包括未交付拨号），使用同一绝对期限；不关闭 source/acceptor 背后的共享网络执行域。
+- **关闭**：`Shutdown(deadline, reason)` 封口、拒新并限时排空已借出 Lease 和在途操作；`Close(reason)` 立即封口并请求取消，不等在途完成。超时不自动升级；`Close` 打断正在排空的 `Shutdown` 时，后者返回首因。`Close` 后新发起的 `Shutdown` 仍可限时等逻辑结算。析构只发起 `Close()`。
+- 两个入口都不关闭共享网络执行域，也不等待 socket 物理回收。
 
 ## 输入边界与协议覆盖
 
@@ -191,7 +189,7 @@ auto stopped = server->Close({CloseMode::Immediate, true, {}, deadline}); // 物
 - 方法和头名须为 HTTP token；头值拒绝 CR/LF/NUL 及除 HTAB 外的控制字符。每个头名最多 8 KiB、头值 32 KiB、全部头合计 64 KiB。
 - `Content-Length`/`Transfer-Encoding` 由客户端根据 raw body 生成；拒绝手工 framing，避免歧义。需恰好一个非空 Host；不支持 CONNECT 隧道。
 - 字段序列化在借用连接前完成；序列化错误映射 `InvalidArgument`。借用有异常收口，错误不得遗留 active 名额。
-- `Test_http_net_regressions` 覆盖分片头/体、64 个 chunk、HEAD/中间响应、EOF/截断、body limit、输入边界、冷/热连接预取消与过期、阶段期限、跨 origin、并发交接及延迟物理回收预算。
+- `Test_http_net_regressions` 覆盖分片头/体、64 个 chunk、HEAD/中间响应、EOF/截断、body limit、输入边界、冷/热连接预取消与过期、阶段期限、跨 origin、并发交接及延迟物理回收时的逻辑预算。
 - 这些是回归注册范围，不是凭测试名称证明通过；实际执行使用上文 CTest 命令。
 
 ## 里程碑能力边界（未实现不得暗示）
@@ -202,7 +200,6 @@ auto stopped = server->Close({CloseMode::Immediate, true, {}, deadline}); // 物
 
 ## 已知局限
 
-- 回收由 net owner 异步推进；retiring 期间仍占名额，不能因等待结束就假定资源已释放。多个 Client 的池独立，各自预算不构成共享 Engine 的全局 fd 上限。
-- 排队者不因「预算释放」被即时唤醒，20ms 重查切片会增加分配延迟；这是重查节拍，不是在任意调度压力下的严格延迟上界。
+- 物理回收由 net owner 异步推进；池名额归还不代表 fd 已关闭，各池预算也不构成共享 Engine 的全局 fd 上限。
 - 只实现完整 HTTP/1.1 消息：支持分片、chunked、HEAD、有限中间 1xx 与 EOF 定界；101 升级显式拒绝，最多接受 16 个中间响应。多余尾随字节不复用。CONNECT 隧道不支持。
 - 跨平台未验证（net 层当前仅 Linux）。

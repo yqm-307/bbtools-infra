@@ -26,7 +26,7 @@
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
-#include <bbt/infra/detail/DialAccess.hpp>
+
 #include <bbt/infra/net/IAcceptor.hpp>
 #include <bbt/infra/net/IConnection.hpp>
 #include <bbt/infra/net/ISource.hpp>
@@ -90,12 +90,10 @@ result<std::uint32_t> Budget(bbt::coroutine::Deadline deadline);
 void AttachCloseReason(Error& error, const Error& reason);
 
 /**
- * 路由索引与物理租约分离：任务持有 SessionCore，台账不反向强持有它。
+ * 路由索引与逻辑责任记录分离：任务持有 SessionCore，台账不强持有它。
  */
 struct LinkLease {
     std::weak_ptr<SessionCore> session;
-    std::shared_ptr<net::IConnection> conn;
-
     bool Released() const;
 };
 
@@ -306,12 +304,11 @@ public:
         std::weak_ptr<Completion> completion;
         bool done{false};
 
-        /* 安装接管额度；未安装则保留到建立任务结束且连接已物理回收。 */
+        /* 安装时把逻辑名额交给会话；失败则在建立任务退出时归还。 */
         bool reserved{true};
-        net::PhysicalDialBudget dial;
         std::shared_ptr<net::IConnection> conn;
 
-        bool Released() const { return done && (!reserved || (conn ? conn->IsReleased() : dial.Empty())); }
+        bool Released() const { return done; }
     };
 
     ~SessionOwnerState();
@@ -327,7 +324,7 @@ public:
     bool DrainedLocked() const;
 
     /**
-     * wait_release 的完成条件是全部 link 映射与建立中记录都已归还。
+     * 逻辑任务收尾要求 link 与建立中记录都已归还。
      * 持 owner->mu 调用；实现见 detail/RpcSessionState.cc。
      */
     bool TeardownLocked() const;
@@ -489,12 +486,8 @@ public:
     std::uint64_t dropped[kLaneCount] = {0, 0, 0};
     std::vector<LinkLease> links;
 
-    /* conn 为空表示已由 links 接管；未安装时握手退出后仍保留到 Released。
-     * The handshake task retains the connection until its ledger entry is finished. */
+    /* conn 为空表示 links 已接管；未安装时由握手任务负责关闭连接。 */
     std::unordered_map<const net::IConnection*, Handshake> handshakes;
-
-    /* 超额或封口竞态下，至多多持有一条已交付但未接纳的连接。 */
-    std::shared_ptr<net::IConnection> rejected_accept;
 
     /**
      * AcceptLoop 协程退出标记：accept 循环本身也是一份退出责任——它可能

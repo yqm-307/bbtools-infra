@@ -310,7 +310,7 @@ public:
 
     result<void> Start();
     void StopAccepting() noexcept;
-    result<void> Close(const CloseOptions& options);
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
     void BeginClose(Error reason) noexcept;
     std::optional<Error> CloseReason() const noexcept;
     ServerStats Stats() noexcept;
@@ -399,8 +399,6 @@ private:
         bbt::coroutine::detail::CoroutineId m_id{0};
     };
 
-    result<void> WaitReleased(bbt::coroutine::Deadline deadline);
-
     void NotifyLocked() noexcept;
     void Sweep();
     void UpdateTaskDoneLocked(const std::shared_ptr<Session>& session);
@@ -453,7 +451,7 @@ private:
         const std::shared_ptr<Session>& session,
         std::vector<std::shared_ptr<ResponseBody>>& cancels);
     void CloseSessionLocked(const std::shared_ptr<Session>& session);
-    void Stop(bool force, const Error* reason = nullptr);
+    bool Stop(bool force, const Error* reason = nullptr);
 
 private:
     /* 装配后只读；streaming_handler 非空时由它处理请求。 */
@@ -522,10 +520,17 @@ void Server::StopAccepting() noexcept
     m_state->StopAccepting();
 }
 
-result<void> Server::Close(const CloseOptions& options)
+result<void> Server::Close(std::optional<Error> reason)
 {
     auto state = m_state;
-    return state->Close(options);
+    state->BeginClose(bbt::infra::detail::SettleCloseError(reason, "http server: closed by owner"));
+    return result<void>::ok();
+}
+
+result<void> Server::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+{
+    auto state = m_state;
+    return state->Shutdown(deadline, reason);
 }
 
 std::optional<Error> Server::CloseReason() const noexcept
@@ -615,15 +620,14 @@ void Server::State::StopAccepting() noexcept
     Stop(false);
 }
 
-result<void> Server::State::Close(const CloseOptions& options)
+result<void> Server::State::Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason)
 {
-    if (const auto valid = bbt::infra::detail::ValidateCloseOptions(options); !valid) {
-        return result<void>::err(valid.error());
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return Failure(ErrorCode::InvalidArgument, "Server::Shutdown requires a finite deadline");
     }
-    const bool waits = options.mode == CloseMode::Graceful || options.wait_release;
     const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
-    if (waits && domain == bbt::infra::detail::CloseWaitDomain::Invalid) {
-        return Failure(ErrorCode::InvalidContext, "Server::Close requires coroutine or native host domain");
+    if (domain == bbt::infra::detail::CloseWaitDomain::Invalid) {
+        return Failure(ErrorCode::InvalidContext, "Server::Shutdown requires coroutine or native host domain");
     }
     const auto self = bbt::coroutine::GetLocalCoroutineId();
     {
@@ -632,65 +636,42 @@ result<void> Server::State::Close(const CloseOptions& options)
         /**
          * 自等待拒绝先于任何封口副作用：handler/session 任务不能等自己结算。
          */
-        if (waits && self != 0 && admitted_tasks.count(self) != 0) {
-            return Failure(ErrorCode::InvalidContext, "Server::Close rejected from an admitted handler/session task");
+        if (self != 0 && admitted_tasks.count(self) != 0) {
+            return Failure(
+                ErrorCode::InvalidContext, "Server::Shutdown rejected from an admitted handler/session task");
         }
     }
-    const auto reason = bbt::infra::detail::SettleCloseError(options.reason, "http server: closed by owner");
-    if (options.mode == CloseMode::Immediate) {
-        Stop(true, &reason);
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [this](bbt::coroutine::Deadline deadline) { return WaitReleased(deadline); });
-    }
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        draining = true;
-    }
-    Stop(false, &reason);
-    if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            for (;;) {
-
-                /**
-                 * 已发生 Immediate 时先返回首因：在途责任已被明确放弃，不能再报排空成功。
-                 */
-                if (closing) {
-                    return result<void>::err(bbt::infra::detail::SettleCloseError(close_reason, "http server: closed"));
-                }
-                if (inflight == 0) {
-                    break;
-                }
-                if (Clock::now() >= options.deadline) {
-                    return Failure(ErrorCode::TimedOut, "graceful close deadline expired; responsibility retained");
-                }
-                cv.wait_until(lock, bbt::infra::detail::NextCloseSlice(options.deadline));
-            }
-        }
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [this](bbt::coroutine::Deadline deadline) { return WaitReleased(deadline); });
-    }
+    const auto cause = bbt::infra::detail::SettleCloseError(reason, "http server: closed by owner");
+    const bool already_closing = Stop(false, &cause);
+    std::unique_lock<std::mutex> lock(mutex);
     for (;;) {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (closing) {
-                return result<void>::err(bbt::infra::detail::SettleCloseError(close_reason, "http server: closed"));
-            }
-            if (inflight == 0) {
-                break;
-            }
+
+        /**
+         * A new Shutdown after Close still waits for outstanding tasks to settle.
+         */
+        if (closing && !already_closing) {
+            return result<void>::err(*close_reason);
         }
-        if (Clock::now() >= options.deadline) {
-            return Failure(ErrorCode::TimedOut, "graceful close deadline expired; responsibility retained");
+        if (tasks == 0 && inflight == 0) {
+            break;
         }
-        auto waited =
-            bbt::infra::detail::WaitCloseSlice(close_signal, bbt::infra::detail::NextCloseSlice(options.deadline));
-        if (!waited) {
-            return result<void>::err(waited.error());
+        if (Clock::now() >= deadline) {
+            return Failure(ErrorCode::TimedOut, "Server::Shutdown deadline expired");
+        }
+        if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
+            cv.wait_until(lock, deadline);
+        } else {
+            lock.unlock();
+            auto waited =
+                bbt::infra::detail::WaitCloseSlice(close_signal, bbt::infra::detail::NextCloseSlice(deadline));
+            if (!waited) {
+                return result<void>::err(waited.error());
+            }
+            lock.lock();
         }
     }
-    return bbt::infra::detail::FinishCloseWithRelease(
-        options, [this](bbt::coroutine::Deadline deadline) { return WaitReleased(deadline); });
+    Sweep();
+    return result<void>::ok();
 }
 
 void Server::State::BeginClose(Error reason) noexcept
@@ -703,57 +684,6 @@ void Server::State::BeginClose(Error reason) noexcept
          * noexcept 契约：closing/close_reason 已在 Stop 的锁内先行写定，
          * 取消源时的分配失败不放大为 terminate。
          */
-    }
-}
-
-result<void> Server::State::WaitReleased(bbt::coroutine::Deadline deadline)
-{
-    const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
-    if (domain == bbt::infra::detail::CloseWaitDomain::Invalid) {
-        return Failure(ErrorCode::InvalidContext, "WaitStopped requires coroutine or native host domain");
-    }
-    const auto self = bbt::coroutine::GetLocalCoroutineId();
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-
-        /**
-         * 自等待拒绝先于封口状态判断：已接纳任务不能等自己回收。
-         */
-        if (self != 0 && admitted_tasks.count(self) != 0) {
-            return Failure(ErrorCode::InvalidContext, "WaitStopped rejected from an admitted handler/session task");
-        }
-        if (!stopping) {
-            return Failure(ErrorCode::InvalidArgument, "close the server before WaitStopped");
-        }
-    }
-    if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-        std::unique_lock<std::mutex> lock(mutex);
-        for (;;) {
-            Sweep();
-            if (tasks == 0 && sessions.empty() && acceptor->AcceptingStopped()) {
-                return result<void>::ok();
-            }
-            if (Clock::now() >= deadline) {
-                return Failure(ErrorCode::TimedOut, "Server physical stop deadline expired");
-            }
-            cv.wait_until(lock, bbt::infra::detail::NextCloseSlice(deadline));
-        }
-    }
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            Sweep();
-            if (tasks == 0 && sessions.empty() && acceptor->AcceptingStopped()) {
-                return result<void>::ok();
-            }
-        }
-        if (Clock::now() >= deadline) {
-            return Failure(ErrorCode::TimedOut, "Server physical stop deadline expired");
-        }
-        auto waited = bbt::infra::detail::WaitCloseSlice(close_signal, bbt::infra::detail::NextCloseSlice(deadline));
-        if (!waited) {
-            return result<void>::err(waited.error());
-        }
     }
 }
 
@@ -862,10 +792,7 @@ void Server::State::NotifyLocked() noexcept
 void Server::State::Sweep()
 {
     sessions.erase(
-        std::remove_if(
-            sessions.begin(),
-            sessions.end(),
-            [](const auto& session) { return session->task_done && session->connection->IsReleased(); }),
+        std::remove_if(sessions.begin(), sessions.end(), [](const auto& session) { return session->task_done; }),
         sessions.end());
 }
 
@@ -1788,12 +1715,14 @@ void Server::State::CloseSessionLocked(const std::shared_ptr<Session>& session)
     }
 }
 
-void Server::State::Stop(bool force, const Error* reason)
+bool Server::State::Stop(bool force, const Error* reason)
 {
     std::vector<std::shared_ptr<ResponseBody>> cancels;
+    bool already_closing;
     {
         std::lock_guard<std::mutex> lock(mutex);
         stopping = true;
+        already_closing = closing;
         closing = closing || force;
         if (reason && !close_reason) {
             close_reason = *reason;
@@ -1822,6 +1751,7 @@ void Server::State::Stop(bool force, const Error* reason)
         source->Cancel();
     }
     acceptor->StopAccepting();
+    return already_closing;
 }
 
 void ServerTestAccess::FailNextTask(Server& server)

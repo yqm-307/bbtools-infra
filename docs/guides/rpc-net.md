@@ -2,13 +2,13 @@
 
 > 状态：**现行公共面（已落地）**。公共入口是 `bbt/infra/rpc/CoRpcClient.hpp` 与 `bbt/infra/rpc/CoRpcServer.hpp`，不保留旧路径转发头。分层、状态归属与线上格式见 [RPC 分层现状](../architecture/rpc-layered-protocol.md)。
 >
-> 关闭控制面已迁移为统一 `Close(CloseOptions{mode, reason, deadline, wait_release})`：`CloseFlag` 三模式与 `Shutdown` 已移除，逻辑关闭/用户责任/物理收口由同一 `Close(CloseOptions)` 的 `mode` 与 `wait_release` 组合表达；不保留 `Close(Immediate)`/`Close(wait_release=true)` 形式的重载，见 [关闭控制面契约](../architecture/close-options-contract.md)。
+> `Close(reason)` 是任意线程可调用的同步封口；`Shutdown(deadline, reason)` 在受管协程中限时排空逻辑责任。物理回收由网络宿主负责。
 
 ## 职责
 
 - 提供 `tcp://` 长连接上的 Call/Send、单 FIFO 入站接纳、请求/回复关联、deadline 预算与会话 owner 生命周期。
 - 不负责业务路由、授权策略、业务 payload 语义、服务发现、DNS/TLS、重试与逐 peer 观测。
-- 只装配不联网：角色背后的网络执行域由应用 `Run` / `Close()`（Immediate）收口；任何 `Close(CloseOptions)` 组合都不关闭共享网络执行域。
+- 只装配不联网：角色背后的网络执行域由应用运行和关闭；RPC 不关闭共享 Engine。
 
 ## 公共接口
 
@@ -17,8 +17,8 @@
 static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
 bbt_co_async(result<Response>) Call(std::string_view target, Request request, const CallOptions& options);
 bbt_co_async(result<void>)     Send(std::string_view target, Request message, const SendOptions& options);
-bbt_co_async(result<void>)     Close(const CloseOptions& options = {}); // 同一入口；Immediate 可任意域直接调用
-// Immediate/Graceful 与 wait_release 都由 CloseOptions 表达，不提供其他 Close 重载。
+result<void>                   Close(std::optional<Error> reason = std::nullopt);
+bbt_co_async(result<void>)      Shutdown(Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 // bbt/infra/rpc/CoRpcServer.hpp
 static result<std::shared_ptr<CoRpcServer>> Create(std::shared_ptr<net::IAcceptor> acceptor,
@@ -27,7 +27,8 @@ static result<std::shared_ptr<CoRpcServer>> Create(std::shared_ptr<net::IAccepto
 result<void> RegisterRpc(std::string rpc_name, RpcHandler handler);                        // 可选
 result<void> RegisterRpc(std::string rpc_name, RpcHandler handler, RouteOptions options);  // 只接 Required
 result<void> Start();                                                                      // 任意域；acceptor 执行域与 scheduler 已启动
-bbt_co_async(result<void>) Close(const CloseOptions& options = {});
+result<void>               Close(std::optional<Error> reason = std::nullopt);
+bbt_co_async(result<void>) Shutdown(Deadline deadline, std::optional<Error> reason = std::nullopt);
 ```
 
 其余查询接口（`IsClosed`、`CloseReason`、`Stats`、`LocalAddress`、`UnregisterRpc`、`Hooks` 等）见头文件。
@@ -62,21 +63,18 @@ auto completed = bbt_co_await item.reply->Complete(std::move(response));
 ## 装配与启动
 
 - 宿主用同一个 Engine 装配 `TcpClient`（`ISource`）和 `TcpServer`（`IAcceptor`），分别注入 `CoRpcClient::Create` 和 `CoRpcServer::Create`。RPC 拒绝不同或无效的角色域身份；协议会话不持有具体 Engine 或 TCP 连接。
-- 在 `Engine::Run` 前由宿主配置监听地址和 `TcpServer::EnableAcceptHandoff(capacity)`。可沿用 `min(MaxConnections(), 64)` 作为交付队列容量；RPC 的 `MaxConnections()` 仍独立限制握手、已登记链与未物理退役的责任。见 [TCP 连接角色层](../architecture/tcp-role-layer.md)及 [RPC 示例](../../examples/rpc_net/session_main.cc)。
+- 在 `Engine::Run` 前由宿主配置监听地址和 `TcpServer::EnableAcceptHandoff(capacity)`。可沿用 `min(MaxConnections(), 64)` 作为交付队列容量；RPC 的 `MaxConnections()` 仍独立限制握手与已登记链的逻辑责任。见 [TCP 连接角色层](../architecture/tcp-role-layer.md)及 [RPC 示例](../../examples/rpc_net/session_main.cc)。
 - `Start()` 不限定宿主域：native 线程与受管协程都可直接调用（framework 的 Co 生命周期入口即后者）。前提是 acceptor 的执行域与 scheduler 已启动。
-- 启动先在状态锁内认领启动权并校验封口态，再在**锁外**创建 admission worker、登记 accept 任务。协程任务登记在 Co 域可能因栈池未命中而挂起，因此这段窗口不得持 server 状态锁；挂起期间 `Close`（Immediate/Graceful/wait_release 组合）与 `Stats` 都可进入。
-- 启动窗口内 `Close` 胜出时 `Start` 返回 `Closed`，不再发布新接纳；accept 任务若已登记仍计为收口责任，带 `wait_release=true` 的 `Close` 等其退出后才完成。
+- 启动先在状态锁内认领启动权并校验封口态，再在**锁外**创建 admission worker、登记 accept 任务。协程任务登记在 Co 域可能因栈池未命中而挂起，因此这段窗口不得持 server 状态锁；挂起期间 `Close`、`Shutdown` 和 `Stats` 都可进入。
+- 启动窗口内 `Close` 胜出时 `Start` 返回 `Closed`，不再发布新接纳；accept 任务若已登记仍计为收口责任，`Shutdown` 等其退出后才完成。
 - accept 任务登记失败返回 `RuntimeUnavailable`：新 admission 队列与启动权全部回滚，不发布 `started`/queue，可重试。成功后重复 `Start` 幂等返回 ok；已封口返回 `Closed`；并发重复启动返回 `InvalidContext`（不静默成功）。
 
 ## 关闭
 
-- 受管协程使用 `Close(CloseOptions)`：`Immediate` 立即封口并发布首因，不等待；`Graceful` 拒新并发布首因，等 admission 队列、已授权 reply/lease 与回复写责任归零；到期只返回 `TimedOut` 并保留责任，不自动升级。
-- `CloseOptions` 的 `Graceful` 必须给有限绝对期限；无期限（`Deadline::max()`）返回 `InvalidArgument`。
-- `wait_release=true` 时同一 `Close` 在模式工作完成后继续等 session/link 的物理 close 与 retiring lease 出账到同一绝对期限；它同样要求有限期限，参数校验先于封口/首因。
-- 任意域使用非阻塞 `Close(CloseOptions::Immediate(reason))` 立即封口；`Graceful → Immediate` 升级由任一次 Immediate（同一 `Close(CloseOptions)` 入口）触发，反向不允许。
-- 物理收口用 Co `Close(CloseOptions{..., wait_release=true})`（有限 deadline）；它不替模块排空，不关闭 source/acceptor 背后的共享网络执行域。
-- 本对象已授权 handler 或已接纳调用协程内调用带等待的 `Close`（Graceful 或 wait_release=true）是自等待，在副作用前返回 `InvalidContext`。
-- 物理等待以本对象连接的 `Released` 凭据及本地责任退出为准，包括 fencing 替换下来的旧 link、尚未安装就关闭的连接，不等待 source/acceptor 背后的共享网络执行域退出。
+- `Shutdown(deadline, reason)` 拒新并发布首因，等待各自的逻辑责任结算（Server 包括 admission、已授权 reply/lease 与回复写）。到期只返回 `TimedOut` 并保留责任，不自动升级。
+- `Shutdown` 必须给有限绝对期限；`Deadline::max()` 返回 `InvalidArgument`，已授权 handler 或已接纳调用不得自等待（`InvalidContext`）。两者均在副作用前拒绝。
+- `Close(reason)` 同步立即封口，不要求协程上下文；可打断正在进行的优雅排空，首因不变。
+- RPC 不等待 socket 或 listener 物理回收；宿主关闭 Engine 并等 `Run()` 返回 `Stopped` 后确认。
 
 ## 构建与配置
 

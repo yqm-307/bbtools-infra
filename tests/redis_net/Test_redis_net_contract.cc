@@ -1067,41 +1067,49 @@ void PoolCloseUndeliveredDial()
     net::CoTestAccess::SetDialBarrier(*host.engine, {});
     ExpectCode(connected, ErrorCode::TimedOut);
 
-    const auto close = [&](std::chrono::milliseconds limit) {
-        return host.Call([&] {
-            auto result = pool->Close({CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + limit});
-            return std::make_pair(std::move(result), original->IsClosed());
-        });
-    };
-
-    /* 在关闭协程返回时采样，避免测试线程把后续回收误算成关闭保证。 */
-    const auto [early, released_at_return] = close(150ms);
-    std::cout << "pool physical close: wait_release_ok=" << static_cast<bool>(early)
-              << " original_released_at_return=" << released_at_return << '\n';
-    if (!early) {
-        ExpectCode(early, ErrorCode::TimedOut);
-        const auto [retried, released] = close(3s);
-        CHECK(retried && released);
-    }
+    /**
+     * 未交付拨号由引擎内部持有。Close 直接从 native 线程调用：不要求协程域，
+     * 也不等待 fd 物理回收；逻辑封口与物理回收必须分开断言。
+     */
+    CHECK(pool->Close());
+    CHECK(pool->IsClosed());
+    ExpectCode(host.Call([&] { return bbt_co_await pool->Ping(Until()); }), ErrorCode::Closed);
     CHECK(host.engine->Phase() == net::EnginePhase::Running);
-    CHECK(WaitUntil([&] { return original->IsClosed(); }));
-    backend.Join();
+
+    /**
+     * 唯一物理收口点：Engine::Run() 返回且 host.Finish() 断言无在册连接/拨号后，
+     * 先前捕获的已建立 socket 必须已关闭。
+     */
+    pool.reset();
     host.Finish();
-    CHECK(!early || released_at_return);
+    CHECK(original->IsClosed());
+    backend.Join();
+    std::cout << "pool_close_undelivered_dial logical_close=1 any_thread=1 physical_reclaimed_at_run_return=1\n";
 }
 
 /**
- * CloseOptions：值校验、借出责任排空、超时保留、自等待拒绝、首因固定、
- * 升级与物理收口；单 worker 下关闭等待不阻塞其他任务。
+ * Close/Shutdown 分层：Close 非等待、任意线程、幂等且首因固定；Shutdown 只在
+ * 协程域接受有限期限，先停接纳再排空已借出责任；两者都不证明物理回收，
+ * 物理收口统一由 host.Finish() 的 Engine::Run() 返回兜底。
  */
-void CloseOptionsCase()
+void CloseShutdownCase()
 {
     Peer backend(
         [](int fd) {
-            char byte;
-            CHECK(::recv(fd, &byte, 1, 0) == 0);
+            for (;;) {
+                pollfd ready{fd, POLLIN, 0};
+                if (::poll(&ready, 1, 3000) != 1) {
+                    return;
+                }
+                char byte;
+                if (::recv(fd, &byte, 1, MSG_PEEK) == 0) {
+                    return;
+                }
+                CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"PING"}));
+                CHECK(Peer::Send(fd, "+PONG\r\n"));
+            }
         },
-        3);
+        2);
     Host host;
     auto created = redis::CoRedisPool::Create(host.source, backend.address, {1, 2});
     CHECK(created);
@@ -1109,46 +1117,35 @@ void CloseOptionsCase()
     CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));
 
     /**
-     * 默认控制面是 Immediate + 不等物理回收；需要等待却没有有限绝对期限的组合
-     * （Graceful / wait_release）在副作用前拒绝，不改封口状态。
+     * Shutdown 参数校验先于任何封口副作用：无限期限 InvalidArgument；native 线程
+     * （非协程域）InvalidContext；两次拒绝后池仍可继续服务。
      */
-    CHECK(bbt::infra::CloseOptions{}.mode == bbt::infra::CloseMode::Immediate);
-    CHECK(!bbt::infra::CloseOptions{}.wait_release);
-    ExpectCode(
-        host.Call([&] { return pool->Close(bbt::infra::CloseOptions::Graceful(bbt::coroutine::Deadline::max())); }),
-        ErrorCode::InvalidArgument);
-    bbt::infra::CloseOptions unbounded_wait = bbt::infra::CloseOptions::Immediate();
-    unbounded_wait.wait_release = true;
-    ExpectCode(host.Call([&] { return pool->Close(unbounded_wait); }), ErrorCode::InvalidArgument);
-    ExpectCode(
-        pool->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 1s)),
-        ErrorCode::InvalidContext);
+    ExpectCode(pool->Shutdown(bbt::coroutine::Deadline::max()), ErrorCode::InvalidArgument);
+    ExpectCode(pool->Shutdown(Until().deadline), ErrorCode::InvalidContext);
     CHECK(!pool->IsClosed());
+    CHECK(host.Call([&] { return bbt_co_await pool->Ping(Until()); }));
 
     /**
-     * 借出连接的协程内 Close 是自等待：副作用前 InvalidContext。
+     * 借出连接的协程内 Shutdown 是自等待：副作用前 InvalidContext。
      */
     CHECK(host.Call([&] {
         auto held = bbt_co_await redis::PoolTestAccess::Take(*pool, Until());
         CHECK(held);
-        auto rejected = pool->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
+        auto rejected = pool->Shutdown(Until(200ms).deadline);
         CHECK(!rejected && rejected.error().code == ErrorCode::InvalidContext);
         return true;
     }));
     CHECK(!pool->IsClosed());
 
-    /**
-     * 借出责任未归还：Graceful 到期只报 TimedOut 并保留；物理等待同样超时。
+    /*
+     * 借出责任未归还：Shutdown 到期 TimedOut 并保留封口；等待期间单 worker 仍推进
+     * 其他协程，证明该等待不是阻塞 native 线程。
      */
     std::atomic<int> ticks{0};
     {
         auto borrowed = host.Call([&] { return bbt_co_await redis::PoolTestAccess::Take(*pool, Until()); });
         CHECK(borrowed);
-        auto closing = host.Submit([&] {
-            return pool->Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(80)));
-        });
+        auto closing = host.Submit([&] { return pool->Shutdown(Until(80ms).deadline); });
         auto pulse = host.Submit([&] {
             for (int i = 0; i != 40; ++i) {
                 ++ticks;
@@ -1159,102 +1156,27 @@ void CloseOptionsCase()
         CHECK(!timed && timed.error().code == ErrorCode::TimedOut);
         CHECK(pool->IsClosed());
 
-        /**
-         * 同模式新调用仍持有借用：必须消费自己的期限并报 TimedOut，而不是把
-         * Graceful 封口误当作 Immediate。随后两个显式 Graceful 在归还后均可完成。
+        /*
+         * 封口后再次 Shutdown 仍按自己的期限结算，不把第一次 TimedOut 当成功。
          */
-        auto retry = host.Call(
-            [&] { return pool->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 50ms)); });
+        auto retry = host.Call([&] { return pool->Shutdown(Until(50ms).deadline); });
         CHECK(!retry && retry.error().code == ErrorCode::TimedOut);
-        auto wait = host.Call([&] {
-            auto options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 50ms);
-            options.wait_release = true;
-            return pool->Close(options);
-        });
-        CHECK(!wait && wait.error().code == ErrorCode::TimedOut);
-        auto continuing = host.Submit(
-            [&] { return pool->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s)); });
-        auto concurrent = host.Submit(
-            [&] { return pool->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s)); });
+
+        /*
+         * 归还借出责任后，等待中的 Shutdown 才能完成；并发调用同样收敛。
+         */
+        auto continuing = host.Submit([&] { return pool->Shutdown(Until(2s).deadline); });
+        auto concurrent = host.Submit([&] { return pool->Shutdown(Until(2s).deadline); });
         borrowed = result<redis::CoRedisPool::Borrow>::err(MakeError(ErrorCode::Closed, "test: return borrow"));
         CHECK(Get(continuing));
         CHECK(Get(concurrent));
-
         Get(pulse);
-
-        /**
-         * 单 worker 下 Co 等待没有阻塞 pulse
-         */
         CHECK(ticks.load() >= 5);
     }
 
     /**
-     * 借出归还后：同一池已封口，Close(Graceful) 完成剩余条目的物理关闭。
-     * wait_release=true 把池槽真实关闭并入同一次调用（不依赖调用方再等）。
-     */
-    auto sealed = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s);
-    sealed.wait_release = true;
-    CHECK(host.Call([&] { return pool->Close(sealed); }));
-    CHECK(host.Call([&] {
-        return pool->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 2s});
-    }));
-
-    /**
-     * Graceful 超时保留首因；显式 Immediate 升级和后续 Graceful 都不能覆盖它，
-     * 在借出责任未归还时，升级后的 Graceful 返回首因而不是继续等待。
-     */
-    auto upgrade_created = redis::CoRedisPool::Create(host.source, backend.address, {1, 1});
-    CHECK(upgrade_created);
-    auto upgrade_pool = std::move(upgrade_created).value();
-    CHECK(host.Call([&] { return bbt_co_await upgrade_pool->Connect(Until()); }));
-    {
-        auto borrowed = host.Call([&] { return bbt_co_await redis::PoolTestAccess::Take(*upgrade_pool, Until()); });
-        CHECK(borrowed);
-        auto first = host.Call([&] {
-            return upgrade_pool->Close(
-                bbt::infra::CloseOptions::Graceful(
-                    std::chrono::steady_clock::now(), MakeError(ErrorCode::Unavailable, "owner close")));
-        });
-        CHECK(!first && first.error().code == ErrorCode::TimedOut);
-        CHECK(
-            upgrade_pool->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Closed, "later immediate"))));
-        auto upgraded = host.Call([&] {
-            return upgrade_pool->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s));
-        });
-        CHECK(!upgraded && upgraded.error().code == ErrorCode::Unavailable);
-        auto wait = host.Call([&] {
-            auto options = bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Closed, "later cause"));
-            options.wait_release = true;
-            options.deadline = std::chrono::steady_clock::now() + 50ms;
-            return upgrade_pool->Close(options);
-        });
-        CHECK(!wait && wait.error().code == ErrorCode::TimedOut);
-    }
-    CHECK(host.Call([&] {
-        return upgrade_pool->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s));
-    }));
-    CHECK(host.Call([&] {
-        return upgrade_pool->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 2s});
-    }));
-
-    /**
-     * 省略关闭原因与显式传入空消息的错误必须区分。
-     *
-     * 1) client 裸 Close()（reason=nullopt）与 Close(CloseOptions::Immediate())
-     *    （工厂同样不得伪造 Error{}）首因都必须是默认 Closed，而不是
-     *    Error{} 自带的 InternalError；两个 client 创建即关，不联网。
-     * 2) 显式传 Cancelled 且 message 为空仍是 Cancelled，
-     *    不得被 message.empty() 启发式改写为 Closed。
-     * 3) 再次关闭不覆盖首因。
-     * 4) 池经 Immediate() 省略原因的首因同理：借出责任未归还时，
-     *    升级后的 Graceful 返回首因（应为 Closed，而非伪造的 InternalError）。
-     *
-     * 观测先采集后断言：任一旧行为失败不影响其余反例在同一次执行中被记录，
-     * 输出 observed 实际首因供新旧对照。
+     * Close 的首因固定：省略原因落到默认 Closed；显式空消息 Cancelled 不被改写；
+     * 再次 Close 不覆盖首因。Close 直接在 native 线程调用，验证任意线程契约。
      */
     {
         const auto observe = [](const std::optional<Error>& reason) -> int {
@@ -1268,37 +1190,25 @@ void CloseOptionsCase()
             CHECK(observed == static_cast<int>(expected));
         };
 
-        /* 裸 Close() 省略原因，应使用默认 Closed。 */
-        int observed_a = -1;
+        int observed_default = -1;
         {
-            auto cli_a = host.Make();
-            CHECK(cli_a->Close());
-            observed_a = observe(cli_a->CloseReason());
-            cli_a.reset();
+            auto cli = host.Make();
+            CHECK(cli->Close());
+            observed_default = observe(cli->CloseReason());
+            cli.reset();
         }
 
-        /* Immediate() 省略原因时也不能填入默认构造的错误。 */
-        int observed_b = -1;
+        int observed_explicit = -1;
         {
-            auto cli_b = host.Make();
-            CHECK(cli_b->Close(bbt::infra::CloseOptions::Immediate()));
-            observed_b = observe(cli_b->CloseReason());
-            cli_b.reset();
-        }
-
-        /* 空消息不改变显式 Cancelled，第二次关闭也不覆盖首因。 */
-        int observed_c = -1;
-        {
-            auto cli_c = host.Make();
-            CHECK(cli_c->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Cancelled, ""))));
-            CHECK(cli_c->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "second close"))));
-            observed_c = observe(cli_c->CloseReason());
-            cli_c.reset();
+            auto cli = host.Make();
+            CHECK(cli->Close(MakeError(ErrorCode::Cancelled, "")));
+            CHECK(cli->Close(MakeError(ErrorCode::Unavailable, "second close")));
+            observed_explicit = observe(cli->CloseReason());
+            cli.reset();
         }
 
         /*
-         * 借用未归还时，Graceful 应返回此前 Immediate 发布的 Cancelled；
-         * 即使该错误没有消息，也不能改用默认 Closed。
+         * 池 Close 已发布 Cancelled 首因后，Shutdown 不得用 TimedOut 覆盖它。
          */
         int observed_pool = -1;
         {
@@ -1309,33 +1219,25 @@ void CloseOptionsCase()
             auto first_borrow =
                 host.Call([&] { return bbt_co_await redis::PoolTestAccess::Take(*first_cause_pool, Until()); });
             CHECK(first_borrow);
-            CHECK(first_cause_pool->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Cancelled, ""))));
-            auto first_cause = host.Call([&] {
-                return first_cause_pool->Close(
-                    bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s));
-            });
+            CHECK(first_cause_pool->Close(MakeError(ErrorCode::Cancelled, "")));
+            auto first_cause = host.Call([&] { return first_cause_pool->Shutdown(Until(50ms).deadline); });
             observed_pool = !first_cause ? static_cast<int>(first_cause.error().code) : -2;
             first_borrow = result<redis::CoRedisPool::Borrow>::err(MakeError(ErrorCode::Closed, "test: return borrow"));
-            CHECK(host.Call([&] {
-                return first_cause_pool->Close(
-                    bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s));
-            }));
+            CHECK(host.Call([&] { return first_cause_pool->Shutdown(Until(2s).deadline); }));
             first_cause_pool.reset();
         }
 
-        std::cout << "first-cause observed close_default=" << observed_a << " immediate_factory=" << observed_b
-                  << " explicit_cancelled_empty_message=" << observed_c
-                  << " pool_cancelled_empty_message=" << observed_pool << "\n";
-        expect_observed(observed_a, ErrorCode::Closed, "close_default");
-        expect_observed(observed_b, ErrorCode::Closed, "immediate_factory");
-        expect_observed(observed_c, ErrorCode::Cancelled, "explicit_cancelled_empty_message");
+        std::cout << "first-cause observed close_default=" << observed_default
+                  << " explicit_cancelled_empty_message=" << observed_explicit
+                  << " pool_cancelled_empty_message=" << observed_pool << '\n';
+        expect_observed(observed_default, ErrorCode::Closed, "close_default");
+        expect_observed(observed_explicit, ErrorCode::Cancelled, "explicit_cancelled_empty_message");
         expect_observed(observed_pool, ErrorCode::Cancelled, "pool_cancelled_empty_message");
     }
     pool.reset();
-    upgrade_pool.reset();
     host.Finish();
     backend.Join();
-    std::cout << "redis close-options timeout/self-wait/first-cause/physical ok\n";
+    std::cout << "redis close-shutdown validation/drain/timeout/first-cause/no-physical-wait ok\n";
 }
 
 #include "PoolCases.hpp"
@@ -1439,8 +1341,8 @@ int Run(int argc, char** argv)
             qa_data_plane::PipelineFramingBreakZeroWrite();
         } else if (name == "pipeline_truncated_write_items") {
             qa_data_plane::PipelineTruncatedWriteItems();
-        } else if (name == "pipeline_close_options_admission") {
-            qa_data_plane::PipelineCloseOptionsAdmission();
+        } else if (name == "pipeline_close_admission") {
+            qa_data_plane::PipelineCloseAdmission();
         } else if (name == "resp3_typed_live") {
             qa_data_plane::Resp3TypedLive();
         } else if (name == "resp3_attribute_projection") {
@@ -1481,8 +1383,8 @@ int Run(int argc, char** argv)
             PoolClose();
         } else if (name == "pool_close_undelivered_dial") {
             PoolCloseUndeliveredDial();
-        } else if (name == "close_options") {
-            CloseOptionsCase();
+        } else if (name == "close_shutdown") {
+            CloseShutdownCase();
         } else if (name == "set_options_contract") {
             SetOptionsContract();
         } else if (name == "expire_ttl_contract") {

@@ -35,7 +35,7 @@
  * handoff 装配；Start 要求 acceptor 正在运行且有监听。
  * transport 持 server 强引用，core
  * 对 transport 只经会话 sink 弱引用（无环）。`Close(CloseOptions)`、`Close(Immediate)`
- * 与 `Close(wait_release=true)` 与 http::Server 同一契约，直接委托内部 server：逻辑封口/在途
+ * 与 `Close(wait_release=true)` 委托内部 server 等待逻辑收尾：逻辑封口/在途
  * 请求排空由 server 承担，本层不重复实现等待；Close 不关宿主执行域、幂等、取消每个
  * 活动流源一次（http::Server 的 session 收口完成）。
  * 断连驱动订阅结束（HTTP 帧取消不支持，连接终止经 EndAllSubscriptions 结束本会话
@@ -173,8 +173,9 @@ public:
      * @brief 统一逻辑关闭入口，语义与 http::Server 相同（本层委托，不另造等待）。
      *
      * Close 逻辑封口并按模式等待在途请求：Graceful 到写终态，Immediate 直接失败在途并取消
-     * 每流源一次；wait_release=true 在同一 Close 内等物理回收到同一期限（listener 停止、
-     * callback/源销毁、连接 Released）。Close(Immediate) 任意域非阻塞封口。均不关闭 acceptor 背后的共享网络执行域。
+     * 每流源一次。过渡期 wait_release=true 只等本层与 HTTP Server 的逻辑责任结算，
+     * 不等待 socket/listener 物理回收；后者由网络宿主 Engine::Run() 退出保证。
+     * Close(Immediate) 不等待时可从任意域调用，本签名随后拆为 Close() / Shutdown(deadline)。
      * @param options 模式、首因与优雅关闭的有限绝对期限
      */
     result<void> Close(const CloseOptions& options = {});

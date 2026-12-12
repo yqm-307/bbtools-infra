@@ -21,9 +21,9 @@ target_link_libraries(Test_http_net_regressions PRIVATE bbt::infra_http_net)
 target_compile_options(Test_http_net_regressions PRIVATE -Wall -Wextra -Wpedantic)
 foreach(_case fragment_header fragment_body chunked head_interim eof_truncated body_limit quotas
         input_boundary preexpired_cancelled phase_timeouts per_read_total cross_origin
-        handoff_concurrency physical_budget physical_budget_two physical_close_undelivered_dial
+        handoff_concurrency logical_budget logical_budget_two physical_close_undelivered_dial
         physical_cancel abandon_holds_inflight
-        failed_dial_releases_budget unsupported_source_no_dial tls_unsupported_source_no_dial
+        failed_dial_releases_budget source_connect_only tls_source_connect_only
         tls_proxy_handshake_failure)
     add_test(NAME http.net.${_case} COMMAND Test_http_net_regressions ${_case})
     set_tests_properties(http.net.${_case} PROPERTIES TIMEOUT 30 LABELS "unit")
@@ -34,7 +34,7 @@ target_link_libraries(Test_http_net_server PRIVATE bbt::infra_http_net)
 target_compile_options(Test_http_net_server PRIVATE -Wall -Wextra -Wpedantic)
 foreach(_case server_wire server_stop_authorization server_reply_drain server_close_timeout
         server_shutdown_drain server_shutdown_timeout server_shutdown_interrupted_by_close
-        server_security server_incoming_deadline server_start_capacity server_physical_capacity server_inflight_limit
+        server_security server_incoming_deadline server_start_capacity server_logical_capacity server_inflight_limit
         server_start_without_accept_handoff
         server_pipeline_order server_pipeline_close_immediate server_pipeline_parse_failure server_pipeline_disconnect)
     add_test(NAME http.net.${_case} COMMAND Test_http_net_server ${_case})

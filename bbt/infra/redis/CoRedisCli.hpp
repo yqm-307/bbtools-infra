@@ -208,19 +208,15 @@ public:
      * 宿主最终须 Close 全部 client、Close(Immediate) Engine、join Run 且核 Stopped、
      * 等登记的全部 API 任务完成并释放捕获。
      */
-    result<void> Close(const CloseOptions& options = {}) override;
+    result<void> Close(std::optional<Error> reason = std::nullopt) override;
 
     /**
      * @brief 只读查询逻辑封口：Close() 已生效为 true。
      *
-     * 未连接或连接故障不等于封口；物理回收见 Released()。
+     * 未连接或连接故障不等于封口；物理回收由网络宿主等待 Engine::Run() 退出确认。
      */
     bool IsClosed() const noexcept override;
 
-    /**
-     * @brief 本 client 的所有拨号凭据释放且 API 已退出；不是逻辑封口。
-     */
-    bool Released() const noexcept;
     std::optional<Error> CloseReason() const noexcept;
 
 private:

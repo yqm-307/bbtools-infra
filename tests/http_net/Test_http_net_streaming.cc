@@ -10,7 +10,7 @@
  *   - ServerReply variant：Response 直回、StreamStart::Buffered、Chunked 三路；
  *   - HEAD/204/304 拒绝 chunked；commit 前 Start 错误走 500，commit 后错误断连；
  *   - peer FIN/RST、slow reader 背压、stream lifetime、逐写 deadline；
- *   - StopAccepting/Drain/Close/WaitStopped 覆盖流终态与连接 Released；
+ *   - Shutdown/Close 覆盖流终态，宿主验证物理回收；
  *   - Cancel 幂等一次性；released 凭据走既有 server receipt。
  */
 using namespace http_net_test;
@@ -72,7 +72,7 @@ struct ServerHost {
 
     ~ServerHost()
     {
-        (void)server->Close(bbt::infra::CloseOptions::Immediate());
+        (void)server->Close();
         (void)engine->Close();
         if (runner.joinable()) {
             runner.join();
@@ -84,18 +84,14 @@ struct ServerHost {
         server->StopAccepting();
 
         /**
-         * 已有 Immediate 的用例在收尾时再次 Graceful 会如实返回已关闭首因；
-         * 这不是排空失败，终态由 WaitStopped 与下方资源断言证明。
+         * 逻辑收尾：Shutdown 在有限期限内等本服务任务结算（Close 之后再调用同样
+         * 合法），再显式 Close 封口；物理回收只由 Engine Run 返回 + Stopped 证明。
          */
-        auto closed = server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 3s));
-        CHECK(closed || closed.error().code == ErrorCode::Closed);
-        (void)server->Close(bbt::infra::CloseOptions::Immediate());
-        CHECK(server->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 3s}));
+        CHECK(server->Shutdown(std::chrono::steady_clock::now() + 3s));
+        (void)server->Close();
         auto stats = server->Stats();
         CHECK(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
-        CHECK(engine->AcceptingStopped());
+        CHECK(WaitUntil([&] { return engine->AcceptingStopped(); }));
         CHECK(engine->Phase() == net::EnginePhase::Running);
         (void)engine->Close();
         runner.join();
@@ -633,7 +629,7 @@ void SlowReaderBackpressure()
 }
 
 /**
- * 生命周期收口：StopAccepting→Drain(超时)→Close(取消源)→WaitStopped→Released。
+ * 生命周期收口：Shutdown(超时)→Close(取消源)→Shutdown(逻辑结算)→宿主回收。
  */
 void LifecycleDrain()
 {
@@ -645,19 +641,16 @@ void LifecycleDrain()
     CHECK(WaitUntil([&] { return body->pauses.load() >= 1; }));
     CHECK(host.server->Stats().inflight == 1);
     host.server->StopAccepting();
-    ExpectCode(
-        host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 30ms)),
-        ErrorCode::TimedOut);
+    ExpectCode(host.server->Shutdown(std::chrono::steady_clock::now() + 30ms), ErrorCode::TimedOut);
 
     /**
      * commit 后：取消源 + 关连接
      */
-    (void)host.server->Close(bbt::infra::CloseOptions::Immediate());
+    CHECK(host.server->Close());
     CHECK(WaitUntil([&] { return body->cancels.load() >= 1; }));
     CHECK(peer.Eof());
     body->Release();
-    CHECK(host.server->Close(
-        bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 3s}));
+    CHECK(host.server->Shutdown(std::chrono::steady_clock::now() + 3s));
     CHECK(host.server->Stats().tasks == 0 && host.server->Stats().sessions == 0);
     CHECK(body->cancels == 1);
     host.Finish();
@@ -882,7 +875,7 @@ void CloseDuringHandler()
     /**
      * handler 执行期间 Close；此时 session->source 尚未注册
      */
-    (void)host.server->Close(bbt::infra::CloseOptions::Immediate());
+    CHECK(host.server->Close());
 
     /**
      * 放行 handler 返回 StreamStart
