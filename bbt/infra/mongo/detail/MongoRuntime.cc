@@ -1214,8 +1214,10 @@ result<void> MongoRuntime::Close(std::optional<Error> reason)
 
 result<void> MongoRuntime::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo: Shutdown requires a finite deadline"));
+    if (auto valid =
+            bbt::infra::detail::ValidateShutdownDeadline(deadline, "mongo: Shutdown requires a finite deadline");
+        !valid) {
+        return valid;
     }
     if (g_worker_runtime == this
         || bbt::infra::detail::CurrentCloseWaitDomain() == bbt::infra::detail::CloseWaitDomain::Invalid) {

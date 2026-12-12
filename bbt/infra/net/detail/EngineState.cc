@@ -534,13 +534,11 @@ ConnectOp::ConnectOp(
     std::uint64_t id,
     std::weak_ptr<Reactor> owner,
     bool awaitable,
-    const std::shared_ptr<TestHooks>& hooks,
-    PhysicalDialReservation reservation) :
+    const std::shared_ptr<TestHooks>& hooks) :
     m_id(id),
     m_reactor(std::move(owner)),
     m_testHooks(hooks),
-    m_receive_pending(awaitable),
-    m_dialReservation(std::move(reservation))
+    m_receive_pending(awaitable)
 {
 }
 
@@ -664,7 +662,7 @@ std::error_code ConnectOp::Wait(
             }
         }
         if (orphan) {
-            (void)orphan->Close({}, std::make_error_code(std::errc::operation_canceled));
+            (void)orphan->Close(std::make_error_code(std::errc::operation_canceled));
         }
         if (auto owner = m_reactor.lock()) {
             if (cancel) {
@@ -794,7 +792,7 @@ void AcceptQueue::Seal()
         undelivered.swap(handoff);
     }
     for (auto& connection : undelivered)
-        (void)connection->Close({}, std::make_error_code(std::errc::operation_canceled));
+        (void)connection->Close(std::make_error_code(std::errc::operation_canceled));
 }
 
 void AcceptQueue::Notify()
@@ -819,7 +817,7 @@ void AcceptQueue::SealForStop()
             connection = std::move(handoff.front());
             handoff.pop_front();
         }
-        (void)connection->Close({}, std::make_error_code(std::errc::operation_canceled));
+        (void)connection->Close(std::make_error_code(std::errc::operation_canceled));
     }
 }
 
@@ -1010,10 +1008,8 @@ std::shared_ptr<Reactor> EngineImpl::MainReactor()
     return owners.MainLocked(guard);
 }
 
-std::error_code EngineImpl::Close(const CloseOptions& options) noexcept
+std::error_code EngineImpl::Close() noexcept
 {
-    if (options.mode != CloseMode::Immediate || options.wait_release || options.reason)
-        return std::make_error_code(std::errc::invalid_argument);
     auto impl = shared_from_this();
     if (!impl) {
         return {};
@@ -1030,7 +1026,7 @@ std::error_code EngineImpl::Close(const CloseOptions& options) noexcept
     return {};
 }
 
-void EngineImpl::RequestStopAccepting() noexcept
+void EngineImpl::Shutdown() noexcept
 {
     auto impl = shared_from_this();
     if (!impl) {
@@ -1073,15 +1069,6 @@ void EngineImpl::RequestStopAccepting() noexcept
         control.NotifyNative();
     } catch (...) {
     }
-}
-
-bool EngineImpl::AcceptingStopped() const noexcept
-{
-    auto impl = shared_from_this();
-    if (!impl) {
-        return false;
-    }
-    return accepts.StopRequested() && accepts.Stopped();
 }
 
 EnginePhase EngineImpl::Phase() const noexcept
@@ -1135,7 +1122,7 @@ std::error_code EngineImpl::Run(const EngineConfig& config)
             control.RecordErrorLocked(guard, error);
             control.PublishPhaseLocked(guard, EnginePhase::Closing);
         }
-        (void)Close({});
+        (void)Close();
     }
     {
         auto guard = control.Acquire();
@@ -1742,7 +1729,7 @@ std::error_code EngineImpl::CoWaitAccepted(std::shared_ptr<Connection>& out, con
         }
 
         /**
-         * 接受已停止（RequestStopAccepting 且本代 listener 已物理关）：仅在
+         * 接受已停止（Shutdown 且本代 listener 已物理关）：仅在
          * Running 时作为接收域终态报 canceled；Idle/Starting 保持
          * operation_not_permitted（尚未建立 accept 生产者）。
          */
@@ -1820,11 +1807,7 @@ void EngineImpl::TryPostAcceptStop(const std::shared_ptr<Reactor>& main)
     }
 }
 
-std::error_code EngineImpl::StartConnect(
-    const Address& address,
-    std::shared_ptr<ConnectOp>& out,
-    bool awaitable,
-    PhysicalDialReservation reservation)
+std::error_code EngineImpl::StartConnect(const Address& address, std::shared_ptr<ConnectOp>& out, bool awaitable)
 {
     if (awaitable == (handler != nullptr)) {
         return std::make_error_code(std::errc::operation_not_supported);
@@ -1848,7 +1831,7 @@ std::error_code EngineImpl::StartConnect(
         if (connect_count.load() >= connect_limit) {
             return std::make_error_code(std::errc::no_buffer_space);
         }
-        op = std::make_shared<ConnectOp>(next_connect_id++, reactor, awaitable, test_hooks, std::move(reservation));
+        op = std::make_shared<ConnectOp>(next_connect_id++, reactor, awaitable, test_hooks);
 
         /**
          * 先登记再提交。封口必须看见已接纳但尚未执行到 owner 的操作。

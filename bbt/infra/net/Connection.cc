@@ -1,5 +1,4 @@
 #include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
 #include <bbt/infra/net/detail/ConnectionSocket.hpp>
@@ -122,16 +121,7 @@ Connection::Connection(
 {
 }
 
-Connection::~Connection()
-{
-    std::shared_ptr<std::atomic_size_t> reservation;
-    {
-        std::lock_guard<std::mutex> lock(m_dial_mutex);
-        m_socket.reset();
-        reservation = std::exchange(m_dialReservation, {});
-    }
-    PhysicalDialReservation::Release(reservation);
-}
+Connection::~Connection() = default;
 
 std::uint64_t Connection::Id() const noexcept
 {
@@ -141,37 +131,6 @@ std::uint64_t Connection::Id() const noexcept
 bool Connection::Released() const noexcept
 {
     return m_owner_released.load(std::memory_order_acquire);
-}
-
-PhysicalDialReservation Connection::TakeDialReservation() noexcept
-{
-    std::lock_guard<std::mutex> lock(m_dial_mutex);
-    if (m_owner_released.load(std::memory_order_acquire))
-        return {};
-    return PhysicalDialReservation::Adopt(std::exchange(m_dialReservation, {}));
-}
-
-void Connection::AdoptDialReservation(PhysicalDialReservation reservation) noexcept
-{
-    std::shared_ptr<std::atomic_size_t> previous;
-    bool released;
-    {
-        std::lock_guard<std::mutex> lock(m_dial_mutex);
-        released = m_owner_released.load(std::memory_order_acquire);
-        if (!released)
-            previous = std::exchange(m_dialReservation, reservation.Transfer());
-    }
-    PhysicalDialReservation::Release(previous);
-    if (released)
-        reservation.Reset();
-}
-
-void Connection::ReleaseDialReservationOwner() noexcept
-{
-    std::lock_guard<std::mutex> lock(m_dial_mutex);
-    auto reservation = std::exchange(m_dialReservation, {});
-    PhysicalDialReservation::Release(reservation);
-    m_owner_released.store(true, std::memory_order_release);
 }
 
 bool Connection::Closed() const
@@ -236,27 +195,9 @@ std::tuple<Buffer, std::error_code> Connection::TryRead()
     return {std::move(out), error};
 }
 
-std::error_code Connection::Close(const CloseOptions& options, std::error_code reason)
+std::error_code Connection::Close(std::error_code reason)
 {
-    if (!bbt::infra::detail::ValidateCloseOptions(options) || options.mode != CloseMode::Immediate || options.reason)
-        return std::make_error_code(std::errc::invalid_argument);
-
-    /**
-     * Raw callbacks must not wait for their owner. Co waiting only suspends the caller.
-     */
-    if (options.wait_release && !bbt::coroutine::IsInCoroutineContext())
-        return std::make_error_code(std::errc::operation_not_permitted);
-    auto signal = options.wait_release ? bbt::coroutine::sync::CoWaiter::Create() : nullptr;
-    if (options.wait_release && !signal)
-        return std::make_error_code(std::errc::resource_unavailable_try_again);
     RequestClose(reason);
-    while (options.wait_release && !Released()) {
-        if (std::chrono::steady_clock::now() >= options.deadline)
-            return std::make_error_code(std::errc::timed_out);
-        auto waited = bbt::infra::detail::WaitCloseSlice(signal, bbt::infra::detail::NextCloseSlice(options.deadline));
-        if (!waited)
-            return std::make_error_code(std::errc::operation_canceled);
-    }
     return {};
 }
 
@@ -328,36 +269,6 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
     } catch (...) {
         CancelWrite(id, result, std::make_error_code(std::errc::operation_canceled));
         throw;
-    }
-}
-
-std::error_code Connection::WaitClosed(const bbt::coroutine::WaitOptions& options)
-{
-    for (;;) {
-        if (Closed()) {
-            return {};
-        }
-
-        const auto wait = WaitChange(
-            *m_waiters,
-            WaitLane::Close,
-            options,
-            [&] { return Closed(); },
-            m_testHooks,
-            [&] {
-                if (m_testHooks)
-                    m_testHooks->Invoke(HookPoint::AfterCloseRegistered);
-            });
-        if (wait.problem != WaitProblem::None) {
-            return std::make_error_code(std::errc::no_buffer_space);
-        }
-        if (wait.status != bbt::coroutine::WaitStatus::Completed) {
-
-            /**
-             * 超时/取消不关闭连接。
-             */
-            return WaitStatusError(wait.status);
-        }
     }
 }
 
@@ -680,7 +591,6 @@ bool Connection::PublishClose(std::error_code reason, bool owner)
     lock.Unlock();
     m_receive->MarkClosed();
     m_waiters->Notify(WaitLane::Write);
-    m_waiters->Notify(WaitLane::Close);
     return true;
 }
 
@@ -725,7 +635,7 @@ void Connection::ShutdownOwner(std::error_code reason)
         owner->SafeHandler([&] { handler->OnClose(shared_from_this(), reason); });
     if (fault(FaultPoint::PublishOwnerReleased))
         return;
-    ReleaseDialReservationOwner();
+    m_owner_released.store(true, std::memory_order_release);
 }
 
 void Connection::CancelControl()
@@ -736,7 +646,7 @@ void Connection::CancelControl()
     m_observedFd.store(-1);
     PublishClose(m_shutdownReason.value_or(std::make_error_code(std::errc::operation_canceled)), false);
     m_handler.reset();
-    ReleaseDialReservationOwner();
+    m_owner_released.store(true, std::memory_order_release);
 }
 
 void Connection::PumpOwner()

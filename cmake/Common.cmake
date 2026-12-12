@@ -48,6 +48,7 @@ endif()
 # 值层类型，因此 common 不属于「旧栈」，普通模式与 NETWORK_ONLY 共用。
 add_library(bbt_infra_common STATIC
     "${PROJECT_SOURCE_DIR}/bbt/infra/Result.cc"
+    "${PROJECT_SOURCE_DIR}/bbt/infra/detail/CloseWait.cc"
     "${PROJECT_SOURCE_DIR}/bbt/infra/Codec.cc"
     "${PROJECT_SOURCE_DIR}/bbt/infra/NetworkTypes.cc"
 

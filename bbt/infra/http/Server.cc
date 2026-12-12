@@ -1750,7 +1750,7 @@ bool Server::State::Stop(bool force, const Error* reason)
     for (const auto& source : cancels) {
         source->Cancel();
     }
-    acceptor->StopAccepting();
+    acceptor->Close();
     return already_closing;
 }
 

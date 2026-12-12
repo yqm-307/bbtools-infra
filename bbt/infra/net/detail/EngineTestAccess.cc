@@ -64,6 +64,12 @@ std::vector<std::weak_ptr<ReactorDriver>> EngineTestAccess::ObserveBoundDrivers(
     return observed;
 }
 
+bool EngineTestAccess::ListenerStopComplete(const Engine& engine) noexcept
+{
+    const auto& accepts = engine.m_impl->accepts;
+    return accepts.StopRequested() && accepts.Stopped();
+}
+
 std::size_t EngineTestAccess::ConnectionCount(Engine& engine)
 {
     return engine.m_impl->InspectForTest().m_connections;

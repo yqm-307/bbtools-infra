@@ -34,9 +34,7 @@ public:
 
     ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
 
-    void StopAccepting() noexcept override;
-
-    bool AcceptingStopped() const noexcept override;
+    void Close() noexcept override;
 
     std::error_code LocalAddresses(std::vector<Address>& out) const override;
 

@@ -192,7 +192,7 @@ void detail::SessionOwnerSeal(const std::shared_ptr<SessionOwnerState>& owner, E
         session->Kill({});
     }
     for (auto& conn : handshakes) {
-        (void)conn->Close({}, std::make_error_code(std::errc::connection_aborted));
+        (void)conn->Close(std::make_error_code(std::errc::connection_aborted));
     }
 }
 
@@ -554,7 +554,7 @@ void detail::ServerStopAccepting(const std::shared_ptr<ServerState>& state) noex
         queue = state->queue;
         state->close_signal->Notify();
     }
-    state->acceptor->StopAccepting();
+    state->acceptor->Close();
     if (queue) {
         (void)queue->Close();
     }
@@ -592,7 +592,7 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
         state->close_signal->Notify();
     }
     SessionHookAccess::NotifyClosing(*state->owner->hooks, state.get());
-    state->acceptor->StopAccepting();
+    state->acceptor->Close();
     if (queue) {
         (void)queue->Close();
     }
@@ -600,7 +600,7 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
         session->Kill({});
     }
     for (auto& conn : handshakes) {
-        (void)conn->Close({}, std::make_error_code(std::errc::connection_aborted));
+        (void)conn->Close(std::make_error_code(std::errc::connection_aborted));
     }
 }
 

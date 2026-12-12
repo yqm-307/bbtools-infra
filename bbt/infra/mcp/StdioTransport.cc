@@ -1158,9 +1158,10 @@ result<void> McpStdioTransport::Close(std::optional<Error> reason)
 
 result<void> McpStdioTransport::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "mcp.stdio: Shutdown requires a finite deadline"));
+    if (auto valid =
+            bbt::infra::detail::ValidateShutdownDeadline(deadline, "mcp.stdio: Shutdown requires a finite deadline");
+        !valid) {
+        return valid;
     }
     using namespace bbt::infra::detail;
     const auto domain = CurrentCloseWaitDomain();

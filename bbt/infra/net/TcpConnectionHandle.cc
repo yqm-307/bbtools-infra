@@ -36,7 +36,6 @@ ConnectionStatus TcpConnectionHandle::Status() const
     status.read_error = m_conn->ReadError();
     status.closed = m_conn->Closed();
     status.close_reason = m_conn->CloseReason();
-    status.released = m_conn->Released();
 
     /**
      * 写接纳状态真源采样
@@ -62,21 +61,9 @@ std::tuple<std::size_t, std::error_code> TcpConnectionHandle::CoWrite(
     return CoAccess::Write(m_conn, std::move(data), options);
 }
 
-std::error_code TcpConnectionHandle::Close(const ConnectionCloseOptions& options, std::error_code reason)
+std::error_code TcpConnectionHandle::Close(std::error_code reason)
 {
-    if (const auto error = CheckConnectionClose(options, reason))
-        return error;
-    auto connection = m_conn;
-    if (!connection)
-        return {};
-    const auto intent = options.GetIntent();
-    if (intent != ConnectionCloseOptions::Intent::Observe) {
-        if (const auto error = connection->Close(options.RequestOptions(), reason))
-            return error;
-    }
-    return intent == ConnectionCloseOptions::Intent::Request
-               ? std::error_code{}
-               : CoAccess::WaitClosed(std::move(connection), options.LogicalWait());
+    return m_conn ? m_conn->Close(reason) : std::error_code{};
 }
 
 // clang-format off

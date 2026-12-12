@@ -128,7 +128,7 @@ auto drained = server->Shutdown(deadline);
 
 - `IAcceptor` 的接纳队列专用于本 Server；不得并置第二个消费者或 raw reader。`Create` 不启动底座、监听或创建线程；`Start` 只要求调度器已初始化且 acceptor 能提供绑定地址，接纳执行失败由 `Accept` 返回。需要 source 和 acceptor 共用同一执行域时，宿主用 `source->GetDomain().SameDomain(acceptor->GetDomain())` 校验装配。应用 handler 是 `std::function<result<Response>(IncomingCallContext, IncomingRequest)>`，request 全部 owning；未认证 `peer_principal` 恒空，不用 IP 冒充身份。
 - 一 accept 协程；每连接固定 **reader/parser + 请求执行任务 + 单 writer/sequencer**，不同连接并发。reader 唯一解析并按读顺序分配连接内序号；请求任务重叠执行 handler；writer 是唯一写 socket、唯一调用流式 `ResponseBody::Start/Next` 的角色，按序号升序写，前序未完成时后续已完成响应只能在有界队列等待。writer 是独立受管协程，不占用 handler 执行身份。网络只用公开 `IAcceptor::Accept` 与 `IConnection::CoRead`/`CoWrite`；支持分片、chunked、HEAD、204/304、对端 FIN 后完整请求回复。HTTP/1.1 origin-form；路由分派由独立的 `http::Router` 承担（见下节），Server 本身不做路径匹配。响应顺序=请求顺序，handler 执行顺序不保证（pipeline 中后序请求可能先产生副作用）。
-- StopAccepting 与请求接纳在同一短锁内仲裁；不持锁调用 handler 或挂起。封口后 reader 停止接纳（封口后到达的 pipeline 请求不再授权），已接纳序号继续由 writer 排空；无已接纳责任的 idle/半包连接立即关闭，并通过 `IAcceptor::StopAccepting()` 停止接纳，不关闭共享底座。
+- StopAccepting 与请求接纳在同一短锁内仲裁；不持锁调用 handler 或挂起。封口后 reader 停止接纳（封口后到达的 pipeline 请求不再授权），已接纳序号继续由 writer 排空；无已接纳责任的 idle/半包连接立即关闭，并通过 `IAcceptor::Close()` 停止接纳，不关闭共享 Engine。
 - `Shutdown(deadline, reason)` 封口并限时等在途序号全部写完或明确放弃。已接纳的 pipeline 响应仍按序写，只有最后一条宣告 connection close。到期返回 `TimedOut`，责任保留，不自动升级；已接纳的 reader/writer/handler 自等待在副作用前返回 `InvalidContext`。若排空中被 `Close` 打断，本次 `Shutdown` 返回首因；在 `Close` 后新发起的 `Shutdown` 仍可限时等任务结算。
 - `Close(reason)` 可从任意线程立即封口，强封连接、取消活动流源，不等 handler；可打断正在进行的优雅排空。首因固定，`CloseReason()` 在封口后可读。强杀任意 C++ handler 不在承诺内，关闭不撤销远端副作用。响应字节/头上限在入队前校验，超限结果不入队，整条连接按协议放弃。
 - `Shutdown` 只等 accept、session 和请求任务的逻辑结算。连接名额在相应任务退出后复用，不依赖 fd 回收。需验证物理回收时，由宿主关闭 Engine 并等待 `Run()` 返回、状态为 `Stopped`。

@@ -31,7 +31,7 @@ public:
 
     const net::IConnection* Identity() const noexcept { return m_conn.get(); }
 
-    bool Released() const { return m_conn->IsReleased(); }
+    bool Released() const;
 
 private:
     explicit LinkReleaseProbe(const std::shared_ptr<net::IConnection>& conn) :

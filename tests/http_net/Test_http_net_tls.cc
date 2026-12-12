@@ -43,10 +43,10 @@ public:
         return m_inner->CoWrite(std::move(data), options);
     }
 
-    std::error_code Close(const net::ConnectionCloseOptions& options = {}, std::error_code reason = {}) override
+    std::error_code Close(std::error_code reason = {}) override
     {
         ++close_calls;
-        return m_inner->Close(options, reason);
+        return m_inner->Close(reason);
     }
 
     net::ConnectionStatus Status() const override { return m_inner->Status(); }

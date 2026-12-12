@@ -1,5 +1,5 @@
 /**
- * 回归测试：accept4 内核成功后、Engine 接管 fd 前若被 RequestStopAccepting，
+ * 回归测试：accept4 内核成功后、Engine 接管 fd 前若被 Shutdown，
  * fd 必须被物理关闭（不仅 CountConnections 为 0，真实 fd 句柄亦不可再用）。
  * 通过 --wrap=syscall 在内核 accept4 返回成功但 Engine 尚未取 fd 的窗口暂停，
  * 与原 accept-stop-fd-probe 同一路径，但以正式用例形式断言并 exit 0。
@@ -8,6 +8,7 @@
  * 不与其它测试共享进程，避免污染。
  */
 #include <bbt/infra/net/Engine.hpp>
+#include <bbt/infra/net/detail/EngineTestAccess.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 #include <bbt/coroutine/coroutine.hpp>
 
@@ -121,9 +122,10 @@ int main()
             if (!::connect(peer, reinterpret_cast<sockaddr*>(&address), sizeof(address))
                 && Until([] { return arrived.load(); })) {
                 std::printf("PHASE kernel_accept_succeeded=1 acquired_fd=%d before_engine_raii=1\n", acquired.load());
-                engine.RequestStopAccepting();
+                engine.Shutdown();
                 release_accept = true;
-                const bool stopped = Until([&] { return engine.AcceptingStopped(); });
+                const bool stopped =
+                    Until([&] { return bbt::infra::net::EngineTestAccess::ListenerStopComplete(engine); });
                 std::printf("PHASE accept_stopped=%d connections=%zu\n", stopped, engine.CountConnections());
 
                 /**

@@ -250,7 +250,7 @@ BOOST_AUTO_TEST_CASE(read_copy_oom_no_loss)
         input.HalfClose();
         const auto eof = ConnectionTestAccess::Receive(state, input.ring_fd, 64 * 1024);
         BOOST_REQUIRE(eof.status == ReadStatus::Eof);
-        BOOST_REQUIRE(!state->Close({}, std::make_error_code(std::errc::operation_canceled)));
+        BOOST_REQUIRE(!state->Close(std::make_error_code(std::errc::operation_canceled)));
         TcpConnectionHandle conn(state);
         std::error_code first_error;
         std::error_code retry_error;
@@ -528,13 +528,9 @@ BOOST_AUTO_TEST_CASE(coaccept_physical_release)
         auto raw = res.connection.Raw();
         const bbt_net_test::SocketIdentity socket(EngineTestAccess::FirstConnectionFd(engine));
         BOOST_CHECK(socket.IsOpen());
-        BOOST_CHECK(!res.connection.IsReleased() && !raw->Released());
-        auto options = bbt::infra::CloseOptions::Immediate();
-        options.wait_release = true;
-        options.deadline = Until(3000ms).deadline;
-        BOOST_REQUIRE(!res.connection.Close(options));
-        BOOST_CHECK(res.connection.IsReleased() && raw->Released());
-        BOOST_CHECK(socket.IsClosed());
+        BOOST_CHECK(!ConnectionTestAccess::OwnerReclaimed(*raw));
+        BOOST_REQUIRE(!res.connection.Close());
+        BOOST_CHECK(WaitUntil([&] { return socket.IsClosed(); }, 3000ms));
     });
     std::error_code ec;
     NativeSocket client = NativeSocket::Open(AddressFamily::IPv4, SocketType::Stream, ec);

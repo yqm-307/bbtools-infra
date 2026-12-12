@@ -21,7 +21,7 @@
  *   - 成功后自动绑槽（server 1 main + N sub；client-only 无 main），安装
  *     listener，发布 Running（此时 `LocalAddresses` 才可能有完整语义），进入
  *     控制循环。
- *   - `Close(Immediate)` 并发安全、幂等，只封口并唤醒控制域；以 Stopped 确认本
+ *   - `Close()` 并发安全、幂等，只封口并唤醒控制域；以 Stopped 确认本
  *     Engine 的网络资源、回调与 driver 已收口。
  *   - 控制域按持有 token 有限复查 `QueryProcesserDriver`；Failed 时封口、同代
  *     解绑，以冻结状态、`LastError`/`LastFailure` 与内部完成订阅作为替代出口，
@@ -46,7 +46,6 @@
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/net/PhysicalDial.hpp>
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Options.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
@@ -104,7 +103,7 @@ struct CoAccess;
  * 一个 Engine 对应一代网络资源。「代」是唯一的重启单位：`Run` 成功进入
  * Running，同一实例不能重新开启；Run 返回后仍为 Closing 时，宿主可重试收口。
  *
- * 线程与域约束见各成员的注释：`Close(Immediate)`、`RequestStopAccepting` 等可从任意线程
+ * 线程与域约束见各成员的注释：`Close()`、`Shutdown()` 等可从任意线程
  * 调用，`Run` 只能由应用入口的 native host hook 在每个运行实例中调用一次。
  */
 class Engine : public bbt::coroutine::CoObject {
@@ -147,7 +146,7 @@ public:
      *
      * 只封口并唤醒控制域。等待 `Run` 返回后，通过 Stopped 确认本代已收口。
      */
-    std::error_code Close(const CloseOptions& options = {}) noexcept;
+    std::error_code Close() noexcept;
 
     /**
      * @brief 由原生宿主线程在 Run 退出后重试同代物理收口。
@@ -239,25 +238,10 @@ public:
     std::error_code EnableAcceptHandoff(std::size_t capacity);
 
     /**
-     * @brief 只停止监听与 handoff 的接受，可从任意线程调用，非阻塞、幂等，且不可重新开启。
-     *
-     * 只封本代的 listener 与 handoff。它不封已交付连接的 Read 与 Write，不封 `CoDial`，
-     * 也不停止 driver，不调用 `Close(Immediate)`，不改动已交付的连接。`Run` 之后，已交付连接的
-     * 双向读写继续可用，宿主需另行调用 `Close(Immediate)` 并 join。
-     *
-     * 请求本身不是物理关闭的凭据。只有 `AcceptingStopped` 为 true 时，本代全部 listener
-     * 才已真正关闭（或在 Failed 时由控制域同代解绑收口），handoff 已封口，且等待者已唤醒。
-     * `Run` 之前发出的请求不允许之后再开启监听。重复或并发的请求都不会重新开启。
+     * @brief 不可逆地停止监听和接纳，唤醒等待者；任意线程可调、非阻塞、幂等。
+     * 已交付连接与出站拨号不受影响。宿主仍须 Close 并等待 Run 收口。
      */
-    void RequestStopAccepting() noexcept;
-
-    /**
-     * @brief 本代全部 listener 已物理关闭、handoff 已封口且等待者已唤醒时为 true；默认 false。
-     *
-     * 它只证明 listener 已停止，不证明已交付或未交付的 fd 与业务任务已释放。后者仍需
-     * 依赖 `Connection::Released()` 及 Engine 的最终收口。
-     */
-    bool AcceptingStopped() const noexcept;
+    void Shutdown() noexcept;
 
     /**
      * @brief 底层 TCP 交付结果；协议使用角色层的 ConnectionResult。
@@ -308,11 +292,6 @@ private:
      * operation_canceled）先于 Idle/Starting 与 client-only 的判定。
      */
     std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
-
-    TcpResult _Dial(
-        const Address& address,
-        const bbt::coroutine::WaitOptions& options,
-        PhysicalDialReservation reservation);
 
     std::shared_ptr<EngineImpl> m_impl;
 };

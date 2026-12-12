@@ -33,17 +33,10 @@ struct TlsClientOptions {
  * identity is used for mutual TLS when configured by the server. Only a successful handshake delivers a connection.
  * Native TLS types are private. See IConnection::CoWrite for TLS retirement.
  */
-class TlsSource final : public ISource, public IPhysicalDialSource {
+class TlsSource final : public ISource {
 public:
     TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options);
     ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
-
-    PhysicalDialResult ConnectPhysical(
-        const Address& address,
-        const bbt::coroutine::WaitOptions& options,
-        PhysicalDialReservation reservation) override;
-
-    bool SupportsTransportHandoff() const noexcept override;
 
     bool IsRunning() const noexcept override { return m_source->IsRunning(); }
 
@@ -52,13 +45,7 @@ public:
     RoleDomain GetDomain() const noexcept override { return m_source->GetDomain(); }
 
 private:
-    friend struct DialAccess;
     friend struct TlsDialHook;
-    PhysicalDialResult ConnectPhysical(
-        const Address& address,
-        const bbt::coroutine::WaitOptions& options,
-        PhysicalDialReservation reservation,
-        const std::function<void(const std::shared_ptr<IConnection>&)>& on_transport);
 
     std::shared_ptr<ISource> m_source;
     std::shared_ptr<const TlsContext> m_context;

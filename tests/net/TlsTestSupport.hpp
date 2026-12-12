@@ -195,17 +195,12 @@ inline void Delivered(const net::ConnectionResult& result)
 {
     const auto& [error, connection] = result;
     TLS_CHECK(!error && connection && connection->Valid());
-    TLS_CHECK(!connection->IsReleased());
 }
 
 inline void Release(const net::ConnectionResult& result)
 {
     const auto& connection = std::get<1>(result);
-    auto options = bbt::infra::CloseOptions::Immediate();
-    options.wait_release = true;
-    options.deadline = Until().deadline;
-    TLS_CHECK(!connection->Close(options));
-    TLS_CHECK(connection->IsReleased());
+    TLS_CHECK(!connection->Close());
 }
 
 inline std::string ReadBytes(net::IConnection& receiver, std::size_t size)

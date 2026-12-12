@@ -163,9 +163,9 @@ std::size_t CountFds()
 void ConnectionWithoutSocket()
 {
     const Engine::TcpResult result{};
-    CHECK(!result.error && !result.connection.Valid() && result.connection.IsReleased());
+    CHECK(!result.error && !result.connection.Valid());
     auto connection = ConnectionTestAccess::Make(1, 4096, 4096, 8, nullptr);
-    CHECK(connection->Released());
+    CHECK(ConnectionTestAccess::OwnerReclaimed(*connection));
     std::cout << "connection_without_socket invalid_released=ok\n";
 }
 
@@ -187,9 +187,9 @@ void CoDialSuccessCloseReleased()
         }
         std::shared_ptr<Connection> connection = res.connection.Raw();
         const SocketIdentity socket(EngineTestAccess::FirstConnectionFd(client));
-        CHECK(socket.IsOpen() && !connection->Released());
+        CHECK(socket.IsOpen() && !ConnectionTestAccess::OwnerReclaimed(*connection));
         CHECK(!connection->Close());
-        CHECK(WaitUntil([&] { return connection->Released(); }, 2000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*connection); }, 2000ms));
         CHECK(socket.IsClosed() && connection->Closed());
         result.store(0);
     });
@@ -213,10 +213,10 @@ void CoDialSuccessCloseReleased()
         }
         std::shared_ptr<Connection> connection = res.connection.Raw();
         const SocketIdentity socket(EngineTestAccess::FirstConnectionFd(client));
-        CHECK(socket.IsOpen() && !connection->Released());
+        CHECK(socket.IsOpen() && !ConnectionTestAccess::OwnerReclaimed(*connection));
         second.store(0);
         CHECK(!connection->Close());
-        CHECK(WaitUntil([&] { return connection->Released(); }, 2000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*connection); }, 2000ms));
         CHECK(socket.IsClosed() && connection->Closed());
     });
     Get(task2);
@@ -459,7 +459,7 @@ void ReleasedNotBeforePhysicalClose()
          */
         try {
             CHECK(WaitUntil([&] { return barrier_entered.load(); }, 2000ms));
-            CHECK(socket.IsOpen() && !connection->Released());
+            CHECK(socket.IsOpen() && !ConnectionTestAccess::OwnerReclaimed(*connection));
         } catch (...) {
             release_barrier.store(true);
             throw;
@@ -469,7 +469,7 @@ void ReleasedNotBeforePhysicalClose()
         /**
          * 屏障放行后 owner 关 backend、兑现责任，随后才允许 Released。
          */
-        CHECK(WaitUntil([&] { return connection->Released(); }, 2000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*connection); }, 2000ms));
         CHECK(socket.IsClosed());
         CHECK(connection->Closed());
     });
@@ -511,7 +511,7 @@ void EngineStopReleases()
     Get(delivered_task);
     CHECK(delivered_result.load() == 0 && delivered_connection);
     const SocketIdentity socket(EngineTestAccess::FirstConnectionFd(client));
-    CHECK(socket.IsOpen() && !delivered_connection->Released());
+    CHECK(socket.IsOpen() && !ConnectionTestAccess::OwnerReclaimed(*delivered_connection));
 
     /**
      * 已交付连接保活到位后，再制造 5s 占位 pending。
@@ -532,7 +532,7 @@ void EngineStopReleases()
      */
     CHECK(WaitUntil(
         [&] {
-            return delivered_connection->Released() && socket.IsClosed()
+            return ConnectionTestAccess::OwnerReclaimed(*delivered_connection) && socket.IsClosed()
                    && EngineTestAccess::ConnectTableSize(client) == 0;
         },
         3000ms));

@@ -500,7 +500,7 @@ BOOST_AUTO_TEST_CASE(read_buffer_and_eof_drain)
     InputPair input;
     input.Inject("rest");
     ReceiveInto(connection, input.ring_fd);
-    BOOST_REQUIRE(!connection->Close({}, std::make_error_code(std::errc::operation_canceled)));
+    BOOST_REQUIRE(!connection->Close(std::make_error_code(std::errc::operation_canceled)));
     TcpConnectionHandle ico(connection);
     StartRuntime(1);
     std::atomic<int> result{-1};

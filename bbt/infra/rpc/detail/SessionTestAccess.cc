@@ -4,6 +4,8 @@
 #include <mutex>
 #include <utility>
 
+#include <bbt/infra/net/TcpConnectionHandle.hpp>
+#include <bbt/infra/net/detail/TestAccess.hpp>
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 #include <bbt/infra/rpc/CoRpcServer.hpp>
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
@@ -22,6 +24,12 @@ std::function<void(std::string_view)> g_attempt_id_barrier;
 #endif
 
 } // namespace
+
+bool detail::LinkReleaseProbe::Released() const
+{
+    const auto tcp = std::dynamic_pointer_cast<net::TcpConnectionHandle>(m_conn);
+    return tcp && tcp->Raw() && net::ConnectionTestAccess::OwnerReclaimed(*tcp->Raw());
+}
 
 std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForPeer(
     const CoRpcClient& client,

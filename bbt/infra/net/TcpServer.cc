@@ -38,14 +38,9 @@ ConnectionResult TcpServer::Accept(const bbt::coroutine::WaitOptions& options)
     return {std::error_code{}, std::move(connection)};
 }
 
-void TcpServer::StopAccepting() noexcept
+void TcpServer::Close() noexcept
 {
-    m_engine->RequestStopAccepting();
-}
-
-bool TcpServer::AcceptingStopped() const noexcept
-{
-    return m_engine->AcceptingStopped();
+    m_engine->Shutdown();
 }
 
 std::error_code TcpServer::LocalAddresses(std::vector<Address>& out) const

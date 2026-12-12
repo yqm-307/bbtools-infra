@@ -921,7 +921,7 @@ static void BufferTransferLifetime()
     CHECK(co_buffer.CopyTo() == next);
     CHECK(transferred.CopyTo() == first);
     (void)connection->Close();
-    CHECK(WaitUntil([&] { return connection->Released(); }, 3000ms));
+    CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*connection); }, 3000ms));
     char byte;
     CHECK(WaitUntil([&] { return client.Receive(&byte, 1).eof; }, 3000ms));
     CHECK(!client.Close());
@@ -1022,7 +1022,7 @@ static void ReadOverloadContract()
         CHECK(!iface.CoRead(out));
         CHECK(out.CopyTo() == "first");
         inject("tail");
-        CHECK(!connection->Close({}, std::make_error_code(std::errc::operation_canceled)));
+        CHECK(!connection->Close(std::make_error_code(std::errc::operation_canceled)));
         auto [tail, error] = co.CoRead();
         CHECK(!error && tail.CopyTo() == "tail");
         CHECK(co.CoRead(out) == make_error_code(NetErrc::Eof) && out.CopyTo() == "first");

@@ -7,7 +7,6 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/IConnection.hpp>
-#include <bbt/infra/net/PhysicalDial.hpp>
 #include <bbt/infra/net/RoleDomain.hpp>
 
 namespace bbt::infra::net {

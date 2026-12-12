@@ -17,8 +17,7 @@
  * write_zero_len 零长写立即完成且恰一次终态
  * close_default_reason 默认空 reason 关闭：未发完写以非空错误结算，reason 不冒充成功
  * facade_released_op_queryable 等待引用退出后 op 终态仍恰一次交付
- * waitclosed_driver_failed driver Failed 唤醒 WaitClosed，不伪调 OnClose
- * waitclosed_late_no_miss 已关闭后 WaitClosed 立即成功（晚到不丢）
+ * driver_failed_publishes_closed driver Failed 发布关闭，不伪调 OnClose
  * status_projection valid/read_eof/write/closed/released 采样
  */
 #include "CancelTarget.hpp"
@@ -210,7 +209,7 @@ struct StoreHandler : RawHandler {
 
     void OnClose(std::shared_ptr<Connection> connection, std::error_code reason) override
     {
-        closed_before_release = connection->Closed() && !connection->Released();
+        closed_before_release = connection->Closed() && !ConnectionTestAccess::OwnerReclaimed(*connection);
         callback_reason = reason;
         writes_at_close = WriteCount();
         closed.fetch_add(1);
@@ -341,7 +340,7 @@ static void MemberWriteDone()
     CHECK(WaitUntil([&] { return link.handler->WriteCount() == 1; }, 3000ms));
     const auto writes = link.handler->Writes();
     CHECK(writes.size() == 1 && writes[0].sent == payload.size() && !writes[0].error);
-    CHECK(!link.conn.Close({}, make_error_code(NetErrc::Closed)));
+    CHECK(!link.conn.Close(make_error_code(NetErrc::Closed)));
     CHECK(WaitUntil([&] { return link.handler->closed.load() == 1; }, 3000ms));
     runner.CloseAndJoin();
     CHECK(!runner.error);
@@ -386,7 +385,7 @@ static void AsyncWriteFire()
     CHECK(writes[0].operation != writes[1].operation);
     CHECK(writes[0].sent == 64 && writes[1].sent == 64);
     CHECK(!writes[0].error && !writes[1].error);
-    (void)link.conn.Close({}, make_error_code(NetErrc::Closed));
+    (void)link.conn.Close(make_error_code(NetErrc::Closed));
     CHECK(WaitUntil([&] { return link.conn.IsClosed(); }, 3000ms));
     CHECK(link.conn.AsyncWrite("x") == make_error_code(NetErrc::Closed));
     CHECK(TcpConnectionHandle{}.AsyncWrite("x") == make_error_code(NetErrc::Closed));
@@ -476,7 +475,7 @@ static void CheckAcceptedRevocation(bool cancel)
     }
     Get(task);
     ExpectRevokedBehindHead(link, gate, head, expected);
-    CHECK(!link.conn.Close({}, make_error_code(NetErrc::Closed)));
+    CHECK(!link.conn.Close(make_error_code(NetErrc::Closed)));
     runner.CloseAndJoin();
     CHECK(!runner.error);
 }
@@ -510,7 +509,7 @@ static void OpWaitPartialError()
     const auto writes = link.handler->Writes();
     CHECK(writes.size() == 1 && writes[0].operation != 0 && writes[0].sent == sent && writes[0].error == error);
     CHECK(!link.conn.AsyncWrite("z"));
-    CHECK(!link.conn.Close({}, make_error_code(NetErrc::Closed)));
+    CHECK(!link.conn.Close(make_error_code(NetErrc::Closed)));
     runner.CloseAndJoin();
     CHECK(!runner.error);
 }
@@ -548,7 +547,7 @@ static void WriteZeroLen()
     const auto writes = link.handler->Writes();
     CHECK(writes.size() == 1);
     CHECK(writes[0].sent == 0 && !writes[0].error);
-    (void)link.conn.Close({}, make_error_code(NetErrc::Closed));
+    (void)link.conn.Close(make_error_code(NetErrc::Closed));
     (void)link.peer.Close();
     runner.CloseAndJoin();
     CHECK(!runner.error);
@@ -570,30 +569,14 @@ static void CloseDefaultReason()
         ConnectRealLink(link);
         WireGate gate(link.ServerFd(), 0);
         CHECK(!link.conn.AsyncWrite(std::string(64, 'u')));
-        auto registered = ObserveRegistration(link.server, HookPoint::AfterCloseRegistered);
-        auto waiter = Task(
-            [conn = link.conn]() mutable { CHECK(!conn.Close(ConnectionCloseOptions::ObserveClosed(Until(4000ms)))); });
-        CHECK(registered.wait_for(3s) == std::future_status::ready);
-        CHECK(!link.conn.IsClosed() && !link.conn.IsReleased());
-        auto request = Task([conn = link.conn, first]() mutable {
-            CHECK(!conn.Close(ConnectionCloseOptions::WaitClosed(Until(3000ms)), first));
-        });
-        Get(request);
-        Get(waiter);
+        CHECK(!link.conn.IsClosed());
+        CHECK(!link.conn.Close(first));
         CHECK(WaitUntil([&] { return link.handler->closed.load() == 1; }, 3000ms));
-        CHECK(link.conn.IsClosed() && !link.conn.IsReleased());
-        auto physical = Task([conn = link.conn]() mutable {
-            bbt::infra::CloseOptions options;
-            options.wait_release = true;
-            options.deadline = Until(30ms).deadline;
-            CHECK(conn.Close(options) == std::errc::timed_out);
-        });
-        Get(physical);
-        CHECK(!link.conn.IsReleased());
-        CHECK(!link.conn.Close({}, std::make_error_code(std::errc::permission_denied)));
+        CHECK(link.conn.IsClosed() && !ConnectionTestAccess::OwnerReclaimed(*link.raw));
+        CHECK(!link.conn.Close(std::make_error_code(std::errc::permission_denied)));
         CHECK(link.conn.Status().closed && link.conn.Status().close_reason == first);
         release.set_value();
-        CHECK(WaitUntil([&] { return link.conn.IsReleased(); }, 3000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*link.raw); }, 3000ms));
         runner.CloseAndJoin();
         CHECK(!runner.error);
         const auto writes = link.handler->Writes();
@@ -628,12 +611,12 @@ static void FacadeReleasedOpQueryable()
     Get(submitted);
     CHECK(!link.conn.Valid());
     ExpectRevokedBehindHead(link, gate, head, std::make_error_code(std::errc::timed_out));
-    CHECK(!link.raw->Close({}, make_error_code(NetErrc::Closed)));
+    CHECK(!link.raw->Close(make_error_code(NetErrc::Closed)));
     runner.CloseAndJoin();
     CHECK(!runner.error);
 }
 
-static void WaitClosedDriverFailed()
+static void DriverFailedPublishesClosed()
 {
     StartRuntime(2);
     auto handler = std::make_shared<StoreHandler>();
@@ -648,24 +631,8 @@ static void WaitClosedDriverFailed()
     auto raw = handler->Held();
     CHECK(raw);
     TcpConnectionHandle conn(raw);
-    std::atomic<int> armed{0};
-    EngineTestAccess::ArmHook(engine, HookPoint::AfterCloseRegistered, [&] { armed.fetch_add(1); });
-    std::atomic<int> result{-1};
-    auto task = Task([&] {
-        const auto error = conn.Close(ConnectionCloseOptions::ObserveClosed(Until(4000ms)));
-        result.store(error ? 1 : 0);
-    });
-
-    /**
-     * 真实屏障：WaitClosed 已在 close hub 登记后才注入 driver Failed；
-     * Failed 走控制域 CancelControl→PublishClose，唤醒等待但不伪调 OnClose。
-     */
-    CHECK(WaitUntil([&] { return armed.load() >= 1; }, 3000ms));
-    EngineTestAccess::ArmHook(engine, HookPoint::AfterCloseRegistered, {});
     CHECK(!EngineTestAccess::InjectDriverFailure(engine));
-    Get(task);
-    CHECK(result.load() == 0);
-    CHECK(conn.Status().closed);
+    CHECK(WaitUntil([&] { return conn.IsClosed(); }, 3000ms));
 
     /**
      * Failed 路径不伪调 owner 回调
@@ -675,29 +642,7 @@ static void WaitClosedDriverFailed()
     CHECK(engine.LastError());
     CHECK(!client.Close());
     runner.CloseAndJoin();
-    std::cout << "waitclosed_driver_failed woke=closed no_pseudo_onclose=ok\n";
-}
-
-static void WaitClosedLateNoMiss()
-{
-    StartRuntime(1);
-    auto fixture = ConnectionTestAccess::Make(11, 4096, 4096, 8, nullptr);
-    auto conn = FixtureOf(fixture);
-    (void)conn.Close({}, std::error_code(ECONNRESET, std::system_category()));
-    CHECK(conn.Status().closed);
-
-    /**
-     * 已发布后晚到的 WaitClosed 直接成功（谓词复查，不依赖 Notify 留存）。
-     */
-    std::atomic<int> result{-1};
-    auto task = Task([&] {
-        const auto error = conn.Close(ConnectionCloseOptions::ObserveClosed(Until(500ms)));
-        result.store(error ? 1 : 0);
-    });
-    Get(task);
-    CHECK(result.load() == 0);
-    CHECK(conn.Status().close_reason == std::error_code(ECONNRESET, std::system_category()));
-    std::cout << "waitclosed_late_no_miss immediate=ok\n";
+    std::cout << "driver_failed_publishes_closed woke=closed no_pseudo_onclose=ok\n";
 }
 
 static void StatusProjection()
@@ -709,14 +654,13 @@ static void StatusProjection()
     {
         TcpConnectionHandle invalid;
         const auto status = invalid.Status();
-        CHECK(!status.valid && status.closed && status.released && status.read_eof);
+        CHECK(!status.valid && status.closed && status.read_eof);
         CHECK(status.write == AcceptanceState::Closed);
-        CHECK(!invalid.Valid() && invalid.IsClosed() && invalid.IsReleased());
+        CHECK(!invalid.Valid() && invalid.IsClosed());
     }
 
     /**
-     * fixture 连接无 owner、无 socket 责任：released=true 从创建起为真，
-     * 与 closed=false 可合法共存。
+     * 无 owner 的 fixture 仍可处于打开或逻辑关闭状态。
      */
     {
         auto fixture = ConnectionTestAccess::Make(12, 4096, 4096, 8, nullptr);
@@ -725,15 +669,14 @@ static void StatusProjection()
         CHECK(status.valid && !status.closed && !status.read_eof);
         CHECK(status.write == AcceptanceState::Open);
         CHECK(status.readable_bytes == 0 && !status.read_error);
-        CHECK(status.released);
-        CHECK(conn.Valid() && !conn.IsClosed() && conn.IsReleased());
+        CHECK(conn.Valid() && !conn.IsClosed());
         CHECK(conn.Raw() == fixture);
-        (void)conn.Close({}, {});
+        (void)conn.Close({});
         status = conn.Status();
-        CHECK(status.closed && status.released);
+        CHECK(status.closed);
         CHECK(status.write == AcceptanceState::Closed);
     }
-    std::cout << "status_projection invalid=terminal open=sampled closed+released=ok\n";
+    std::cout << "status_projection invalid=terminal open=sampled closed=ok\n";
 }
 
 #include "ProcessRuntimeTestMain.hpp"
@@ -770,10 +713,8 @@ static int RunCases(int argc, char** argv)
             CloseDefaultReason();
         } else if (test == "facade_released_op_queryable") {
             FacadeReleasedOpQueryable();
-        } else if (test == "waitclosed_driver_failed") {
-            WaitClosedDriverFailed();
-        } else if (test == "waitclosed_late_no_miss") {
-            WaitClosedLateNoMiss();
+        } else if (test == "driver_failed_publishes_closed") {
+            DriverFailedPublishesClosed();
         } else if (test == "status_projection") {
             StatusProjection();
         } else {

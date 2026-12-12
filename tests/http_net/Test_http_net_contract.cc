@@ -871,7 +871,7 @@ void LeaseOwnership()
     auto surviving_connection = survivor.value().connection->Net();
     owner.reset();
     survivor.value().Release(false);
-    CHECK(WaitUntil([&] { return surviving_connection->IsReleased(); }));
+    CHECK(WaitUntil([&] { return surviving_connection->IsClosed(); }));
 
     (void)builder.value()->Close();
     pool.RequestClose(MakeError(ErrorCode::Closed, "test complete"));
@@ -884,7 +884,7 @@ void LeaseOwnership()
  * 单 worker 的 Co 域逻辑排空：Shutdown(deadline) 以 50ms 分片等待在飞请求，
  * 同 worker 的 pulse 任务必须在等待期间推进；物理收口由 host.Finish 证明。
  */
-void CloseOptionsCo()
+void ShutdownFromCoroutine()
 {
     Watchdog watchdog;
     HttpPeer peer;
@@ -1084,7 +1084,7 @@ int Run(int argc, char** argv)
         } else if (test_case == "client_shutdown_interrupted_by_close") {
             ClientShutdownInterruptedByClose();
         } else if (test_case == "close_options_co") {
-            CloseOptionsCo();
+            ShutdownFromCoroutine();
         } else if (test_case == "immediate_during_dial") {
             ImmediateDuringDial();
         } else if (test_case == "bad_stream_retire") {

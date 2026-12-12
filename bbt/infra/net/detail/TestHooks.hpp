@@ -27,7 +27,6 @@ enum class HookPoint : std::size_t {
     AfterDialSubmitBeforeAttach,
     AfterAcceptRegistered,
     AfterWriteRegistered,
-    AfterCloseRegistered,
     BeforeBusyWaiter,
     BeforeDataWaiter,
     AfterReadRegistered,

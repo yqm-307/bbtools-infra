@@ -20,7 +20,7 @@ struct TlsClientOptions {
     std::chrono::milliseconds handshake_timeout{std::chrono::seconds{5}};
     bool allow_tls13{false}; // 仅未配置客户端身份时允许 TLS 1.3
 };
-class TlsSource final : public ISource, public IPhysicalDialSource {
+class TlsSource final : public ISource {
 public:
     TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options);
     ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
@@ -38,7 +38,7 @@ class TlsAcceptor final : public IAcceptor {
 public:
     TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options);
     ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
-    // StopAccepting、AcceptingStopped、LocalAddresses、GetDomain 转发给下层 acceptor
+    // Close、LocalAddresses、GetDomain 转发给下层 acceptor
 };
 ```
 
@@ -95,12 +95,8 @@ auto result = acceptor.Accept(options);
 
 ## 关闭与回收
 
-- `Close()` 默认为 Immediate 且不等待。TLS 立即封口，不发送 `close_notify`，之后由 TCP owner 收口。
-- `Close` 只接受 Immediate 模式且不带协议原因；其它模式（如 `Graceful`）或带原因的调用，在封口前返回 `invalid_argument`。
-- `wait_release=true` 要求受管协程与有限期限，等待的是物理回收。
-- 用 `Close(net::ConnectionCloseOptions::WaitClosed(wait))` 发起关闭并等逻辑终态；只想观察对端或其他调用方引发的关闭，用 `ObserveClosed(wait)`，不会退役 TLS 流。两种逻辑等待都不证明物理回收。
-- `IsReleased()` 表示 fd 已关闭且 owner 清理完成。
-- `Close()` 使用 Immediate 模式时跳过 `close_notify`。因此对端收到未认证的 TCP EOF 会得到 `protocol_error`。只有收到 TLS `close_notify`，即 `SSL_ERROR_ZERO_RETURN`，才映射为正常 `NetErrc::Eof`。
+- `Close(reason)` 只发起立即关闭，不等待，不发送 `close_notify`；原生首因固定。网络最终回收由宿主等待 `Engine::Run()` 返回且状态为 `Stopped`。
+- 对端收到未认证的 TCP EOF 会得到 `protocol_error`。只有收到 TLS `close_notify`（`SSL_ERROR_ZERO_RETURN`）才映射为正常 `NetErrc::Eof`。
 
 ## 写入
 

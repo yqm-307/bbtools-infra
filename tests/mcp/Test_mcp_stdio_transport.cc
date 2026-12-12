@@ -290,7 +290,7 @@ bool NoLineWithin(int fd, int timeout_ms)
     return ReadLines(fd, 1, timeout_ms).empty();
 }
 
-void WaitClosed(const std::shared_ptr<McpStdioTransport>& transport, int timeout_ms)
+void WaitSealed(const std::shared_ptr<McpStdioTransport>& transport, int timeout_ms)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (!transport->IsClosed()) {
@@ -506,7 +506,7 @@ void TestEofTeardownEvidenceAndFdReuse()
      * 客户端关 stdin → EOF → transport 自行走收口序列。
      */
     ::close(pipes.req[1]);
-    WaitClosed(transport, 5000);
+    WaitSealed(transport, 5000);
     CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport->LastCloseEvidence(), true);
     CHECK(transport->LastCloseEvidence().abandoned_frames == 0);
@@ -535,7 +535,7 @@ void TestEofTeardownEvidenceAndFdReuse()
         CHECK(parsed.Find("id").value().AsString().value() == "e2");
     }
     ::close(pipes2.req[1]);
-    WaitClosed(transport2, 5000);
+    WaitSealed(transport2, 5000);
     CHECK(transport2->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport2->LastCloseEvidence(), true);
     ::close(pipes.req[0]);
@@ -649,7 +649,7 @@ void TestCloseWithLiveSubscription()
     CHECK(ack_lines.size() == 1);
 
     CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
-    WaitClosed(transport, 5000);
+    WaitSealed(transport, 5000);
     auto end_lines = ReadLines(pipes.res[0], 1, 3000);
     CHECK(end_lines.size() == 1);
     if (end_lines.size() == 1) {

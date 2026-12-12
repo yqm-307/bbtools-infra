@@ -23,7 +23,7 @@ target_compile_options(bbt_infra_net PRIVATE -Wall -Wextra -Wpedantic)
 # 其全部内容就是 #error，故**故意不列入** _headers；由
 # net.udp_high_level_compile_reject 做正/负编译对照验证。
 set(_headers Annotations.hpp ICoObject.hpp CoObject.hpp Address.hpp NativeSocket.hpp
-    Options.hpp LoadBalancing.hpp Types.hpp ConnectionCloseOptions.hpp PhysicalDial.hpp Connection.hpp RawHandler.hpp
+    Options.hpp LoadBalancing.hpp Types.hpp Connection.hpp RawHandler.hpp
     Engine.hpp Error.hpp
     Buffer.hpp IConnection.hpp
     TcpConnectionHandle.hpp RoleDomain.hpp ISource.hpp IAcceptor.hpp TcpClient.hpp TcpServer.hpp

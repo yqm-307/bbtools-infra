@@ -381,7 +381,7 @@ void SessionCore::Kill(std::error_code reason)
         out_signal->Notify();
     }
     if (connection) {
-        (void)connection->Close({}, reason == std::error_code{} ? std::make_error_code(std::errc::io_error) : reason);
+        (void)connection->Close(reason == std::error_code{} ? std::make_error_code(std::errc::io_error) : reason);
     }
 
     /**

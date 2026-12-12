@@ -339,9 +339,10 @@ std::optional<Error> Watcher::CloseReason() const noexcept
 
 result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "config watcher: Shutdown requires a finite deadline"));
+    if (auto valid = bbt::infra::detail::ValidateShutdownDeadline(
+            deadline, "config watcher: Shutdown requires a finite deadline");
+        !valid) {
+        return valid;
     }
     const auto domain = detail::CurrentCloseWaitDomain();
     if (domain == detail::CloseWaitDomain::Invalid) {

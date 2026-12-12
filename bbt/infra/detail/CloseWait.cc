@@ -1,8 +1,15 @@
-#pragma once
+#include <bbt/infra/detail/CloseWait.hpp>
+
+#include <algorithm>
+#include <chrono>
+
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/coroutine/detail/Processer.hpp>
+#include <bbt/coroutine/sync/CoWaiter.hpp>
 
 namespace bbt::infra::detail {
 
-inline CloseWaitDomain CurrentCloseWaitDomain() noexcept
+CloseWaitDomain CurrentCloseWaitDomain() noexcept
 {
     if (bbt::coroutine::GetLocalCoroutineId() != 0) {
         return CloseWaitDomain::Co;
@@ -13,7 +20,7 @@ inline CloseWaitDomain CurrentCloseWaitDomain() noexcept
     return CloseWaitDomain::Invalid;
 }
 
-inline bbt::coroutine::Deadline NextCloseSlice(bbt::coroutine::Deadline deadline) noexcept
+bbt::coroutine::Deadline NextCloseSlice(bbt::coroutine::Deadline deadline) noexcept
 {
     const auto now = std::chrono::steady_clock::now();
     if (deadline == bbt::coroutine::Deadline::max()) {
@@ -22,7 +29,7 @@ inline bbt::coroutine::Deadline NextCloseSlice(bbt::coroutine::Deadline deadline
     return std::min(deadline, now + std::chrono::milliseconds(50));
 }
 
-inline result<bool> WaitCloseSlice(
+result<bool> WaitCloseSlice(
     const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& signal,
     bbt::coroutine::Deadline until)
 {
@@ -48,25 +55,14 @@ inline result<bool> WaitCloseSlice(
     return result<bool>::err(MakeError(ErrorCode::RuntimeUnavailable, "close wait unavailable"));
 }
 
-inline result<void> ValidateCloseOptions(const CloseOptions& options)
+result<void> ValidateShutdownDeadline(bbt::coroutine::Deadline deadline, const char* message)
 {
-    const bool waits = options.mode == CloseMode::Graceful || options.wait_release;
-    if (waits && options.deadline == bbt::coroutine::Deadline::max()) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "close with waiting requires a finite absolute deadline"));
-    }
+    if (deadline == bbt::coroutine::Deadline::max())
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument, message));
     return result<void>::ok();
 }
 
-template <typename WaitFn> inline result<void> FinishCloseWithRelease(const CloseOptions& options, WaitFn&& wait)
-{
-    if (!options.wait_release) {
-        return result<void>::ok();
-    }
-    return wait(options.deadline);
-}
-
-inline Error SettleCloseError(const std::optional<Error>& reason, const char* default_message)
+Error SettleCloseError(const std::optional<Error>& reason, const char* default_message)
 {
     if (reason) {
         return *reason;

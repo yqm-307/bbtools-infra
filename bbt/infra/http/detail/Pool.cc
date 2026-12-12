@@ -132,9 +132,10 @@ void ConnectionPool::RequestClose(Error reason) noexcept
 
 result<void> ConnectionPool::Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "http pool: Shutdown requires a finite deadline"));
+    if (auto valid =
+            bbt::infra::detail::ValidateShutdownDeadline(deadline, "http pool: Shutdown requires a finite deadline");
+        !valid) {
+        return valid;
     }
     const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
     if (domain == bbt::infra::detail::CloseWaitDomain::Invalid) {

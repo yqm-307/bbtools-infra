@@ -1,12 +1,11 @@
 #pragma once
-#include <bbt/infra/net/ConnectionCloseOptions.hpp>
 
 /**
  * @file IConnection.hpp
  * @brief 协议无关的连接视图，没有独立运行时身份。销毁视图不关闭连接。
- * CoRead、CoWrite 和带等待的 Close 仅限受管协程；即使已有结果也先执行域门禁。
- * TryRead、AsyncWrite、默认 Close 和状态查询不挂起。已发前缀、接收尾字节和物理回收
- * 均来自底层连接；接口不做分帧、重发或请求匹配。
+ * CoRead、CoWrite 仅限受管协程；即使已有结果也先执行域门禁。
+ * TryRead、AsyncWrite、Close 和状态查询不挂起。Close 不等待物理回收；已发前缀和
+ * 接收尾字节来自底层连接。接口不做分帧、重发或请求匹配。
  */
 #include <cstdint>
 #include <memory>
@@ -26,7 +25,6 @@ namespace bbt::infra::net {
  * @brief 连接状态投影：诊断与资源观察值。
  *
  * 每个字段来自既有真源，读、写两个方向分别采样，不承诺原子的总快照。需要一致结论的调用方应等待
- * ObserveClosed 选项或 IsReleased 进入终态；不能靠一次 Status 证明下一次操作必然成功。
  */
 struct ConnectionStatus {
 
@@ -50,9 +48,6 @@ struct ConnectionStatus {
 
     /* 第一次请求原因固定（含默认空原因） */
     std::error_code close_reason;
-
-    /* fd 已关且 owner 本连接责任清理 */
-    bool released{true};
 };
 
 /**
@@ -71,7 +66,7 @@ public:
      * 仅业务协程可调用，可挂起。先执行门禁，再访问数据或快路径。有数据时，原子取走线性化点上
      * 所有已发布的可读字节，复制到 out 后消费连接数据。Busy 或 WouldBlock 由内部等待处理。先交付尾部数据，
      * 耗尽后才返回 Eof 或 Error。options 只约束等待；超时、取消或内存不足都不消费数据，
-     * 也不会自动 Close(Immediate)。
+     * 也不会自动 Close()。
      */
     virtual std::error_code CoRead(Buffer& out, const bbt::coroutine::WaitOptions& options = {}) = 0;
 
@@ -121,7 +116,6 @@ public:
      * TLS 例外：加密前等待底层接纳容量，超时或取消仍可复用连接。每次只暂存一条密文记录，n 仅累计
      * 完整发送记录对应的明文。TLS 状态推进后，超时、取消、传输错误或记录未发完均永久停用该连接，
      * 即使尚未发送任何密文也如此。返回原错误，owner 封口并丢弃未发后缀，同一 TLS 流不可重试。
-     * ObserveClosed 只观察逻辑关闭，IsReleased 观察原 TCP owner 的物理回收。
      * 普通 TCP 行为不变。
      *
      * @param data 本次待发数据，接纳时取得其所有权。
@@ -133,13 +127,9 @@ public:
         const bbt::coroutine::WaitOptions& options = {}) = 0;
 
     /**
-     * @brief 默认立即封口，首次原生 reason 被固定，未发后缀由 owner 结算。
-     * WaitClosed 选项先发起关闭再等待逻辑终态；ObserveClosed 选项只观察，不接受 reason。
-     * 两种逻辑等待都复用传入的绝对期限和协程取消；成功不表示 fd 已回收。
-     * 通用 Immediate 的 wait_release 等待物理回收，须有有限期限。不支持 Graceful 或协议 reason。
-     * 任一等待模式都先校验执行域；非法参数不触发封口。默认 Close 不挂起。
+     * @brief 立即封口、不挂起。首个原生原因固定，未发后缀由 owner 结算。
      */
-    virtual std::error_code Close(const ConnectionCloseOptions& options = {}, std::error_code reason = {}) = 0;
+    virtual std::error_code Close(std::error_code reason = {}) = 0;
 
     /**
      * ---- 状态投影 ----
@@ -160,11 +150,6 @@ public:
      * @brief 逻辑关闭终态；等价于 Status().closed。
      */
     bool IsClosed() const { return Status().closed; }
-
-    /**
-     * @brief 物理资源是否已回收；等价于 Status().released。
-     */
-    bool IsReleased() const { return Status().released; }
 };
 
 using ConnectionResult = std::tuple<std::error_code, std::shared_ptr<IConnection>>;

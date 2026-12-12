@@ -25,6 +25,7 @@
 #define BOOST_TEST_NO_MAIN
 #define BOOST_TEST_ALTERNATIVE_INIT_API
 #include <boost/test/included/unit_test.hpp>
+#include <bbt/infra/net/detail/TestAccess.hpp>
 
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Engine.hpp>
@@ -404,7 +405,9 @@ static void S5WakeRegisteredOnce()
     /**
      * 泵入链：CloseRequested → ShutdownOwner → OnClose ×1 → Released → RemoveConn。
      */
-    CHECK(WaitUntil([&] { return EngineTestAccess::DirtyCount(engine) == 0 && conn->Released(); }, 10000ms));
+    CHECK(WaitUntil(
+        [&] { return EngineTestAccess::DirtyCount(engine) == 0 && ConnectionTestAccess::OwnerReclaimed(*conn); },
+        10000ms));
     CHECK(handler->onClose == 1);
 
     runner.CloseAndJoin();
@@ -487,7 +490,7 @@ static void S5WakeLateWindow()
      * 完成 ShutdownOwner 并 RemoveConn。
      */
     CHECK(!conn->Close());
-    CHECK(WaitUntil([&] { return conn->Released(); }, 10000ms));
+    CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*conn); }, 10000ms));
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectionCount(engine) == 0; }, 10000ms));
     CHECK(handler->onClose == 1);
 
@@ -556,7 +559,7 @@ static void S5WakeReactorDestroyed()
          * 物理收口后引擎整代停止：fd 已关、Released 已发布，句柄仍可查。
          */
         CHECK(!conn->Close());
-        CHECK(WaitUntil([&] { return conn->Released(); }, 10000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*conn); }, 10000ms));
         CHECK(handler->onClose == 1);
         runner.CloseAndJoin();
         CHECK(!runner.error);
@@ -572,7 +575,7 @@ static void S5WakeReactorDestroyed()
      * descriptor 在残留句柄存活期间已物理关闭：不以句柄存活续命 fd/context。
      */
     CHECK(::fcntl(fd, F_GETFD) < 0);
-    CHECK(conn->Released());
+    CHECK(ConnectionTestAccess::OwnerReclaimed(*conn));
 
     /**
      * 晚 Wake：owner 弱引用已过期，Close/Wake 走本地闭环，不访问已拆对象。
@@ -694,7 +697,7 @@ static void S5WakeDriverUnbound()
     runner.CloseAndJoin();
     CHECK(!runner.error);
     CHECK(engine.Phase() == EnginePhase::Stopped);
-    CHECK(conn->Released());
+    CHECK(ConnectionTestAccess::OwnerReclaimed(*conn));
 
     /**
      * descriptor 先于放行物理关闭
@@ -772,7 +775,7 @@ static void S5ShutdownOwnerStages()
         auto conn = delivered.conn;
 
         CHECK(!conn->Close());
-        CHECK(WaitUntil([&] { return conn->Released(); }, 10000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*conn); }, 10000ms));
         CHECK(conn->Closed());
         CHECK(handler->onClose == 1);
 
@@ -813,7 +816,7 @@ static void S5ShutdownOwnerStages()
         }
         CHECK(conn);
         CHECK(!conn->Close());
-        CHECK(WaitUntil([&] { return conn->Released(); }, 10000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*conn); }, 10000ms));
         CHECK(handler->onClose == 1);
 
         /**
@@ -846,7 +849,7 @@ static void S5ShutdownOwnerStages()
         auto conn = delivered.conn;
 
         CHECK(!EngineTestAccess::InjectDriverFailure(engine));
-        CHECK(WaitUntil([&] { return conn->Released(); }, 10000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*conn); }, 10000ms));
 
         /**
          * Failed 冻结收口，不伪造 OnClose
@@ -930,7 +933,7 @@ static void S5ShutdownOwnerStageFaults()
         /**
          * 故障现场断言：阶段边界的状态恰好停住。
          */
-        CHECK(!conn->Released());
+        CHECK(!ConnectionTestAccess::OwnerReclaimed(*conn));
         CHECK(conn->Closed() == def.closed_at_pause);
         CHECK(handler->onClose == def.onclose_at_pause);
         if (def.fd_closed_at_pause) {
@@ -943,7 +946,7 @@ static void S5ShutdownOwnerStageFaults()
          * 放行续推：故障已消耗，推进到收口完成；不再有故障点停留。
          */
         gate.ReleaseOne();
-        CHECK(WaitUntil([&] { return conn->Released(); }, 10000ms));
+        CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*conn); }, 10000ms));
         CHECK(conn->Closed());
         CHECK(handler->onClose == 1);
         gate.OpenAll();
@@ -1020,7 +1023,7 @@ static void S5RemoveConnDirtyWindow()
      */
     CHECK(::shutdown(client.Fd(), SHUT_WR) == 0);
     const auto first_reason = std::make_error_code(std::errc::operation_canceled);
-    CHECK(!conn->Close({}, first_reason));
+    CHECK(!conn->Close(first_reason));
     CHECK(WaitUntil([&] { return remove_entered.load(); }, 10000ms));
     CHECK(conn->Closed());
     CHECK(conn->CloseReason() == first_reason);
@@ -1085,7 +1088,7 @@ static void S5RemoveConnDirtyWindow()
                     cv.notify_all();
                 cv.wait(lock, [&] { return ready_to_close == close_count || release.load(); });
             }
-            close_results[i] = conn->Close({}, std::make_error_code(std::errc::timed_out));
+            close_results[i] = conn->Close(std::make_error_code(std::errc::timed_out));
             ++returned;
         });
     }
@@ -1107,7 +1110,7 @@ static void S5RemoveConnDirtyWindow()
     CHECK(wake_done.load());
     CHECK(EngineTestAccess::DirtyCount(engine) == 0);
     CHECK(EngineTestAccess::ConnectionCount(engine) == 0);
-    CHECK(conn->Released());
+    CHECK(ConnectionTestAccess::OwnerReclaimed(*conn));
 
     /**
      * EOF 收口的 OnClose 恰一次，无伪造重复

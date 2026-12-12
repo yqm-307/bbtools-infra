@@ -7,7 +7,7 @@
 ```text
 宿主 ──装配并推进──> Engine ──owner──> Reactor / listener / NativeSocket
   └──装配──> TcpClient / TcpServer ──复用──> 同一代 Engine
-协议会话 ──依赖──> ISource / IAcceptor ──交付──> IConnection（IsReleased 观察物理回收）
+协议会话 ──依赖──> ISource / IAcceptor ──交付──> IConnection（逻辑关闭由连接表达，物理回收由宿主确认）
 ```
 
 | 层 | 责任 |
@@ -25,6 +25,6 @@
 
 ## 关闭与物理回收
 
-`StopAccepting` 封掉接纳入口，不等待物理完成；它会唤醒等待者，由 owner 收口 listener 及未交付连接。`AcceptingStopped()` 只确认 listener 已物理关闭和接纳等待者已唤醒，不代表已交付连接释放。接纳角色不接受 `Graceful`、`wait_release` 或协议关闭原因；协议服务负责自己的业务排空，宿主另行负责整个 Engine 的关闭。参见[关闭契约](close-options-contract.md)。
+`IAcceptor::Close()` 非阻塞地停接纳、唤醒等待者，不关闭已交付连接。协议服务负责业务排空；网络回收由宿主收口 Engine，参见[关闭契约](close-options-contract.md)。
 
-成功交付非空的 `IConnection`；会话须显式关闭连接，丢弃视图不会关闭它。失败只返回错误和空连接。需要物理预算的 adapter 使用 `IPhysicalDialSource` 的 `PhysicalDialResult`，未交付预留由 net owner 收口，成功交棒后由 adapter 归还预留，最终物理事实由 `connection->IsReleased()` 观察。普通 `Connect` 不提供物理预算保证。
+成功交付非空的 `IConnection`；会话须显式关闭连接，丢弃视图不会关闭它。失败只返回错误与空连接，未交付资源由 net owner 收口。
