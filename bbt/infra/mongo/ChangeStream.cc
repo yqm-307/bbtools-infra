@@ -60,9 +60,11 @@ result<void> ChangeStream::Close(const CloseOptions& options)
     if (options.wait_release && detail::CurrentCloseWaitDomain() == detail::CloseWaitDomain::Invalid)
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "mongo change stream close cannot wait in this context"));
-    m_runtime->RequestStreamClose(*m_state);
+    const auto runtime = m_runtime;
+    const auto state = m_state;
+    runtime->RequestStreamClose(*state);
     return detail::FinishCloseWithRelease(
-        options, [this](auto deadline) { return m_runtime->WaitStreamReleased(*m_state, deadline); });
+        options, [runtime, state](auto deadline) { return runtime->WaitStreamReleased(*state, deadline); });
 }
 
 bool ChangeStream::IsClosed() const noexcept

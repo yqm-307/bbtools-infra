@@ -556,13 +556,17 @@ result<double> JsonValue::AsDouble() const
         const std::int64_t i = m_impl->value.as_int64();
         if (i >= -static_cast<std::int64_t>(kExactDoubleLimit) && i <= static_cast<std::int64_t>(kExactDoubleLimit))
             return result<double>::ok(static_cast<double>(i));
-    } else if (m_impl->value.is_uint64()) {
+        return JsonErr<double>(
+            ErrorCode::TypeMismatch, "mcp.json.precision", "json integer not exactly representable as double");
+    }
+    if (m_impl->value.is_uint64()) {
         const std::uint64_t u = m_impl->value.as_uint64();
         if (u <= kExactDoubleLimit)
             return result<double>::ok(static_cast<double>(u));
+        return JsonErr<double>(
+            ErrorCode::TypeMismatch, "mcp.json.precision", "json integer not exactly representable as double");
     }
-    return JsonErr<double>(
-        ErrorCode::TypeMismatch, "mcp.json.precision", "json integer not exactly representable as double");
+    return JsonErr<double>(ErrorCode::TypeMismatch, "mcp.json.type", "json value type mismatch");
 }
 
 result<std::string> JsonValue::AsString() const

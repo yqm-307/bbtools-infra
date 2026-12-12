@@ -992,6 +992,50 @@ int main()
         CHECK(other == 0);
     }
 
+    /**
+     * A33: McpSession 析构须自动清理在册订阅与 sink，避免表内悬挂裸 McpSession*。
+     */
+    {
+        ServerOptions options;
+        options.max_inflight_requests = 1;
+        auto server = std::move(McpServer::Create(std::move(options)).value());
+        ResourceDefinition definition;
+        definition.uri = "mem://raii";
+        definition.name = "raii";
+        auto handler = [](const RequestContext&, const std::string& uri) -> result<ResourceResult> {
+            ResourceResult produced;
+            auto contents = ResourceContents::Text(uri, "text/plain", "payload");
+            produced.contents.push_back(std::move(contents).value());
+            return result<ResourceResult>::ok(std::move(produced));
+        };
+        CHECK(bool(server->AddResource(definition, handler)));
+        CHECK(bool(server->Start()));
+        {
+            auto session = CreateSession(server);
+            auto outcome = session->HandleFrame(ModernFrame("raii-1", "subscriptions/listen", ListenParams([] {
+                                                                JsonValue filter = JsonValue::Object();
+                                                                JsonValue uris = JsonValue::Array();
+                                                                uris.Push(JsonValue("mem://raii"));
+                                                                filter.Set("resourceSubscriptions", std::move(uris));
+                                                                return filter;
+                                                            }())));
+            CHECK(outcome && !outcome.value().has_response);
+        }
+        auto published = server->PublishResourceChanged("mem://raii");
+        CHECK(published && published.value() == 0);
+        auto next_session = CreateSession(server);
+        auto next_outcome =
+            next_session->HandleFrame(ModernFrame("raii-2", "subscriptions/listen", ListenParams([] {
+                                                      JsonValue filter = JsonValue::Object();
+                                                      JsonValue uris = JsonValue::Array();
+                                                      uris.Push(JsonValue("mem://raii"));
+                                                      filter.Set("resourceSubscriptions", std::move(uris));
+                                                      return filter;
+                                                  }())));
+        CHECK(next_outcome && !next_outcome.value().has_response);
+        (void)server->Close();
+    }
+
     std::printf("mcp.subscribe: %d checks / %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

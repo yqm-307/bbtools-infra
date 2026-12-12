@@ -1077,10 +1077,14 @@ int main()
             {R"({"type":"string","pattern":"^[\\d]$"})", "\"\\u09ea\"", false},
 
             /**
-             * \cX 控制转义
+             * \cX 控制转义（含十进制 >= 10 的 \cJ=0x0A、\cZ=0x1A，验证按十六进制编码）
              */
             {R"({"type":"string","pattern":"^\\cC$"})", "\"\\u0003\"", true},
             {R"({"type":"string","pattern":"^\\cC$"})", "\"C\"", false},
+            {R"({"type":"string","pattern":"^\\cJ$"})", "\"\\u000a\"", true},
+            {R"({"type":"string","pattern":"^\\cJ$"})", "\"\\u0010\"", false},
+            {R"({"type":"string","pattern":"^\\cZ$"})", "\"\\u001a\"", true},
+            {R"({"type":"string","pattern":"^\\cZ$"})", "\"&\"", false},
 
             /**
              * 星体平面字符按 UTF-16 代理对求值

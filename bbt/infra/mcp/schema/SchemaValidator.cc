@@ -181,10 +181,9 @@ void AppendControlEscape(char letter, bool in_class, std::string* out)
     }
     const char upper = (letter >= 'a' && letter <= 'z') ? static_cast<char>(letter - 'a' + 'A') : letter;
     const int code = upper - 'A' + 1;
-    std::string escaped = "\\x{";
-    escaped += std::to_string(code);
-    escaped += '}';
-    AppendClassMember(escaped.c_str(), in_class, out);
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    const char escaped[7] = {'\\', 'x', '{', kHex[(code >> 4) & 0xF], kHex[code & 0xF], '}', '\0'};
+    AppendClassMember(escaped, in_class, out);
 }
 
 /**

@@ -104,6 +104,14 @@ BOOST_AUTO_TEST_CASE(value_typed_getters)
     BOOST_CHECK(!v.GetBool("server.host"));
     BOOST_CHECK(!v.GetDouble("server.host"));
 
+    /* A34: 空串和前导空白不得被 strtod 静默解析为 0.0 或有效浮点数。 */
+    auto empty_double = v.GetDouble("empty");
+    BOOST_CHECK(!empty_double);
+    BOOST_CHECK(static_cast<int>(empty_double.error().code) == static_cast<int>(ErrorCode::TypeMismatch));
+    auto ws_double = Map({{"ws", " 1.5"}}).GetDouble("ws");
+    BOOST_CHECK(!ws_double);
+    BOOST_CHECK(static_cast<int>(ws_double.error().code) == static_cast<int>(ErrorCode::TypeMismatch));
+
     /**
      * bool 全真/全假集合
      */

@@ -695,11 +695,14 @@ result<DispatchOutcome> McpSession::HandleFrame(std::string_view raw)
          * 同会话同 id 已有在途 owner → 重复帧拒绝（-32600）、
          * handler 不双调用；去重与登记在同一 m_owners_mutex 临界区，无 TOCTOU 窗口。
          */
-        owner = m_core->RegisterRequestOwner(
+        auto registered = m_core->RegisterRequestOwner(
             *this,
             peek.detected_id ? *peek.detected_id : RequestId(),
             std::chrono::steady_clock::now() + m_core->m_options.request_timeout,
             static_cast<bool>(peek.detected_id));
+        if (!registered)
+            return result<DispatchOutcome>::err(std::move(registered).error());
+        owner = std::move(registered).value();
         if (!owner) {
             return result<DispatchOutcome>::ok(ErrorOutcome(
                 peek.detected_id ? *peek.detected_id : RequestId(),
@@ -1612,26 +1615,6 @@ namespace bbt::infra::mcp {
 /**
  * subscriptions/listen 与资源发布
  */
-result<void> McpServer::Impl::AdmitForSubscription()
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_started)
-        return result<void>::err(
-            MakeCoreError(ErrorCode::InvalidContext, "mcp.server.not_started", "server is not started"));
-    if (m_closed)
-        return result<void>::err(MakeCoreError(ErrorCode::Closed, "mcp.server.closed", "server is closed"));
-
-    /**
-     * 见 Server.hpp 契约：调用方（listen 帧）已持有一个名额并将在 HandleFrame 返回时
-     * 释放；此处允许一次同线程瞬时 +1（转移），拒绝面只在 m_inflight 已超过 max 时。
-     */
-    if (m_inflight > m_options.max_inflight_requests)
-        return result<void>::err(
-            MakeCoreError(ErrorCode::Overloaded, "mcp.server.overloaded", "max in-flight requests reached"));
-    ++m_inflight;
-    return result<void>::ok();
-}
-
 result<DispatchOutcome> McpServer::Impl::HandleSubscriptionsListen(McpSession& session, const JsonRpcRequest& request)
 {
     auto invalid = [&](const char* detail) {
@@ -1660,36 +1643,7 @@ result<DispatchOutcome> McpServer::Impl::HandleSubscriptionsListen(McpSession& s
                 accepted.resource_uris.push_back(uri);
     }
 
-    /**
-     * 同一会话重复的活动 listen id 不重复接纳（在途 id 单次接纳语义）。
-     */
-    {
-        std::lock_guard<std::mutex> subscriptions_lock(m_subscriptions_mutex);
-        for (const auto& [token, entry] : m_subscriptions) {
-            (void)token;
-            if (entry->listen_id == request.id && entry->session == &session)
-                return invalid("Invalid params: subscription id already in flight");
-        }
-    }
-
-    /**
-     * 长请求：转移并占用一个在途名额，直至订阅结束（cancel / Close 释放）。
-     */
-    result<void> admitted = AdmitForSubscription();
-    if (!admitted)
-        return result<DispatchOutcome>::err(admitted.error());
-
-    /**
-     * 聚合初始化一次性成形（Admission 只可移动构造，不可赋值）。字段序：listen_id、
-     * session、tools/prompts/resources 三个 listChanged 开关（均 false——没有 listChanged
-     * 发布机制，不接纳、ack 省略）、accepted uri、ack_sent、admission。
-     */
-    auto entry = std::make_unique<SubscriptionEntry>(
-        SubscriptionEntry{request.id, &session, false, false, false, accepted.resource_uris, false, Admission(*this)});
-
-    /**
-     * ack 帧：本订阅的第一条消息（规范 MUST），params._meta 带 subscriptionId。
-     */
+    /* ack 帧在锁外构造，随后按 m_mutex → m_subscriptions_mutex 原子校验状态/去重/名额并插表。 */
     JsonValue ack_params = JsonValue::Object();
     result<void> set = ack_params.Set(std::string(kWireKeyNotifications), MakeSubscriptionFilterJson(accepted));
     if (!set)
@@ -1713,8 +1667,34 @@ result<DispatchOutcome> McpServer::Impl::HandleSubscriptionsListen(McpSession& s
     const std::string ack_frame = ack.Serialize();
 
     std::size_t token = 0;
+
+    /* entry 声明于锁外：若 emplace 抛异常，先释放 m_mutex 再析构 Admission，避免重入死锁。 */
+    std::unique_ptr<SubscriptionEntry> entry;
     {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_started)
+            return result<DispatchOutcome>::err(
+                MakeCoreError(ErrorCode::InvalidContext, "mcp.server.not_started", "server is not started"));
+        if (m_closed)
+            return result<DispatchOutcome>::err(
+                MakeCoreError(ErrorCode::Closed, "mcp.server.closed", "server is closed"));
         std::lock_guard<std::mutex> subscriptions_lock(m_subscriptions_mutex);
+        for (const auto& [existing_token, existing] : m_subscriptions) {
+            (void)existing_token;
+            if (existing->listen_id == request.id && existing->session == &session)
+                return invalid("Invalid params: subscription id already in flight");
+        }
+
+        /**
+         * 长请求名额转移：listen 帧自身的在途名额将在 HandleFrame 返回时释放；
+         * 此处允许同线程瞬时 +1，仅在 m_inflight 已超上限时拒绝。
+         */
+        if (m_inflight > m_options.max_inflight_requests)
+            return result<DispatchOutcome>::err(
+                MakeCoreError(ErrorCode::Overloaded, "mcp.server.overloaded", "max in-flight requests reached"));
+        entry = std::make_unique<SubscriptionEntry>(SubscriptionEntry{
+            request.id, &session, false, false, false, accepted.resource_uris, false, Admission(*this)});
+        ++m_inflight;
         token = m_next_subscription_token++;
         m_subscriptions.emplace(token, std::move(entry));
     }
@@ -1808,12 +1788,13 @@ void McpServer::Impl::EndSubscription(const McpSession& session, const RequestId
 /**
  * request 栈外 owner 的登记/退休与 cancel 会话域路由
  */
-std::shared_ptr<RequestOwner> McpServer::Impl::RegisterRequestOwner(
+result<std::shared_ptr<RequestOwner>> McpServer::Impl::RegisterRequestOwner(
     const McpSession& session,
     const RequestId& id,
     std::chrono::steady_clock::time_point deadline,
     bool dedup_id)
 {
+    using R = result<std::shared_ptr<RequestOwner>>;
     auto owner = std::make_shared<RequestOwner>(id);
     owner->deadline = deadline;
 
@@ -1821,6 +1802,9 @@ std::shared_ptr<RequestOwner> McpServer::Impl::RegisterRequestOwner(
      * 会话归属（cancel 会话域路由的判据）
      */
     owner->session = &session;
+    std::lock_guard<std::mutex> state_lock(m_mutex);
+    if (m_closed)
+        return R::err(ClosedCoreError());
     std::lock_guard<std::mutex> lock(m_owners_mutex);
     if (dedup_id) {
 
@@ -1831,10 +1815,10 @@ std::shared_ptr<RequestOwner> McpServer::Impl::RegisterRequestOwner(
         auto range = m_request_owners.equal_range(id.Key());
         for (auto it = range.first; it != range.second; ++it)
             if (it->second->session == &session)
-                return nullptr;
+                return R::ok(nullptr);
     }
     m_request_owners.emplace(id.Key(), owner);
-    return owner;
+    return R::ok(std::move(owner));
 }
 
 void McpServer::Impl::RetireOwner(const RequestOwner* owner)
@@ -1884,6 +1868,13 @@ void McpServer::Impl::CancelInflightForSession(const McpSession& session, const 
          */
         victim->TryFinish(RequestOwner::Terminal::kCancelled);
     }
+}
+
+McpSession::~McpSession()
+{
+    SetNotificationSink(NotificationSink{});
+    if (m_core)
+        EndAllSubscriptions();
 }
 
 /**
