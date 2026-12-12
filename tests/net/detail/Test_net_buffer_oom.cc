@@ -483,7 +483,7 @@ BOOST_AUTO_TEST_CASE(public_ctor_forge_denied)
 }
 
 /**
- * 交付时原 socket 存活；等待物理释放成功后该 socket 必须已关闭。
+ * 交付时原 socket 存活；单连接 Close 后 owner 必须回收它，不必等 Engine 停机。
  */
 BOOST_AUTO_TEST_CASE(coaccept_physical_release)
 {
@@ -521,16 +521,16 @@ BOOST_AUTO_TEST_CASE(coaccept_physical_release)
     BOOST_REQUIRE(!engine.LocalAddresses(addresses));
     BOOST_REQUIRE(!addresses.empty());
 
-    auto task = Task([&] {
+    auto socket = std::make_shared<bbt_net_test::SocketIdentity>();
+    auto task = Task([&engine, socket] {
         auto res = engine.CoAccept(Until(3000ms));
         BOOST_REQUIRE(!res.error);
         BOOST_REQUIRE(res.connection.Valid());
         auto raw = res.connection.Raw();
-        const bbt_net_test::SocketIdentity socket(EngineTestAccess::FirstConnectionFd(engine));
-        BOOST_CHECK(socket.IsOpen());
+        *socket = bbt_net_test::SocketIdentity(EngineTestAccess::FirstConnectionFd(engine));
+        BOOST_REQUIRE(socket->IsOpen());
         BOOST_CHECK(!ConnectionTestAccess::OwnerReclaimed(*raw));
         BOOST_REQUIRE(!res.connection.Close());
-        BOOST_CHECK(WaitUntil([&] { return socket.IsClosed(); }, 3000ms));
     });
     std::error_code ec;
     NativeSocket client = NativeSocket::Open(AddressFamily::IPv4, SocketType::Stream, ec);
@@ -542,6 +542,12 @@ BOOST_AUTO_TEST_CASE(coaccept_physical_release)
     BOOST_REQUIRE(!client.PendingError());
     BOOST_REQUIRE(task.wait_for(10s) == std::future_status::ready);
     task.get();
+
+    /**
+     * 在 native 线程观察，避免占住可能与测试协程同槽的 owner driver。
+     */
+    BOOST_CHECK(WaitUntil([&] { return socket->IsClosed(); }, 3000ms));
+    BOOST_CHECK(engine.Phase() == EnginePhase::Running);
     (void)client.Close();
     (void)engine.Close();
     runner.join();
