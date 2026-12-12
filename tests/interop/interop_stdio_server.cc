@@ -107,10 +107,8 @@ int bbtco_main()
             return 11;
         bbtco_sleep(20);
     }
-    auto close = bbt::infra::CloseOptions::Immediate();
-    close.wait_release = true;
-    close.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    const auto stopped = transport->Close(close);
+    const auto close = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    const auto stopped = transport->Shutdown(close);
     server->Close();
     if (!stopped)
         return 9;

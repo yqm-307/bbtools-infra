@@ -10,11 +10,9 @@
  *
  * 生命周期：Start 要求 server 已 Start 且共享协程运行时已启动；transport 持
  * server 强引用，core 对 transport 只经会话 sink 的弱引用（无环）。
- * Close 是唯一关闭操作。默认 Immediate 任意线程非等待封口，明确放弃未写帧，
- * 不等待 reader/writer；Graceful 等已接纳请求写终态与输出队列排空。
- * wait_release=true 在同一有限 deadline 内继续等 reader/writer 退出、sink 卸载和
- * O_NONBLOCK 还原。超时保留 Impl、fd 标志及在途责任，不作降级假回收。
- * 析构只发起非等待 Immediate；读写协程持 Impl 到真实退出并完成收尾。
+ * Close(reason) 任意线程非等待封口，明确放弃未写帧；析构只发起 Close。
+ * Shutdown(deadline, reason) 在同一有限期限内等已接纳请求、输出和读写协程收尾，
+ * 包括 sink 卸载和 O_NONBLOCK 还原。到期保留未结算责任，不自动放弃。
  * 不归属也不关闭 fd（默认 0/1 属进程），不触碰 server core 生命周期（core.Close
  * 由业务决定）。stdin EOF 视为通道结束，transport 自行走同一收口序列。
  *
@@ -29,7 +27,7 @@
 #include <memory>
 #include <optional>
 
-#include <bbt/infra/CloseOptions.hpp>
+#include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mcp/McpServer.hpp>
 
@@ -189,13 +187,15 @@ public:
     ~McpStdioTransport();
 
     /**
-     * @brief 统一逻辑关闭入口：封输入并发布首因。
-     *
-     * Immediate 另封输出、放弃未发帧；Graceful 等到已接纳请求、队列和 writer 当前帧均到
-     * 写终态或绝对期限，封读不取消写等待，到期保留责任。Co 域 50ms 分片（native 宿主域同一谓词的有界等待），不阻塞读/写协程推进。
-     * @param options 模式、首因与优雅关闭的有限绝对期限
+     * 立即封口，放弃未发帧并保留首因；不等待 I/O 任务退出。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * 限时排空已接纳帧并等待 I/O 退出、sink 卸载与借用 fd 标志还原；不关闭 fd。
+     * 排空中被 Close 打断时返回首因；Close 后新调用仍可限时等收尾。
+     */
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。
@@ -227,9 +227,6 @@ public:
 
 private:
     friend struct StdioTestAccess;
-    void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "mcp.stdio: closed by owner")) noexcept;
-    result<void> _WaitReleased(bbt::coroutine::Deadline deadline);
-
     struct Impl;
     std::shared_ptr<Impl> m_impl;
     explicit McpStdioTransport(std::shared_ptr<Impl> impl) noexcept;

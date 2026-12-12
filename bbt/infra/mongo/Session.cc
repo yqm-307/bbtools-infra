@@ -2,7 +2,6 @@
 
 #include <utility>
 
-#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/mongo/detail/MongoRuntime.hpp>
 #include <bbt/infra/mongo/detail/MongoSessionState.hpp>
@@ -89,21 +88,10 @@ bbt_co_async(result<void>) Session::AbortTransaction(const CallOptions& call)
     bbt_co_return result<void>::ok();
 }
 
-result<void> Session::Close(const CloseOptions& options)
+result<void> Session::Close(std::optional<Error>)
 {
-    auto valid = detail::ValidateCloseOptions(options);
-    if (!valid)
-        return valid;
-    if (options.mode != CloseMode::Immediate)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo session supports Immediate close only"));
-    if (options.wait_release && detail::CurrentCloseWaitDomain() == detail::CloseWaitDomain::Invalid)
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "mongo session close cannot wait in this context"));
-    const auto runtime = m_runtime;
-    const auto state = m_state;
-    runtime->RequestSessionClose(*state);
-    return detail::FinishCloseWithRelease(
-        options, [runtime, state](auto deadline) { return runtime->WaitSessionReleased(*state, deadline); });
+    m_runtime->RequestSessionClose(*m_state);
+    return result<void>::ok();
 }
 
 bool Session::IsClosed() const noexcept

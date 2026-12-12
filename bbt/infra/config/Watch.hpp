@@ -14,7 +14,7 @@
 #include <memory>
 #include <optional>
 
-#include <bbt/infra/CloseOptions.hpp>
+#include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/ICoObject.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/config/Snapshot.hpp>
@@ -62,15 +62,9 @@ using WatchCallback = std::function<void(const WatchEvent&)>;
 /**
  * @brief 轮询 watch 的句柄：拥有 source 与回调，在协程域内按 (version, revision) 去重后投递事件。
  *
- * Close 是唯一关闭操作。默认 Immediate 任意线程封口，不等待 callback；封口后不再
- * 开始新 callback，已获准的 callback 可完成。Graceful 等该 callback 返回；需要有限
- * deadline，自等待在副作用前拒绝。wait_release 仅 native 宿主支持，等待轮询协程真实退出。
+ * Close 立即封口，不等正在执行的回调；Shutdown 限时等待已获准的回调。
  * IsClosed 只表示逻辑封口，CloseReason 首次发布后固定。
- *
- * owner 与持有口径：
- *   - Watcher 由创建者按 SPtr 强持有；轮询协程自身只持 weak_ptr，挂起期间不把 Impl、source 或 callback 钉在协程栈上。
- *   - ~Watcher() 只调用 Close() 请求封口，不等待。需要排空的宿主应先 Close(wait_release=true) 再释放句柄。
- *     句柄全部释放后 Impl 随之销毁；轮询协程下一拍见 weak 失效即退出，退出记号由协程帧上的独立 shared_ptr 落定，不依赖 Impl 存活。
+ * 轮询任务仅弱持有实现，析构只请求封口，不等待轮询任务退出。
  *
  * 回调与源约束（前置条件，违反即超出本契约）：
  *   - ISource::Read() 与消费者回调在轮询协程内联执行，须同步返回。
@@ -106,11 +100,15 @@ public:
     bbt::coroutine::CoObjectInfo GetObjectInfo() const;
 
     /**
-     * @brief Immediate 任意线程非等待；Graceful 等已获准 callback，拒绝 callback 自等待。
-     *
-     * wait_release 仅 native 宿主支持；等待必须给有限 deadline，超时保留真实责任。
+     * 任意线程立即封口，不等待 callback。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * 限时等待已获准的 callback，不等待轮询任务退出；回调自等待在副作用前拒绝。
+     * 正在排空时被 Close 打断则返回首因。
+     */
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。
@@ -118,9 +116,7 @@ public:
     std::optional<Error> CloseReason() const noexcept;
 
     /**
-     * @brief 逻辑封口投影：已 Close(Immediate) 或轮询协程已退出时为 true。
-     *
-     * 不代表协程已物理退出，物理事实只由 Close(wait_release=true) 证明。
+     * 只表示不再接纳回调，不证明轮询任务已退出。
      */
     bool IsClosed() const noexcept;
 
@@ -130,9 +126,6 @@ public:
     class Impl;
 
 private:
-    void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "config watcher: closed by owner")) noexcept;
-    result<void> _WaitReleased(bbt::coroutine::Deadline deadline);
-
     explicit Watcher(std::shared_ptr<Impl> impl);
     std::shared_ptr<Impl> m_impl;
 };

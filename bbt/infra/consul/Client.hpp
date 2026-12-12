@@ -16,7 +16,6 @@
 #include <vector>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/http/Client.hpp>
 
@@ -210,24 +209,14 @@ public:
     bbt_co_async(result<ServiceSnapshot>) HealthyInstances(std::string_view service, std::uint64_t index = 0);
 
     /**
-     * @brief 统一逻辑关闭入口：封口 + 发布首因；Graceful 等在途请求发布结果。
-     *
-     * 两种模式都立即封口（拒绝新操作、发布首个原因）并唤醒排队/挂起等待者：
-     *   - `Immediate` 不等在途请求，立即关闭专属 HTTP Client；在途 await 返回关闭
-     *     原因，迟到成功只消费不交付。不能强杀的底层责任仍持有 owner 到安全退出。
-     *   - `Graceful` 在绝对期限前等已登记操作全部离开（各自的 await 已拿到结果），
-     *     到期返回 `TimedOut` 并保留在途责任与封口，不自动升级为 Immediate。
-     *
-     * 可在受管协程（50ms 分片、不占 Processer）或 native 宿主域调用；Processer
-     * 线程上但不在协程内返回 `InvalidContext`。本对象自己的操作协程内调用不拒绝
-     * （封口本身不等自身，Graceful 等的是其它已登记操作）。
-     * 过渡期 `wait_release=true` 只等本 Client 与专属 HTTP Client 的逻辑责任结算，
-     * 沿用同一绝对期限；底层 socket 物理回收由网络宿主 `Engine::Run()` 退出保证。
-     * 本签名随后将拆为 `Close()` / `Shutdown(deadline)`。
-     * @param options 模式、首因与优雅关闭的有限绝对期限
-     * @return 排空完成、已封口或相应错误
+     * 立即封口并中断专属 HTTP 交换；任意线程可调用，首因固定，不等待在途操作。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * 拒新并限时等待已登记操作结算；排空中被 Close 打断时返回首因。
+     */
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。
@@ -242,24 +231,9 @@ public:
 private:
     friend struct ClientTestAccess;
 
-    void _BeginClose(
-        Error reason = MakeError(ErrorCode::Closed, "consul: client closed by owner"),
-        bool immediate = true) noexcept;
-    result<void> _WaitReleased(bbt::coroutine::Deadline deadline);
-
     struct State;
     class OpScope;
     explicit Client(std::shared_ptr<State> state) noexcept;
-
-    /**
-     * 关闭的等待半段：宿主线程阻塞等待、协程域协作挂起等待，都等同一谓词；
-     * deadline 到期返回 TimedOut，不冒充完成。
-     */
-    static result<void> WaitUntil(
-        const std::shared_ptr<State>& state,
-        bbt::coroutine::Deadline deadline,
-        bool terminal) noexcept;
-    static result<void> WaitReleased(const std::shared_ptr<State>& state, bbt::coroutine::Deadline deadline);
 
     std::shared_ptr<State> m_state;
 };

@@ -10,7 +10,6 @@
 #include <utility>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/infra/CloseOptions.hpp>
 
 namespace bbt::infra::consul {
 
@@ -28,15 +27,6 @@ std::chrono::milliseconds Client::State::ReadBudgetForQuery(bool blocking) const
     const auto jitter = std::chrono::milliseconds{(options.query_wait.count() + 15) / 16};
     const auto budget = options.query_wait + jitter + std::chrono::milliseconds{250};
     return std::min(options.request_timeout, budget);
-}
-
-bool Client::State::MarkTerminalLocked()
-{
-    if (terminal || !SettledLocked() || !http_closed) {
-        return false;
-    }
-    terminal = true;
-    return true;
 }
 
 bool Client::State::BeginHttpCloseLocked()
@@ -93,26 +83,17 @@ std::shared_ptr<HealthDeliveryPause> ClientTestAccess::PauseHealthDelivery(const
 void Client::State::CompleteHttpClose() noexcept
 {
     (void)http->Close(MakeError(ErrorCode::Closed, "consul: owned http client closed"));
-    bool published = false;
     {
         std::lock_guard<std::mutex> lock(mutex);
         http_closed = true;
-        published = MarkTerminalLocked();
     }
-    NotifyClose(false, published);
+    NotifyClose();
 }
 
-void Client::State::NotifyClose(bool settled, bool finished) noexcept
+void Client::State::NotifyClose() noexcept
 {
-    if (settled) {
-        settled_signal.Notify();
-    }
-    if (finished) {
-        terminal_signal.Notify();
-    }
-    if (settled || finished) {
-        idle.notify_all();
-    }
+    close_signal->Notify();
+    idle.notify_all();
 }
 
 // clang-format off

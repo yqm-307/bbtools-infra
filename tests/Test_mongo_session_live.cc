@@ -11,7 +11,7 @@
  * BBT_TEST_MONGO_COMMIT_FAILPOINT=1 在启用测试命令的临时部署上另验
  * UnknownTransactionCommitResult；change
  * event 的 owning 读取、resume token 的 owning 拷贝（句柄关闭后仍可读）、
- * resume_after 续读、无事件有界返回、deadline 取消封口；Close(wait_release)
+ * resume_after 续读、无事件有界返回、deadline 取消封口；MongoClient::Shutdown
  * 的 lease 释放。
  */
 #define BOOST_TEST_DYN_LINK
@@ -139,10 +139,7 @@ bool SessionProbe(const std::shared_ptr<mongo::MongoClient>& client)
             "skip: driver session 不可用: " << (created && !*created ? created->error().message : std::string("?")));
         return false;
     }
-    bbt::infra::CloseOptions release{};
-    release.wait_release = true;
-    release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    BOOST_REQUIRE(created->value()->Close(release));
+    BOOST_REQUIRE(created->value()->Close());
     return true;
 }
 
@@ -219,10 +216,7 @@ BOOST_AUTO_TEST_CASE(t_transaction_commit_abort_labels)
         BOOST_REQUIRE(committed && !*committed);
         BOOST_CHECK(committed->error().code == ErrorCode::InvalidArgument);
 
-        bbt::infra::CloseOptions release{};
-        release.wait_release = true;
-        release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        BOOST_REQUIRE(session->Close(release));
+        BOOST_REQUIRE(session->Close());
     }
 
     /**
@@ -262,10 +256,7 @@ BOOST_AUTO_TEST_CASE(t_transaction_commit_abort_labels)
         }));
         BOOST_REQUIRE(outside && *outside && outside->value().has_value());
 
-        bbt::infra::CloseOptions release{};
-        release.wait_release = true;
-        release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        BOOST_REQUIRE(session->Close(release));
+        BOOST_REQUIRE(session->Close());
     }
 
     /**
@@ -303,10 +294,7 @@ BOOST_AUTO_TEST_CASE(t_transaction_commit_abort_labels)
         BOOST_REQUIRE(outside && *outside);
         BOOST_CHECK(!outside->value().has_value());
 
-        bbt::infra::CloseOptions release{};
-        release.wait_release = true;
-        release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        BOOST_REQUIRE(session->Close(release));
+        BOOST_REQUIRE(session->Close());
     }
 
     /*
@@ -372,15 +360,10 @@ BOOST_AUTO_TEST_CASE(t_transaction_commit_abort_labels)
         BOOST_REQUIRE(expected_json);
         BOOST_CHECK_EQUAL(labels_json.value(), expected_json.value());
 
-        bbt::infra::CloseOptions release{};
-        release.wait_release = true;
-        release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        BOOST_REQUIRE(session->Close(release));
+        BOOST_REQUIRE(session->Close());
     }
 
-    (void)client->Close(
-        bbt::infra::CloseOptions{
-            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{10}});
+    (void)client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{10});
 }
 
 BOOST_AUTO_TEST_CASE(t_change_stream_events_resume_and_cancel)
@@ -429,10 +412,7 @@ BOOST_AUTO_TEST_CASE(t_change_stream_events_resume_and_cancel)
     auto token = *change->value().resume_token;
     BOOST_CHECK(token.Type() == mongo::BsonType::k_document);
 
-    bbt::infra::CloseOptions release{};
-    release.wait_release = true;
-    release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    BOOST_REQUIRE(stream->Close(release));
+    BOOST_REQUIRE(stream->Close());
     BOOST_CHECK(stream->IsClosed());
 
     auto token_json = token.ToJson();
@@ -466,10 +446,7 @@ BOOST_AUTO_TEST_CASE(t_change_stream_events_resume_and_cancel)
     BOOST_REQUIRE(resumed_change->value().event.has_value());
     BOOST_CHECK(HasFieldString(*resumed_change->value().event, "operationType", "insert"));
 
-    bbt::infra::CloseOptions resumed_release{};
-    resumed_release.wait_release = true;
-    resumed_release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    BOOST_REQUIRE(resumed.value().value()->Close(resumed_release));
+    BOOST_REQUIRE(resumed.value().value()->Close());
 
     /*
      * 无事件与取消：新流不回放历史，单次读取在 max_await_time 约束下有界
@@ -488,14 +465,9 @@ BOOST_AUTO_TEST_CASE(t_change_stream_events_resume_and_cancel)
     BOOST_REQUIRE(timed && !*timed);
     BOOST_CHECK(timed->error().code == ErrorCode::TimedOut);
     BOOST_CHECK(third.value().value()->IsClosed());
-    bbt::infra::CloseOptions third_release{};
-    third_release.wait_release = true;
-    third_release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    BOOST_REQUIRE(third.value().value()->Close(third_release));
+    BOOST_REQUIRE(third.value().value()->Close());
 
-    (void)client->Close(
-        bbt::infra::CloseOptions{
-            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{10}});
+    (void)client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{10});
 }
 
 BOOST_AUTO_TEST_SUITE_END()

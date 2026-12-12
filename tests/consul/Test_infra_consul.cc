@@ -922,7 +922,7 @@ void CaseWireAndErrors(Host& host)
 
 /**
  * Graceful 的责任排空契约：首个/并发/协程域调用都等待已登记操作离开；
- * wait_release 另等专属 HTTP Client 真实退役。每个子用例先让真实
+ * Shutdown 也等专属 HTTP Client 的逻辑结算。每个子用例先让真实
  * HTTP 交换停在对端「已完整读出请求、尚未回包」的阶段，再触发 Close：这样
  * 「Close 返回时在飞操作是否已离开」可直接观测，不靠 sleep 猜时序。
  * 子用例各自记录结论、最后统一断言，便于一次运行同时暴露三类缺陷。
@@ -958,8 +958,7 @@ void CaseCloseContract(Host& host)
 
         std::atomic<long long> close_returned_at{0};
         std::thread closer([&] {
-            (void)client.Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+            (void)client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
             close_returned_at.store(NowMs());
         });
         std::this_thread::sleep_for(300ms);
@@ -1003,8 +1002,7 @@ void CaseCloseContract(Host& host)
         closers.reserve(3);
         for (int i = 0; i < 3; ++i) {
             closers.emplace_back([&client, &returned, i] {
-                (void)client.Close(
-                    bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+                (void)client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
                 returned[i].store(NowMs());
             });
         }
@@ -1066,14 +1064,12 @@ void CaseCloseContract(Host& host)
         std::atomic<bool> close_in_coroutine{false};
         auto first = host.Submit([&] {
             close_in_coroutine.store(bbt::coroutine::IsInCoroutineContext());
-            (void)client.Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+            (void)client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
             first_close_at.store(NowMs());
             return true;
         });
         auto second = host.Submit([&] {
-            (void)client.Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+            (void)client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
             second_close_at.store(NowMs());
             return true;
         });
@@ -1137,14 +1133,12 @@ void CaseCloseContract(Host& host)
         std::optional<bbt::infra::result<void>> second_result;
         auto first = host.Submit([&] {
             g_bbt_tls_coroutine_co->RequestCancel();
-            first_result.emplace(client.Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{3})));
+            first_result.emplace(client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{3}));
             return true;
         });
         auto second = host.Submit([&] {
             g_bbt_tls_coroutine_co->RequestCancel();
-            second_result.emplace(client.Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{3})));
+            second_result.emplace(client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{3}));
             return true;
         });
         const auto tick_deadline = std::chrono::steady_clock::now() + 2s;
@@ -1162,31 +1156,21 @@ void CaseCloseContract(Host& host)
             second_result && !*second_result && second_result->error().code == ErrorCode::Cancelled,
             "cancel: 第二个预取消同样返回 Cancelled");
         expect(client.IsClosed(), "cancel: 封口已生效");
-        auto still = client.Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Graceful,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::milliseconds{100}});
-        expect(!still && still.error().code == ErrorCode::TimedOut, "cancel: 在途未归零时 wait_release TimedOut");
+        auto still = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
+        expect(!still && still.error().code == ErrorCode::TimedOut, "cancel: 在途未归零时 Shutdown TimedOut");
 
         peer.Release();
         auto snapshot = Get(op);
         expect(static_cast<bool>(snapshot), "cancel: 在飞操作正常完成");
-        auto stopped = client.Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+        auto stopped = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
         expect(static_cast<bool>(stopped), "cancel: 归零后逻辑收尾");
         stop_ticker.store(true);
         CHECK(Get(ticker));
     }
 
     /**
-     * 4) CloseOptions Graceful（native 宿主域）：到期只报 TimedOut 并保留在途责任，
-     * 放行后同对象 Graceful 成功；首因固定；WaitStopped 才是物理凭据。
+     * 4) native 宿主域 Shutdown 到期只报 TimedOut 并保留在途责任；
+     * 放行后同对象 Shutdown 成功，首因固定。
      */
     {
         CannedPeer peer(response, true);
@@ -1199,56 +1183,35 @@ void CaseCloseContract(Host& host)
          * 需要等待却没有有限绝对期限的两种组合都在副作用前拒绝——不封口、
          * 无首因；随后的合法关闭仍能工作。
          */
-        auto unbounded = client.Close(bbt::infra::CloseOptions::Graceful(bbt::coroutine::Deadline::max()));
+        auto unbounded = client.Shutdown(bbt::coroutine::Deadline::max());
         expect(
             !unbounded && unbounded.error().code == ErrorCode::InvalidArgument,
             "options: 无期限 Graceful → InvalidArgument");
-        bbt::infra::CloseOptions unbounded_release = bbt::infra::CloseOptions::Immediate();
-        unbounded_release.wait_release = true;
-        auto bad_release = client.Close(unbounded_release);
-        expect(
-            !bad_release && bad_release.error().code == ErrorCode::InvalidArgument,
-            "options: 无期限 wait_release → InvalidArgument");
         expect(!client.IsClosed() && !client.CloseReason().has_value(), "options: 校验失败不封口");
 
         const auto begin = NowMs();
-        auto graceful = client.Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{300}));
+        auto graceful = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{300});
         const auto elapsed = NowMs() - begin;
         expect(!graceful && graceful.error().code == ErrorCode::TimedOut, "options: Graceful 到期 TimedOut");
         expect(elapsed >= 250, "options: Graceful 确实等满期限");
         expect(client.IsClosed(), "options: 到期仍封口");
         expect(client.CloseReason().has_value(), "options: 首因可读");
-        auto still = client.Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Graceful,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::milliseconds{100}});
-        expect(!still && still.error().code == ErrorCode::TimedOut, "options: 在途未归零时 wait_release TimedOut");
+        auto still = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
+        expect(!still && still.error().code == ErrorCode::TimedOut, "options: 在途未归零时 Shutdown TimedOut");
 
         peer.Release();
         auto snapshot = Get(op);
         expect(static_cast<bool>(snapshot), "options: 在飞操作正常完成");
 
-        /**
-         * wait_release=true 只等本层与专属 HTTP Client 的逻辑责任结算。
-         */
-        auto settled_options =
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{2});
-        settled_options.wait_release = true;
-        auto settled = client.Close(settled_options);
-        expect(static_cast<bool>(settled), "options: 归零后 Graceful+wait_release 成功");
-        auto stopped = client.Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+        /* Shutdown 只等本层与专属 HTTP Client 的逻辑责任结算。 */
+        auto settled_options = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        auto settled = client.Shutdown(settled_options);
+        expect(static_cast<bool>(settled), "options: 归零后 Shutdown 成功");
+        auto stopped = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
         expect(static_cast<bool>(stopped), "options: 专属 HTTP Client 逻辑结算");
         const auto reason = client.CloseReason();
         expect(reason.has_value(), "options: 收口后首因仍可读");
-        auto again = client.Close(bbt::infra::CloseOptions::Immediate());
+        auto again = client.Close();
         expect(static_cast<bool>(again), "options: 幂等再关闭");
         expect(client.CloseReason().value().message == reason.value().message, "options: 首因不被覆盖");
     }
@@ -1272,11 +1235,11 @@ void CaseCloseContract(Host& host)
         CHECK(peer.WaitFirstRequest(5s));
 
         if (operation == 1) {
-            auto timed = client.Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now()));
+            auto timed = client.Shutdown(std::chrono::steady_clock::now());
             expect(!timed && timed.error().code == ErrorCode::TimedOut, "options: upgrade retains pending operation");
         }
         const auto begin = NowMs();
-        auto immediate = client.Close(bbt::infra::CloseOptions::Immediate());
+        auto immediate = client.Close();
         const auto elapsed = NowMs() - begin;
         expect(static_cast<bool>(immediate), "options: Immediate 成功");
         expect(elapsed < 500, "options: Immediate 不等回包");
@@ -1295,15 +1258,10 @@ void CaseCloseContract(Host& host)
         expect(
             !snapshot && snapshot.error().code == ErrorCode::Closed, "options: Immediate suppresses inflight success");
         const auto first_reason = client.CloseReason();
-        CHECK(client.Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "later close"))));
+        CHECK(client.Close(MakeError(ErrorCode::Unavailable, "later close")));
         expect(first_reason && client.CloseReason()->message == first_reason->message, "options: first cause retained");
         peer.Release();
-        auto stopped = client.Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+        auto stopped = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
         expect(static_cast<bool>(stopped), "options: Immediate 后逻辑收尾可达");
     }
 
@@ -1331,22 +1289,20 @@ void CaseCloseContract(Host& host)
         CHECK(op.wait_for(0ms) != std::future_status::ready);
 
         const auto first = MakeError(ErrorCode::Unavailable, "health delivery first close");
-        auto graceful = client.Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now(), first));
-        CHECK(!graceful && graceful.error().code == ErrorCode::TimedOut);
-        CHECK(client.Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Closed, "later immediate"))));
+        auto graceful = host.Submit([&] { return client.Shutdown(std::chrono::steady_clock::now() + 5s, first); });
+        CHECK(WaitUntil([&] { return client.IsClosed(); }, 2s));
+        CHECK(client.Close(MakeError(ErrorCode::Closed, "later immediate")));
+        CHECK(graceful.wait_for(1s) == std::future_status::ready);
+        auto interrupted = Get(graceful);
+        CHECK(!interrupted && interrupted.error().code == first.code);
+        CHECK(!interrupted && interrupted.error().message == first.message);
         CHECK(client.CloseReason()->code == first.code);
         CHECK(client.CloseReason()->message == first.message);
         CHECK(op.wait_for(0ms) != std::future_status::ready);
-        auto release = bbt::infra::CloseOptions::Immediate();
-        release.wait_release = true;
-        release.deadline = std::chrono::steady_clock::now();
-        auto pending = client.Close(release);
+        auto release = std::chrono::steady_clock::now();
+        auto pending = client.Shutdown(release);
         CHECK(!pending && pending.error().code == ErrorCode::TimedOut);
-        auto co_pending = Await(host, [&] {
-            auto options = release;
-            options.deadline = std::chrono::steady_clock::now() + 20ms;
-            return client.Close(options);
-        });
+        auto co_pending = Await(host, [&] { return client.Shutdown(std::chrono::steady_clock::now() + 20ms); });
         CHECK(!co_pending && co_pending.error().code == ErrorCode::TimedOut);
 
         pause->resume->Notify();
@@ -1354,9 +1310,9 @@ void CaseCloseContract(Host& host)
         CHECK(!snapshot);
         CHECK(snapshot.error().code == first.code);
         CHECK(snapshot.error().message == first.message);
-        release.deadline = std::chrono::steady_clock::now() + 5s;
-        CHECK(client.Close(release));
-        CHECK(Await(host, [&] { return client.Close(release); }));
+        release = std::chrono::steady_clock::now() + 5s;
+        CHECK(client.Shutdown(release));
+        CHECK(Await(host, [&] { return client.Shutdown(release); }));
         std::cout << "health delivery: response parsed, Immediate retained first cause, logical close complete\n";
     }
 

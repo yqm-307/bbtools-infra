@@ -25,7 +25,6 @@
 #include <bbt/coroutine/detail/Scheduler.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/SyntaxMacro.hpp>
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/config/FileSource.hpp>
 #include <bbt/infra/config/MemorySource.hpp>
 #include <bbt/infra/config/Watch.hpp>
@@ -139,8 +138,8 @@ std::string MakeTempFile(const char* name, const std::string& content)
 /**
  * 「关闭与正在读取/待投递通知交错」的确定性测试源：Read() 在本次拍内
  * 执行测试指定的关闭（不阻塞线程、不 sleep），命中次序由原子计数握手
- * 指定。关闭在轮询协程内联调用 Close(Immediate) —— 契约规定回调/源内可
- * 调用 Close(Immediate)，封口后本拍已读出的结果被丢弃、循环在下一拍退出。
+ * 指定。关闭在轮询协程内联调用 Close(Close) —— 契约规定回调/源内可
+ * 调用 Close(Close)，封口后本拍已读出的结果被丢弃、循环在下一拍退出。
  */
 class GateSource : public ISource {
 public:
@@ -171,14 +170,14 @@ public:
 
             /**
              * 本拍读到的是新版本（其余拍在本窗口内仍返回旧版本，不产生事件），
-             * 随后在同一拍内 Close(Immediate)：该更新事件必须被丢弃。
+             * 随后在同一拍内 Close(Close)：该更新事件必须被丢弃。
              */
             current.version = 2;
             current.revision = "rev-2";
             current.value = Map({{"a", "2"}});
             if (auto* w = closer.load(std::memory_order_acquire)) {
                 close_requested_from_tick.store(true, std::memory_order_release);
-                (void)w->Close(bbt::infra::CloseOptions::Immediate());
+                (void)w->Close();
             }
         }
         return result<Snapshot>::ok(current);
@@ -187,11 +186,6 @@ public:
     std::string SourceId() const noexcept override { return "test:gate"; }
 };
 
-/**
- * 测试门闩：gate 为 true 时 Read 自旋阻塞在轮询协程内，制造「协程确实未
- * 退出」的确定性窗口（突破「Read 必须同步返回」的前置——仅用于负向探针，
- * 验证 wait_release 在协程未退出时返回 TimedOut 而不冒充完成）。
- */
 class BlockableSource : public ISource {
 public:
     std::atomic<int> reads{0};
@@ -316,15 +310,9 @@ BOOST_AUTO_TEST_CASE(watch_initial_dedup_update_memory)
     BOOST_REQUIRE(port);
     BOOST_CHECK_EQUAL(port.value(), 9090);
 
-    /**
-     * 显式收口：Close 封口（IsClosed 报逻辑封口），wait_release 等
-     * 轮询协程真退出——返回即等待与定时器已释放，物理收口落定。
-     */
-    (void)watcher->Close(bbt::infra::CloseOptions::Immediate());
+    (void)watcher->Close();
     BOOST_CHECK(watcher->IsClosed());
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
 }
 
@@ -344,11 +332,9 @@ BOOST_AUTO_TEST_CASE(watch_no_callback_after_close)
 
     BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
 
-    (void)watcher->Close(bbt::infra::CloseOptions::Immediate());
+    (void)watcher->Close();
     BOOST_CHECK(watcher->IsClosed());
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
 
     /**
@@ -380,19 +366,13 @@ BOOST_AUTO_TEST_CASE(watch_close_during_inflight_read_drops_pending_event)
     BOOST_CHECK(log->At(0).kind == WatchEventKind::Initial);
 
     /**
-     * 武装：下一拍在 Read 内（投递之前）Close(Immediate)。
+     * 武装：下一拍在 Read 内（投递之前）Close(Close)。
      */
     source->closer.store(watcher.get(), std::memory_order_release);
     source->close_on_read.store(source->reads.load() + 1, std::memory_order_release);
 
-    /**
-     * 关闭在轮询协程内发生：Close 是逻辑封口，IsClosed 立即为真；
-     * 物理退出由 wait_release 证明。
-     */
     BOOST_REQUIRE(WaitUntil([&] { return watcher->IsClosed(); }, 3000));
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
 
     /**
@@ -469,21 +449,13 @@ BOOST_AUTO_TEST_CASE(watch_failure_recovery_file)
     BOOST_CHECK(e_mal.kind == WatchEventKind::Failed);
     BOOST_CHECK(static_cast<int>(e_mal.error.code) == static_cast<int>(ErrorCode::ProtocolError));
 
-    (void)watcher->Close(bbt::infra::CloseOptions::Immediate());
+    (void)watcher->Close();
     BOOST_CHECK(watcher->IsClosed());
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
     ::unlink(path.c_str());
 }
 
-/**
- * 资源边界（进程寿命修订版）：轮询协程确定性地挂起在 poll_interval 睡眠中
- * （初始投递后循环进入 200ms 挂起），此时 Close() 必须封口并唤醒它，
- * wait_release 在调用线程上等它真退出；释放句柄后源（耐久资源）由
- * 句柄析构释放——不再用 Scheduler::Stop 的硬停/栈不展开口径。
- */
 BOOST_AUTO_TEST_CASE(watch_close_stops_loop_and_releases_source)
 {
     BOOST_REQUIRE(EnsureRuntime());
@@ -518,14 +490,9 @@ BOOST_AUTO_TEST_CASE(watch_close_stops_loop_and_releases_source)
      */
     BOOST_CHECK(!destroyed->load());
 
-    /**
-     * 显式收口：Close 封口 + 唤醒挂起的轮询协程，wait_release 等其退出。
-     */
-    (void)watcher->Close(bbt::infra::CloseOptions::Immediate());
+    (void)watcher->Close();
     BOOST_CHECK(watcher->IsClosed());
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
 
     /**
@@ -548,10 +515,6 @@ BOOST_AUTO_TEST_CASE(watch_close_stops_loop_and_releases_source)
     BOOST_CHECK(EnsureRuntime());
 }
 
-/**
- * 未封口的 wait_release 不是合法等待（轮询协程不会自行退出），返回
- * InvalidArgument——关闭决定归 owner，不允许「等一个永不发生的事件」。
- */
 BOOST_AUTO_TEST_CASE(watch_close_release_requires_finite_deadline)
 {
     BOOST_REQUIRE(EnsureRuntime());
@@ -562,24 +525,16 @@ BOOST_AUTO_TEST_CASE(watch_close_release_requires_finite_deadline)
     BOOST_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
-    auto early = watcher->Close(
-        bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, bbt::coroutine::Deadline::max()});
+    auto early = watcher->Shutdown(bbt::coroutine::Deadline::max());
     BOOST_REQUIRE(!early);
     BOOST_CHECK(static_cast<int>(early.error().code) == static_cast<int>(ErrorCode::InvalidArgument));
 
-    (void)watcher->Close(bbt::infra::CloseOptions::Immediate());
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+    (void)watcher->Close();
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
 }
 
-/**
- * 回调内 Close(Immediate) 只完成逻辑封口（不提前 MarkClosed），外部
- * wait_release 等到的是协程真实退出；回调内 Close(Graceful) 是等待自身，
- * 立即返回 InvalidContext。
- */
-BOOST_AUTO_TEST_CASE(watch_close_from_callback_then_wait_release)
+BOOST_AUTO_TEST_CASE(watch_close_from_callback_then_shutdown)
 {
     BOOST_REQUIRE(EnsureRuntime());
 
@@ -624,11 +579,8 @@ BOOST_AUTO_TEST_CASE(watch_close_from_callback_then_wait_release)
                     return;
                 }
 
-                /**
-                 * 回调内 Close(Graceful)：等待自身，必须立即 InvalidContext。
-                 */
-                auto r = w->Close(
-                    bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+                /* 回调内 Shutdown 会等待自身，必须立即返回 InvalidContext。 */
+                auto r = w->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(1));
                 probe->close_from_callback_code.store(
                     r ? 0 : static_cast<int>(r.error().code), std::memory_order_release);
                 probe->close_from_callback_done.store(true, std::memory_order_release);
@@ -636,7 +588,7 @@ BOOST_AUTO_TEST_CASE(watch_close_from_callback_then_wait_release)
                 /**
                  * 回调内自关闭：只逻辑封口，循环在回调返回后的下一拍退出。
                  */
-                (void)w->Close(bbt::infra::CloseOptions::Immediate());
+                (void)w->Close();
             }
         },
         opt);
@@ -656,19 +608,13 @@ BOOST_AUTO_TEST_CASE(watch_close_from_callback_then_wait_release)
     /**
      * 外部等协程真退出：返回即循环已停，此后源不再被读、回调不再发生。
      */
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
     SleepRawMs(60);
     BOOST_CHECK(probe->calls.load() == 1);
 }
 
-/**
- * 协程确实未退出时 wait_release 到期返回 TimedOut，不冒充完成；
- * 放行后同一 watcher 的 wait_release 成功（真实退出），不残留等待责任。
- */
-BOOST_AUTO_TEST_CASE(watch_wait_release_timeout_not_fake_completion)
+BOOST_AUTO_TEST_CASE(watch_shutdown_does_not_wait_for_source_read)
 {
     BOOST_REQUIRE(EnsureRuntime());
 
@@ -691,29 +637,18 @@ BOOST_AUTO_TEST_CASE(watch_wait_release_timeout_not_fake_completion)
      * 已进入下一拍 Read
      */
     BOOST_REQUIRE(WaitUntil([&] { return source->reads.load() >= 2; }, 2000));
-    (void)watcher->Close(bbt::infra::CloseOptions::Immediate());
+    (void)watcher->Close();
 
     /**
      * 逻辑封口；协程仍卡在 Read 里
      */
     BOOST_CHECK(watcher->IsClosed());
 
-    auto timed_out = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(150)});
-    BOOST_REQUIRE(!timed_out);
-    BOOST_CHECK(static_cast<int>(timed_out.error().code) == static_cast<int>(ErrorCode::TimedOut));
+    auto timed_out = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds(150));
+    BOOST_REQUIRE(timed_out);
 
-    /**
-     * 放行：本拍返回后下一拍见封口退出，wait_release 真实成功。
-     */
     source->gate.store(false, std::memory_order_release);
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
 
     const int reads_at_stop = source->reads.load();
@@ -725,7 +660,7 @@ BOOST_AUTO_TEST_CASE(watch_wait_release_timeout_not_fake_completion)
  * 复现探针（非回归用例）：Watcher::Create 注册轮询协程后、返回前，
  * 运行时可在另一线程调度首个 initial 回调。若回调首次执行时测试尚未
  * 发布 Watcher*（probe->watcher 仍为 nullptr），则
- * watch_close_from_callback_then_wait_release 在回调内读 `w` 就是
+ * watch_close_from_callback_then_shutdown 在回调内读 `w` 就是
  * 空指针解引用。本探针不改写既有测试：循环 N 次，记录首次回调
  * (a) 是否运行在 Create 返回前（create_returned==false），
  * (b) 是否看到 probe->watcher 仍为 nullptr。
@@ -765,7 +700,7 @@ BOOST_AUTO_TEST_CASE(probe_initial_callback_before_watcher_published)
 
                     /**
                      * 修复后：回调侧按发布门等待 watcher 指针（同
-                     * watch_close_from_callback_then_wait_release），
+                     * watch_close_from_callback_then_shutdown），
                      * 故首调读到的必非 nullptr——该位仍是产品可见事实。
                      */
                     if (probe->create_returned.load(std::memory_order_acquire)
@@ -791,13 +726,8 @@ BOOST_AUTO_TEST_CASE(probe_initial_callback_before_watcher_published)
                 ++saw_null_watcher;
         }
 
-        (void)watcher->Close(bbt::infra::CloseOptions::Immediate());
-        auto stopped = watcher->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::seconds(5)});
+        (void)watcher->Close();
+        auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
         BOOST_REQUIRE(stopped);
     }
 
@@ -812,12 +742,6 @@ BOOST_AUTO_TEST_CASE(probe_initial_callback_before_watcher_published)
     BOOST_CHECK_EQUAL(saw_null_watcher, 0);
 }
 
-/**
- * ==================== CloseOptions 分层关闭 ====================
- * 三条终态分别取证：Close 后逻辑封口（IsClosed/CloseReason 可读）、
- * Graceful 等已获准回调返回（责任终态）、wait_release 等轮询协程退出（物理）。
- * 并发项：Co 域 Graceful 用 50ms 分片，等待期间同 worker 的 pulse 协程必须继续推进。
- */
 namespace {
 
 long long CloseNowMs()
@@ -875,8 +799,8 @@ private:
 // clang-format on
 
 /**
- * native 宿主域：Graceful 到期只报 TimedOut 并保留封口与在途回调，不自动升级；
- * 放行回调后再次 Graceful 成功（幂等），首因固定。
+ * native 宿主域：Shutdown 到期只报 TimedOut 并保留封口与在途回调，不自动升级；
+ * 放行回调后再次 Shutdown 成功（幂等），首因固定。
  */
 BOOST_AUTO_TEST_CASE(watch_close_options_native_graceful_timeout_keeps_responsibility)
 {
@@ -894,8 +818,7 @@ BOOST_AUTO_TEST_CASE(watch_close_options_native_graceful_timeout_keeps_responsib
     BOOST_REQUIRE(WaitUntil([&] { return cb->entered.load(std::memory_order_acquire); }, 3000));
 
     const auto t0 = CloseNowMs();
-    auto timed_out = watcher->Close(
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{250}));
+    auto timed_out = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{250});
     const auto elapsed = CloseNowMs() - t0;
     BOOST_REQUIRE(!timed_out);
     BOOST_CHECK(timed_out.error().code == ErrorCode::TimedOut);
@@ -914,29 +837,56 @@ BOOST_AUTO_TEST_CASE(watch_close_options_native_graceful_timeout_keeps_responsib
     cb->Release();
     BOOST_REQUIRE(WaitUntil([&] { return cb->left_at.load(std::memory_order_acquire) != 0; }, 3000));
 
-    /**
-     * 责任归零后同一对象 Graceful 成功；首因不被后续调用覆盖。
-     */
-    auto graceful =
-        watcher->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
+    /* 责任归零后同一对象 Shutdown 成功，且不覆盖首因。 */
+    auto graceful = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2});
     BOOST_REQUIRE(graceful);
     auto after = watcher->CloseReason();
     BOOST_REQUIRE(after.has_value());
     BOOST_CHECK_EQUAL(static_cast<int>(after->code), static_cast<int>(reason->code));
     BOOST_CHECK_EQUAL(after->message, reason->message);
 
-    /**
-     * 物理终态仍由 wait_release 证明；回调不重复。
-     */
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     BOOST_REQUIRE(stopped);
     BOOST_CHECK_EQUAL(cb->calls.load(), 1);
 }
 
+BOOST_AUTO_TEST_CASE(watch_shutdown_interrupted_by_close)
+{
+    BOOST_REQUIRE(EnsureRuntime());
+    auto source = std::make_shared<MemorySource>("app", "server");
+    source->Set(Map({{"a", "1"}}));
+    auto cb = std::make_shared<BlockingCallback>();
+    auto created = Watcher::Create(source, [cb](const WatchEvent& e) { (*cb)(e); }, WatchOptions{});
+    BOOST_REQUIRE(created);
+    auto watcher = std::move(created).value();
+    BOOST_REQUIRE(WaitUntil([&] { return cb->entered.load(); }, 3000));
+
+    const auto first = bbt::infra::MakeError(ErrorCode::Cancelled, "first shutdown");
+    std::optional<result<void>> stopped;
+    std::atomic_bool done{false};
+    std::thread drain([&] {
+        stopped.emplace(watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}, first));
+        done.store(true, std::memory_order_release);
+    });
+    const bool draining = WaitUntil([&] { return watcher->IsClosed(); }, 2000);
+    const auto closed = watcher->Close(bbt::infra::MakeError(ErrorCode::Closed, "later close"));
+    const bool interrupted = WaitUntil([&] { return done.load(std::memory_order_acquire); }, 1500);
+    const bool callback_still_inflight = cb->left_at.load() == 0;
+    cb->Release();
+    drain.join();
+
+    BOOST_CHECK(draining);
+    BOOST_CHECK(closed);
+    BOOST_CHECK(interrupted);
+    BOOST_CHECK(callback_still_inflight);
+    BOOST_REQUIRE(stopped && !*stopped);
+    BOOST_CHECK(stopped->error().code == first.code);
+    BOOST_CHECK_EQUAL(stopped->error().message, first.message);
+    BOOST_CHECK(watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
+}
+
 /**
- * Co 受管协程域：Graceful 以 50ms 分片等待，不占住 Processer——等待期间同进程的
+ * Co 受管协程域：Shutdown 以 50ms 分片等待，不占住 Processer——等待期间同进程的
  * pulse 协程必须继续推进；回调返回后 Close 才返回。
  */
 BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
@@ -979,8 +929,7 @@ BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
     std::atomic<long long> close_returned_at{0};
     bool close_registered = false;
     bbtco_noexcept(&close_registered) [&]() {
-        close_result.emplace(watcher->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5})));
+        close_result.emplace(watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
         close_returned_at.store(CloseNowMs(), std::memory_order_release);
         close_done.store(true, std::memory_order_release);
     };
@@ -1010,16 +959,13 @@ BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
     BOOST_REQUIRE_NE(left_at, 0);
     BOOST_CHECK_GE(close_returned_at.load(std::memory_order_acquire), left_at);
     BOOST_CHECK(watcher->IsClosed());
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     BOOST_REQUIRE(stopped);
 }
 
 BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
 {
     using namespace std::chrono_literals;
-    using bbt::infra::CloseOptions;
     BOOST_REQUIRE(EnsureRuntime());
 
     auto source = std::make_shared<MemorySource>("app", "server");
@@ -1039,7 +985,7 @@ BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
     auto co_result = std::make_shared<std::atomic_int>(0);
     bool registered = false;
     bbtco_noexcept(&registered) [watcher, co_result]() {
-        const auto closed = watcher->Close(CloseOptions::Graceful(std::chrono::steady_clock::now() + 3s));
+        const auto closed = watcher->Shutdown(std::chrono::steady_clock::now() + 3s);
         co_result->store(closed ? 1 : -1);
     };
     const bool sealed = registered && WaitUntil([&] { return watcher->IsClosed(); }, 3000);
@@ -1047,9 +993,8 @@ BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
     cb->Release();
     BOOST_REQUIRE(sealed);
 
-    auto options = CloseOptions::Graceful(std::chrono::steady_clock::now() + 3s);
-    options.wait_release = true;
-    const auto released = watcher->Close(options);
+    auto options = std::chrono::steady_clock::now() + 3s;
+    const auto released = watcher->Shutdown(options);
     BOOST_CHECK_MESSAGE(released, (released ? "" : released.error().message));
     BOOST_REQUIRE(WaitUntil([&] { return co_result->load() != 0; }, 3000));
     BOOST_CHECK_EQUAL(co_result->load(), 1);
@@ -1057,7 +1002,7 @@ BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
 }
 
 /**
- * 自等待拒绝：回调内 Graceful 等的是自己 → 副作用前 InvalidContext；Immediate
+ * 自等待拒绝：回调内 Shutdown 等的是自己 → 副作用前 InvalidContext；Close
  * 在回调内合法（封口但不等待）。
  */
 BOOST_AUTO_TEST_CASE(watch_close_options_self_wait_rejected)
@@ -1084,9 +1029,8 @@ BOOST_AUTO_TEST_CASE(watch_close_options_self_wait_rejected)
                 return;
             }
             open_before.store(!watcher->IsClosed(), std::memory_order_release);
-            graceful_in_cb.emplace(watcher->Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{1})));
-            immediate_in_cb.emplace(watcher->Close(bbt::infra::CloseOptions::Immediate()));
+            graceful_in_cb.emplace(watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1}));
+            immediate_in_cb.emplace(watcher->Close());
             done.store(true, std::memory_order_release);
         },
         opt);
@@ -1103,14 +1047,12 @@ BOOST_AUTO_TEST_CASE(watch_close_options_self_wait_rejected)
     BOOST_REQUIRE(*immediate_in_cb);
 
     BOOST_CHECK(watcher->IsClosed());
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     BOOST_REQUIRE(stopped);
 }
 
 /**
- * 值校验与执行域：Graceful 无期限 → InvalidArgument；Processer 线程上不在协程内
+ * 值校验与执行域：Shutdown 无期限 → InvalidArgument；Processer 线程上不在协程内
  * （本测试线程即 native 宿主，覆盖不到；用 helper 直接验证无效期限即可）。
  */
 BOOST_AUTO_TEST_CASE(watch_close_options_rejects_unbounded_graceful)
@@ -1125,57 +1067,27 @@ BOOST_AUTO_TEST_CASE(watch_close_options_rejects_unbounded_graceful)
     BOOST_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
-    auto r = watcher->Close(bbt::infra::CloseOptions::Graceful(bbt::coroutine::Deadline::max()));
+    auto r = watcher->Shutdown(bbt::coroutine::Deadline::max());
     BOOST_REQUIRE(!r);
     BOOST_CHECK(r.error().code == ErrorCode::InvalidArgument);
 
-    /**
-     * wait_release=true 同样要求有限绝对期限；失败调用不封口。
-     */
-    bbt::infra::CloseOptions unbounded_release = bbt::infra::CloseOptions::Immediate();
-    unbounded_release.wait_release = true;
-    auto r_release = watcher->Close(unbounded_release);
-    BOOST_REQUIRE(!r_release);
-    BOOST_CHECK(r_release.error().code == ErrorCode::InvalidArgument);
-
-    /**
-     * 校验失败不产生副作用：仍未被封口。
-     */
     BOOST_CHECK(!watcher->IsClosed());
+    BOOST_CHECK(!watcher->CloseReason());
 
     std::optional<bbt::infra::result<void>> co_release;
     std::atomic_bool co_done{false};
     bool co_registered = false;
 
-    /**
-     * Co 受管协程域请求 wait_release：物理凭据只在 native 宿主域提供，
-     * 该组合在副作用前按 InvalidArgument 拒绝，对象仍保持打开。
-     */
     bbtco_noexcept(&co_registered) [&]() {
-        bbt::infra::CloseOptions options = bbt::infra::CloseOptions::Immediate();
-        options.wait_release = true;
-        options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-        co_release.emplace(watcher->Close(options));
+        co_release.emplace(watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
         co_done.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(co_registered);
     BOOST_REQUIRE(WaitUntil([&] { return co_done.load(std::memory_order_acquire); }, 3000));
     BOOST_REQUIRE(co_release.has_value());
-    BOOST_REQUIRE(!*co_release);
-    BOOST_CHECK(co_release->error().code == ErrorCode::InvalidArgument);
-    BOOST_CHECK(!watcher->IsClosed());
+    BOOST_REQUIRE(*co_release);
+    BOOST_CHECK(watcher->IsClosed());
 
-    bbt::infra::CloseOptions native_release = bbt::infra::CloseOptions::Immediate();
-    native_release.wait_release = true;
-    native_release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-
-    /**
-     * native 宿主域的 wait_release：同一 Close 内等轮询协程真实退出，成功返回即
-     * 物理终态（后续 wait_release 只是幂等复核）。
-     */
-    BOOST_REQUIRE(watcher->Close(native_release));
-    auto stopped = watcher->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{1}});
+    auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
     BOOST_REQUIRE(stopped);
 }

@@ -2,7 +2,11 @@
 #include <bbt/infra/config/Watch.hpp>
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
+#include <bbt/infra/mongo/ChangeStream.hpp>
+#include <bbt/infra/mongo/Collection.hpp>
+#include <bbt/infra/mongo/Cursor.hpp>
 #include <bbt/infra/mongo/MongoClient.hpp>
+#include <bbt/infra/mongo/Session.hpp>
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
@@ -16,6 +20,7 @@
 
 #ifdef BBT_CLOSE_MCP
 #include <bbt/infra/mcp/McpHttpTransport.hpp>
+#include <bbt/infra/mcp/McpServer.hpp>
 #include <bbt/infra/mcp/McpStdioTransport.hpp>
 #endif
 #ifdef BBT_CLOSE_CONSUL
@@ -79,17 +84,26 @@ static_assert(SplitClose<bbt::infra::redis::RedisSession, true>());
 static_assert(SplitClose<bbt::infra::redis::RedisSubscription, true>());
 static_assert(SplitClose<bbt::infra::redis::RedisPipeline, false>());
 static_assert(SplitClose<bbt::infra::redis::RedisTransaction, false>());
-static_assert(LegacyClose<bbt::infra::config::Watcher>());
-static_assert(LegacyClose<bbt::infra::mongo::MongoClient>());
+static_assert(SplitClose<bbt::infra::config::Watcher, true>());
+static_assert(SplitClose<bbt::infra::mongo::MongoClient, true>());
+static_assert(SplitClose<bbt::infra::mongo::Cursor, false>());
+static_assert(SplitClose<bbt::infra::mongo::Session, false>());
+static_assert(SplitClose<bbt::infra::mongo::ChangeStream, false>());
+static_assert(!HasShutdown<bbt::infra::mongo::Collection>::value);
+static_assert(std::is_same_v<decltype(std::declval<bbt::infra::mongo::Collection&>().Close()), void>);
+static_assert(noexcept(std::declval<bbt::infra::mongo::Collection&>().Close()));
 static_assert(LegacyClose<bbt::infra::net::Connection>());
 static_assert(LegacyClose<bbt::infra::net::IConnection>());
 static_assert(LegacyClose<bbt::infra::net::Engine>());
 #ifdef BBT_CLOSE_MCP
-static_assert(LegacyClose<bbt::infra::mcp::McpHttpTransport>());
-static_assert(LegacyClose<bbt::infra::mcp::McpStdioTransport>());
+static_assert(SplitClose<bbt::infra::mcp::McpHttpTransport, true>());
+static_assert(SplitClose<bbt::infra::mcp::McpStdioTransport, true>());
+static_assert(!HasShutdown<bbt::infra::mcp::McpServer>::value);
+static_assert(std::is_same_v<decltype(std::declval<bbt::infra::mcp::McpServer&>().Close()), void>);
+static_assert(noexcept(std::declval<bbt::infra::mcp::McpServer&>().Close()));
 #endif
 #ifdef BBT_CLOSE_CONSUL
-static_assert(LegacyClose<bbt::infra::consul::Client>());
+static_assert(SplitClose<bbt::infra::consul::Client, true>());
 #endif
 // clang-format off
 }

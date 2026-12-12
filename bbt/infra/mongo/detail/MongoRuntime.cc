@@ -15,7 +15,7 @@
 #include <bbt/coroutine/object/CoObject.hpp>
 
 /**
- * 执行域判定 / 50ms 分片 / CloseOptions 校验
+ * 关闭等待的执行域与协程分片
  */
 #include <bbt/infra/detail/CloseWait.hpp>
 
@@ -648,14 +648,6 @@ void MongoRuntime::ReleaseCursor(MongoCursorState& cursor) noexcept
     WakePublishWaiters();
 }
 
-result<void> MongoRuntime::WaitCursorReleased(const MongoCursorState& cursor, bbt::coroutine::Deadline deadline)
-{
-    return WaitCloseProgress(
-        m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: cursor release deadline expired", [&] {
-            return cursor.released.load();
-        });
-}
-
 result<MongoOpOutcome> MongoRuntime::SubmitSession(
     const std::shared_ptr<MongoSessionState>& session,
     MongoOp::Kind kind,
@@ -727,22 +719,6 @@ void MongoRuntime::ReleaseStream(MongoChangeStreamState& stream) noexcept
     stream.lease.reset();
     stream.released.store(true);
     WakePublishWaiters();
-}
-
-result<void> MongoRuntime::WaitSessionReleased(const MongoSessionState& session, bbt::coroutine::Deadline deadline)
-{
-    return WaitCloseProgress(
-        m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: session release deadline expired", [&] {
-            return session.released.load();
-        });
-}
-
-result<void> MongoRuntime::WaitStreamReleased(const MongoChangeStreamState& stream, bbt::coroutine::Deadline deadline)
-{
-    return WaitCloseProgress(
-        m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: change stream release deadline expired", [&] {
-            return stream.released.load();
-        });
 }
 
 result<MongoOpOutcome> MongoRuntime::RunCursorCall(MongoOp& op, WorkerCursors& cursors)
@@ -1229,33 +1205,25 @@ std::optional<Error> MongoRuntime::CloseReason() const noexcept
     return m_reason;
 }
 
-result<void> MongoRuntime::Close(const CloseOptions& options)
+result<void> MongoRuntime::Close(std::optional<Error> reason)
 {
-
-    /**
-     * 值校验先于任何副作用：非法组合不得封口、不得发布首因。
-     */
-    auto valid = bbt::infra::detail::ValidateCloseOptions(options);
-    if (!valid)
-        return valid;
-    if (options.mode != CloseMode::Immediate)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo runtime supports Immediate close only"));
-    const bool waits = options.wait_release;
-    const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
-    if (waits && domain == bbt::infra::detail::CloseWaitDomain::Invalid)
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "mongo: Close requires coroutine or native host"));
-
-    const auto self = shared_from_this();
-    BeginClose(bbt::infra::detail::SettleCloseError(options.reason, "mongo runtime closed by owner"));
+    BeginClose(bbt::infra::detail::SettleCloseError(reason, "mongo runtime closed by owner"));
     RequestFinalization();
-    if (!options.wait_release)
-        return result<void>::ok();
+    return result<void>::ok();
+}
 
-    /**
-     * 物理回收：同一绝对期限，等 finalizer 完成 worker 退出 + JoinWorkers + lease 归还。
-     */
-    return self->WaitPhysicalClose(options.deadline);
+result<void> MongoRuntime::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+{
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo: Shutdown requires a finite deadline"));
+    }
+    if (g_worker_runtime == this
+        || bbt::infra::detail::CurrentCloseWaitDomain() == bbt::infra::detail::CloseWaitDomain::Invalid) {
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "mongo: Shutdown cannot wait in this context"));
+    }
+    const auto self = shared_from_this();
+    (void)self->Close(std::move(reason));
+    return self->WaitPhysicalClose(deadline);
 }
 
 result<void> MongoRuntime::WaitPhysicalClose(bbt::coroutine::Deadline deadline)
@@ -1526,7 +1494,7 @@ void MongoRuntime::FinalizeOnce() noexcept
     m_finalized.store(true, std::memory_order_release);
 
     /**
-     * 物理回收完成即关闭进度事件：唤醒 Close(wait_release=true) 的等待者。
+     * 自有 worker 已 join 且 lease 已归还，通知 Shutdown。
      */
     WakePublishWaiters();
 }

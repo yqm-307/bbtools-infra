@@ -375,9 +375,7 @@ void TestSplitUtf8AndMultiFrame()
     }
     CHECK(transport->DroppedOutputFrames() == 0);
 
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Graceful, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport->LastCloseEvidence(), false);
     ::close(pipes.req[0]);
     ::close(pipes.req[1]);
@@ -426,9 +424,7 @@ void TestLargeResponseAndBackpressure()
     }
     CHECK(transport->DroppedOutputFrames() == 0);
     const auto evidence = transport->LastCloseEvidence();
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Graceful, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport->LastCloseEvidence(), false);
 
     /**
@@ -482,9 +478,7 @@ void TestOversizedLineDoesNotCorruptDispatch()
         CHECK(ok.Find("id").value().AsString().value() == "ok");
         CHECK(ok.Find("result").value().Find("resultType").value().AsString().value() == "complete");
     }
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Graceful, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport->LastCloseEvidence(), false);
     ::close(pipes.req[0]);
     ::close(pipes.req[1]);
@@ -513,16 +507,7 @@ void TestEofTeardownEvidenceAndFdReuse()
      */
     ::close(pipes.req[1]);
     WaitClosed(transport, 5000);
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-
-            /**
-             * 幂等：等待/读取首次收口当刻快照
-             */
-            bbt::infra::CloseMode::Graceful,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport->LastCloseEvidence(), true);
     CHECK(transport->LastCloseEvidence().abandoned_frames == 0);
 
@@ -551,9 +536,7 @@ void TestEofTeardownEvidenceAndFdReuse()
     }
     ::close(pipes2.req[1]);
     WaitClosed(transport2, 5000);
-    CHECK(transport2->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Graceful, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport2->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport2->LastCloseEvidence(), true);
     ::close(pipes.req[0]);
     ::close(pipes.res[0]);
@@ -641,9 +624,7 @@ void TestCancelSubscriptionAndLateCancel()
     WriteAll(pipes.req[1], CancelNotification("sub-1") + "\n");
     CHECK(NoLineWithin(pipes.res[0], 600));
 
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Graceful, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport->LastCloseEvidence(), false);
     ::close(pipes.req[0]);
     ::close(pipes.req[1]);
@@ -667,16 +648,7 @@ void TestCloseWithLiveSubscription()
     auto ack_lines = ReadLines(pipes.res[0], 1, 8000);
     CHECK(ack_lines.size() == 1);
 
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-
-            /**
-             * 显式 Close：先投流结束帧再封队（有界排空）
-             */
-            bbt::infra::CloseMode::Graceful,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     WaitClosed(transport, 5000);
     auto end_lines = ReadLines(pipes.res[0], 1, 3000);
     CHECK(end_lines.size() == 1);
@@ -719,26 +691,12 @@ int ChildMain()
     while (!transport->IsClosed()) {
         if (std::chrono::steady_clock::now() > deadline) {
             std::fprintf(stderr, "CHILD_FAIL eof timeout\n");
-            CHECK(transport->Close(
-                bbt::infra::CloseOptions{
-                    bbt::infra::CloseMode::Graceful,
-                    true,
-                    {},
-                    std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+            CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
             return 3;
         }
         ::usleep(10000);
     }
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-
-            /**
-             * 幂等：取首次收口当刻快照
-             */
-            bbt::infra::CloseMode::Graceful,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     const auto& e = transport->LastCloseEvidence();
     std::fprintf(
         stderr,
@@ -891,9 +849,7 @@ void TestConcurrentCloseEvidenceSnapshot()
      * 先让轮询与未关闭态交错，再触发并发 Close
      */
     ::usleep(20000);
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Graceful, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     stop.store(true);
     poller.join();
 
@@ -968,9 +924,8 @@ std::size_t CalibrateBigFrameBytes()
         ::usleep(2000);
     }
     CHECK(frame_bytes > (1U << 20));
-    CHECK(transport->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport->Close());
+    CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     ::close(pipes.req[0]);
     ::close(pipes.req[1]);
     ::close(pipes.res[0]);
@@ -1127,8 +1082,7 @@ void TestGracefulSealSharesCloseDeadline()
     auto transport = rig.transport;
     bbtco_noexcept(&registered) [transport, &close_result, &close_done, &close_elapsed_ms]() {
         const auto begin = std::chrono::steady_clock::now();
-        close_result.emplace(transport->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{250})));
+        close_result.emplace(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{250}));
         close_elapsed_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count(),
             std::memory_order_release);
@@ -1211,8 +1165,7 @@ void TestImmediateUpgradeWhileGracefulWaits()
     bool registered = false;
     auto transport = rig.transport;
     bbtco_noexcept(&registered) [transport, &graceful_result, &graceful_done]() {
-        graceful_result.emplace(transport->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5})));
+        graceful_result.emplace(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
         graceful_done.store(true, std::memory_order_release);
     };
     CHECK(registered);
@@ -1262,6 +1215,7 @@ void TestImmediateUpgradeWhileGracefulWaits()
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - upgrade_begin).count();
     CHECK(graceful_wait_ms < 3000);
     CHECK(graceful_result.has_value());
+    CHECK(graceful_result && !*graceful_result && graceful_result->error().code == bbt::infra::ErrorCode::Closed);
 
     WaitEvidenceJoined(transport, 3000);
     const auto evidence = transport->LastCloseEvidence();
@@ -1321,8 +1275,7 @@ void TestGracefulPreservesWritingFrame()
     auto rig = MakeWritingRig();
     if (!rig.transport)
         return;
-    auto timed = rig.transport->Close(
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{100}));
+    auto timed = rig.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
     CHECK(!timed && timed.error().code == bbt::infra::ErrorCode::TimedOut);
     CHECK(bbt::infra::mcp::StdioTestAccess::OnlyWritingFrame(*rig.transport));
     auto lines = ReadLines(rig.pipes.res[0], 1, 8000);
@@ -1332,9 +1285,8 @@ void TestGracefulPreservesWritingFrame()
         CHECK(parsed.Find("id").value().AsString().value() == "writing");
         CHECK(lines[0].find(std::string(kBigResourceBytes, 'x')) != std::string::npos);
     }
-    auto options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5});
-    options.wait_release = true;
-    CHECK(rig.transport->Close(options));
+    auto options = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    CHECK(rig.transport->Shutdown(options));
     const auto evidence = rig.transport->LastCloseEvidence();
     CheckCleanEvidence(evidence, false);
     CHECK(evidence.abandoned_frames == 0);
@@ -1346,10 +1298,9 @@ void TestImmediateAbandonsWritingFrameOnce()
     auto rig = MakeWritingRig();
     if (!rig.transport)
         return;
-    auto options = bbt::infra::CloseOptions::Immediate();
-    options.wait_release = true;
-    options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
-    CHECK(rig.transport->Close(options));
+    CHECK(rig.transport->Close());
+    auto options = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    CHECK(rig.transport->Shutdown(options));
     const auto evidence = rig.transport->LastCloseEvidence();
     CheckCleanEvidence(evidence, false);
     CHECK(evidence.abandoned_frames == 1);
@@ -1391,10 +1342,8 @@ void TestReaderRuntimeCancel(bool block_response)
         CheckCleanEvidence(evidence, false);
         if (block_response)
             CHECK(evidence.abandoned_frames == 1 && evidence.dropped_frames == 0);
-        auto close = bbt::infra::CloseOptions::Immediate();
-        close.wait_release = true;
-        close.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
-        CHECK(transport->Close(close));
+        auto close = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        CHECK(transport->Shutdown(close));
     }
     for (int fd : {pipes.req[0], pipes.req[1], pipes.res[0], pipes.res[1]})
         ::close(fd);
@@ -1437,17 +1386,15 @@ void TestWriterRuntimeCancel(bbt::infra::mcp::StdioTestAccess::WriterWait wait)
         CHECK(::fcntl(options.stdin_fd, F_GETFL) == in_flags);
         CHECK(::fcntl(options.stdout_fd, F_GETFL) == out_flags);
 
-        auto close = bbt::infra::CloseOptions::Immediate();
-        close.wait_release = true;
-        close.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
-        CHECK(rig.transport->Close(close));
+        auto close = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        CHECK(rig.transport->Shutdown(close));
     }
     CloseRigFds(rig);
 }
 
 /**
  * 两次 settle 检查之间完成写终态，但扣住 reader/writer 之后的物理收尾。
- * 第二次检查命中不能绕开 wait_release；原期限到时必须报 TimedOut。
+ * 第二次检查命中不能绕开 transport 收尾；原期限到时必须报 TimedOut。
  */
 void TestCoRecheckWaitsRelease()
 {
@@ -1461,9 +1408,8 @@ void TestCoRecheckWaitsRelease()
     std::optional<bbt::infra::result<void>> closed;
     bool submitted = false;
     bbtco_noexcept(&submitted) [&]() {
-        auto options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5});
-        options.wait_release = true;
-        closed.emplace(rig.transport->Close(options));
+        auto options = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        closed.emplace(rig.transport->Shutdown(options));
         done.store(true, std::memory_order_release);
     };
     CHECK(submitted);
@@ -1483,9 +1429,8 @@ void TestCoRecheckWaitsRelease()
     CHECK(closed && !*closed && closed->error().code == bbt::infra::ErrorCode::TimedOut);
     CHECK(!rig.transport->LastCloseEvidence().nonblock_restored);
     release->resume->Notify();
-    auto options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{5});
-    options.wait_release = true;
-    CHECK(rig.transport->Close(options));
+    auto options = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    CHECK(rig.transport->Shutdown(options));
     CheckCleanEvidence(rig.transport->LastCloseEvidence(), false);
     CloseRigFds(rig);
 }

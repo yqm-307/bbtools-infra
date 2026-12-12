@@ -222,8 +222,7 @@ struct McpHost {
         self_close_resource.name = "self-close";
         self_close_resource.mime_type = "text/plain";
         CHECK(server->AddResource(std::move(self_close_resource), [this](const auto&, const std::string& uri) {
-            const auto outcome = transport->Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{1}));
+            const auto outcome = transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
             self_close->called = true;
             self_close->code = outcome ? 0 : static_cast<int>(outcome.error().code);
             self_close->closed_after = transport->IsClosed();
@@ -281,9 +280,7 @@ struct McpHost {
         /**
          * 只请求封口：析构不等待在途请求；Engine 关闭前不需要物理排空。
          */
-        (void)transport->Close(
-            bbt::infra::CloseOptions::Immediate(
-                bbt::infra::MakeError(bbt::infra::ErrorCode::Closed, "test host teardown")));
+        (void)transport->Close(bbt::infra::MakeError(bbt::infra::ErrorCode::Closed, "test host teardown"));
         StopEngine();
     }
 
@@ -1247,10 +1244,9 @@ void SseBoundedQueueAndClose()
     /**
      * transport Close：commit 后流被 Cancel、连接关闭 → peer EOF；Publish 归零。
      */
-    (void)host.transport->Close(bbt::infra::CloseOptions::Immediate());
+    (void)host.transport->Close();
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
-    const auto stopped = host.transport->Close(
-        bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 5s});
+    const auto stopped = host.transport->Shutdown(std::chrono::steady_clock::now() + 5s);
     CHECK(stopped);
     const auto late = host.server->PublishResourceChanged(uri);
     CHECK(late && late.value() == 0);
@@ -1402,7 +1398,7 @@ void BindPolicy()
 }
 
 /**
- * 7) 生命周期：SSE 进行中 Close 取消源 + peer EOF；Drain/WaitStopped 有界。
+ * 7) 生命周期：SSE 进行中 Close 取消源 + peer EOF；Shutdown 有界。
  */
 void Lifecycle()
 {
@@ -1418,8 +1414,7 @@ void Lifecycle()
     /**
      * Graceful 短期限（流仍挂起）→ TimedOut 且保留流责任与封口。
      */
-    const auto drained =
-        host.transport->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 30ms));
+    const auto drained = host.transport->Shutdown(std::chrono::steady_clock::now() + 30ms);
     CHECK(!drained && drained.error().code == bbt::infra::ErrorCode::TimedOut);
     CHECK(host.transport->IsClosed());
     CHECK(host.transport->CloseReason().has_value());
@@ -1427,20 +1422,19 @@ void Lifecycle()
     /**
      * 升级为 Immediate：commit 后流 Cancel 源 + 关连接。
      */
-    CHECK(static_cast<bool>(host.transport->Close(bbt::infra::CloseOptions::Immediate())));
+    CHECK(static_cast<bool>(host.transport->Close()));
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
-    const auto stopped = host.transport->Close(
-        bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 5s});
+    const auto stopped = host.transport->Shutdown(std::chrono::steady_clock::now() + 5s);
     CHECK(stopped);
     host.StopEngine();
     CHECK(!host.run_error && host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
 }
 
 /**
- * 8) CloseOptions：无在途责任时 Graceful 成功；封口后新请求不再被服务；
- *    wait_release 只等逻辑收尾，物理回收在宿主停止后验证。
+ * 8) 无在途责任时 Shutdown 成功；封口后新请求不再被服务；
+ *    Shutdown 只等逻辑收尾，物理回收在宿主停止后验证。
  */
-void CloseOptions()
+void CloseAndShutdown()
 {
     McpHost host{DefaultOptions};
 
@@ -1462,12 +1456,8 @@ void CloseOptions()
      * 需要等待却没有有限绝对期限的两种组合都在任何副作用之前拒绝：不封口、
      * 不发布首因。随后真实请求仍被服务，证明失败调用没有污染关闭位。
      */
-    const auto unbounded = host.transport->Close(bbt::infra::CloseOptions::Graceful(bbt::coroutine::Deadline::max()));
+    const auto unbounded = host.transport->Shutdown(bbt::coroutine::Deadline::max());
     CHECK(!unbounded && unbounded.error().code == bbt::infra::ErrorCode::InvalidArgument);
-    bbt::infra::CloseOptions unbounded_wait = bbt::infra::CloseOptions::Immediate();
-    unbounded_wait.wait_release = true;
-    const auto unbounded_release = host.transport->Close(unbounded_wait);
-    CHECK(!unbounded_release && unbounded_release.error().code == bbt::infra::ErrorCode::InvalidArgument);
     CHECK(!host.transport->IsClosed());
     CHECK(!host.transport->CloseReason().has_value());
 
@@ -1507,33 +1497,25 @@ void CloseOptions()
     /**
      * 无在途请求：Graceful 在期限内排空成功（不假报 TimedOut）。
      */
-    const auto graceful = host.transport->Close(
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
+    const auto graceful = host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2});
     CHECK(graceful);
     CHECK(host.transport->IsClosed());
     const auto reason = host.transport->CloseReason();
     CHECK(reason.has_value());
 
     /*
-     * 首因固定 + 幂等：再次 Immediate 不覆盖、不失败；wait_release=true 让这次
-     * Close 在同一绝对期限内完成逻辑收尾。
+     * Close 后的 Shutdown 在有限期限内完成逻辑收尾，不改写首因。
      */
-    bbt::infra::CloseOptions immediate_release = bbt::infra::CloseOptions::Immediate();
-    immediate_release.wait_release = true;
-    immediate_release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    CHECK(static_cast<bool>(host.transport->Close(immediate_release)));
+    auto immediate_release = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    CHECK(static_cast<bool>(host.transport->Shutdown(immediate_release)));
     CHECK(host.transport->CloseReason().value().message == reason.value().message);
 
     /**
      * 重复等待只观察逻辑结算，不要求 listener 或 socket 已物理回收。
      */
-    const auto stopped = host.transport->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+    const auto stopped = host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     CHECK(stopped);
-    const auto stopped_again = host.transport->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{1}});
+    const auto stopped_again = host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
 
     /**
      * 幂等：逻辑已结算即返回成功。
@@ -1585,7 +1567,7 @@ int main(int argc, char** argv)
     else if (name == "lifecycle")
         Lifecycle();
     else if (name == "close_options")
-        CloseOptions();
+        CloseAndShutdown();
     else {
         std::fprintf(stderr, "unknown case %s\n", name.c_str());
         return 2;

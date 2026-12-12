@@ -8,31 +8,6 @@
 正常 drain 与 owner 同步 `Close()` 的资源边界、最小消费示例与独立 consumer。
 未交付：远程配置中心/provider 与真实重连、业务 schema 校验、客户端资源热切换（framework 归属）。
 
-### 修订记录（2026-10-01：进程寿命运行时 + 同步 Close）
-
-上游 coroutine 已按**进程寿命运行时**收敛（main HEAD `7bcda3b`；契约修订自 `03430a5`：删除 `Scheduler::Stop()`/restart、
-运行时代际、`CompletionSignal`、`CancellationToken`/`CancellationSource`），infra 关闭契约改为**资源
-owner 主动调用的同步 `Close()`**。本文原「§事件、错误与关闭语义」「§所有权与资源边界」中基于
-`Close(Immediate)`/`WaitClosed`/`CloseStatus`/`CompletionSignal`/强制 `Stop` 的结论**已被取代**（原文保留
-于下方并以本记录 + 改写后的段落标注）。**当前契约**如下（F3 修订：`Watcher` 不再是 `ICoCloseable`——轮询协程的物理停止无法从
-任意调用线程同步兑现，原 `Close()` 在回调内调用时靠提前 `MarkClosed` 伪造物理完成，已修）：
-
-- `Watcher` 提供 `Close(CloseOptions::Immediate(reason)) noexcept`（幂等、任意域、非挂起，只逻辑封口并唤醒睡眠中的
-  轮询协程；首因固定，回调执行期间不阻塞调用者）、`Close(CloseOptions)`（统一控制面：两种模式都
-  封口；`Immediate` 不等已获准回调，`Graceful` 以 50ms 分片等该回调返回，到期 `TimedOut` 且保留
-  封口，不自动升级；回调内 `Close(Graceful)` 自等待在副作用前返回 `InvalidContext`）与
-  `result<void> Close(wait_release=true)(Deadline)`（仅 native 宿主控制域：受管协程/Processer
-  域/回调内立即 `InvalidContext`；未先封口返回 `InvalidArgument`；deadline 到期
-  返回 `TimedOut`，不冒充完成）。`IsClosed()` 只表示逻辑封口，物理退出由 `Close(wait_release=true)`
-  成功证明。`CloseReason()` 返回首个关闭原因。没有同步 `Close()`/`ICoCloseable`/`CloseStatus`。
-- coroutine 运行时**不参与**资源收口；「运行时是否在跑」用 `Scheduler::IsInitialized()`（不再有代际）。
-- 请求等待用 `CoWaiter::WaitWithCallback`（登记 → 一次投递回调 → 挂起），adapter/轮询路径 `Notify`
-  唤醒；结果（事件、错误）放 operation state。
-
-说明：`bbt/infra/config/Watch.hpp` 与 `bbt/infra/config/` 的迁移（`Close(Immediate)`/`WaitClosed` → `Close()`）
-已随 `02567ed` 并入 main，本记录与下方改写描述的是**当前已实现并复验的契约**（复验命令与结果见
-「§有界命令与实测结果」）。
-
 ## 模块与公共面
 
 - 公共头：`bbt/infra/config/{Value,Snapshot,Source,MemorySource,FileSource,Watch}.hpp`，
@@ -88,25 +63,12 @@ Boost 1.90 的 `boost/property_tree/ini_parser.hpp`（`read_ini`）是成熟能�
 - watch 去重键为 `(version, revision)`：二者均未变即重复版本，不通知；失败期间持续失败不重复通知；
   失败后首次成功发 `Recovered` 并重置基准；恢复后的新 `(version, revision)` 再发 `Updated`。
 
-## 事件、错误与关闭语义（修订见「修订记录」）
+## 事件、错误与关闭语义
 
 - 事件：`Initial`（首拍）/`Updated`（版本变化）/`Failed`（携带 `Error`）/`Recovered`。
-- `Close(CloseOptions::Immediate(reason))` 幂等、owner 主动调用、**非挂起逻辑封口**：返回即不再投递消费者（本次拍已读出
-  但尚未投递的事件随之丢弃），不 flush、不重开；首因固定（`CloseReason()`）。`IsClosed()` 只读表示该
-  逻辑封口，**不代表轮询协程已物理退出**——物理事实由 `Close(wait_release=true)` 成功证明。
-- `Close(CloseOptions)` 是统一控制面：`Immediate` 封口后立即返回；`Graceful` 以 50ms 分片等「已获准的
-  当前回调返回」（本 watcher 同一时刻最多一个回调，在轮询协程内联执行），到期只返回 `TimedOut`，
-  封口与在途回调责任都保留，不自动升级。回调内 `Close(Graceful)` 是等待自身，副作用前
-  `InvalidContext`；回调内 `Close(Immediate)`/`Close(Immediate)` 合法。
-- `wait_release=true` 只在 native 宿主域成立：同一 `Close` 内继续等轮询协程真实退出到同一绝对期限；
-  受管 Co 域请求该组合在封口/首因之前返回 `InvalidArgument`（物理凭据只由 native-only 的 `Close(wait_release=true)` 提供）。
-- 封口与回调起点的线性化在同一把锁内完成，但该锁**不跨回调持有**：回调执行期间 `Close(Immediate)` 仍立即
-  返回，设备/业务线程不会被用户回调阻塞（回调不得阻塞仍是契约前置）。
-- `Close(options)（wait_release=true，有限 deadline）` 仅 native 宿主控制域调用：等待轮询协程真实退出（`std::condition_variable`
-  + 退出记号，记号由协程帧独立持有、与 Impl 寿命无关）。受管协程/Processer 域/回调内调用返回
-  `InvalidContext`（等待自身/挂起调度线程）；未先封口返回 `InvalidArgument`；到期返回
-  `TimedOut`，不冒充完成。
-- `~Watcher()` 只 `Close()`：需要排空的宿主先 `Close(wait_release=true)` 再释放句柄。
+- `Close(reason)` 任意线程可调，非阻塞、幂等：立即封口、固定首因并唤醒睡眠中的轮询协程，不等待回调或轮询退出。
+- `Shutdown(deadline, reason)` 支持 native 宿主和受管协程。有限期限、执行域和回调自等待均在副作用前校验；封口后只等待已获准回调交还责任。到期返回 `TimedOut`，不撤回封口。排空中并发 `Close` 返回首因；在 `Close` 之后新发起的 `Shutdown` 仍可限时等待当前回调。
+- 封口与准许回调共用一把锁，锁不跨回调持有。`IsClosed()` 只证明封口；`Shutdown` 也不等待在途 `Read()` 或轮询协程退出。析构仅调用 `Close()`。
 - 关闭落在「本次拍 `Read()` 已完成、事件尚未投递」之间时，**该事件被丢弃**；关闭后不再调用消费者。
   关闭与「刚通过检查、尚未进入回调」的单个事件允许并发（不在回调内持锁，回调不得阻塞）。
 
@@ -121,9 +83,6 @@ coroutine 运行时按进程寿命存在、不再有 `Scheduler::Stop()`；infra
   复制到协程栈上，恢复后也不回访 `Impl` 以外的所有者。
 - 轮询循环只捕获 `weak_ptr<Impl>`，并在 `bbtco_sleep` 挂起前释放每拍的 `shared_ptr<Impl>`：
   挂起期间只剩一个控制块 weak 计数，源随外部句柄释放而析构。
-- 协程退出记号（`LoopExitSignal`）由协程帧与 `Impl` 各持 `shared_ptr`：协程退出时无条件落定，
-  不靠 `weak_ptr` 消失或提前 `MarkClosed` 伪造已退出；`Close(wait_release=true)` 只等这个记号。
-
 前置条件（违反即超出本契约，见 `Watch.hpp` 注释）：`ISource::Read()` 与消费者回调在协程域内联执行，
 必须同步返回、不得挂起（不得调用任何协程等待原语）——循环在本次拍内持有源与回调强引用，
 若在用户代码的挂起点被 `Close()` 收口，栈上强引用不会释放，配置源可能在外部句柄释放后仍被保留；回调不得阻塞。
@@ -174,26 +133,14 @@ TMPDIR=<run-dir> <build>/config-consumer/config_consumer
 - `watch_create_without_running_scheduler`：运行时未初始化 → 创建被拒为 `RuntimeUnavailable`。
 - `watch_initial_dedup_update_memory`：首拍 `Initial`、同版本去重、更新版本投递，消费者只看到
   版本变化。
-- `watch_no_callback_after_close`：`Close()` 返回后轮询协程已退出，回调不再发生，
+- `watch_no_callback_after_close`：`Close()` 封口后不再接纳新回调，
   `IsClosed()` 为真。
 - `watch_close_during_inflight_read_drops_pending_event`：关闭在 `Read()` 内、投递之前发出
   （同拍交错）→ 消费者只收到 `Initial`，待投递更新被丢弃。
 - `watch_failure_recovery_file`：源读取失败不发布伪成功；恢复后继续投递新版本。
-- `watch_close_stops_loop_and_releases_source`：`Close()` 唤醒并等待轮询协程退出 → `IsClosed()`
+- `watch_close_stops_loop_and_releases_source`：`Close()` 唤醒轮询协程但不等待退出 → `IsClosed()`
   → 释放外部句柄后**源随之析构**（测试侧 `TrackedSource` 析构标志为真）。
-- `watch_close_release_requires_finite_deadline`：`wait_release` 无期限 → `InvalidArgument`，不产生副作用。
-- `watch_close_from_callback_then_wait_release`：回调内 `Close(Graceful)` 自等待副作用前 `InvalidContext`；
-  回调内 `Close(Immediate)` 只逻辑封口，外部 `wait_release` 等到协程真实退出。
-- `watch_wait_release_timeout_not_fake_completion`：协程确实未退出时 `wait_release` 到期 `TimedOut`，
-  放行后同一 watcher 成功。
-- `probe_initial_callback_before_watcher_published`：非回归探针，记录首回调与 `Create` 返回的交错形态。
-- `watch_close_options_native_graceful_timeout_keeps_responsibility`：native 域 Graceful 到期只报
-  `TimedOut` 并保留封口与在途责任，责任归零后幂等成功、首因固定。
-- `watch_close_options_co_graceful_does_not_block_workers`：Co 域 Graceful 分片等待不占住 worker，
-  同进程 pulse 协程持续推进。
-- `watch_close_options_self_wait_rejected`：回调内 Graceful 自等待拒绝；Immediate 合法。
-- `watch_close_options_rejects_unbounded_graceful`：Graceful/`wait_release` 必须给有限期限；
-  Co 域 `wait_release` 拒绝；native 域 `wait_release` 成功即物理终态。
+- 关闭用例验证 `Shutdown` 前置校验零副作用、回调自等待拒绝、超时保留回调责任、Co 等待不占 worker、关闭打断及首因固定；另验证 `Shutdown` 不等待在途源读取。
 
 已删除的旧语义用例（不保留旧断言伪装兼容）：`watch_waitclosed_single_waiter_and_drain`、
 `watch_waitclosed_cancelled_mapping`（`WaitClosed`/单等待位/`AlreadyWaiting`/取消令牌已随上游删除）、

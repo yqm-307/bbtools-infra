@@ -23,7 +23,7 @@
 #include <bbt/coroutine/syntax/Async.hpp>
 
 /**
- * 执行域判定 / 50ms 分片 / CloseOptions 校验
+ * 关闭等待的执行域与协程分片
  */
 #include <bbt/infra/detail/CloseWait.hpp>
 
@@ -246,6 +246,7 @@ public:
             m_error = ClosedError();
             return;
         }
+        ++m_state->operation_tasks[m_task];
         ++m_state->inflight;
         m_entered = true;
     }
@@ -255,25 +256,21 @@ public:
         if (!m_entered) {
             return;
         }
-        bool published = false;
-        bool settled = false;
-        bool close_http = false;
+        bool close_http;
+        bool settled;
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
             --m_state->inflight;
-
-            /**
-             * 归零即唤醒 Graceful 等待者：它只等在途责任发布结果，不等物理退役。
-             */
+            auto task = m_state->operation_tasks.find(m_task);
+            if (--task->second == 0) {
+                m_state->operation_tasks.erase(task);
+            }
             settled = m_state->SettledLocked();
             close_http = m_state->BeginHttpCloseLocked();
-            published = m_state->MarkTerminalLocked();
         }
-
-        /**
-         * 锁外关闭专属 HTTP Client；最后一个离开的操作负责启动它，随后再发布终态。
-         */
-        m_state->NotifyClose(settled, published);
+        if (settled) {
+            m_state->NotifyClose();
+        }
         if (close_http) {
             m_state->CompleteHttpClose();
         }
@@ -299,6 +296,7 @@ public:
 
 private:
     std::shared_ptr<State> m_state;
+    const std::uint64_t m_task = bbt::coroutine::GetLocalCoroutineId();
     Error m_error;
     bool m_entered{false};
 };
@@ -564,79 +562,86 @@ bbt_co_async(result<ServiceSnapshot>) Client::HealthyInstances(std::string_view 
     bbt_co_return scope.Deliver(std::move(outcome));
 }
 
-result<void> Client::WaitUntil(
-    const std::shared_ptr<State>& state,
-    bbt::coroutine::Deadline deadline,
-    bool terminal) noexcept
-{
-    const auto satisfied = [&state, terminal] {
-        // clang-format off
-
-        /**
-         * 调用方持 state->mutex。
-         */
-        // clang-format on
-        return terminal ? state->terminal : state->SettledLocked();
-    };
-    const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
-    if (domain == bbt::infra::detail::CloseWaitDomain::Invalid) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "consul: close wait requires coroutine or native host"));
-    }
-    if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-        std::unique_lock<std::mutex> lock(state->mutex);
-        if (!state->idle.wait_until(lock, deadline, satisfied)) {
-            return result<void>::err(MakeError(ErrorCode::TimedOut, "consul: close wait deadline expired"));
-        }
-        return result<void>::ok();
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (satisfied()) {
-            return result<void>::ok();
-        }
-    }
-    auto& signal = terminal ? state->terminal_signal : state->settled_signal;
-    using bbt::coroutine::WaitStatus;
-    switch (signal.Wait({deadline})) {
-    case WaitStatus::Completed:
-        return result<void>::ok();
-    case WaitStatus::TimedOut: {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (satisfied()) {
-            return result<void>::ok();
-        }
-        return result<void>::err(MakeError(ErrorCode::TimedOut, "consul: close wait deadline expired"));
-    }
-    case WaitStatus::Cancelled:
-        return result<void>::err(MakeError(ErrorCode::Cancelled, "consul: close wait cancelled"));
-    case WaitStatus::InvalidContext:
-        return result<void>::err(MakeError(ErrorCode::InvalidContext, "consul: close wait requires coroutine context"));
-    default:
-        return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "consul: close wait unavailable"));
-    }
-}
-
-void Client::_BeginClose(Error reason, bool immediate) noexcept
+result<void> Client::Close(std::optional<Error> reason)
 {
     const auto state = m_state;
-    bool close_http = false;
-    bool settled = false;
+    bool close_http;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (!state->reason) {
-            state->reason = std::move(reason);
+            state->reason = bbt::infra::detail::SettleCloseError(reason, "consul: client closed by owner");
         }
         state->closed.store(true);
-        state->immediate = state->immediate || immediate;
-        settled = state->SettledLocked();
+        state->immediate = true;
         close_http = state->BeginHttpCloseLocked();
     }
-    state->NotifyClose(settled, false);
+    state->NotifyClose();
     if (close_http) {
         state->CompleteHttpClose();
     }
+    return result<void>::ok();
+}
+
+result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+{
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return result<void>::err(InvalidArgument("Shutdown requires a finite deadline"));
+    }
+    using namespace bbt::infra::detail;
+    const auto domain = CurrentCloseWaitDomain();
+    if (domain == CloseWaitDomain::Invalid) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "consul: Shutdown requires coroutine or native host"));
+    }
+    const auto state = m_state;
+    bool already_immediate;
+    bool close_http;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        const auto task = bbt::coroutine::GetLocalCoroutineId();
+        if (task != 0 && state->operation_tasks.count(task) != 0) {
+            return result<void>::err(
+                MakeError(ErrorCode::InvalidContext, "consul: Shutdown would wait on its own operation"));
+        }
+        already_immediate = state->immediate;
+        if (!state->reason) {
+            state->reason = SettleCloseError(reason, "consul: client closed by owner");
+        }
+        state->closed.store(true);
+        close_http = state->BeginHttpCloseLocked();
+    }
+    if (close_http) {
+        state->CompleteHttpClose();
+    }
+    std::unique_lock<std::mutex> lock(state->mutex);
+    for (;;) {
+        if (state->immediate && !already_immediate) {
+            return result<void>::err(*state->reason);
+        }
+        if (state->SettledLocked() && state->http_closed) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return result<void>::err(MakeError(ErrorCode::TimedOut, "consul: Shutdown deadline expired"));
+        }
+        if (domain == CloseWaitDomain::NativeHost) {
+            state->idle.wait_until(lock, deadline);
+        } else {
+            lock.unlock();
+            auto waited = WaitCloseSlice(state->close_signal, NextCloseSlice(deadline));
+            if (!waited) {
+                return result<void>::err(std::move(waited).error());
+            }
+            lock.lock();
+        }
+    }
+    lock.unlock();
+    auto settled = state->http->Shutdown(deadline);
+    lock.lock();
+    if (state->immediate && !already_immediate) {
+        return result<void>::err(*state->reason);
+    }
+    return settled;
 }
 
 std::optional<Error> Client::CloseReason() const noexcept
@@ -644,64 +649,6 @@ std::optional<Error> Client::CloseReason() const noexcept
     const auto state = m_state;
     std::lock_guard<std::mutex> lock(state->mutex);
     return state->reason;
-}
-
-result<void> Client::WaitReleased(const std::shared_ptr<State>& state, bbt::coroutine::Deadline deadline)
-{
-    {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (!state->closed.load()) {
-            return result<void>::err(
-                MakeError(ErrorCode::InvalidArgument, "consul: Close or RequestClose before WaitStopped"));
-        }
-    }
-
-    /* 终态等待：调用方要的是真实回收，须等 terminal 而非仅在途归零。 */
-    auto waited = WaitUntil(state, deadline, true);
-    if (!waited) {
-        return waited;
-    }
-
-    /**
-     * 同一期限内等专属 HTTP Client 的逻辑责任结算；物理回收由网络宿主负责。
-     */
-    return state->http->Shutdown(deadline);
-}
-
-result<void> Client::Close(const CloseOptions& options)
-{
-    auto valid = bbt::infra::detail::ValidateCloseOptions(options);
-    if (!valid) {
-        return valid;
-    }
-    const bool waits = options.mode == CloseMode::Graceful || options.wait_release;
-    if (waits && bbt::infra::detail::CurrentCloseWaitDomain() == bbt::infra::detail::CloseWaitDomain::Invalid) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "consul: Close requires coroutine or native host"));
-    }
-    const auto state = m_state;
-    auto wait_released = [state](bbt::coroutine::Deadline deadline) -> result<void> {
-        return Client::WaitReleased(state, deadline);
-    };
-    _BeginClose(
-        bbt::infra::detail::SettleCloseError(options.reason, "consul: client closed by owner"),
-        options.mode == CloseMode::Immediate);
-    if (options.mode == CloseMode::Immediate) {
-        return bbt::infra::detail::FinishCloseWithRelease(options, wait_released);
-    }
-
-    /**
-     * 非终态等待：等的是已登记操作离开，不是等本对象真实回收。
-     */
-    if (auto drained = WaitUntil(state, options.deadline, false); !drained) {
-        return drained;
-    }
-    return bbt::infra::detail::FinishCloseWithRelease(options, wait_released);
-}
-
-result<void> Client::_WaitReleased(bbt::coroutine::Deadline deadline)
-{
-    return WaitReleased(m_state, deadline);
 }
 
 bool Client::IsClosed() const noexcept

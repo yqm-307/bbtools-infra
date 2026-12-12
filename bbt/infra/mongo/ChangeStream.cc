@@ -2,7 +2,6 @@
 
 #include <utility>
 
-#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/mongo/detail/MongoChangeStreamState.hpp>
 #include <bbt/infra/mongo/detail/MongoRuntime.hpp>
@@ -49,22 +48,10 @@ bbt_co_async(result<ChangeEvent>) ChangeStream::Next(const CallOptions& call)
     bbt_co_return result<ChangeEvent>::ok(std::move(event));
 }
 
-result<void> ChangeStream::Close(const CloseOptions& options)
+result<void> ChangeStream::Close(std::optional<Error>)
 {
-    auto valid = detail::ValidateCloseOptions(options);
-    if (!valid)
-        return valid;
-    if (options.mode != CloseMode::Immediate)
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "mongo change stream supports Immediate close only"));
-    if (options.wait_release && detail::CurrentCloseWaitDomain() == detail::CloseWaitDomain::Invalid)
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "mongo change stream close cannot wait in this context"));
-    const auto runtime = m_runtime;
-    const auto state = m_state;
-    runtime->RequestStreamClose(*state);
-    return detail::FinishCloseWithRelease(
-        options, [runtime, state](auto deadline) { return runtime->WaitStreamReleased(*state, deadline); });
+    m_runtime->RequestStreamClose(*m_state);
+    return result<void>::ok();
 }
 
 bool ChangeStream::IsClosed() const noexcept

@@ -5,12 +5,8 @@
  * 该状态由 shared_ptr 持有，操作可以比公开句柄活得更久：Close 等待期间 Client
  * 析构也不会悬空。并发/关闭不变量与公开契约一致（见 consul/Client.hpp 的
  * Client 契约注释），此处只写实现级约束：
- *   - inflight/http_closed/immediate/terminal/reason 都由 mutex 保护；closed 是
- *     原子封口位，IsClosed 无锁可读；
- *   - 封口后不再接纳操作，在途归零（SettledLocked）即结算；Graceful 此时才封口
- *     专属 HTTP Client，Immediate 可以提前封口它。两者都完成才发布 adapter 终态，
- *     专属 HTTP Client 的物理退役另等；
- *   - 锁内发布谓词，Notify/notify_all 一律锁外执行；
+ *   - 在途登记、首因与关闭模式由 mutex 保护；IsClosed 读原子封口位。
+ *   - Shutdown 保留在途操作，最后一项归还后关闭专属 HTTP Client；Close 可提前关闭它。
  *   - Immediate 后与结果交付共用 mutex：迟到结果只能消费，不能交付成功。
  *
  * 成员一律私有：跨线程不变量不允许按字段组合改动，入口只有 Client 及其嵌套
@@ -27,9 +23,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/coroutine/sync/CoSignal.hpp>
+#include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/infra/consul/Client.hpp>
 #include <bbt/infra/http/Client.hpp>
 
@@ -70,11 +67,6 @@ private:
 
     std::shared_ptr<HealthDeliveryPause> TakeHealthDeliveryPause();
 
-    /**
-     * 终态发布（锁内调用）；返回 true 时由调用方在锁外唤醒。
-     */
-    bool MarkTerminalLocked();
-
     bool SettledLocked() const noexcept { return closed.load() && inflight == 0; }
 
     /**
@@ -83,16 +75,8 @@ private:
      */
     bool BeginHttpCloseLocked();
 
-    /**
-     * 只关闭专属 HTTP Client，不关闭其 source 背后的共享网络执行域；Immediate 可在操作仍在途时进入，
-     * 物理凭据仍须等操作退出和 HTTP 连接真实退役。
-     */
     void CompleteHttpClose() noexcept;
-
-    /**
-     * 锁外唤醒：宿主线程使用 CV，协程分别等责任结算和 adapter 终态。
-     */
-    void NotifyClose(bool settled, bool finished) noexcept;
+    void NotifyClose() noexcept;
 
     const std::shared_ptr<bbt::infra::http::Client> http;
     const Options options;
@@ -104,10 +88,9 @@ private:
 
     std::condition_variable idle;
 
-    bbt::coroutine::sync::CoSignal settled_signal;
-    bbt::coroutine::sync::CoSignal terminal_signal;
+    std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::unordered_map<std::uint64_t, std::size_t> operation_tasks;
     std::size_t inflight{0};
-
     std::atomic<bool> closed{false};
 
     bool http_closed{false};
@@ -115,8 +98,6 @@ private:
     bool immediate{false};
 
     bool http_close_started{false};
-
-    bool terminal{false};
 
     std::optional<Error> reason;
 };

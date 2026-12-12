@@ -45,10 +45,10 @@ public:
 
 ## 4. 关闭与回收
 
-- 组件关闭只处理自己拥有的对象：`Close(CloseOptions)` 的 `mode`/`wait_release`/`deadline` 含义见 [关闭控制面契约](close-options-contract.md)。共享 Engine 不由任何组件关闭。
+- 组件只关闭自己拥有的对象，按[关闭控制面契约](close-options-contract.md)封口或限时排空；不会关闭共享 Engine。
 - 应用 `CoStop` 在 Engine 仍 Running 时收口组件与业务对象。主任务返回后由 host hook 请求 `Close(Immediate)`。
 - `Run` 返回后，宿主检查 `Phase()`。`Stopped` 确认本代物理收口。若仍为 `Closing`，保留本代引擎、报告首因，并由原生宿主按[网络执行域的重试契约](gnet-network-execution.md)调用 `FinalizeNative()`。
-- 组件的物理回收各自独立：HTTP/RPC/Redis/consul 用各自 `Close(wait_release=true)`（`wait_release=true` 时在同一 `Close` 内消费同一绝对期限），Mongo 用 infra 自有 native finalizer；不得把 Engine 的 `Run` 返回当作它们已排空或已回收。Mongo 的 `wait_release=true` 在 Co 域同样成立：Co 调用挂起等该 native finalizer 的完成信号，join 只在 finalizer 线程执行，不在 Co worker 或组件析构中。
+- 网络组件的 `Shutdown(deadline)` 不证明 socket 已释放；网络物理收口由宿主等待 Engine。同理，Engine 停止也不能代替业务排空或 Mongo 的线程收口。`MongoClient::Shutdown(deadline)` 等 native finalizer 完成 worker join；Co 调用者挂起等信号，不在 Co worker 或析构中 join。
 - `Run` 提前失败、主任务异常、hook 失败都保留首因与 owner；同一次停止不换模式、不续预算、不自动重试；下一次显式关闭才可给新的绝对期限。
 
 ## 5. 单 Engine 可行性核对结论

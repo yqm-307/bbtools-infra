@@ -49,9 +49,14 @@ result<std::shared_ptr<Database>> MongoClient::GetDatabase(std::string name)
         std::shared_ptr<Database>(new Database(shared_from_this(), std::move(name))));
 }
 
-result<void> MongoClient::Close(const CloseOptions& options)
+result<void> MongoClient::Close(std::optional<Error> reason)
 {
-    return m_runtime->Close(options);
+    return m_runtime->Close(std::move(reason));
+}
+
+result<void> MongoClient::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+{
+    return m_runtime->Shutdown(deadline, std::move(reason));
 }
 
 bool MongoClient::IsClosed() const noexcept

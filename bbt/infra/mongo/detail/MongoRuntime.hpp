@@ -50,7 +50,6 @@
 
 #include <bbt/coroutine/syntax/Async.hpp>
 
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/mongo/Collection.hpp>
 #include <bbt/infra/mongo/Session.hpp>
@@ -124,7 +123,6 @@ public:
         std::size_t batch_size,
         const CallOptions& options);
     void RequestCursorClose(MongoCursorState& cursor) noexcept;
-    result<void> WaitCursorReleased(const MongoCursorState& cursor, bbt::coroutine::Deadline deadline);
 
     /**
      * Session / change stream 与 Cursor 同模型：创建 op 无亲和（任一 worker
@@ -146,18 +144,9 @@ public:
         const CallOptions& call);
     void RequestSessionClose(MongoSessionState& session) noexcept;
     void RequestStreamClose(MongoChangeStreamState& stream) noexcept;
-    result<void> WaitSessionReleased(const MongoSessionState& session, bbt::coroutine::Deadline deadline);
-    result<void> WaitStreamReleased(const MongoChangeStreamState& stream, bbt::coroutine::Deadline deadline);
 
-    /**
-     * 唯一公开关闭入口：校验 → 封口 + 首因 + 唤醒全部挂起业务等待者（未派发 op
-     * 立即落定 Closed，已进入 driver 的调用先拿到逻辑终态，迟到结果只消费不交付）。
-     * `Immediate` 只完成逻辑封口；`wait_release=true` 时追加等待真实物理回收
-     * （worker 退出 + `JoinWorkers()` + lease 归还，由唯一 finalizer 在 native 线程完成）。
-     * 受管协程按 50ms 分片挂起等待，native 宿主域有界等待；join 永不在调用线程执行。
-     * Mongo owner 不提供独立的优雅排空阶段，避免调用方维护第二套关闭状态。
-     */
-    result<void> Close(const CloseOptions& options);
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * 首个关闭原因；封口前为空，封口后固定。

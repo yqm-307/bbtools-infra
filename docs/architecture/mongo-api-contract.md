@@ -65,7 +65,7 @@ MongoClient
 - 线程 ID、线程同步原语和 driver 回调。
 - 只服务测试的观测钩子。
 
-公开句柄的析构只触发逻辑封口。需要物理回收的对象（`MongoClient`、`Cursor`、`Session`、`ChangeStream`）由 `Close(CloseOptions)` 表达，遵守本仓统一 Close 契约；`Collection` 句柄只提供不等待 owner 的 `Close()` 逻辑封口。句柄析构不在调用线程 join worker，也不等待 driver 阻塞调用。
+公开句柄的析构只触发逻辑封口，不 join worker 或等待 driver。`MongoClient::Shutdown(deadline, reason)` 另限时等待自有 native worker 退出、由 native finalizer join 并归还 lease。`Cursor`、`Session`、`ChangeStream` 的 `Close(reason)` 只封口并异步请求所属 worker 释放资源；`Collection::Close()` 只封自己的入口。
 
 ## 公共值类型
 
@@ -299,7 +299,7 @@ public:
 - `NextBatch` 通过 `exhausted` 标记耗尽；最后一批可以非空。耗尽后继续读返回空 batch 或 `std::nullopt`。`Next` 和 `NextBatch` 推进同一个位置。
 - `FindOptions` 设置 limit、skip、sort 和 projection。`AggregateOptions` 持有有序 BSON stage 序列和服务端 batch size；`CursorOptions::batch_size` 限制单次 `NextBatch` 返回的文档数。
 - driver getMore 不能被强杀。若读取因取消或 deadline 结束，游标封口，防止后续读取跳过已被 driver 消费但未交付的文档。
-- `Close` 幂等封口；封口后新读取返回 `Closed`。默认立即请求固定 worker 释放 cursor 和 lease；`wait_release=true` 使用同一绝对期限等待实际释放。Cursor 只接受 `CloseMode::Immediate`，`Graceful` 返回 `InvalidArgument`。
+- `Close(reason)` 幂等封口，封口后新读取返回 `Closed`。固定 worker 异步释放 cursor 和 lease；调用不等待释放。
 - Cursor 析构只请求释放，不在析构线程等待 worker。耗尽和 client Close 也在固定 worker 上收口。
 
 ### 异步遍历与 range-for
