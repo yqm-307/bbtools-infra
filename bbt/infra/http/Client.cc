@@ -512,22 +512,23 @@ result<PreparedRequest> Client::State::BuildRequest(
         return result<PreparedRequest>::err(std::move(parsed.error()));
     }
 
-    /**
-     * headers merge：client 打底，同名（不区分大小写）请求级覆盖。
-     */
-    Headers headers = state.options.headers;
-    for (const auto& header : options.headers) {
-        bool replaced = false;
-        for (auto& existing : headers) {
-            if (EqualsNoCase(existing.first, header.first)) {
-                existing.second = header.second;
-                replaced = true;
+    /* headers merge：client 打底，同名（不区分大小写）请求级覆盖；保留同一请求内的重复键。 */
+    Headers headers;
+    headers.reserve(state.options.headers.size() + options.headers.size());
+    for (const auto& base_header : state.options.headers) {
+        bool overridden = false;
+        for (const auto& req_header : options.headers) {
+            if (EqualsNoCase(base_header.first, req_header.first)) {
+                overridden = true;
                 break;
             }
         }
-        if (!replaced) {
-            headers.emplace_back(header.first, header.second);
+        if (!overridden) {
+            headers.emplace_back(base_header);
         }
+    }
+    for (const auto& req_header : options.headers) {
+        headers.emplace_back(req_header);
     }
     bool has_host = false;
     for (const auto& header : headers) {

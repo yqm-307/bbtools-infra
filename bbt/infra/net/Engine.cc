@@ -192,12 +192,13 @@ Engine::TcpResult Engine::_Dial(
         return result;
     }
 
+    const auto impl = m_impl;
     std::shared_ptr<ConnectOp> op;
-    if (const auto error = m_impl->StartConnect(address, op, true, std::move(reservation))) {
+    if (const auto error = impl->StartConnect(address, op, true, std::move(reservation))) {
         result.error = error;
         return result;
     }
-    m_impl->InvokeHook(HookPoint::AfterDialSubmitBeforeAttach);
+    impl->InvokeHook(HookPoint::AfterDialSubmitBeforeAttach);
     std::shared_ptr<Connection> conn;
     result.error = op->Wait(conn, options);
     if (!result.error) {

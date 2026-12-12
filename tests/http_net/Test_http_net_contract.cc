@@ -1028,6 +1028,54 @@ void ImmediateDuringDial()
     host.Finish();
 }
 
+/**
+ * 重复请求头保持（A8）：同一次请求内重复键与覆盖默认头后的多值头都必须原样上链，
+ * 既不在 Client 合并阶段互相覆盖，也不在 Http11 序列化阶段用 set 覆写。
+ */
+void DuplicateRequestHeaders()
+{
+    Watchdog watchdog;
+    HttpPeer peer;
+    Host host;
+    auto client_options = ClientOptionsFor(peer, {});
+    client_options.headers.emplace_back("X-Override", "def");
+    auto created = http::Client::Create(host.source, client_options);
+    CHECK(created);
+    auto client = std::move(created).value();
+
+    auto response = host.Call([&] {
+        http::RequestOptions options;
+        options.headers = {
+            {"X-Multi", "v1"},
+            {"X-Multi", "v2"},
+            {"x-override", "r1"},
+            {"X-Override", "r2"},
+        };
+        return bbt_co_await client->Get("/dup", options, Until());
+    });
+    CHECK(response);
+    CHECK(response.value().status_code == 200);
+
+    const auto requests = peer.requests();
+    CHECK(requests.size() == 1);
+    std::vector<std::string> multi_values;
+    std::vector<std::string> override_values;
+    for (const auto& [name, value] : requests[0].headers) {
+        if (EqualsIgnoreCase(name, "X-Multi")) {
+            multi_values.push_back(value);
+        } else if (EqualsIgnoreCase(name, "X-Override")) {
+            override_values.push_back(value);
+        }
+    }
+    CHECK(HasHeader(requests[0].headers, "X-Default", "d1"));
+    CHECK(multi_values == std::vector<std::string>({"v1", "v2"}));
+    CHECK(override_values == std::vector<std::string>({"r1", "r2"}));
+
+    CHECK(host.Call([&] { return client->Close(bbt::infra::CloseOptions::Graceful(Until().deadline)); }));
+    peer.Stop();
+    host.Finish();
+}
+
 int Run(int argc, char** argv)
 {
     Watchdog watchdog;
@@ -1077,6 +1125,8 @@ int Run(int argc, char** argv)
             KeepaliveExpiry();
         } else if (test_case == "omitted_call_options") {
             OmittedCallOptionsDeadline();
+        } else if (test_case == "duplicate_request_headers") {
+            DuplicateRequestHeaders();
         } else {
             CHECK(false);
         }

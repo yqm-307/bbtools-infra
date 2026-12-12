@@ -7,6 +7,7 @@
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/LoadBalancing.hpp>
 #include <bbt/infra/net/Options.hpp>
+#include <bbt/infra/net/PhysicalDial.hpp>
 
 /**
  * detail 内部件仅测试同仓引用，不构成公开 API。
@@ -1360,11 +1361,26 @@ static void TestOptionsKeepalive()
     }
 }
 
+static void TestPhysicalDialReservationSelfMove()
+{
+    PhysicalDialBudget budget;
+    CHECK(budget.Empty());
+    {
+        auto reservation = budget.Reserve();
+        CHECK(!budget.Empty());
+        auto* self = &reservation;
+        reservation = std::move(*self);
+        CHECK(!budget.Empty());
+    }
+    CHECK(budget.Empty());
+}
+
 static void TestOptions()
 {
     TestOptionsDefaultsAndLoops();
     TestOptionsResourceBounds();
     TestOptionsKeepalive();
+    TestPhysicalDialReservationSelfMove();
 }
 
 /**
