@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-12",
+  "commit": "d8754bd7744088d01c08070e0e3e20bb5c13da0b",
+  "base": "e8b8dcd1f806abbc7e8b792cd11e17d1219c6e83",
+  "result": "pass",
+  "reviewer": "independent-reviewer (run_id: 480e88a0-f352-4c73-a78c-ad382cb24d40)",
+  "summary": "独立只读复审 PASS（0 P0/P1/P2/P3）：覆盖 e8b8dcd..d8754bd 的 third-party/bbtools-pub 升级至 a5b92e0、AGENTS.md 统一审查真源入口、.config/lint.toml 试点启用 4 条变更行级规则及精确豁免、docs/conventions.md §9 口径同步。首轮发现的 1 P1（.clang-format 导致 97/390 存量文件与整文件 format hook 冲突）、2 P2（examples/* 豁免过宽与口径一致）与 1 P3 全部闭环；全仓 check_format.sh 390/390 OK、check_docs.py 与 lint.yml 覆盖断言均通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "首轮 1 P1 / 2 P2 / 1 P3 全部闭环，定向复审 PASS（0 问题）",
+      "evidence": {
+        "reviewer": "independent-reviewer (480e88a0-f352-4c73-a78c-ad382cb24d40)",
+        "scope": "e8b8dcd1f806abbc7e8b792cd11e17d1219c6e83..d8754bd7744088d01c08070e0e3e20bb5c13da0b (third-party/bbtools-pub, AGENTS.md, .config/lint.toml, docs/conventions.md)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

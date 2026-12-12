@@ -16,7 +16,7 @@
 
 新 clone / worktree 先运行 `git submodule update --init --recursive`。优先级：**用户最新明确指令 > 本文与本仓 `docs/` > `third-party/bbtools-pub`**（冲突时以本仓为准并在交付中报告差异；单仓特例写回本仓）。
 
-- **家族公共真源**：根路由 `third-party/bbtools-pub/README.md`；协作、主干可逆边界、提交规范、自驱独立审查与仓库卫生见 `third-party/bbtools-pub/docs/collaboration.md`；家族 C++ 约定见 `third-party/bbtools-pub/docs/cpp/`。
+- **家族公共真源**：根路由 `third-party/bbtools-pub/README.md`；协作、主干可逆边界、提交规范、自驱独立审查与仓库卫生见 `third-party/bbtools-pub/docs/collaboration.md`；唯一代码审查规则见 `third-party/bbtools-pub/docs/review.md`（变更候选预筛见 `third-party/bbtools-pub/tools/lint/review_prep.py`）；家族 C++ 约定见 `third-party/bbtools-pub/docs/cpp/`。
 
 | 任务 | 本仓真源 |
 |---|---|
