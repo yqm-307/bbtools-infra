@@ -233,16 +233,10 @@ void SessionAndStream(
             std::cout << "mongo_client_example: transaction committed id=" << id << ":txn\n";
         } catch (const std::exception&) {
             bbt_co_await session->AbortTransaction(Budget(5000));
-            bbt::infra::CloseOptions release{};
-            release.wait_release = true;
-            release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-            (void)session->Close(release);
+            (void)session->Close();
             throw;
         }
-        bbt::infra::CloseOptions release{};
-        release.wait_release = true;
-        release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        RequireOk(session->Close(release), "Session::Close");
+        RequireOk(session->Close(), "Session::Close");
     }
 
     /*

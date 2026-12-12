@@ -256,10 +256,10 @@ mongo::MongoClientOptions MakeRtCfg(std::size_t workers = 2, std::size_t queue =
     return cfg;
 }
 
-/**
- * Close(Immediate) 等待在途 driver 调用物理落定的预算：须覆盖不可达地址的
+/*
+ * Shutdown 等待在途 driver 调用物理落定的预算：须覆盖不可达地址的
  * server selection 上限并留出调度抖动余量。与 server selection 超时同值时
- * 两者零余量竞态——driver 落定略晚于名义超时，Close 就超时（负载下偶发）。
+ * 两者零余量竞态——driver 落定略晚于名义超时，Shutdown 就超时。
  */
 constexpr auto kInflightCloseBudget = std::chrono::seconds{20};
 
@@ -290,10 +290,8 @@ std::shared_ptr<mongo_detail::MongoRuntime> RuntimeOf(const std::shared_ptr<mong
 
 void CloseClientDrained(const std::shared_ptr<mongo::MongoClient>& client)
 {
-    CloseOptions options;
-    options.wait_release = true;
-    options.deadline = std::chrono::steady_clock::now() + kInflightCloseBudget;
-    BOOST_REQUIRE(client->Close(options));
+    const auto options = std::chrono::steady_clock::now() + kInflightCloseBudget;
+    BOOST_REQUIRE(client->Shutdown(options));
     BOOST_CHECK(client->IsClosed());
 }
 
@@ -305,9 +303,7 @@ void CloseOwnerAndDrain(
     const std::shared_ptr<mongo::MongoClient>& db,
     const std::shared_ptr<mongo_detail::MongoRuntime>& rt)
 {
-    BOOST_REQUIRE(db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_REQUIRE(db->IsClosed());
 #ifdef BBT_INFRA_STRINGENT_DEBUG
     BOOST_CHECK_EQUAL(rt->RunningDriverCallsForTest(), 0);
@@ -485,7 +481,7 @@ BOOST_AUTO_TEST_CASE(t_setup_scheduler)
  * Co worker。两 worker 进程里的 pulse 推进不能排除「Close 阻塞了另一个 worker」
  * 的解释，故本用例只在单 worker 独立进程中执行；普通 mongo.unit 运行跳过。
  */
-BOOST_AUTO_TEST_CASE(t_owner_close_single_worker_wait_release)
+BOOST_AUTO_TEST_CASE(t_owner_shutdown_single_worker)
 {
     auto* cfg = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
     if (cfg->m_cfg_static_thread_num != 1) {
@@ -545,13 +541,10 @@ BOOST_AUTO_TEST_CASE(t_owner_close_single_worker_wait_release)
     std::atomic<long long> close_ms{0};
     bool close_task = false;
     bbtco_noexcept(&close_task) [&]() {
-        CloseOptions options;
-        options.mode = CloseMode::Immediate;
-        options.wait_release = true;
-        options.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{8000};
+        const auto options = std::chrono::steady_clock::now() + std::chrono::milliseconds{8000};
         const auto begin = std::chrono::steady_clock::now();
         in_wait.store(true, std::memory_order_release);
-        closed.emplace(db->Close(options));
+        closed.emplace(db->Shutdown(options));
         close_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
         close_returned.store(true, std::memory_order_release);
@@ -938,10 +931,8 @@ BOOST_AUTO_TEST_CASE(t_client_start_close_publish_pairing)
             start_returned.store(true, std::memory_order_release);
         });
         std::thread closer([&] {
-            CloseOptions options;
-            options.wait_release = true;
-            options.deadline = std::chrono::steady_clock::now() + kInflightCloseBudget;
-            closed.emplace(cli->Close(options));
+            const auto options = std::chrono::steady_clock::now() + kInflightCloseBudget;
+            closed.emplace(cli->Shutdown(options));
         });
         starter.join();
         closer.join();
@@ -1036,7 +1027,7 @@ BOOST_AUTO_TEST_CASE(t_worker_spawn_failure_finalizes)
         /**
          * 收口幂等：重复 Close 不重复 join/reset，终态不回退。
          */
-        (void)rt->Close(CloseOptions::Immediate());
+        (void)rt->Close();
         BOOST_CHECK(rt->IsClosed());
         BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
 
@@ -1051,10 +1042,8 @@ BOOST_AUTO_TEST_CASE(t_worker_spawn_failure_finalizes)
     /**
      * 释放预热 lease：同一 finalizer 收口，线程回基线。
      */
-    CloseOptions warm_release = CloseOptions::Immediate();
-    warm_release.wait_release = true;
-    warm_release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    BOOST_REQUIRE(warm->Close(warm_release));
+    const auto warm_release = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    BOOST_REQUIRE(warm->Shutdown(warm_release));
     BOOST_CHECK(warm->IsClosed());
     BOOST_CHECK(WaitUntil([&] { return ThreadCount() <= base_threads; }, 5000));
 }
@@ -1095,19 +1084,16 @@ BOOST_AUTO_TEST_CASE(t_finalizer_spawn_failure_bounded)
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
     BOOST_CHECK_EQUAL(probe.use_count(), 1);
 
-    /**
+    /*
      * Co worker 上关闭：无 finalizer 上下文时封口线程同步完成幂等收口（无 worker
-     * 可 join），wait_release 仍按同一 deadline 有界返回成功。
+     * 可 join），shutdown 仍按同一 deadline 有界返回成功。
      */
     std::optional<result<void>> closed;
     std::atomic_bool closed_ready{false};
     bool close_task = false;
     bbtco_noexcept(&close_task) [&]() {
-        CloseOptions options;
-        options.mode = CloseMode::Immediate;
-        options.wait_release = true;
-        options.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{300};
-        closed.emplace(rt->Close(options));
+        const auto options = std::chrono::steady_clock::now() + std::chrono::milliseconds{300};
+        closed.emplace(rt->Shutdown(options));
         closed_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(close_task);
@@ -1121,14 +1107,9 @@ BOOST_AUTO_TEST_CASE(t_finalizer_spawn_failure_bounded)
     /**
      * 物理凭据仍可兑现；重复关闭幂等。
      */
-    auto stopped = rt->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{1000}});
+    auto stopped = rt->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{1000});
     BOOST_REQUIRE(stopped);
-    (void)rt->Close(CloseOptions::Immediate());
+    (void)rt->Close();
     BOOST_CHECK(rt->IsClosed());
 
     /**
@@ -1176,9 +1157,7 @@ OwnerHandle NewHandle(const mongo::MongoClientOptions& cfg, const char* coll_nam
 void CloseOwner(OwnerHandle& oh)
 {
     (void)oh.coll->Close();
-    BOOST_REQUIRE(oh.db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(oh.db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_REQUIRE(oh.db->IsClosed());
     BOOST_CHECK_EQUAL(oh.rt->LiveWorkersForTest(), 0);
 }
@@ -1563,9 +1542,7 @@ BOOST_AUTO_TEST_CASE(t_dp_queue_overloaded)
      * 收尾：Close 后在途 op 落定，worker 全退。
      */
     (void)oh.coll->Close();
-    BOOST_REQUIRE(oh.db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + kInflightCloseBudget}));
+    BOOST_REQUIRE(oh.db->Shutdown(std::chrono::steady_clock::now() + kInflightCloseBudget));
     BOOST_REQUIRE(WaitUntil([&] { return done.load() == 4; }, 30000));
     BOOST_REQUIRE(oh.db->IsClosed());
     BOOST_CHECK_EQUAL(oh.rt->LiveWorkersForTest(), 0);
@@ -1628,9 +1605,7 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
     BOOST_CHECK(sib->error().code == ErrorCode::Unavailable);
 
     (void)c2->Close();
-    BOOST_REQUIRE(db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_REQUIRE(WaitUntil([&] { return h1_done.load(); }, 30000));
     BOOST_REQUIRE(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -1692,9 +1667,7 @@ BOOST_AUTO_TEST_CASE(t_dp_owner_close_drains_inflight)
     BOOST_REQUIRE(queued_task);
     BOOST_REQUIRE(WaitUntil([&] { return rt->QueuedOpsForTest() == 1; }, 10000));
 
-    BOOST_REQUIRE(db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{20}}));
+    BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{20}));
     BOOST_REQUIRE(WaitUntil([&] { return queued_ready.load(std::memory_order_acquire); }, 30000));
     BOOST_REQUIRE(!*queued_out);
     BOOST_CHECK(queued_out->error().code == ErrorCode::Closed);
@@ -1727,18 +1700,18 @@ BOOST_AUTO_TEST_CASE(t_dp_owner_close_drains_inflight)
 }
 
 /**
- * CloseOptions 分层关闭（T5/D10 adapters）
+ * Mongo owner 的封口与线程收口
  *
  * 三条终态在本节点分别取证：
  * - 逻辑封口：Close 后新命令 Closed、IsClosed()/CloseReason() 可读；
- * - 物理回收：Close(wait_release=true) 等 worker 全退 + join + lease 归还后才 IsClosed()。
+ * - 物理回收：Shutdown(deadline) 等 worker 全退 + join + lease 归还后才 IsClosed()。
  * 关键不变量：Immediate 不把「driver 还在原生 worker 上跑」当成已物理收口，
  * 也绝不用有界窗口冒充物理释放；Co 域不得做 pthread join。
  *
  * 本组用例自足启动运行时：既可在整件顺序执行时复用 t_setup_scheduler，
  * 也可被 `--run_test` 单独选中（不依赖用例顺序）。
  */
-static void EnsureCloseOptionsRuntime()
+static void EnsureCloseRuntime()
 {
     if (g_scheduler->IsInitialized())
         return;
@@ -1748,26 +1721,24 @@ static void EnsureCloseOptionsRuntime()
     g_scheduler->Start(SCHE_START_OPT_SCHE_THREAD);
 }
 
-BOOST_AUTO_TEST_CASE(t_owner_rejects_graceful_close_without_side_effect)
+BOOST_AUTO_TEST_CASE(t_owner_rejects_unbounded_shutdown)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     auto db = NewOwner(MakeRtCfg(1, 2, 1500));
-    auto before = db->Close(CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{1}));
+    auto before = db->Shutdown(Deadline::max());
     BOOST_REQUIRE(!before);
     BOOST_CHECK(before.error().code == ErrorCode::InvalidArgument);
     BOOST_CHECK(!db->IsClosed());
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    CloseOptions release = CloseOptions::Immediate();
-    release.wait_release = true;
-    release.deadline = deadline;
-    BOOST_REQUIRE(db->Close(release));
+    const auto release = deadline;
+    BOOST_REQUIRE(db->Shutdown(release));
     BOOST_CHECK(db->IsClosed());
 }
 
 BOOST_AUTO_TEST_CASE(t_owner_close_waits_for_claimed_outcome_publication)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     auto db = NewOwner(MakeRtCfg(1, 4, 1500));
     auto rt = RuntimeOf(db);
     auto op = std::make_shared<mongo_detail::MongoOp>(
@@ -1784,12 +1755,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_waits_for_claimed_outcome_publication)
     mongo_detail::MongoOpPublicationTest::SetDone(*op);
     op->MaybeUnregister();
 
-    auto first_close = db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{50}});
+    auto first_close = db->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{50});
     BOOST_REQUIRE(!first_close);
     BOOST_CHECK(first_close.error().code == ErrorCode::TimedOut);
     BOOST_CHECK(!mongo_detail::MongoOpPublicationTest::HasOutcome(*op));
@@ -1802,9 +1768,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_waits_for_claimed_outcome_publication)
     mongo_detail::MongoOpPublicationTest::Publish(*op);
     BOOST_CHECK(mongo_detail::MongoOpPublicationTest::HasSuccessfulOutcome(*op));
     BOOST_CHECK(op->IsPublished());
-    BOOST_REQUIRE(db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     BOOST_CHECK(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->QueuedOpsForTest(), 0);
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -1812,7 +1776,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_waits_for_claimed_outcome_publication)
 
 BOOST_AUTO_TEST_CASE(t_owner_close_immediate_keeps_driver_thread)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     BOOST_REQUIRE(g_scheduler->IsInitialized());
     auto db = NewOwner(MakeRtCfg(1, 4, 1500));
     auto rt = RuntimeOf(db);
@@ -1836,7 +1800,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_immediate_keeps_driver_thread)
      * Immediate 从 native 宿主调用：只封口，不等 driver。
      */
     const auto begin = std::chrono::steady_clock::now();
-    auto immediate = db->Close(CloseOptions::Immediate());
+    auto immediate = db->Close();
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
     BOOST_REQUIRE(immediate);
@@ -1863,12 +1827,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_immediate_keeps_driver_thread)
     BOOST_REQUIRE(!*out);
     BOOST_CHECK(out->error().code == ErrorCode::Closed);
 
-    auto stopped = db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{8000}});
+    auto stopped = db->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{8000});
     BOOST_REQUIRE(stopped);
     BOOST_CHECK(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -1876,19 +1835,18 @@ BOOST_AUTO_TEST_CASE(t_owner_close_immediate_keeps_driver_thread)
 
 BOOST_AUTO_TEST_CASE(t_owner_wait_stopped_preconditions)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     BOOST_REQUIRE(g_scheduler->IsInitialized());
     auto db = NewOwner(MakeRtCfg(1, 2, 1500));
 
     /**
      * 未封口：没有可等的物理事实。
      */
-    auto early = db->Close(
-        bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, bbt::coroutine::Deadline::max()});
+    auto early = db->Shutdown(bbt::coroutine::Deadline::max());
     BOOST_CHECK(!early);
     BOOST_CHECK(early.error().code == ErrorCode::InvalidArgument);
 
-    (void)db->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Closed, "test: owner request close")));
+    (void)db->Close(MakeError(ErrorCode::Closed, "test: owner request close"));
 
     /**
      * join 会阻塞宿主线程：协程域调用必须被拒绝，而不是把 worker 一起挂住。
@@ -1897,24 +1855,14 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_stopped_preconditions)
     std::atomic_bool from_co_ready{false};
     bool succ = false;
     bbtco_noexcept(&succ) [&]() {
-        from_co.emplace(db->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::milliseconds{1000}}));
+        from_co.emplace(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{1000}));
         from_co_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(succ);
     BOOST_REQUIRE(WaitUntil([&] { return from_co_ready.load(std::memory_order_acquire); }, 10000));
     BOOST_REQUIRE(*from_co);
 
-    auto stopped = db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{8000}});
+    auto stopped = db->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{8000});
     BOOST_REQUIRE(stopped);
     BOOST_CHECK(db->IsClosed());
 }
@@ -1925,9 +1873,9 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_stopped_preconditions)
  */
 enum class CloseWaitWindow { kNotStarted, kInFlight, kReturned };
 
-BOOST_AUTO_TEST_CASE(t_owner_wait_release_co_suspends_until_physical)
+BOOST_AUTO_TEST_CASE(t_owner_shutdown_co_suspends_until_physical)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     BOOST_REQUIRE(g_scheduler->IsInitialized());
 
     /**
@@ -1936,7 +1884,7 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_release_co_suspends_until_physical)
      */
     auto db = NewOwner(MakeRtCfg(1, 4, 1500));
     auto rt = RuntimeOf(db);
-    auto h = GetCollection(db, "bbt_ut", "wait_release_co");
+    auto h = GetCollection(db, "bbt_ut", "shutdown_co");
     BOOST_REQUIRE(h);
     auto coll = h.value();
 
@@ -1976,13 +1924,10 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_release_co_suspends_until_physical)
     std::atomic<long long> close_ms{0};
     bool close_task = false;
     bbtco_noexcept(&close_task) [&]() {
-        CloseOptions options;
-        options.mode = CloseMode::Immediate;
-        options.wait_release = true;
-        options.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{8000};
+        const auto options = std::chrono::steady_clock::now() + std::chrono::milliseconds{8000};
         const auto begin = std::chrono::steady_clock::now();
         window.store(CloseWaitWindow::kInFlight, std::memory_order_release);
-        closed.emplace(db->Close(options));
+        closed.emplace(db->Shutdown(options));
         close_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
         window.store(CloseWaitWindow::kReturned, std::memory_order_release);
@@ -2023,13 +1968,13 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_release_co_suspends_until_physical)
     BOOST_CHECK(out->error().code == ErrorCode::Closed);
 }
 
-BOOST_AUTO_TEST_CASE(t_owner_wait_release_timeout_keeps_worker)
+BOOST_AUTO_TEST_CASE(t_owner_shutdown_timeout_keeps_worker)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     BOOST_REQUIRE(g_scheduler->IsInitialized());
     auto db = NewOwner(MakeRtCfg(1, 4, 1500));
     auto rt = RuntimeOf(db);
-    auto h = GetCollection(db, "bbt_ut", "wait_release_timeout");
+    auto h = GetCollection(db, "bbt_ut", "shutdown_timeout");
     BOOST_REQUIRE(h);
     auto coll = h.value();
 
@@ -2052,11 +1997,8 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_release_timeout_keeps_worker)
     std::atomic_bool closed_ready{false};
     bool close_task = false;
     bbtco_noexcept(&close_task) [&]() {
-        CloseOptions options;
-        options.mode = CloseMode::Immediate;
-        options.wait_release = true;
-        options.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{300};
-        closed.emplace(db->Close(options));
+        const auto options = std::chrono::steady_clock::now() + std::chrono::milliseconds{300};
+        closed.emplace(db->Shutdown(options));
         closed_ready.store(true, std::memory_order_release);
     };
     BOOST_REQUIRE(close_task);
@@ -2074,12 +2016,7 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_release_timeout_keeps_worker)
     /**
      * 同一份责任由 native 物理凭据继续兑现，超时不改写关闭模式。
      */
-    auto stopped = db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{8000}});
+    auto stopped = db->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{8000});
     BOOST_REQUIRE(stopped);
     BOOST_CHECK(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -2090,31 +2027,20 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_release_timeout_keeps_worker)
 
 BOOST_AUTO_TEST_CASE(t_owner_close_options_rejected_without_side_effects)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     BOOST_REQUIRE(g_scheduler->IsInitialized());
     auto db = NewOwner(MakeRtCfg(1, 4, 1500));
     auto rt = RuntimeOf(db);
 
-    /**
-     * 无期限 wait_release（Immediate + Deadline::max()）：值校验先于封口——
+    /*
+     * 无限期限 Shutdown（Deadline::max()）：值校验先于封口——
      * 不得置位关闭位、首因或 io 域，也不得置位组件层接纳门禁。
      */
-    CloseOptions unbounded;
-    unbounded.mode = CloseMode::Immediate;
-    unbounded.wait_release = true;
-    auto no_release = db->Close(unbounded);
+    const auto unbounded = bbt::coroutine::Deadline::max();
+    auto no_release = db->Shutdown(unbounded);
     BOOST_REQUIRE(!no_release);
     BOOST_CHECK(no_release.error().code == ErrorCode::InvalidArgument);
     BOOST_CHECK(!db->IsClosed());
-    BOOST_CHECK(!rt->IoDeadForTest());
-    BOOST_CHECK(!db->CloseReason().has_value());
-
-    /**
-     * 无期限 Graceful：同一拒绝路径，同样零副作用。
-     */
-    auto no_graceful = db->Close(CloseOptions::Graceful(Deadline::max()));
-    BOOST_REQUIRE(!no_graceful);
-    BOOST_CHECK(no_graceful.error().code == ErrorCode::InvalidArgument);
     BOOST_CHECK(!rt->IoDeadForTest());
     BOOST_CHECK(!db->CloseReason().has_value());
 
@@ -2125,19 +2051,14 @@ BOOST_AUTO_TEST_CASE(t_owner_close_options_rejected_without_side_effects)
     BOOST_REQUIRE(still);
 
     /**
-     * 合法 Immediate 仍然封口并交后台 finalizer；物理凭据由 wait_release 兑现。
+     * 合法 Immediate 仍然封口并交后台 finalizer；物理凭据由 shutdown 兑现。
      */
-    BOOST_REQUIRE(db->Close(CloseOptions::Immediate()));
+    BOOST_REQUIRE(db->Close());
     BOOST_CHECK(db->CloseReason().has_value());
     auto late = GetCollection(db, "bbt_ut", "late");
     BOOST_CHECK(!late);
     BOOST_CHECK(late.error().code == ErrorCode::Closed);
-    auto stopped = db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{8000}});
+    auto stopped = db->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{8000});
     BOOST_REQUIRE(stopped);
     BOOST_CHECK(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -2145,7 +2066,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_options_rejected_without_side_effects)
 
 BOOST_AUTO_TEST_CASE(t_owner_immediate_close_in_coroutine_no_join)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     BOOST_REQUIRE(g_scheduler->IsInitialized());
     auto db = NewOwner(MakeRtCfg(1, 4, 1500));
     auto rt = RuntimeOf(db);
@@ -2231,7 +2152,7 @@ BOOST_AUTO_TEST_CASE(t_owner_immediate_close_in_coroutine_no_join)
  */
 BOOST_AUTO_TEST_CASE(t_owner_runtime_last_ref_reclaimed)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     BOOST_REQUIRE(g_scheduler->IsInitialized());
 
     /**
@@ -2323,7 +2244,7 @@ BOOST_AUTO_TEST_CASE(t_owner_runtime_last_ref_reclaimed)
  */
 BOOST_AUTO_TEST_CASE(t_owner_finalizer_handoff_overlaps_last_ref)
 {
-    EnsureCloseOptionsRuntime();
+    EnsureCloseRuntime();
     BOOST_REQUIRE(g_scheduler->IsInitialized());
     using mongo_detail::MongoRuntime;
 
@@ -2355,7 +2276,7 @@ BOOST_AUTO_TEST_CASE(t_owner_finalizer_handoff_overlaps_last_ref)
      * 此刻 worker 已全退、IsClosed 为真，唯一未落定的事实就是 delete。
      */
     MongoRuntime::SetFinalizerHandoffPauseForTest(true);
-    BOOST_REQUIRE(db->Close(CloseOptions::Immediate()));
+    BOOST_REQUIRE(db->Close());
     BOOST_REQUIRE(MongoRuntime::WaitFinalizerHandoffStageForTest(20000));
     BOOST_CHECK(rt->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -2504,9 +2425,7 @@ BOOST_AUTO_TEST_CASE(t_owner_multi_handles_share_workers)
 
     for (auto& h : handles)
         (void)h->Close();
-    BOOST_REQUIRE(db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + kInflightCloseBudget}));
+    BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + kInflightCloseBudget));
     BOOST_REQUIRE(WaitUntil([&] { return submitted.load() == 3; }, 30000));
     BOOST_REQUIRE(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -2676,9 +2595,7 @@ BOOST_AUTO_TEST_CASE(t_shared_backpressure_queue_one)
     (void)ha.value()->Close();
     (void)hb.value()->Close();
     (void)hc.value()->Close();
-    BOOST_REQUIRE(db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + kInflightCloseBudget}));
+    BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + kInflightCloseBudget));
     BOOST_REQUIRE(WaitUntil([&] { return b_done.load() + c_done.load() == 3; }, 30000));
     BOOST_REQUIRE(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -2757,9 +2674,7 @@ BOOST_AUTO_TEST_CASE(t_handle_close_scoped)
     BOOST_REQUIRE(succ);
 
     (void)c2->Close();
-    BOOST_REQUIRE(db->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + kInflightCloseBudget}));
+    BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + kInflightCloseBudget));
     BOOST_REQUIRE(WaitUntil([&] { return h1_done.load() && h2_done.load(); }, 30000));
     BOOST_REQUIRE(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
@@ -2861,12 +2776,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_not_premature_during_inflight)
     std::atomic_bool closer_done{false};
     std::atomic_bool closed_at_return{false};
     std::thread closer([&] {
-        BOOST_REQUIRE(db->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+        BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
         closed_at_return.store(db->IsClosed());
         closer_done.store(true);
     });
@@ -2927,12 +2837,7 @@ BOOST_AUTO_TEST_CASE(t_owner_concurrent_close_two_threads)
     std::atomic_int returns{0};
     std::atomic_int closed_observed{0};
     auto close_once = [&] {
-        BOOST_REQUIRE(db->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+        BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
         if (db->IsClosed())
             closed_observed.fetch_add(1);
         returns.fetch_add(1);
@@ -2965,13 +2870,7 @@ BOOST_AUTO_TEST_CASE(t_owner_start_then_immediate_close)
      * 经句柄反查 runtime（须在 Close 前）
      */
     auto rt = RuntimeOf(db);
-    BOOST_REQUIRE(db->Close(
-
-        /**
-         * 无在途 op：直接收口
-         */
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_REQUIRE(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
 #ifdef BBT_INFRA_STRINGENT_DEBUG
@@ -3224,10 +3123,8 @@ BOOST_AUTO_TEST_CASE(t_pool_acquire_failure_gates_start)
     auto retry = rt->Start();
     BOOST_REQUIRE(retry);
     BOOST_CHECK(rt->IsRunning());
-    CloseOptions release = CloseOptions::Immediate();
-    release.wait_release = true;
-    release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    BOOST_REQUIRE(rt->Close(release));
+    const auto release = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    BOOST_REQUIRE(rt->Shutdown(release));
     BOOST_CHECK(rt->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
     fills.clear();
@@ -3629,9 +3526,7 @@ bool SessionSupportedForTest()
             return false;
         std::optional<result<std::shared_ptr<mongo::Session>>> created;
         RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(5000))); });
-        (void)client->Close(
-            bbt::infra::CloseOptions{
-                CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}});
+        (void)client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8});
         return created && *created;
     }();
     return supported;
@@ -3745,7 +3640,7 @@ BOOST_AUTO_TEST_CASE(t_session_lifecycle_local)
     BOOST_CHECK_MESSAGE(started->error().code == ErrorCode::Unavailable, started->error().message);
 
     /**
-     * Close(Immediate) 后拒绝新 op；wait_release 等真实释放。
+     * Close() 后拒绝新 op；shutdown 等真实释放。
      */
     BOOST_REQUIRE(session->Close());
     BOOST_CHECK(session->IsClosed());
@@ -3754,14 +3649,9 @@ BOOST_AUTO_TEST_CASE(t_session_lifecycle_local)
     BOOST_REQUIRE(post_close && !*post_close);
     BOOST_CHECK(post_close->error().code == ErrorCode::Closed);
 
-    bbt::infra::CloseOptions release{};
-    release.wait_release = true;
-    release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{8};
-    BOOST_REQUIRE(session->Close(release));
+    BOOST_REQUIRE(session->Close());
 
-    BOOST_REQUIRE(client->Close(
-        bbt::infra::CloseOptions{
-            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
 }
 
@@ -3777,13 +3667,11 @@ BOOST_AUTO_TEST_CASE(t_session_owner_close_reclaims_lease)
     BOOST_REQUIRE(created && *created);
 
     /*
-     * owner 关闭在 worker 收口路径上释放全部 session；Close(wait_release)
+     * owner 关闭在 worker 收口路径上释放全部 session；Shutdown
      * 证明 drain 覆盖固定在 worker 上的 lease。
      */
     auto session = created->value();
-    BOOST_REQUIRE(client->Close(
-        bbt::infra::CloseOptions{
-            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
     BOOST_CHECK(session->IsClosed());
 }
@@ -3797,9 +3685,7 @@ BOOST_AUTO_TEST_CASE(t_session_requires_running_owner)
     BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(8000))); }));
     BOOST_REQUIRE(created && !*created);
     BOOST_CHECK(created->error().code == ErrorCode::RuntimeUnavailable);
-    BOOST_REQUIRE(client->Close(
-        bbt::infra::CloseOptions{
-            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
 }
 
 BOOST_AUTO_TEST_CASE(t_session_create_unreachable_is_unavailable)
@@ -3814,9 +3700,7 @@ BOOST_AUTO_TEST_CASE(t_session_create_unreachable_is_unavailable)
     BOOST_REQUIRE(RunInCoroutine([&] { created.emplace(bbt_co_await client->StartSession({}, Opt(8000))); }));
     BOOST_REQUIRE(created && !*created);
     BOOST_CHECK(created->error().code == ErrorCode::Unavailable);
-    BOOST_REQUIRE(client->Close(
-        bbt::infra::CloseOptions{
-            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
 }
 
@@ -3848,9 +3732,7 @@ BOOST_AUTO_TEST_CASE(t_session_runcommand_validates_input)
     BOOST_CHECK(bad_db->error().code == ErrorCode::InvalidArgument);
 
     BOOST_REQUIRE(session->Close());
-    BOOST_REQUIRE(client->Close(
-        bbt::infra::CloseOptions{
-            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
 }
 
 BOOST_AUTO_TEST_CASE(t_watch_lifecycle_no_server)
@@ -3897,14 +3779,9 @@ BOOST_AUTO_TEST_CASE(t_watch_lifecycle_no_server)
     BOOST_CHECK(next->error().code == ErrorCode::Unavailable);
     BOOST_CHECK(stream->IsClosed());
 
-    bbt::infra::CloseOptions release{};
-    release.wait_release = true;
-    release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{8};
-    BOOST_REQUIRE(stream->Close(release));
+    BOOST_REQUIRE(stream->Close());
 
-    BOOST_REQUIRE(client->Close(
-        bbt::infra::CloseOptions{
-            CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{8}}));
+    BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
 }
 

@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "commit": "38479e0476c7ceb898476c6027d601d02efd900f",
+  "base": "c624009ef777675dcdb773cf449c737630313526",
+  "result": "pass",
+  "reviewer": "reviewer（独立只读）：deleg_dc4554c4、deleg_558b43c5、deleg_fabb1230",
+  "summary": "全量审查无 P0/P1；定向复审确认 F1/F5 与 F4 闭环。代码提交相对最终复审树仅调整本地门禁要求的注释形态与空行，逐行核对无代码或断言变化。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "覆盖 Consul、Config Watcher、MCP HTTP/stdio、Mongo 关闭语义及其测试、示例和文档。Release 非 live/perf 527/527（含 MCP Schema），六项关闭回归各五轮全过，修订版 mcp.teardown 再过五轮；interop SDK、wire、工具边界及 Schema 必需用例 1300/1300 通过。不宣称真实后端 live、perf 或 framework 下游覆盖。",
+      "evidence": {
+        "reviewer": "deleg_dc4554c4 全量 PASS；deleg_558b43c5 确认 F1/F5，指出剩余 F4；deleg_fabb1230 确认 F4 PASS。",
+        "scope": "c624009ef777675dcdb773cf449c737630313526..38479e0476c7ceb898476c6027d601d02efd900f；全量快照 5e5e4f8aea37663de70387636d36894c49ff349b，定向快照 bc90609b2aa78c52dde5d9677958c410795b812d、cb1d77ae7bb10fb00aee745bf0c4b6a0a6c29156（tree dddf069fbb014cb65dd0bed8cc53f287e4009234）；实际提交只再清理孤立注释及注释形态。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      "F2/P3：Consul 与 Watcher 共用协程等待位；并发等待者依靠分片复查。",
+      "F3/P3：MCP HTTP 的 IsClosed 委托下层首因查询，读取成本较原原子位高。"
+    ]
+  }
+}

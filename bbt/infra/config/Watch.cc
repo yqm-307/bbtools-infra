@@ -11,64 +11,14 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "bbt/infra/config/detail/CloseSupport.hpp"
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/detail/Scheduler.hpp>
 
 #include <bbt/infra/detail/CloseWait.hpp>
 
 namespace bbt::infra::config {
-
-namespace {
-
-/**
- * native 宿主的退出记号：由轮询任务的捕获对象析构时落定，不由逻辑封口或
- * 协程内 RunWatchLoop 返回前落定。记号独立于 Impl 的生命周期。
- */
-class LoopExitSignal {
-public:
-    void Signal() noexcept
-    {
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            m_stopped = true;
-        }
-        m_cv.notify_all();
-    }
-
-    /**
-     * 等待退出记号落定；到期未落定返回 false，不冒充完成。
-     */
-    bool WaitStopped(bbt::coroutine::Deadline deadline)
-    {
-        std::unique_lock<std::mutex> lk(m_mtx);
-        return m_cv.wait_until(lk, deadline, [&] { return m_stopped; });
-    }
-
-private:
-    std::mutex m_mtx;
-    std::condition_variable m_cv;
-
-    /* 由 m_mtx 保护。 */
-    bool m_stopped{false};
-};
-
-/**
- * 受管协程与已登记 Processer 域都不是合法宿主——在这些域内做有界 native
- * 等待会挂起调度线程（回调内调用即等待自身）。
- */
-bool IsNativeHost()
-{
-    return bbt::coroutine::GetLocalCoroutineId() == 0
-           && bbt::coroutine::detail::Processer::TryGetLocalProcesser() == nullptr;
-}
-
-// clang-format off
-}
-// clang-format on
 
 class Watcher::Impl {
 public:
@@ -84,13 +34,13 @@ public:
 
     /*
      * 回调起点与封口的线性化门：Deliver 的「open 检查 + 置在途标记」与
-     * _BeginClose 的「发布首因 + 封口」在同一把门下，_BeginClose 返回即不可能再有
+     * 封口和发布首因同样在 gate 内；Close 返回即不可能再有
      * 新回调起点。门不跨回调持有——回调执行期间 Close 仍能立即返回，不会被用户回调
      * 阻塞（回调不得阻塞仍是契约前置）。本不变量只有这一处完整说明。
      */
     std::mutex gate;
 
-    /* 在途回调（同一时刻最多一个，轮询协程内联执行）；Close(Graceful) 等它归零。 */
+    /* 在途回调（同一时刻最多一个，轮询协程内联执行）；Shutdown 等它归零。 */
     bool callback_inflight{false};
 
     /* 由 gate 保护；用于拒绝回调自等待。 */
@@ -99,8 +49,11 @@ public:
     /* 首个关闭原因，gate 保护。 */
     std::optional<Error> reason;
 
-    /* Co 域 Graceful 等待者的分片等待位，gate 保护。 */
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> inflight_waiters;
+    /* 立即关闭显式打断正在进行的 Shutdown，由 gate 保护。 */
+    bool immediate{false};
+
+    /* 协程等待回调结算或中止；多个等待者通过同一谓词分片复查。 */
+    std::shared_ptr<bbt::coroutine::sync::CoWaiter> callback_signal = bbt::coroutine::sync::CoWaiter::Create();
 
     /* native 宿主的在途回调归零通知，gate 保护。 */
     std::condition_variable callback_done;
@@ -110,18 +63,23 @@ public:
      */
     std::shared_ptr<bbt::coroutine::sync::CoSignal> close_signal;
 
-    /* 轮询协程退出记号，与协程帧共享、独立寿命，见 LoopExitSignal。 */
-    std::shared_ptr<LoopExitSignal> exit_signal;
-
-    void BeginClose(Error close_reason) noexcept
+    void BeginClose(Error close_reason, bool interrupted = false) noexcept
     {
         {
             std::lock_guard<std::mutex> lk(gate);
-            if (!reason)
-                reason = std::move(close_reason);
-            close.BeginClose();
+            SealLocked(std::move(close_reason));
+            immediate |= interrupted;
         }
         close_signal->Notify();
+        NotifyCallback();
+    }
+
+    void SealLocked(Error close_reason) noexcept
+    {
+        if (!reason) {
+            reason = std::move(close_reason);
+        }
+        close.BeginClose();
     }
 
     void PollTick()
@@ -177,19 +135,10 @@ public:
         }
     }
 
-    /**
-     * 在途回调是否已归零（gate 保护）。供 Close(Graceful) 复查谓词。
-     */
-    bool CallbackIdle()
-    {
-        std::lock_guard<std::mutex> lk(gate);
-        return !callback_inflight;
-    }
-
 private:
     /**
      * 投递与封口的线性化：open 检查与置在途标记在 gate 内完成，见 gate 不变量。
-     * 回调本身在 gate 外执行：封口不等用户代码，等待归 Close(Graceful)。
+     * 回调本身在 gate 外执行：封口不等用户代码，等待归 Shutdown。
      */
     void Deliver(const WatchEvent& event)
     {
@@ -210,15 +159,17 @@ private:
 
     void FinishCallback() noexcept
     {
-        std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
         {
             std::lock_guard<std::mutex> lk(gate);
             callback_inflight = false;
-            woken.swap(inflight_waiters);
         }
+        NotifyCallback();
+    }
+
+    void NotifyCallback() noexcept
+    {
         callback_done.notify_all();
-        for (auto& waiter : woken)
-            waiter->Notify();
+        callback_signal->Notify();
     }
 
     /* 轮询循环专属状态：仅轮询协程访问，单线程。 */
@@ -230,24 +181,11 @@ private:
 
 namespace {
 
-class PollTaskExit {
-public:
-    explicit PollTaskExit(std::shared_ptr<LoopExitSignal> signal) :
-        m_signal(std::move(signal))
-    {
-    }
-
-    ~PollTaskExit() { m_signal->Signal(); }
-
-private:
-    std::shared_ptr<LoopExitSignal> m_signal;
-};
-
 void RunWatchLoop(const std::weak_ptr<Watcher::Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal)
 {
 
     /**
-     * 自等待判定依据：Close(Graceful) 在本协程内（即回调内）调用时等的是自己。
+     * 自等待判定依据：Shutdown 在本协程内（即回调内）调用时等的是自己。
      */
     if (auto self = weak.lock()) {
         std::lock_guard<std::mutex> lk(self->gate);
@@ -307,10 +245,10 @@ Watcher::~Watcher()
 
     /**
      * 句柄析构只请求封口、不等待；Impl 随最后一个句柄销毁，轮询协程下一拍
-     * 见 weak 失效即退出，退出记号的落定与句柄寿命无关（见 LoopExitSignal）。
+     * 见 weak 失效即退出。
      */
     if (m_impl)
-        _BeginClose();
+        (void)Close();
 }
 
 bbt::coroutine::CoObjectInfo Watcher::GetObjectInfo() const
@@ -352,7 +290,6 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
             MakeError(ErrorCode::RuntimeUnavailable, "config watcher: coroutine runtime unavailable"));
     }
     impl->close_signal = std::make_shared<bbt::coroutine::sync::CoSignal>();
-    impl->exit_signal = std::make_shared<LoopExitSignal>();
     impl->source = std::move(source);
     impl->callback = std::move(callback);
 
@@ -367,10 +304,8 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
     const auto close_signal = impl->close_signal;
 
     /* Context 在终态让出后析构任务闭包；闭包只弱持有 Impl，不钉住 source/callback。 */
-    const auto exit = std::make_shared<PollTaskExit>(impl->exit_signal);
     bool registered = false;
-    bbtco_noexcept(&registered) [exit, weak, close_signal]() {
-        (void)exit;
+    bbtco_noexcept(&registered) [weak, close_signal]() {
         try {
             RunWatchLoop(weak, *close_signal);
         } catch (...) {
@@ -387,9 +322,10 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
     return result<SPtr>::ok(SPtr(new Watcher(std::move(impl))));
 }
 
-void Watcher::_BeginClose(Error reason) noexcept
+result<void> Watcher::Close(std::optional<Error> reason)
 {
-    m_impl->BeginClose(std::move(reason));
+    m_impl->BeginClose(detail::SettleCloseError(reason, "config watcher: closed by owner"), true);
+    return result<void>::ok();
 }
 
 std::optional<Error> Watcher::CloseReason() const noexcept
@@ -401,117 +337,47 @@ std::optional<Error> Watcher::CloseReason() const noexcept
     return impl->reason;
 }
 
-static result<void> WaitReleasedOn(const std::shared_ptr<Watcher::Impl>& impl, bbt::coroutine::Deadline deadline)
+result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
-
-    /**
-     * 仅 native 宿主控制域：受管协程/Processer 域内等待会挂起调度线程；回调内
-     * 调用是等待自身（回调在轮询协程内联执行，Close 的自等待检查已覆盖该情形）。
-     */
-    if (!IsNativeHost())
+    if (deadline == bbt::coroutine::Deadline::max()) {
         return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "config watcher: wait_release requires native host"));
-
-    auto exit_signal = impl->exit_signal;
-
-    /**
-     * 前置：先封口——未封口的等待没有意义（轮询协程不会自行退出；运行时取消/
-     * Impl 失效的退出路径也由记号兑现，同样要求显式封口，保持「关闭决定归
-     * owner」的单一入口）。
-     */
-    if (impl->close.IsOpen())
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "config watcher: close before wait_release"));
-
-    if (!exit_signal->WaitStopped(deadline))
-        return result<void>::err(
-            MakeError(ErrorCode::TimedOut, "config watcher: poll coroutine stop deadline expired"));
-    return result<void>::ok();
-}
-
-result<void> Watcher::Close(const CloseOptions& options)
-{
-    auto valid = detail::ValidateCloseOptions(options);
-    if (!valid)
-        return valid;
-
-    const bool waits = options.mode == CloseMode::Graceful || options.wait_release;
+            MakeError(ErrorCode::InvalidArgument, "config watcher: Shutdown requires a finite deadline"));
+    }
     const auto domain = detail::CurrentCloseWaitDomain();
-    if (waits && domain == detail::CloseWaitDomain::Invalid)
+    if (domain == detail::CloseWaitDomain::Invalid) {
         return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "config watcher: Close requires coroutine or native host"));
-
-    /**
-     * 物理凭据只由 wait_release 提供：Co 域请求该组合属于模块不支持的组合，
-     * 在封口/首因之前按 InvalidArgument 拒绝。
-     */
-    if (options.wait_release && domain != detail::CloseWaitDomain::NativeHost)
+            MakeError(ErrorCode::InvalidContext, "config watcher: Shutdown requires coroutine or native host"));
+    }
+    const auto impl = m_impl;
+    std::unique_lock<std::mutex> lk(impl->gate);
+    if (impl->callback_inflight && bbt::coroutine::GetLocalCoroutineId() == impl->poll_co_id) {
         return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "config watcher: wait_release requires native host"));
-
-    auto impl = m_impl;
-    auto wait_released = [impl](bbt::coroutine::Deadline deadline) -> result<void> {
-        return WaitReleasedOn(impl, deadline);
-    };
-
-    /**
-     * 自等待：回调在轮询协程内联执行，回调内 Close(Graceful) 等的是自己；
-     * 在任何副作用（封口/首因发布）之前拒绝。Immediate 不等待，回调内合法。
-     */
-    if (waits) {
-        std::lock_guard<std::mutex> lk(impl->gate);
-        if (impl->callback_inflight && bbt::coroutine::GetLocalCoroutineId() == impl->poll_co_id)
-            return result<void>::err(
-                MakeError(ErrorCode::InvalidContext, "config watcher: Close from callback waits on itself"));
+            MakeError(ErrorCode::InvalidContext, "config watcher: Shutdown from callback waits on itself"));
     }
-
-    _BeginClose(detail::SettleCloseError(options.reason, "config watcher: closed by owner"));
-    if (options.mode == CloseMode::Immediate)
-        return detail::FinishCloseWithRelease(options, wait_released);
-
-    /**
-     * Graceful：等已获准的这一次回调返回。到期只报 TimedOut 并保留封口与在途责任，
-     * 不自动升级为 Immediate。
-     */
-    if (domain == detail::CloseWaitDomain::NativeHost) {
-        std::unique_lock<std::mutex> lk(impl->gate);
-        if (!impl->callback_done.wait_until(lk, options.deadline, [&] { return !impl->callback_inflight; }))
-            return result<void>::err(MakeError(ErrorCode::TimedOut, "config watcher: graceful close deadline expired"));
-        lk.unlock();
-        return detail::FinishCloseWithRelease(options, wait_released);
-    }
-
+    const bool already_immediate = impl->immediate;
+    impl->SealLocked(detail::SettleCloseError(reason, "config watcher: closed by owner"));
+    impl->close_signal->Notify();
     for (;;) {
-        if (impl->CallbackIdle())
-            break;
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= options.deadline)
-            return result<void>::err(MakeError(ErrorCode::TimedOut, "config watcher: graceful close deadline expired"));
-
-        auto waiter = bbt::coroutine::sync::CoWaiter::Create();
-        if (!waiter)
-            return result<void>::err(
-                MakeError(ErrorCode::RuntimeUnavailable, "config watcher: close wait unavailable"));
-        {
-            std::lock_guard<std::mutex> lk(impl->gate);
-            if (!impl->callback_inflight)
-                break;
-            impl->inflight_waiters.push_back(waiter);
+        if (impl->immediate && !already_immediate) {
+            return result<void>::err(*impl->reason);
         }
-        auto slice = detail::WaitCloseSlice(waiter, detail::NextCloseSlice(options.deadline));
-        {
-            std::lock_guard<std::mutex> lk(impl->gate);
-            auto& waiters = impl->inflight_waiters;
-            waiters.erase(std::remove(waiters.begin(), waiters.end(), waiter), waiters.end());
+        if (!impl->callback_inflight) {
+            return result<void>::ok();
         }
-        if (!slice)
-            return result<void>::err(std::move(slice).error());
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return result<void>::err(MakeError(ErrorCode::TimedOut, "config watcher: Shutdown deadline expired"));
+        }
+        if (domain == detail::CloseWaitDomain::NativeHost) {
+            impl->callback_done.wait_until(lk, deadline);
+        } else {
+            lk.unlock();
+            auto waited = detail::WaitCloseSlice(impl->callback_signal, detail::NextCloseSlice(deadline));
+            if (!waited) {
+                return result<void>::err(std::move(waited).error());
+            }
+            lk.lock();
+        }
     }
-    return detail::FinishCloseWithRelease(options, wait_released);
-}
-
-result<void> Watcher::_WaitReleased(bbt::coroutine::Deadline deadline)
-{
-    return WaitReleasedOn(m_impl, deadline);
 }
 
 bool Watcher::IsClosed() const noexcept

@@ -34,10 +34,8 @@
  * 生命周期：Create 要求 server 已 Start、acceptor 由宿主在 Engine::Run 前完成
  * handoff 装配；Start 要求 acceptor 正在运行且有监听。
  * transport 持 server 强引用，core
- * 对 transport 只经会话 sink 弱引用（无环）。`Close(CloseOptions)`、`Close(Immediate)`
- * 与 `Close(wait_release=true)` 委托内部 server 等待逻辑收尾：逻辑封口/在途
- * 请求排空由 server 承担，本层不重复实现等待；Close 不关宿主执行域、幂等、取消每个
- * 活动流源一次（http::Server 的 session 收口完成）。
+ * 对 transport 只经会话 sink 弱引用（无环）。Close 和 Shutdown 直接委托内部
+ * HTTP Server，不关共享网络执行域，也不等待 socket 或 listener 物理回收。
  * 断连驱动订阅结束（HTTP 帧取消不支持，连接终止经 EndAllSubscriptions 结束本会话
  * 订阅）。
  *
@@ -59,7 +57,7 @@
 #include <string>
 #include <vector>
 
-#include <bbt/infra/CloseOptions.hpp>
+#include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mcp/McpServer.hpp>
 #include <bbt/infra/net/IAcceptor.hpp>
@@ -170,15 +168,14 @@ public:
     result<void> Start();
 
     /**
-     * @brief 统一逻辑关闭入口，语义与 http::Server 相同（本层委托，不另造等待）。
-     *
-     * Close 逻辑封口并按模式等待在途请求：Graceful 到写终态，Immediate 直接失败在途并取消
-     * 每流源一次。过渡期 wait_release=true 只等本层与 HTTP Server 的逻辑责任结算，
-     * 不等待 socket/listener 物理回收；后者由网络宿主 Engine::Run() 退出保证。
-     * Close(Immediate) 不等待时可从任意域调用，本签名随后拆为 Close() / Shutdown(deadline)。
-     * @param options 模式、首因与优雅关闭的有限绝对期限
+     * 立即封口并请求取消在途流；与 http::Server::Close 使用同一关闭状态。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * 委托 http::Server 限时排空，若被 Close 打断则返回首因。不等待 socket 或 listener 回收。
+     */
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。
@@ -191,9 +188,6 @@ public:
     bool IsClosed() const noexcept;
 
 private:
-    void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "mcp.http: closed by owner")) noexcept;
-    result<void> _WaitReleased(bbt::coroutine::Deadline deadline);
-
     struct Impl;
     explicit McpHttpTransport(std::shared_ptr<Impl> impl) noexcept;
     std::shared_ptr<Impl> m_impl;

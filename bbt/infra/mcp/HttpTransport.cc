@@ -27,7 +27,6 @@
 #include "mcp/detail/Server.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <deque>
@@ -36,16 +35,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
-/**
- * CloseOptions 校验（与其它 adapter 同一口径）
- */
-#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/mcp/JsonValue.hpp>
 #include <bbt/infra/mcp/McpTypes.hpp>
@@ -545,51 +539,6 @@ struct McpHttpTransport::Impl {
     std::shared_ptr<net::IAcceptor> m_acceptor;
     McpHttpOptions m_options;
     std::shared_ptr<http::Server> m_http;
-    std::atomic<bool> m_closed{false};
-
-    /**
-     * 本层已接纳请求 handler 的协程 id：Close 自等待拒绝依据。判据与内部
-     * http::Server 的 admitted_tasks 一致（协程 id 而非线程 TLS，任务跨 worker
-     * 恢复仍可识别）；登记覆盖 Handle 整个执行期，返回即解除。只有先于
-     * m_closed 置位拒绝，委托层因同一原因拒绝时本层才不会被污染。
-     */
-    std::mutex m_handler_mutex;
-    std::unordered_set<bbt::coroutine::detail::CoroutineId> m_handler_tasks;
-
-    struct HandlerTaskMark {
-        explicit HandlerTaskMark(Impl* impl) :
-            owner(impl)
-        {
-            id = bbt::coroutine::GetLocalCoroutineId();
-            if (id != 0) {
-                std::lock_guard<std::mutex> lock(owner->m_handler_mutex);
-                owner->m_handler_tasks.insert(id);
-            }
-        }
-
-        ~HandlerTaskMark()
-        {
-            if (id != 0) {
-                std::lock_guard<std::mutex> lock(owner->m_handler_mutex);
-                owner->m_handler_tasks.erase(id);
-            }
-        }
-
-        HandlerTaskMark(const HandlerTaskMark&) = delete;
-        HandlerTaskMark& operator=(const HandlerTaskMark&) = delete;
-        Impl* owner;
-        bbt::coroutine::detail::CoroutineId id{0};
-    };
-
-    bool InHandlerTask()
-    {
-        const auto self = bbt::coroutine::GetLocalCoroutineId();
-        if (self == 0) {
-            return false;
-        }
-        std::lock_guard<std::mutex> lock(m_handler_mutex);
-        return m_handler_tasks.count(self) != 0;
-    }
 
     /**
      * 头门禁
@@ -680,7 +629,6 @@ struct McpHttpTransport::Impl {
      */
     result<ServerReply> Handle(IncomingCallContext, IncomingRequest request)
     {
-        HandlerTaskMark handler_mark(this);
 
         /**
          * 路径门禁（先于解析体）。
@@ -971,7 +919,7 @@ McpHttpTransport::~McpHttpTransport()
     /**
      * 只请求封口：析构不等待在途请求/物理回收（http::Server 析构也只 RequestClose）。
      */
-    _BeginClose(MakeError(ErrorCode::Closed, "mcp.http: transport destroyed"));
+    (void)Close(MakeError(ErrorCode::Closed, "mcp.http: transport destroyed"));
 }
 
 result<void> McpHttpTransport::Start()
@@ -1001,50 +949,14 @@ result<void> McpHttpTransport::Start()
     return m_impl->m_http->Start();
 }
 
-result<void> McpHttpTransport::Close(const CloseOptions& options)
+result<void> McpHttpTransport::Close(std::optional<Error> reason)
 {
-    auto valid = bbt::infra::detail::ValidateCloseOptions(options);
-    if (!valid)
-        return valid;
-
-    /**
-     * 执行域判定同样先于本层封口：委托的内部 server 会再判一次，但 m_closed 置位
-     * 不可回滚，非法域调用不得污染本层关闭位。
-     */
-    const bool waits = options.mode == CloseMode::Graceful || options.wait_release;
-    if (waits && bbt::infra::detail::CurrentCloseWaitDomain() == bbt::infra::detail::CloseWaitDomain::Invalid)
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "mcp.http: Close requires coroutine or native host"));
-
-    /**
-     * 自等待同样先于本层封口：handler 协程内 Close 会被委托的内部 server 以
-     * admitted handler 拒绝，本层必须先以同一判据拒绝，否则 m_closed 已置位而
-     * HTTP 未封口（拒绝不得有副作用，也不靠失败后回滚清零——那会覆盖并发的合法
-     * Close）。
-     */
-    if (waits && m_impl->InHandlerTask())
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "mcp.http: Close rejected from an admitted request handler"));
-
-    /**
-     * 先封本层 handler 门禁（Handle 见 m_closed 即拒），再委托内部 server 排空；
-     * 顺序反了会让 server 已封口期间仍接纳新帧。
-     */
-    m_impl->m_closed.store(true, std::memory_order_release);
-    if (options.mode == CloseMode::Graceful) {
-        return m_impl->m_http->Shutdown(options.deadline, options.reason);
-    }
-    auto closed = m_impl->m_http->Close(options.reason);
-    if (!closed || !options.wait_release) {
-        return closed;
-    }
-    return m_impl->m_http->Shutdown(options.deadline);
+    return m_impl->m_http->Close(std::move(reason));
 }
 
-void McpHttpTransport::_BeginClose(Error reason) noexcept
+result<void> McpHttpTransport::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
-    m_impl->m_closed.store(true, std::memory_order_release);
-    (void)m_impl->m_http->Close(std::move(reason));
+    return m_impl->m_http->Shutdown(deadline, std::move(reason));
 }
 
 std::optional<Error> McpHttpTransport::CloseReason() const noexcept
@@ -1052,14 +964,9 @@ std::optional<Error> McpHttpTransport::CloseReason() const noexcept
     return m_impl->m_http->CloseReason();
 }
 
-result<void> McpHttpTransport::_WaitReleased(bbt::coroutine::Deadline deadline)
-{
-    return m_impl->m_http->Shutdown(deadline);
-}
-
 bool McpHttpTransport::IsClosed() const noexcept
 {
-    return m_impl->m_closed.load(std::memory_order_acquire);
+    return m_impl->m_http->CloseReason().has_value();
 }
 
 // clang-format off

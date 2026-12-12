@@ -7,7 +7,7 @@
 #include <optional>
 #include <string>
 
-#include <bbt/infra/CloseOptions.hpp>
+#include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/mongo/ChangeStream.hpp>
 #include <bbt/infra/mongo/Database.hpp>
 #include <bbt/infra/mongo/MongoTypes.hpp>
@@ -26,7 +26,7 @@ namespace bbt::infra::mongo {
  * @brief 一个客户端拥有一个执行域，所有库和集合句柄共享其接纳与关闭状态。
  *
  * Create 只校验配置；Start 成功后才接受新句柄。句柄保活客户端，显式 Close
- * 封口整个层级。析构只执行 Immediate 关闭，不等待物理回收。
+ * 封口整个层级。析构只封口，不等待 worker 退出。
  */
 class MongoClient final : public std::enable_shared_from_this<MongoClient> {
 public:
@@ -59,9 +59,16 @@ public:
         Watch(const ChangeStreamOptions& options, const CallOptions& call);
 
     /**
-     * @brief 默认只做逻辑关闭；需要物理回收时显式指定 wait_release。
+     * 立即封口并通知自有 worker 收尾，不等待 worker 或驱动调用退出。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * 封口并等待 native finalizer 完成 worker join 与 lease 归还，直到有限绝对期限。
+     * 协程只等待完成信号；并发 Close 不打断此等待，首因固定。
+     */
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+
     bool IsClosed() const noexcept;
     std::optional<Error> CloseReason() const noexcept;
 

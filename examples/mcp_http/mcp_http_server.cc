@@ -9,7 +9,7 @@
  *   → net::Engine/TcpServer 装配 + McpHttpTransport::Create → engine->Run（监听 127.0.0.1）
  *   → transport->Start → 打印 http://127.0.0.1:<port>/mcp
  *   → 主线程等 SIGINT/SIGTERM
- *   → 按契约同步收口：StopAccepting → Drain → Close → WaitStopped
+ *   → 按契约同步收口：Shutdown(deadline) → 由宿主收口 Engine
  *   → server->Close()（core 生命周期由业务决定，transport 不代管）
  *
  * 门禁与 wire：POST /mcp only；Accept 双媒体；Origin/Host 白名单；modern 三件套
@@ -222,9 +222,8 @@ int main(int argc, char** argv)
     publish_run.store(false);
     publisher.join();
 
-    auto close_options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{3});
-    close_options.wait_release = true;
-    const auto stopped = transport->Close(close_options);
+    const auto shutdown_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    const auto stopped = transport->Shutdown(shutdown_deadline);
     std::fprintf(stderr, "mcp-example: http stopped=%d\n", static_cast<bool>(stopped));
     (void)server->Close();
     (void)engine->Close();

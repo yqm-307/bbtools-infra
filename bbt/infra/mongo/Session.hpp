@@ -9,7 +9,6 @@
 #include <optional>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/mongo/Concern.hpp>
@@ -103,9 +102,9 @@ public:
     bbt_co_async(result<void>) AbortTransaction(const CallOptions& call);
 
     /**
-     * @brief 封口并请求固定 worker 释放 server session lease；Immediate 可选择等待物理释放。
+     * @brief 封口并请求固定 worker 释放 server session lease，不等待资源释放；reason 保留接口一致性，不改变已接纳操作的结果。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
     bool IsClosed() const noexcept;
 
 private:

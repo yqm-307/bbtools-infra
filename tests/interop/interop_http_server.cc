@@ -316,9 +316,8 @@ int bbtco_main()
         }
     }
 
-    auto close_options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 5s);
-    close_options.wait_release = true;
-    const auto drained = transport->Close(close_options);
+    const auto shutdown_deadline = std::chrono::steady_clock::now() + 5s;
+    const auto drained = transport->Shutdown(shutdown_deadline);
     std::fprintf(stderr, "mcp-interop: http drained=%d\n", static_cast<bool>(drained));
     (void)server->Close();
     return static_cast<bool>(drained) ? 0 : 1;

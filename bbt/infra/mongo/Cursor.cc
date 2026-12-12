@@ -1,5 +1,4 @@
 #include <bbt/infra/mongo/Cursor.hpp>
-#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/mongo/MongoClient.hpp>
 #include <bbt/infra/mongo/detail/MongoCursorState.hpp>
 #include <bbt/infra/mongo/detail/MongoRuntime.hpp>
@@ -53,21 +52,10 @@ bbt_co_async(result<std::optional<Document>>) Cursor::Next(const CursorOptions& 
     bbt_co_return result<std::optional<Document>>::ok(std::move(batch.value().documents.front()));
 }
 
-result<void> Cursor::Close(const CloseOptions& options)
+result<void> Cursor::Close(std::optional<Error>)
 {
-    auto valid = detail::ValidateCloseOptions(options);
-    if (!valid)
-        return valid;
-    if (options.mode != CloseMode::Immediate)
-        return result<void>::err(MakeError(ErrorCode::InvalidArgument, "mongo cursor supports Immediate close only"));
-    if (options.wait_release && detail::CurrentCloseWaitDomain() == detail::CloseWaitDomain::Invalid)
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "mongo cursor close cannot wait in this context"));
-    const auto runtime = m_runtime;
-    const auto state = m_state;
-    runtime->RequestCursorClose(*state);
-    return detail::FinishCloseWithRelease(
-        options, [runtime, state](auto deadline) { return runtime->WaitCursorReleased(*state, deadline); });
+    m_runtime->RequestCursorClose(*m_state);
+    return result<void>::ok();
 }
 
 bool Cursor::IsClosed() const noexcept

@@ -11,13 +11,11 @@
  *   T5：cancel 会话域路由——跨会话 cancel 零影响（A 的
  *        响应不被吞、订阅不被别人收口），同会话 cancel 照常；同会话同 id
  *        重复在途只接纳一次、重复帧 -32600 拒绝。
- *   T6：stdio Close 返回时间断言——writer 背压阻塞（stdout pipe 满）时
- *        Close 在 close_drain_timeout 内有界返回（≤ deadline+ε），返回当刻
- *        reader/writer 未汇合按实落快照（不伪造 joined），O_NONBLOCK 已还原。
- *   T7：stdio close_drain_timeout < write_deadline 降级专测——reader 在途
- *        （分派阻塞于业务 gate）时 Close 超时放弃汇合：O_NONBLOCK 当刻还原（fcntl
- *        对象面）、reader_joined=false 快照、晚到完成项不落 stdout（队列空证据）。
- *   T8：stdio destroy-while-loop-alive——Close 降级返回（reader 在途
+ *   T6：stdio 写端背压时单独验证 Close 在 1 秒内返回；随后用有限期限
+ *        Shutdown 等待读写收尾，再检查收尾快照和 O_NONBLOCK 还原。
+ *   T7：reader 在途时 Close 封口，随后 Shutdown 超时且 fd 标志尚未还原；
+ *        放行后 Shutdown 成功并还原 O_NONBLOCK，晚到完成项不写 stdout。
+ *   T8：stdio destroy-while-loop-alive——Close 立即返回（reader 在途
  *        未汇合）后立即析构 transport；写端 close + 短窗口后读 pipe 不出现
  *        晚到字节（已被 sink 卸载/封队丢弃）。transport 亡后晚到 handler 完成
  *        只消费空壳（stdio 形态：读写协程持 shared_ptr Impl、sink 持
@@ -69,7 +67,6 @@
 /**
  * 内部面：RequestOwner 终态计数（仅本目标可见）
  */
-#include <bbt/infra/CloseOptions.hpp>
 
 namespace {
 
@@ -258,7 +255,7 @@ struct SinkLog {
 /**
  * 对象面证据工具（不靠 IsClosed/Sleep 伪证）
  *
- * pipe fd 的 flags（fcntl 对象面：Close 返回当刻 O_NONBLOCK 确已还原为 Start 前值）。
+ * 读取 pipe fd 的 flags，用于验证 Shutdown 成功后 O_NONBLOCK 已还原为 Start 前值。
  */
 int FdFlags(int fd)
 {
@@ -738,18 +735,9 @@ void TestCancelSessionScopeAndDuplicateAdmission()
 }
 
 /**
- * T6：stdio Close 返回时间有界性
- *
- *
- * G4(a)：Close 返回时间断言（≤ deadline+ε）。两个场景：
- *   (i)  writer 背压阻塞（stdout pipe 满，客户端不读）→ Close 在
- *        close_drain_timeout 内返回；返回当刻 reader/writer 可能未汇合，按实落
- *        快照（不伪造 joined），O_NONBLOCK 当刻还原、证据快照字段自洽。
- *   (ii) 并发/重复 Close：均等首次真实落定（幂等、各自有界返回），证据不二次
- *        变化。
- * 说明：原 T6 的「跨连接 cancel 静默 no-op + 断连驱动订阅终止」属 HTTP transport
- * 面，本模块不携带（HTTP transport 不在本次 SCOPE）；会话域 cancel 路由的 core
- * 断言已由 T5 覆盖。
+ * 写端背压时 Close 必须在 1 秒内返回，不等待排空。
+ * 随后用 5 秒期限 Shutdown 等待收尾，并检查快照与 fd 标志。
+ * 收尾后的并发 Close 不应改变已经发布的证据。
  */
 void TestStdioCloseReturnTimeBound()
 {
@@ -800,27 +788,19 @@ void TestStdioCloseReturnTimeBound()
      */
     std::this_thread::sleep_for(std::chrono::milliseconds{300});
 
-    /**
-     * (i) Close 返回时间 ≤ close_drain_timeout + ε。
-     */
     const auto close_begin = std::chrono::steady_clock::now();
-    CHECK(transport.value()->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
-    const auto close_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - close_begin).count();
+    const auto closed = transport.value()->Close();
+    const auto close_end = std::chrono::steady_clock::now();
+    CHECK(closed);
+    CHECK(close_end - close_begin < std::chrono::seconds{1});
 
-    /**
-     * deadline + ε（ε 覆盖 CI 调度噪声，不是无界）
-     */
-    CHECK(close_ms <= 150 + 5000);
-    if (close_ms > 150 + 5000)
-        std::fprintf(stderr, "T6-DIAG close_ms=%lld\n", static_cast<long long>(close_ms));
+    const auto shutdown_deadline = close_end + std::chrono::seconds{5};
+    CHECK(transport.value()->Shutdown(shutdown_deadline));
 
     const auto evidence = transport.value()->LastCloseEvidence();
 
     /**
-     * 返回当刻证据：输入/输出已封、sink 已卸、O_NONBLOCK 已还原、在册等待者为空。
+     * Shutdown 成功后检查输入输出封口、sink 卸载、fd 标志及等待者清理。
      */
     CHECK(evidence.input_sealed);
     CHECK(evidence.output_sealed);
@@ -844,9 +824,7 @@ void TestStdioCloseReturnTimeBound()
             evidence.reader_joined ? 1 : 0,
             evidence.writer_joined ? 1 : 0);
 
-    /**
-     * (ii) 并发/重复 Close：均等首次真实落定（幂等半边）。
-     */
+    /* 收尾后并发重复 Close，验证有界返回且不改变已发布的快照。 */
     const auto again_begin = std::chrono::steady_clock::now();
     {
         std::thread a([&] { transport.value()->Close(); });
@@ -938,12 +916,8 @@ void TestStdioDrainDegradation()
     gate->WaitEntered();
 
     const long closed0 = OwnerCount(RequestOwner::Terminal::kClosed);
-    auto timed = transport.value()->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::milliseconds{150}});
+    CHECK(transport.value()->Close());
+    auto timed = transport.value()->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{150});
     CHECK(!timed);
     CHECK(timed.error().code == bbt::infra::ErrorCode::TimedOut);
     CHECK(!transport.value()->LastCloseEvidence().reader_joined);
@@ -954,9 +928,7 @@ void TestStdioDrainDegradation()
      * 晚到完成项只消费空壳：放行 handler → 响应被封队丢弃 → stdout 永无字节。
      */
     gate->Release();
-    CHECK(transport.value()->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}}));
+    CHECK(transport.value()->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CHECK(::fcntl(in_pipe[0], F_GETFL) == saved_in);
     CHECK(::fcntl(out_pipe[1], F_GETFL) == saved_out);
     const auto quiet_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{2000};
@@ -1212,14 +1184,14 @@ void TestS22Boundaries()
 }
 
 /**
- * T9：CloseOptions 分层关闭（T5/D10 adapters）
+ * T9：stdio 分层关闭（T5/D10 adapters）
  *
  *
  * 三条终态分别取证：逻辑封口（IsClosed/CloseReason）、已接纳请求的写终态
- * （Graceful 责任面）、物理收口（WaitStopped 的读/写协程退出 + fd 标志还原）。
+ * （Graceful 责任面）、物理收口（读/写协程退出 + fd 标志还原）。
  * 关键不变量：Graceful 到期不升级、不放弃队列、不伪造已收口。
  */
-void TestStdioCloseOptionsGracefulRetainsThenPhysical(bool upgrade)
+void TestStdioShutdownRetainsThenSettles(bool upgrade)
 {
     std::fprintf(stderr, "PROGRESS T9 stdio close options graceful\n");
     int in_pipe[2];
@@ -1253,8 +1225,7 @@ void TestStdioCloseOptionsGracefulRetainsThenPhysical(bool upgrade)
      * Graceful 到期：只报 TimedOut，封口保留、队列与写责任保留、未物理收口。
      */
     const auto begin = std::chrono::steady_clock::now();
-    auto graceful = transport.value()->Close(
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds{250}));
+    auto graceful = transport.value()->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{250});
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
     CHECK(!graceful);
@@ -1274,12 +1245,9 @@ void TestStdioCloseOptionsGracefulRetainsThenPhysical(bool upgrade)
     CHECK(!transport.value()->LastCloseEvidence().input_sealed);
     CHECK(!transport.value()->LastCloseEvidence().output_sealed);
     if (upgrade) {
-        auto early_stop = transport.value()->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::milliseconds{100}});
+        CHECK(transport.value()->Close());
+        auto early_stop =
+            transport.value()->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
         CHECK(!early_stop && early_stop.error().code == bbt::infra::ErrorCode::TimedOut);
     }
 
@@ -1287,12 +1255,7 @@ void TestStdioCloseOptionsGracefulRetainsThenPhysical(bool upgrade)
      * Graceful 保留已接纳请求的回包责任；只有升级 Immediate 才放弃。
      */
     rig.gate->Release();
-    auto stopped = transport.value()->Close(
-        bbt::infra::CloseOptions{
-            upgrade ? bbt::infra::CloseMode::Immediate : bbt::infra::CloseMode::Graceful,
-            true,
-            {},
-            std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+    auto stopped = transport.value()->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     CHECK(stopped);
     const auto evidence = transport.value()->LastCloseEvidence();
     CHECK(evidence.reader_joined);
@@ -1311,7 +1274,7 @@ void TestStdioCloseOptionsGracefulRetainsThenPhysical(bool upgrade)
      * 首因固定：后续 Immediate 不覆盖已发布原因。
      */
     const auto reason = transport.value()->CloseReason();
-    (void)CHECK(transport.value()->Close(bbt::infra::CloseOptions::Immediate()));
+    (void)CHECK(transport.value()->Close());
     CHECK(transport.value()->CloseReason().value().message == reason.value().message);
 
     ::fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
@@ -1327,7 +1290,7 @@ void TestStdioCloseOptionsGracefulRetainsThenPhysical(bool upgrade)
     ::close(out_pipe[1]);
 }
 
-void TestStdioCloseOptionsImmediateAndSelfWait()
+void TestStdioCloseAndShutdownSelfWait()
 {
     std::fprintf(stderr, "PROGRESS T9 stdio close options immediate/self-wait\n");
     int in_pipe[2];
@@ -1352,7 +1315,7 @@ void TestStdioCloseOptionsImmediateAndSelfWait()
      * Immediate：不等待已接纳 handler（handler 仍阻塞在 gate），返回即封口。
      */
     const auto begin = std::chrono::steady_clock::now();
-    auto immediate = transport.value()->Close(bbt::infra::CloseOptions::Immediate());
+    auto immediate = transport.value()->Close();
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
     CHECK(immediate);
@@ -1368,9 +1331,7 @@ void TestStdioCloseOptionsImmediateAndSelfWait()
      * handler 仍在途：写协程可退出，读协程尚未汇合。
      */
     rig.gate->Release();
-    auto stopped = transport.value()->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+    auto stopped = transport.value()->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     CHECK(stopped);
     CHECK(transport.value()->LastCloseEvidence().reader_joined);
     CHECK(transport.value()->LastCloseEvidence().nonblock_restored);
@@ -1409,9 +1370,9 @@ void TestStdioCloseOptionsImmediateAndSelfWait()
             result.contents.push_back(ResourceContents::Text("mem://self", "text/plain", "x").value());
             if (transport == nullptr)
                 return bbt::infra::result<ResourceResult>::ok(std::move(result));
-            graceful_in_handler.emplace(transport->Close(
-                bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{1})));
-            immediate_in_handler.emplace(transport->Close(bbt::infra::CloseOptions::Immediate()));
+            graceful_in_handler.emplace(
+                transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1}));
+            immediate_in_handler.emplace(transport->Close());
 
             /**
              * release 发布：测试线程 acquire 到 ready 才读上述 optional（消除裸读竞争）。
@@ -1448,9 +1409,7 @@ void TestStdioCloseOptionsImmediateAndSelfWait()
         CHECK(immediate_in_handler && static_cast<bool>(*immediate_in_handler));
     }
 
-    auto stopped2 = transport2.value()->Close(
-        bbt::infra::CloseOptions{
-            bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{5}});
+    auto stopped2 = transport2.value()->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     CHECK(stopped2);
     CHECK(transport2.value()->IsClosed());
     (void)server->Close();
@@ -1492,9 +1451,9 @@ int main()
     config->m_cfg_stack_size = 1024 * 256;
     bbt::coroutine::detail::Scheduler::GetInstance()->Start(bbt::coroutine::SCHE_START_OPT_SCHE_THREAD);
 
-    TestStdioCloseOptionsGracefulRetainsThenPhysical(false);
-    TestStdioCloseOptionsGracefulRetainsThenPhysical(true);
-    TestStdioCloseOptionsImmediateAndSelfWait();
+    TestStdioShutdownRetainsThenSettles(false);
+    TestStdioShutdownRetainsThenSettles(true);
+    TestStdioCloseAndShutdownSelfWait();
     TestStdioCloseReturnTimeBound();
     TestStdioDrainDegradation();
     TestStdioDestroyWhileLoopAlive();

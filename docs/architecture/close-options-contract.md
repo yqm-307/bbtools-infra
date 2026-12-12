@@ -1,44 +1,37 @@
-# 关闭控制面（CloseOptions）与 HTTP 请求责任契约
+# 关闭控制面与 HTTP 请求责任契约
 
-本页保留 [ADR 0023](../decisions/0023-single-close.md) 的旧契约，供尚未迁移的模块使用。默认 `CloseOptions{}` 为 Immediate、不等待物理回收。共享 Engine 的主线程宿主归 [宿主契约](native-lifecycle-seam-contract.md)。
-
-HTTP、RPC 和 Redis 已退出下面表格中的旧关闭控制面：`Close(reason)` 立即封口，不等待；有排空职责的类型另提供有限 `Shutdown(deadline, reason)`，只等逻辑责任结算。RPC 的 `Shutdown` 需要协程消费；Redis 单连接、Pipeline 和 Transaction 不提供 `Shutdown`。网络物理回收由宿主关闭 Engine 并等 `Run()` 返回 `Stopped`。Consul Client 和 MCP HTTP Transport 暂保留 `Close(CloseOptions)`；其 `wait_release` 只等本层与 HTTP 的逻辑责任结算，不再等待 socket 或 listener 回收。
+上层模块的 `Close(reason)` 立即封口、非阻塞；有排空或线程收口职责的类型另提供 `Shutdown(deadline, reason)`。net 暂沿用 [ADR 0023](../decisions/0023-single-close.md) 的 `CloseOptions`；默认 Immediate、不等待物理回收。共享 Engine 归[宿主管理](native-lifecycle-seam-contract.md)。
 
 ## 1. 输入与执行域
 
-```cpp
-result<void> Close(const CloseOptions& options = {});
-```
-
-- `Immediate`：封口、拒新、发布首因，主动中断或明确放弃本对象的在途责任；不等 handler/worker，不宣称物理回收。任意线程可发起，包括 callback、native IO 域、析构收尾。该路径不得为了统一接口而进入 Co 等待或自等待。
-- `Graceful`：停止接纳，在有限绝对 `deadline` 前排空本模块已接纳的用户责任；到期返回 `TimedOut`，保留真实 owner、连接、worker、lease，不自动升级为 Immediate。
-- `wait_release=true`：在模式完成后追加本对象真实物理回收等待，仍使用同一绝对期限；不等待共享 Engine，不续预算。
-- 所有需要等待的组合先校验有限期限，再校验模块能力、执行域与自等待；失败在封口、发布首因或关闭连接等任何副作用之前返回。无有限期限或不支持的组合为 `InvalidArgument`；合法组合处于不允许等待的执行域为 `InvalidContext`。
-- 受管 Co 域每轮以 `min(deadline, now + 50ms)` 挂起等待，不退回 native CV/join，不创建等待线程。模块明确支持的 native 宿主域可做同一谓词的有界等待。IO callback、driver worker 与本对象已接纳责任内部不能等待自身。
-- 重复关闭幂等、不可重开；首个原因固定。`CloseOptions::Immediate()` 和 `CloseOptions::Graceful(deadline)` 省略 `reason`（`nullopt`），由协议模块补默认 `Closed`。显式提供的 `Error` 即使消息为空也原样保留。另一次显式调用允许 Graceful → Immediate，不允许逆转，也不由内部自动重试。
+- `Close` 拒绝新工作，可主动中断在途责任，不等待 handler 或 worker。合法线程均可调用；重复调用不改首因，也不重开。
+- `Shutdown` 在任何副作用前校验有限绝对期限、执行域与自等待。无有限期限返回 `InvalidArgument`；不允许等待的域或等待自身返回 `InvalidContext`。Co 域挂起等待，不退回阻塞 native worker 的方式；明确支持的 native 宿主域可做有界等待。
+- 两个入口都发布首因。省略 `reason` 由模块补默认 `Closed`；显式提供的原因原样保留。逻辑排空到期只返回 `TimedOut`，保留封口与未结算责任，不自动升级。排空中被 `Close` 打断返回首因；`Close` 之后新发起的 `Shutdown` 仍可限时等待剩余责任。
 
 ## 2. 三种事实
 
 | 事实 | 含义 | 凭据 |
 |---|---|---|
 | 封口 | 不再接纳，首因已发布 | 后续操作返回 Closed；CloseReason 只读 |
-| 用户责任结算 | 既有责任写终态、结果已发布或明确放弃 | Graceful 成功及模块责任谓词 |
-| 物理回收 | 本对象连接、监听、worker 或 lease 已真实释放 | Close(wait_release=true) 成功、已交付连接的 Released()/IsReleased()、Engine Run 返回后确认 Stopped |
+| 用户责任结算 | 既有责任写终态、结果已发布或明确放弃 | `Shutdown` 成功及模块责任谓词 |
+| 物理回收 | 本对象连接、监听、worker 或 lease 已真实释放 | 网络宿主以 `Engine::Run()` 返回且状态为 `Stopped` 确认本代回收；net 连接另有 `Close(wait_release=true)` / `IsReleased()`。Mongo 由 `MongoClient::Shutdown` 成功确认 worker 已 join；MCP stdio 由 transport 的 `Shutdown` 成功确认读写收尾和 fd 标志还原。 |
 
-三者不可互相替代。非等待 Immediate 成功只说明关闭动作已提交；Graceful 成功也不独立证明 fd/worker 已释放。超时不得清台账冒充回收。
+三者不可互相替代。`Close` 成功只说明封口及关闭动作已提交；逻辑排空不证明 fd/worker 已释放。超时不得清台账冒充回收。
 
 ## 3. 模块职责与能力
 
-| 对象 | Graceful 等待责任 | 物理回收与支持域 |
+| 对象 | `Shutdown` / 等待责任 | 物理回收与支持域 |
 |---|---|---|
-| config::Watcher | 已授权 callback 完成 | 轮询协程退出；wait_release 仅 native 宿主，Co 组合副作用前拒绝 |
-| consul::Client | Graceful 等在途请求发布结果；Immediate 中断专属 HTTP，迟到成功不交付 | 本层及专属 HTTP Client 逻辑结算；Co/native |
-| MCP HTTP transport | 委托 http::Server | 本层及 HTTP Server 逻辑结算；不关闭共享网络执行域 |
-| net::IAcceptor / net::TcpServer | 提供 Accept、StopAccepting 与 AcceptingStopped；不承载 CloseOptions、执行域状态或协议关闭原因 | 停止接纳并回收未交付责任；不关闭已交付连接；AcceptingStopped 仅证明接纳侧收口 |
-| MCP stdio transport | 已接纳请求写终态、输出队列及 writer 当前帧均结算 | reader/writer 退出、sink 卸载、O_NONBLOCK 还原；Co/native |
-| mongo::MongoClient | 不提供独立的 Graceful 阶段 | `Immediate` 封口；`wait_release=true` 等 native finalizer 完成 worker 退出、join、lease 归还；Co/native 等信号，不在 Co worker join |
-| net::Connection / net::IConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 `wait_release`；`IConnection` 的逻辑关闭等待见下表。等待限受管协程，非等待可从任意合法域发起 |
-| net::Engine | 无业务 drain，不支持 Graceful | Close 只支持 Immediate、不等待。Run 返回后以 Stopped 确认回收，仍为 Closing 则按[宿主契约](native-lifecycle-seam-contract.md#4-关闭与回收)重试 |
+| HTTP、RPC、Redis | 等待本对象逻辑责任结算；仅有排空职责的类型提供 `Shutdown` | 网络由宿主收口；RPC 的 `Shutdown` 需要协程消费 |
+| config::Watcher | 已获准的当前回调完成；Co/native | 不等待源读取或轮询协程退出 |
+| consul::Client | 等已登记操作和专属 HTTP Client 的逻辑结算；Co/native | 不等待 socket 回收 |
+| MCP HTTP transport | 完全委托 `http::Server` | 不关闭共享 Engine |
+| MCP stdio transport | 等待已接纳请求和输出结算；Co/native | 成功也确认本 transport 的 reader/writer 收尾、sink 卸载和 fd 标志还原，不关闭调用方 fd |
+| mongo::MongoClient | 封口、通知 worker 退出并限时等待 native finalizer；Co/native | 成功确认 worker 已 join、lease 已归还；重复 `Close` 不打断此等待，等待取消不会取消回收 |
+| mongo::Cursor / Session / ChangeStream | 只提供 `Close(reason)`，异步请求所属 worker 释放句柄 | 不等待释放；`Collection::Close()` 仍仅封本句柄 |
+| net::IAcceptor / net::TcpServer | `StopAccepting()` 停接纳；不承载 `CloseOptions` | `AcceptingStopped()` 只确认接纳侧收口 |
+| net::Connection / net::IConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 `wait_release`；等待限受管协程 |
+| net::Engine | 只支持 Immediate、不等待 | `Run()` 返回后由宿主检查 `Stopped`，若仍为 `Closing` 则按[宿主契约](native-lifecycle-seam-contract.md#4-关闭与回收)重试 |
 
 net 返回 `std::error_code`，协议 adapter 返回 `result<void>`；不强行合并错误层。连接 `Close(options, native_reason)` 保留原生首因；连接和 Engine 在副作用前拒绝任何显式 `options.reason`（即使消息为空），返回 `invalid_argument`。Engine 无业务排空或独立 runner；`wait_release` 与现有「主任务完成才关闭宿主」存在自依赖，因此在副作用前明确拒绝该参数，不创建 reaper/runner 或隐式等待 HostGate。此能力限制须由集成方独立确认，不能把 Engine 非等待成功当作物理回收。
 

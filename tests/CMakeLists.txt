@@ -74,7 +74,7 @@ if(TARGET bbt_infra_mongo)
     # 另起进程只跑 setup + 该用例；普通 mongo.unit 中该用例按配置跳过。
     add_test(NAME mongo.close_single_worker
         COMMAND Test_mongo_unit
-            --run_test=mongo_unit/t_setup_scheduler:mongo_unit/t_owner_close_single_worker_wait_release)
+            --run_test=mongo_unit/t_setup_scheduler:mongo_unit/t_owner_shutdown_single_worker)
     set_tests_properties(mongo.close_single_worker PROPERTIES
         TIMEOUT 120 LABELS "unit"
         ENVIRONMENT "BBT_MONGO_TEST_STATIC_THREADS=1")
