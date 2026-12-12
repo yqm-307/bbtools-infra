@@ -663,9 +663,9 @@ result<void> Client::WaitReleased(const std::shared_ptr<State>& state, bbt::coro
     }
 
     /**
-     * 专属 HTTP Client 的连接真实退役：同一期限内观察，不与 adapter 终态混同。
+     * 同一期限内等专属 HTTP Client 的逻辑责任结算；物理回收由网络宿主负责。
      */
-    return state->http->Close(bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, deadline});
+    return state->http->Shutdown(deadline);
 }
 
 result<void> Client::Close(const CloseOptions& options)

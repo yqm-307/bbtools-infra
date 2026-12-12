@@ -11,7 +11,7 @@
 #include <vector>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/redis/RedisPipeline.hpp>
@@ -58,10 +58,11 @@ public:
     }
 
     /**
-     * Immediate never waits. Graceful requires a coroutine and a finite deadline;
+     * Close never waits. Shutdown requires a coroutine and a finite deadline;
      * a timeout leaves the lease closing. Physical release waits belong to the owner.
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief Execute one binary-safe command on this physical connection.
@@ -193,7 +194,8 @@ private:
     result<void> CheckPipelineAdmission() const;
     static result<void> CloseLease(
         std::shared_ptr<Lease> lease,
-        const CloseOptions& options,
+        std::optional<bbt::coroutine::Deadline> deadline,
+        const std::optional<Error>& reason,
         const std::shared_ptr<RedisTransaction::State>& transaction = {});
     static bbt_co_async(result<RedisPipelineResult>) ExecutePipeline(
         std::shared_ptr<Lease> lease,

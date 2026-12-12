@@ -98,20 +98,18 @@ header 直接返回 `ProtocolError`。
   （各自 `bbt_co_await` 已拿到结果），到期只返回 `TimedOut` 并保留在途责任与封口，不自动
   升级。Co 域用 50ms 分片（`CoWaiter`），native 宿主域用同一谓词的有界等待，都不阻塞
   Processer/worker。
-- `wait_release=true` 时模式工作完成后在同一 `Close` 内继续等专属 HTTP Client 的连接真实退役到
-  同一绝对期限；它同样要求有限期限，参数校验先于封口与首因发布。
+- 过渡期 `wait_release=true` 只在同一绝对期限内等待本 Client 与专属 HTTP Client 的逻辑责任结算（下层使用 `http::Client::Shutdown(deadline)`）。
+  参数校验先于封口与首因发布；到期返回 `TimedOut`，未结算的责任仍保留。
 - `Close(CloseOptions::Immediate(reason))`：任意线程/域、非阻塞、幂等，封口、发布首因并立即关闭专属 HTTP Client，中断在途交换；在途 await 返回关闭原因，迟到成功不交付上层。`CloseReason()` 首因固定；Graceful 后仍可显式升级。不能强杀的底层责任保留 owner，直到安全退出。
-- `Close(options)（wait_release=true，有限 deadline）`：物理凭据——专属 HTTP Client 封口后连接真实退役（`http::Client::Close(wait_release=true)`）。
-  前置是先封口，否则 `InvalidArgument`；到期 `TimedOut` 保留连接责任。
 
-`Close()`（无参）等价于默认 `CloseOptions{}`：Immediate、不等待物理回收。物理凭据只由有限期限的
-`Close(wait_release=true)` 证明。
+`Close()` 等价于默认 `CloseOptions{}`：Immediate、不等待。物理回收由宿主关闭 Engine 并等待
+`Run()` 返回且状态为 `Stopped` 后确认。
 
 取消域：等待被 `RequestCancel` 打断时，统一分片等待把 `Cancelled` 如实映射为 `Close` 的错误
 返回（不空转重试、不伪造进度），封口保留、在途责任保留，由后续 `Close(wait_release=true)` 收口。因此
 `Close` 必须在该 Client 使用的 source 仍能推进在途操作时调用（框架在 handlers drain 后、
 网络关闭前调用）。Graceful 保留已登记操作各自的结果；Immediate 主动中断专属 HTTP 交换并
-拒绝交付迟到成功。任一非等待关闭的返回都不等于底层责任已经物理回收。
+拒绝交付迟到成功。
 
 ## 真实后端与 pin
 

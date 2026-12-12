@@ -182,6 +182,6 @@ cmake/                 CMake 模块
 - 业务与示例的默认执行域是受管协程。禁止在协程内阻塞 OS 线程、等待 native 条件变量、`join` 或 `future.wait/get`；阻塞型第三方 driver/线程 join 只能留在 infra adapter 的 native 执行域，由显式 owner 收口。
 - `bbt_co_async` 的实现默认在函数体内直接使用 `bbt_co_await`，以 `bbt_co_return` 或 `bbt_co_return_void` 返回；只有需要保留惰性执行、保存操作后再消费或 detached 提交时才使用 `bbt_co_bind`。具体审查判断见 [开发与验收指南](guides/development.md#公共-api-重构审查)。保留绑定时必须核对参数副本、owner 捕获和首个挂起点后的对象寿命。
 - 示例与消费骨架只写 `int bbtco_main()`（需要 Start 前配置时配 `setup_runtime()`，需要 native 阶段时用 `bbtco_main_thread_hook()` 或提交后 host hook），由 runtime 的 `BBTCO_MAIN*` 宏生成 native main；runtime 负责 Start、hook 顺序、主任务完成与退出码。示例不得调用 `g_scheduler->Start()`、自建 runner 线程或等待 future/join；Engine 由应用入口 native host hook 在主线程直接 `Run` 一次，业务侧不建线程、不 join（见 `docs/architecture/native-lifecycle-seam-contract.md`）。
-- 关闭与排空的公开控制面只使用 `Close(CloseOptions)`；模块内部可按资源职责使用 `RequestClose`、`WaitStopped` 等实现细节，但不得恢复 `Shutdown`/`Drain`/`Close(Error)` 双入口。Co 域等待按绝对期限以 `min(deadline, now+50ms)` 分片，禁止静默退回 native CV/join。
+- HTTP、RPC 和 Redis 以 `Close(reason)` 立即封口；具备排空职责的类型另提供有限 `Shutdown(deadline, reason)`。尚未迁移的模块沿用旧 `Close(CloseOptions)` 签名，过渡语义见[关闭控制面契约](architecture/close-options-contract.md)。Co 域等待不得静默退回 native CV/join。
 - HTTP 服务端按每连接 reader/parser + 请求任务 + 单 writer/sequencer 实现：reader 唯一解析并分配序号，writer 唯一写 socket、唯一拉取 `ResponseBody`，且不得占用 handler 执行身份；`inflight` 只在写终态或明确放弃时减一次。
 - 存量迁移状态以各仓 README/模块指南为准。infra 当前只有 `examples/http_net` 迁移到 `bbtco_main`；其余示例仍是旧入口，新增代码不得把旧入口或 native 等待写成上层先例。

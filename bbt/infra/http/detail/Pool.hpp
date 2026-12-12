@@ -4,9 +4,8 @@
  *
  * 契约要点：
  *   - origin（scheme/host/port）匹配；HTTP/1.1 一条连接一次一个活动请求。
- *   - 全池物理预算 entries.size()：Dialing/Active/Idle/Retiring 同列表；
- *     逻辑摘除不释放名额；拨号调用退出后，未交付按底层归还的预留出账，
- *     已交付按连接 IsReleased() 出账。
+ *   - 全池逻辑预算 entries.size()：Dialing/Active/Idle 共用名额。
+ *     已交付连接在逻辑关闭时立即出账；底层物理回收由网络宿主负责。
  *   - Idle stale 检查只用公开观察：Closed/ReadEof/ReadError/ReadableBytes>0；
  *     keepalive 过期惰性判定（sweep 内执行，无后台 reaper）。
  *   - 排队：有界 max_queue（满即 Overloaded）；CoWaiter 登记→锁内复查→Notify，
@@ -14,12 +13,11 @@
  *     分配行为：快路径先扫同 origin 空闲；归还把名额交给队首同 origin 等待者；
  *     不承诺严格 FIFO 公平。
  *   - 排队者唤醒源：同 origin 完整归还 handoff、封口、池超时，以及有界重试
- *     切片（20ms）。net 公开的 Released() 仅供查询，无可订阅的物理回收事件；
- *     排队与 WaitStopped 各保留有界切片重查，不在快路径引入轮询。
+ *     切片（20ms）。额度释放时唤醒队首等待者。
  *   - 生命周期单向前：Open → Draining → Closed。Acquire 在同一把锁内检查
  *     状态并 inflight++；非 Open 即拒绝（Close 原因或通用 Closed）。排空只
  *     看 inflight（在途 Acquire + 未归还租借 + 排队等待者），不读条目
- *     phase；Retiring 属延迟物理回收，不算未终结。Close 幂等、首个原因
+ *     phase。Close 幂等、首个原因
  *     固定、只执行一次「失败在途」，Shutdown 与 Close 不共用同一关闭位。
  *   - 失败/超时/取消/协议错/EOF 的连接一律退役，不自动重放请求。
  */
@@ -42,7 +40,7 @@
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/infra/NetError.hpp>
 #include <bbt/infra/Result.hpp>
-#include <bbt/infra/detail/DialAccess.hpp>
+
 #include <bbt/infra/net/ISource.hpp>
 
 #include <bbt/infra/http/Client.hpp>
@@ -137,22 +135,9 @@ public:
     void RequestClose(Error reason) noexcept;
 
     /**
-     * @brief 统一关闭控制面。
-     *
-     * Immediate 等价 RequestClose；Graceful 先封口（拒新、发布首因、拒绝排队者）
-     * 再按绝对期限等 inflight 归零，排空后退役全部条目；到期只返回 TimedOut，
-     * 保留在途责任与条目。Co 域用 50ms 分片等待，native 宿主域用同一谓词的有界
-     * 等待。wait_release=true 时在模式工作完成后沿用同一期限等条目真实回收出账
-     * （不续预算）。
+     * @brief 封口后等待在途责任结算；不等待物理回收。
      */
-    result<void> Close(const CloseOptions& options);
-
-    /**
-     * @brief 物理收口凭据：封口后等待全部条目按 net 真实 Released 出账。
-     *
-     * Co/native 域均可调用；未封口返回 InvalidArgument。
-     */
-    result<void> WaitStopped(bbt::coroutine::Deadline deadline);
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
 
     /**
      * @brief 是否已封口（非 Open）。
@@ -178,12 +163,12 @@ private:
     friend struct ConnectionPoolTestAccess;
 
     struct Entry {
-        enum class Phase { Dialing, Active, Idle, Retiring };
+        enum class Phase { Dialing, Active, Idle };
         Phase phase{Phase::Dialing};
 
         Origin origin;
         net::Address address;
-        net::PhysicalDialBudget dial;
+
         std::shared_ptr<net::IConnection> connection;
 
         std::shared_ptr<Http11Connection> http;

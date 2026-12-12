@@ -123,8 +123,8 @@ int main()
         TLS_CHECK(response && response.value().Payload() == request.Payload());
         if (item.lease)
             (void)item.lease->Release();
-        (void)server.value()->CloseImmediate(bbt::infra::CloseOptions::Immediate());
-        (void)client.value()->CloseImmediate(bbt::infra::CloseOptions::Immediate());
-        (void)owner.value()->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+        (void)server.value()->Close();
+        (void)client.value()->Close();
+        (void)owner.value()->Close();
     });
 }

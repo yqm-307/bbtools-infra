@@ -1,7 +1,7 @@
 /**
  * RPC AppSession 契约测试：真实 loopback TCP、Hello/HelloAck 握手与
  * epoch、Client-owned 双向会话、单 FIFO admission、lane 有界隔离、
- * Call/Send/SendAccepted、Close(Immediate/Timeout/Graceful)/Shutdown、Stats。真实双端：
+ * Call/Send/SendAccepted、Close/Shutdown、Stats。真实双端：
  * 每进程一 Engine + Client(owner) + Server(同 owner)（ADR §3.1）。
  */
 #include "TestSupport.hpp"
@@ -71,36 +71,23 @@ template <class F> auto CallCo(F fn) -> decltype(fn())
     return Get(future);
 }
 
-/**
- * Close 是唯一关闭入口且为 bbt_co_async：原生测试线程经受管协程消费。
- */
-result<void> CloseServer(const std::shared_ptr<rpc::CoRpcServer>& server, bbt::infra::CloseOptions options)
+template <class Handle> result<void> ShutdownOnCo(const Handle& handle, bbt::coroutine::Deadline deadline)
 {
-    return CallCo([&] { return bbt_co_await server->Close(options); });
-}
-
-result<void> CloseClient(const std::shared_ptr<rpc::CoRpcClient>& client, bbt::infra::CloseOptions options)
-{
-    return CallCo([&] { return bbt_co_await client->Close(options); });
+    return CallCo([&] { return bbt_co_await handle->Shutdown(deadline); });
 }
 
 /**
- * Timeout 语义已拆成 Immediate + WaitStopped：先强制封口，再有界等物理收口。
+ * 立即封口后限时等逻辑任务结算；物理回收由宿主验证。
  */
 template <class Handle>
 result<void> CloseTimeoutFor(const Handle& handle, std::int64_t timeout_ms, bbt::infra::Error reason = {})
 {
     return CallCo([&] {
-        auto closed = bbt_co_await handle->Close(bbt::infra::CloseOptions::Immediate(std::move(reason)));
+        auto closed = handle->Close(std::move(reason));
         if (!closed) {
             return closed;
         }
-        return bbt_co_await handle->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)});
+        return bbt_co_await handle->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
     });
 }
 
@@ -230,14 +217,19 @@ struct AppHost {
         if (server) {
 
             /**
-             * Shutdown 是宿主侧同步强制关闭（不挂起、幂等），析构不再等
+             * Close 是宿主侧同步立即封口（不挂起、幂等），析构不再等
              * 物理回收——Engine 收口是物理释放的唯一责任方。
              */
-            (void)server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+            (void)server->Close();
         }
         if (client) {
-            (void)client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+            (void)client->Close();
         }
+        StopEngine();
+    }
+
+    void StopEngine()
+    {
         (void)engine->Close();
         if (runner.joinable()) {
             runner.join();
@@ -624,45 +616,20 @@ void OrderingLedger()
 void CloseNegativeTimeout()
 {
     AppHost a("app-a");
-
-    /**
-     * 默认控制面：裸 CloseOptions 是 Immediate + 不等物理回收。
-     */
-    const bbt::infra::CloseOptions defaults{};
-    CHECK(defaults.mode == bbt::infra::CloseMode::Immediate);
-    CHECK(!defaults.wait_release);
-
-    /**
-     * 需要等待却没有有限绝对期限的两种组合在发布原因/封口之前返回 InvalidArgument。
-     */
-    const auto unbounded = bbt::infra::CloseOptions::Graceful(bbt::coroutine::Deadline::max());
-    auto r = CloseClient(a.client, unbounded);
+    auto r = CallCo([&] { return bbt_co_await a.client->Shutdown(bbt::coroutine::Deadline::max()); });
     CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
-    r = CloseServer(a.server, unbounded);
-    CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
-    bbt::infra::CloseOptions unbounded_wait = bbt::infra::CloseOptions::Immediate();
-    unbounded_wait.wait_release = true;
-    r = CloseClient(a.client, unbounded_wait);
-    CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
-    r = CloseServer(a.server, unbounded_wait);
+    r = CallCo([&] { return bbt_co_await a.server->Shutdown(bbt::coroutine::Deadline::max()); });
     CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
     CHECK(!a.client->IsClosed());
     CHECK(!a.client->CloseReason().has_value());
     CHECK(!a.server->IsClosed());
     CHECK(!a.server->CloseReason().has_value());
 
-    /**
-     * Immediate + wait_release=true：同一 Close 内封口并完成物理收口（不另调
-     * WaitStopped），封口立即可观察。
-     */
-    bbt::infra::CloseOptions immediate_release = bbt::infra::CloseOptions::Immediate();
-    immediate_release.wait_release = true;
-    immediate_release.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
-    CHECK(CloseClient(a.client, immediate_release));
+    CHECK(a.client->Close());
     CHECK(a.client->IsClosed());
-    CHECK(CloseServer(a.server, immediate_release));
+    CHECK(a.server->Close());
     CHECK(a.server->IsClosed());
-    std::cout << "close options validation + wait_release merge ok\n";
+    std::cout << "shutdown validation has no side effects; immediate close seals\n";
 }
 
 /**
@@ -695,8 +662,8 @@ void ServerCrossEngine()
     /**
      * Engine 未 Run：显式收口对象，engine 由本用例归应用侧 RequestClose。
      */
-    (void)same.value()->CloseImmediate(bbt::infra::CloseOptions::Immediate());
-    (void)client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)same.value()->Close();
+    (void)client->Close();
     (void)engine_a->Close();
     (void)engine_b->Close();
     std::cout << "server cross-engine create rejected ok\n";
@@ -1514,8 +1481,7 @@ void CloseDrain()
         SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 2; }));
     auto graceful = SubmitCo([&] {
-        return bbt_co_await b->server->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(5000)));
+        return bbt_co_await b->server->Shutdown(std::chrono::steady_clock::now() + 5s);
     });
 
     /**
@@ -1561,7 +1527,7 @@ void CloseReason()
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
 
     const auto reason = MakeError(ErrorCode::Unavailable, "owner close");
-    CHECK(CloseServer(b->server, bbt::infra::CloseOptions::Immediate(reason)));
+    CHECK(b->server->Close(reason));
     CHECK(b->server->IsClosed());
     auto observed = b->server->CloseReason();
     CHECK(observed.has_value());
@@ -1573,9 +1539,8 @@ void CloseReason()
     /**
      * 重复 Close/Shutdown 不覆盖首个原因。
      */
-    CHECK(CloseServer(b->server, bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::TimedOut, "later"))));
-    (void)b->server->CloseImmediate(
-        bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "shutdown later")));
+    CHECK(b->server->Close(MakeError(ErrorCode::TimedOut, "later")));
+    (void)b->server->Close(MakeError(ErrorCode::Unavailable, "shutdown later"));
     auto again = b->server->CloseReason();
     CHECK(again.has_value() && again->message == "owner close");
 
@@ -1594,9 +1559,11 @@ void CloseReason()
     CHECK(!late);
     CHECK(late.error().code != ErrorCode::TimedOut);
 
-    /**
-     * 归还已接纳项（写已不可能成功）：物理收口需要 inflight/写责任归零。
+    /*
+     * Close 已返回，尚未交还的 admission 仍是 Shutdown 的逻辑等待责任。
      */
+    const auto waiting = ShutdownOnCo(b->server, Clock::now() + 30ms);
+    CHECK(!waiting && waiting.error().code == ErrorCode::TimedOut);
     b->ProcessAdmitted(Echo);
     CHECK(CloseTimeoutFor(b->server, 3000));
     std::cout << "close immediate publishes first reason + idempotent ok\n";
@@ -1618,8 +1585,7 @@ void CloseReasonPending()
      */
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
 
-    CHECK(
-        CloseClient(a->client, bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "owner close"))));
+    CHECK(a->client->Close(MakeError(ErrorCode::Unavailable, "owner close")));
     const auto result = Get(held);
     CHECK(!result);
     CHECK(result.error().code == ErrorCode::OutcomeUnknown);
@@ -1651,9 +1617,7 @@ void CloseReasonPending()
      * 归还 b 侧已接纳项，避免测试自身留下未终结 handler。
      */
     b->ProcessAdmitted(Echo);
-    CHECK(CloseServer(
-        b->server,
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(3000))));
+    CHECK(ShutdownOnCo(b->server, std::chrono::steady_clock::now() + std::chrono::milliseconds(3000)));
     std::cout << "close reason attached to committed pending call\n";
 }
 
@@ -1732,9 +1696,7 @@ void AdmissionReject()
     /**
      * inflight 干净回零：Graceful 立即成功（若双扣下溢则假超时）。
      */
-    CHECK(CloseServer(
-        b.server,
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(1500))));
+    CHECK(ShutdownOnCo(b.server, std::chrono::steady_clock::now() + std::chrono::milliseconds(1500)));
     std::cout << "admission handler-reject unique-terminal graceful close ok\n";
 }
 
@@ -1791,9 +1753,9 @@ void AdmissionSealed()
     CHECK(Get(boot));
 
     /**
-     * Shutdown 是宿主侧同步强制关闭：立即停止接纳并封口 admission。
+     * Close 是宿主侧同步立即封口：立即停止接纳并封口 admission。
      */
-    (void)b.server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)b.server->Close();
     CHECK(WaitUntil([&] { return b.server->Stats().accepted_connections >= 1; }));
     auto sealed =
         CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("sealed", 2, "k"), UntilMs(3s)); });
@@ -1967,8 +1929,7 @@ void ReplyWriteDeferred()
      * 在已接纳责任上，不靠杀 link 提前收口。
      */
     auto graceful = SubmitCo([&] {
-        return bbt_co_await b.server->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(5000)));
+        return bbt_co_await b.server->Shutdown(std::chrono::steady_clock::now() + 5s);
     });
     CHECK(graceful.wait_for(200ms) != std::future_status::ready);
 
@@ -2020,7 +1981,7 @@ void ReplyWriteFailClose()
      * 在写未终态时立即封口：Kill 对在写项保留责任（不属排队丢弃），
      * 真实终态由 WriterLoop 的失败路径唯一结算。
      */
-    (void)b->server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)b->server->Close();
     CHECK(WaitUntil([&] { return gate->InFlight() == 0; }));
     const auto result = Get(done);
 
@@ -2059,8 +2020,7 @@ void SendWithoutAcceptanceDrains()
     b.ProcessAdmitted(Echo);
     CHECK(Get(sent));
 
-    const auto closed = CloseServer(
-        b.server, bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds(2)));
+    const auto closed = ShutdownOnCo(b.server, std::chrono::steady_clock::now() + std::chrono::seconds(2));
     CHECK(closed);
     CHECK(b.server->IsClosed());
     CHECK(CloseTimeoutFor(b.server, 3000));
@@ -2131,12 +2091,12 @@ void WriteTerminalOnce()
     for (auto& write : writes) {
         CHECK(write.wait_for(0ms) != std::future_status::ready);
     }
-    (void)b.server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)b.server->Close();
 
     /**
      * 重复封口不再拥有任何队列/写结算责任。
      */
-    (void)b.server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)b.server->Close();
     for (auto& write : writes) {
         const auto result = Get(write);
         CHECK(!result);
@@ -2161,7 +2121,7 @@ void WriteTerminalOnce()
     CHECK(b.client->Stats().service.queued == 0);
     CHECK(b.client->Stats().service.bytes_queued == 0);
     CHECK(b.server->Stats().service.inflight == 0);
-    (void)a.server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)a.server->Close();
     CHECK(CloseTimeoutFor(a.server, 3000));
     CHECK(WaitUntil([&] { return a.engine->CountConnections() == 0 && b.engine->CountConnections() == 0; }));
     CHECK(completed.load() == 3);
@@ -2274,9 +2234,7 @@ void ReplyCorrelationMismatch()
     CHECK(!held_result);
     CHECK(held_result.error().code == ErrorCode::ProtocolError);
     CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding == 0; }, 2s));
-    CHECK(CloseServer(
-        b.server,
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(2000))));
+    CHECK(ShutdownOnCo(b.server, std::chrono::steady_clock::now() + std::chrono::milliseconds(2000)));
     std::cout << "reply correlation mismatch: ProtocolError + write accounted\n";
 }
 
@@ -2363,7 +2321,7 @@ void CloseHandshake()
     /**
      * 立即封口：取消握手 Pause，不等待物理收口
      */
-    (void)b->server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)b->server->Close();
     CHECK(b->server->IsClosed());
     CHECK(CloseTimeoutFor(b->server, 3000));
     CHECK(WaitUntil([&] { return gate->InFlight() == 0; }));
@@ -2430,7 +2388,7 @@ void CloseSealedNoPublish()
     /**
      * 立即封口（不等待）
      */
-    (void)b->server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)b->server->Close();
     CHECK(WaitUntil([&] { return gate->InFlight() == 0; }));
     CHECK(WaitUntil(
         [&] {
@@ -2969,18 +2927,20 @@ void QuotaSameEndpointAfterTimeout()
     net::CoTestAccess::SetDialBarrier(*host.engine, {});
     CHECK(!first && first.error().code == ErrorCode::TimedOut);
 
-    /**
-     * 原拨号可能已回收，只有两条连接实际重叠才违反同址预留。
+    /*
+     * 上次调用退出后立即归还逻辑名额；同址可重新拨号，不等待旧 socket。
      */
+    std::atomic<bool> retry_dialed{false};
+    net::CoTestAccess::SetDialBarrier(*host.engine, [&] { retry_dialed = true; });
     auto retry =
         SubmitCo([&] { return bbt_co_await host.client->Call(target, MakeCall("retry", 2, "key"), UntilMs(200ms)); });
-    const bool overlapped = WaitUntil(
-        [&] { return original->IsOpen() && bbt_net_test::EstablishedLoopbackClientFds(peer.port).size() > 1; }, 250ms);
-    CHECK(!Get(retry));
-    std::cout << "same endpoint: simultaneous original and retry=" << overlapped << '\n';
-    CHECK(WaitUntil([&] { return original->IsClosed(); }));
-    CHECK(host.engine->Phase() == net::EnginePhase::Running);
-    CHECK(!overlapped);
+    const auto retried = Get(retry);
+    net::CoTestAccess::SetDialBarrier(*host.engine, {});
+    CHECK(!retried && retried.error().code == ErrorCode::TimedOut);
+    CHECK(retry_dialed);
+    host.StopEngine();
+    CHECK(host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
+    CHECK(original->IsClosed());
 }
 
 /**
@@ -3015,9 +2975,7 @@ void NeverStartedDrainClose()
     /**
      * 未 Start 的 Graceful 立即完成（DrainedLocked 无 queue 也为真）并封口。
      */
-    CHECK(CloseServer(
-        server,
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(1500))));
+    CHECK(ShutdownOnCo(server, std::chrono::steady_clock::now() + std::chrono::milliseconds(1500)));
     CHECK(server->IsClosed());
 
     /**
@@ -3029,12 +2987,11 @@ void NeverStartedDrainClose()
     /**
      * 已封口：重复 Close 幂等 ok（已排空即成功，不被追改），首因不覆盖。
      */
-    CHECK(CloseServer(server, bbt::infra::CloseOptions::Immediate()));
-    CHECK(CloseServer(
-        server, bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(500))));
+    CHECK(server->Close());
+    CHECK(ShutdownOnCo(server, std::chrono::steady_clock::now() + std::chrono::milliseconds(500)));
     const auto first_reason = server->CloseReason();
     CHECK(first_reason.has_value() && first_reason->code == ErrorCode::Closed);
-    (void)server->CloseImmediate(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::TimedOut, "later")));
+    (void)server->Close(MakeError(ErrorCode::TimedOut, "later"));
 
     /**
      * 并发 IsClosed/LocalAddress 与 Close（Start 未发生）同锁读取——
@@ -3051,7 +3008,7 @@ void NeverStartedDrainClose()
             ++reads;
         }
     });
-    (void)server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)server->Close();
     CHECK(server->IsClosed());
     CHECK(server->CloseReason().has_value());
     if (const auto observed = server->CloseReason(); observed) {
@@ -3151,9 +3108,9 @@ void QueueFullDrainStatsConcurrent()
      * Close 持 server->mu 等 DrainedLocked，经 queue 观察面读 impl->mu——
      * 反向序 Admit（impl->mu → server->mu）已消除，此处不得死锁。
      */
-    auto close_result = SubmitCo([&] {
-        return bbt_co_await b.server->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(1200)));
+    auto close_result =
+        SubmitCo([&] {
+        return bbt_co_await b.server->Shutdown(std::chrono::steady_clock::now() + 1200ms);
     });
     const bool close_done = close_result.wait_for(std::chrono::seconds(4)) == std::future_status::ready;
 
@@ -3342,7 +3299,7 @@ void HookWriterGeneration()
     CHECK(last);
     send("peer-close", 4);
     CHECK(paused());
-    CHECK(b.server->CloseImmediate(bbt::infra::CloseOptions::Immediate()));
+    CHECK(b.server->Close());
     CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 0; }, 2s));
     CHECK(HookState(hooks, point).armed);
     CHECK(b.sends.load() == 3);
@@ -3417,7 +3374,7 @@ void HookPauseCancelClose()
         /**
          * 宿主侧同步强制关闭：不等、不挂起，封口即取消出站握手 Pause。
          */
-        (void)a->client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+        (void)a->client->Close();
         const auto result = Get(pending);
         CHECK(!result && result.error().code == ErrorCode::Closed);
         CHECK(WaitUntil([&] {
@@ -3433,7 +3390,7 @@ void HookPauseCancelClose()
         auto pending = SubmitCo(
             [&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("owner-draining", 1, "k"), UntilMs(5s)); });
         CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 1; }));
-        CHECK(CloseClient(a.client, bbt::infra::CloseOptions::Graceful(Clock::now() + 2s)));
+        CHECK(ShutdownOnCo(a.client, Clock::now() + 2s));
         const auto result = Get(pending);
         CHECK(!result && result.error().code == ErrorCode::Closed);
         CHECK(HookState(hooks, point).in_flight == 0);
@@ -3445,7 +3402,7 @@ void HookPauseCancelClose()
         CHECK(hooks->Arm(point, HookAction::Pause, Clock::now() + 8s));
         RawTcpPeer peer(b.address);
         CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 1; }));
-        CHECK(CloseServer(b.server, bbt::infra::CloseOptions::Graceful(Clock::now() + 2s)));
+        CHECK(ShutdownOnCo(b.server, Clock::now() + 2s));
         CHECK(HookState(hooks, point).in_flight == 0);
         CHECK(!HookState(hooks, point).closed);
         CHECK(peer.Eof());
@@ -3526,14 +3483,12 @@ void HookWriteThrow()
      */
     CHECK(!held_result);
     CHECK(held_result.error().code == ErrorCode::OutcomeUnknown);
-    CHECK(CloseServer(
-        b.server,
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(3000))));
+    CHECK(ShutdownOnCo(b.server, std::chrono::steady_clock::now() + std::chrono::milliseconds(3000)));
     std::cout << "BeforeWrite ThrowOnce: dequeued write settled once\n";
 }
 
 /**
- * close-simplify 契约用例 a：Shutdown 是宿主侧同步强制关闭——不等待、不
+ * close-simplify 契约用例 a：Close 是宿主侧同步立即封口——不等待、不
  * 挂起，立即封口并发布默认原因；新调用按该原因拒绝，已提交在途调用立即
  * OutcomeUnknown。屏障：对端已接纳（b.calls==1）证明确实在途再触发。
  */
@@ -3545,7 +3500,7 @@ void ShutdownTimeoutStaysDraining()
         SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 1, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
 
-    (void)a->client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)a->client->Close();
     CHECK(a->client->IsClosed());
 
     /**
@@ -3574,8 +3529,8 @@ void ShutdownTimeoutStaysDraining()
     /**
      * 幂等且不覆盖首个原因。
      */
-    (void)a->client->CloseImmediate(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "later")));
-    CHECK(CloseClient(a->client, bbt::infra::CloseOptions::Immediate()));
+    (void)a->client->Close(MakeError(ErrorCode::Unavailable, "later"));
+    CHECK(a->client->Close());
     auto again = a->client->CloseReason();
     CHECK(again.has_value() && again->code == ErrorCode::Closed);
     std::cout << "shutdown sync seal + rejects new\n";
@@ -3595,8 +3550,7 @@ void ShutdownInterruptedByClose()
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }, 3s));
 
     auto graceful = SubmitCo([&] {
-        return bbt_co_await b->server->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds(10)));
+        return bbt_co_await b->server->Shutdown(std::chrono::steady_clock::now() + 10s);
     });
 
     /**
@@ -3606,8 +3560,7 @@ void ShutdownInterruptedByClose()
     auto first = b->server->CloseReason();
     CHECK(first.has_value() && first->code == ErrorCode::Closed);
 
-    (void)b->server->CloseImmediate(
-        bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "owner abort")));
+    (void)b->server->Close(MakeError(ErrorCode::Unavailable, "owner abort"));
     const auto closed = Get(graceful);
     CHECK(!closed);
 
@@ -3619,9 +3572,8 @@ void ShutdownInterruptedByClose()
     /**
      * 首个原因固定：二次 Close/Shutdown 不覆盖。
      */
-    CHECK(CloseServer(b->server, bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::TimedOut, "later"))));
-    (void)b->server->CloseImmediate(
-        bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "shutdown later")));
+    CHECK(b->server->Close(MakeError(ErrorCode::TimedOut, "later")));
+    (void)b->server->Close(MakeError(ErrorCode::Unavailable, "shutdown later"));
     auto observed = b->server->CloseReason();
     CHECK(observed.has_value() && observed->code == ErrorCode::Closed);
 
@@ -3662,8 +3614,7 @@ void CloseInflightReason()
         SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held2", 2, "k"), UntilMs(10s)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite) >= 1; }, 3s));
 
-    CHECK(
-        CloseClient(a->client, bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "owner close"))));
+    CHECK(a->client->Close(MakeError(ErrorCode::Unavailable, "owner close")));
 
     const auto r1 = Get(held1);
     CHECK(!r1);
@@ -3902,8 +3853,7 @@ void CloseGracefulTimeout()
     CHECK(WaitUntil([&] { return b->calls.load() == 2; }));
 
     auto graceful = SubmitCo([&] {
-        return bbt_co_await b->server->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(50)));
+        return bbt_co_await b->server->Shutdown(std::chrono::steady_clock::now() + 50ms);
     });
     auto timed = Get(graceful);
     CHECK(!timed && timed.error().code == ErrorCode::TimedOut);
@@ -3916,8 +3866,7 @@ void CloseGracefulTimeout()
 
     b->ProcessAdmitted(Echo);
     CHECK(Get(held));
-    CHECK(CloseServer(
-        b->server, bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds(2))));
+    CHECK(ShutdownOnCo(b->server, std::chrono::steady_clock::now() + std::chrono::seconds(2)));
     CHECK(CloseTimeoutFor(b->server, 3000));
     CHECK(WaitUntil([&] { return b->engine->CountConnections() == 0; }, 3s));
     std::cout << "close graceful timeout retains responsibility then drains\n";
@@ -3932,19 +3881,12 @@ void CloseSelfWait()
     auto* server_ptr = server.server.get();
     std::atomic<bool> entered{false};
     std::atomic<bool> close_rejected{false};
-    std::atomic<bool> wait_rejected{false};
+
     rpc::CoRpcServer::RpcHandler handler = [&](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
         entered.store(true);
-        auto closed = bbt_co_await server_ptr->Close(
-            bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
+        auto closed = bbt_co_await server_ptr->Shutdown(std::chrono::steady_clock::now() + 200ms);
         close_rejected.store(!closed && closed.error().code == ErrorCode::InvalidContext);
-        auto waited = bbt_co_await server_ptr->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate,
-                true,
-                {},
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(200)});
-        wait_rejected.store(!waited && waited.error().code == ErrorCode::InvalidContext);
+
         bbt_co_return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
@@ -3954,7 +3896,7 @@ void CloseSelfWait()
     CHECK(reply);
     CHECK(entered.load());
     CHECK(close_rejected.load());
-    CHECK(wait_rejected.load());
+
     CHECK(!server.server->IsClosed());
     std::cout << "close self-wait rejected from admitted handler\n";
 }
@@ -3997,7 +3939,7 @@ void CoStartRoundtrip()
      */
     CHECK(CallCo([&] { return server.server->Start(); }));
 
-    CHECK(CloseServer(server.server, bbt::infra::CloseOptions::Immediate()));
+    CHECK(server.server->Close());
     CHECK(CloseTimeoutFor(server.server, 3000));
     CHECK(WaitUntil([&] { return server.engine->CountConnections() == 0; }, 3s));
 
@@ -4029,17 +3971,14 @@ void CoStartCloseRace()
     /**
      * 若 Start 持有服务端状态锁，下面的 Close 只能等 Start 走完。
      */
-    auto closer = std::async(
-        std::launch::async, [&] { (void)server.server->CloseImmediate(bbt::infra::CloseOptions::Immediate()); });
+    auto closer = std::async(std::launch::async, [&] { (void)server.server->Close(); });
     const bool closed_while_registering = closer.wait_for(2s) == std::future_status::ready;
 
     /**
      * 启动责任未落账（starting）时不得按「无 accept 任务」判定已收口。
      */
     const auto early = CallCo([&] {
-        return bbt_co_await server.server->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, Clock::now() + std::chrono::milliseconds(150)});
+        return bbt_co_await server.server->Shutdown(Clock::now() + 150ms);
     });
     CHECK(!early && early.error().code == ErrorCode::TimedOut);
 
@@ -4049,7 +3988,7 @@ void CoStartCloseRace()
 
     const auto started = Get(start);
     CHECK(!started && started.error().code == ErrorCode::Closed);
-    CHECK(CloseServer(server.server, bbt::infra::CloseOptions::Immediate()));
+    CHECK(server.server->Close());
     CHECK(CloseTimeoutFor(server.server, 3000));
     CHECK(WaitUntil([&] { return server.engine->CountConnections() == 0; }, 1s));
     std::cout << "co start/close race: close not blocked; start closed; physical stop gated\n";
@@ -4083,7 +4022,7 @@ void CoStartRegistrationFailureRollback()
     CHECK(reply);
     CHECK(reply.value().RequestId() == "rollback");
 
-    CHECK(CloseServer(server.server, bbt::infra::CloseOptions::Immediate()));
+    CHECK(server.server->Close());
     CHECK(CloseTimeoutFor(server.server, 3000));
     CHECK(WaitUntil([&] { return server.engine->CountConnections() == 0; }, 3s));
     std::cout << "co start registration failure: rolled back; retry serves loopback\n";
@@ -4325,8 +4264,9 @@ void AttemptSameConnOldEndSend()
                  "~bbt-rpc:200 wait settled only by its own Unavailable confirm\n";
 }
 
-/** 出站旧 link 被替换后的物理回收：旧连接未 Released 时同对象（client owner）wait_release 以短绝对期限
- * 到期；放行后同对象 wait_release 成功，共享 Engine 仍 Running。 */
+/**
+ * 出站旧 link 被替换后，Close 不等旧连接；放行后由宿主确认物理回收。
+ */
 void HeldReleaseOutboundOldLink()
 {
     std::atomic<bool> barrier_entered{false};
@@ -4378,38 +4318,18 @@ void HeldReleaseOutboundOldLink()
         5s));
     CHECK(!old_probe->Released()); // 屏障扣住期：探针锚定的旧连接未释放
 
-    /** 3. 旧目标未 Released：同对象（client owner）wait_release 以短绝对期限到期，首因不变；
-     *    同一旧连接在两个返回点分别采样：屏障扣住期为 false，放行后第二次 Close 返回点为 true。
-     *    全 Engine 屏障由 reactor 一次性装设，本样本不宣称只扣住旧连接，也不据此证明独因。 */
-    const auto short_deadline = std::chrono::steady_clock::now() + 800ms;
-    auto staged = CallCo([&] {
-        auto first = bbt_co_await b.client->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, short_deadline});
-        CHECK(!first);
-        CHECK(first.error().code == ErrorCode::TimedOut);
-        CHECK(b.client->CloseReason().has_value());
-        CHECK(!old_probe->Released()); // 屏障扣住期：同一旧连接尚未释放
-
-        /** 4. 释放屏障。 */
-        release_barrier.store(true, std::memory_order_release);
-
-        /** 5. 放行后同一协程同一 owner 第二次 Close 返回点采样旧探针：
-         *    无 WaitUntil/休眠/轮询；同一旧连接已释放，共享 Engine 仍 Running。 */
-        auto second = bbt_co_await b.client->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 5s});
-        CHECK(second);
-        CHECK(old_probe->Released());
-        CHECK(b.engine->Phase() == net::EnginePhase::Running);
-        return bbt::infra::result<void>::ok();
-    });
-    CHECK(staged);
-    std::cout
-        << "held release outbound old link: wait_release TimedOut before Released, ok after release, engine running\n";
+    CHECK(b.client->Close());
+    CHECK(b.client->CloseReason().has_value());
+    CHECK(!old_probe->Released());
+    release_barrier.store(true, std::memory_order_release);
+    b.StopEngine();
+    CHECK(b.engine->Phase() == net::EnginePhase::Stopped && b.engine->CountConnections() == 0);
+    CHECK(old_probe->Released());
 }
 
-/** 入站旧 link 被替换后的物理回收：旧连接未 Released 时服务端同对象 wait_release 以短绝对期限
- * 到期；放行后同对象 wait_release 成功，共享 Engine 仍 Running。 */
+/**
+ * 入站旧 link 被替换后，Close 不等旧连接；放行后由宿主确认物理回收。
+ */
 void HeldReleaseInboundOldLink()
 {
     std::atomic<bool> barrier_entered{false};
@@ -4446,30 +4366,14 @@ void HeldReleaseInboundOldLink()
     PeerHelloHandshake(peer, "host-a");
     CHECK(WaitUntil([&] { return barrier_entered.load(); }, 5s));
 
-    /** 3. 旧目标未 Released：服务端同对象 wait_release 以短绝对期限到期（独立于客户端侧）。 */
-    const auto short_deadline = std::chrono::steady_clock::now() + 800ms;
-    auto first = CallCo([&] {
-        return bbt_co_await b.server->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, short_deadline});
-    });
-    CHECK(!first);
-    CHECK(first.error().code == ErrorCode::TimedOut);
+    CHECK(b.server->Close());
     CHECK(b.server->CloseReason().has_value());
 
     /** 4. 释放旧连接屏障。 */
     release_barrier.store(true, std::memory_order_release);
 
-    /** 5. 放行后服务端同对象 wait_release 成功（新绝对期限）；旧连接连接表项已回收，
-     *    共享 Engine 仍 Running。 */
-    auto second = CallCo([&] {
-        return bbt_co_await b.server->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 5s});
-    });
-    CHECK(second);
-    CHECK(b.engine->Phase() == net::EnginePhase::Running);
-    std::cout
-        << "held release inbound old link: server wait_release TimedOut before Released, ok after release, engine running\n";
+    b.StopEngine();
+    CHECK(b.engine->Phase() == net::EnginePhase::Stopped && b.engine->CountConnections() == 0);
 }
 
 /** 自动 ID 与退役重拨（两次独立 Send 的普通重拨，非同一次调用内换链）：自动取号的
@@ -4541,9 +4445,7 @@ void AutoIdRedialAfterRetirement()
 }
 
 /**
- * 未安装出站连接的回收：establishing 台账已持有拨号交付的连接，握手尚未开始。
- * Close(Immediate) 取消 Pause 后，engine 屏障扣住物理释放。第一次 Close(wait_release)
- * 到期时同一连接仍未释放；放行后第二次 Close 成功，返回点已释放。
+ * 出站握手尚未安装：Close 取消 Pause，不等被 Engine 扣住的物理回收。
  */
 void UninstalledOutboundReclaim()
 {
@@ -4581,38 +4483,21 @@ void UninstalledOutboundReclaim()
         ~ReleaseGuard() { flag.store(true, std::memory_order_release); }
     } release_guard{release_barrier};
 
-    /** 按目标连接两次 Close 的凭据核验：两次返回点分别采样同一凭据。 */
-    const auto short_deadline = Clock::now() + 800ms;
-    auto staged = CallCo([&] {
-        auto first = bbt_co_await a.client->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, short_deadline});
-        CHECK(!first);
-        CHECK(first.error().code == ErrorCode::TimedOut);
-        CHECK(barrier_entered.load(std::memory_order_acquire)); // 到期首因：屏障扣住物理释放
-        CHECK(!receipt->Released());                            // 扣住期：未安装凭据未释放
-
-        /** 放行屏障。 */
-        release_barrier.store(true, std::memory_order_release);
-
-        /** 放行后同一协程同一 owner 第二次 Close 返回点采样：凭据已释放，Engine 仍 Running。 */
-        auto second = bbt_co_await a.client->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, Clock::now() + 5s});
-        CHECK(second);
-        CHECK(receipt->Released());
-        CHECK(a.engine->Phase() == net::EnginePhase::Running);
-        return bbt::infra::result<void>::ok();
-    });
-    CHECK(staged);
+    CHECK(a.client->Close());
+    CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }));
+    CHECK(!receipt->Released());
+    release_barrier.store(true, std::memory_order_release);
+    a.StopEngine();
+    CHECK(a.engine->Phase() == net::EnginePhase::Stopped && a.engine->CountConnections() == 0);
+    CHECK(receipt->Released());
     const auto pending_result = Get(pending);
     CHECK(!pending_result && pending_result.error().code == ErrorCode::Closed);
-    std::cout
-        << "attempt outbound establish reclaim: wait_release TimedOut while held, ok after release, receipt released\n";
+    std::cout << "attempt outbound establish: Close did not wait; host reclaimed transport\n";
 }
 
-/** 未安装入站连接的回收：握手起点被 Pause 钉住的入站连接尚未移交 link，server 台账
- * 按连接持有凭据；Close(Immediate) 取消 Pause 后物理释放被 engine 一次性屏障扣住——
- * 服务端第一次 Close(wait_release) 以短绝对期限到期且凭据未释放；放行后同一对象第二
- * 次 Close(wait_release) 成功，凭据在返回点已 Released，raw 对端读到 EOF。 */
+/**
+ * 入站握手尚未安装：Close 不等物理回收，Shutdown 等本地握手任务退出。
+ */
 void UninstalledInboundReclaim()
 {
     std::atomic<bool> barrier_entered{false};
@@ -4646,43 +4531,22 @@ void UninstalledInboundReclaim()
         ~ReleaseGuard() { flag.store(true, std::memory_order_release); }
     } release_guard{release_barrier};
 
-    /** 第一次 Close(wait_release)：屏障扣住期以短绝对期限到期，凭据未释放。 */
-    const auto short_deadline = Clock::now() + 800ms;
-    auto first = CallCo([&] {
-        return bbt_co_await b.server->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, short_deadline});
-    });
-    CHECK(!first);
-    CHECK(first.error().code == ErrorCode::TimedOut);
-    CHECK(barrier_entered.load(std::memory_order_acquire));
+    CHECK(b.server->Close());
+    CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }));
     CHECK(!handshakes[0].Released());
-
-    /** 放行屏障后第二次 Close(wait_release) 成功；凭据在返回点已释放。 */
     release_barrier.store(true, std::memory_order_release);
-    auto second = CallCo([&] {
-        return bbt_co_await b.server->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, Clock::now() + 5s});
-    });
-    CHECK(second);
+    CHECK(CallCo([&] { return bbt_co_await b.server->Shutdown(Clock::now() + 5s); }));
+    b.StopEngine();
+    CHECK(b.engine->Phase() == net::EnginePhase::Stopped && b.engine->CountConnections() == 0);
     CHECK(handshakes[0].Released());
-    CHECK(b.engine->Phase() == net::EnginePhase::Running);
-    CHECK(WaitUntil([&] { return b.engine->CountConnections() == 0; }, 3s));
-    CHECK(WaitUntil(
-        [&] {
-            const auto ledger = rpc::detail::ServerLedgerForTest(*b.server);
-            return ledger.links == 0 && ledger.handshakes == 0;
-        },
-        3s));
+    const auto ledger = rpc::detail::ServerLedgerForTest(*b.server);
+    CHECK(ledger.links == 0 && ledger.handshakes == 0);
     CHECK(peer.Eof());
-    std::cout
-        << "attempt inbound handshake reclaim: wait_release TimedOut while held, ok after release, probe released\n";
 }
 
-/** 握手成功但从未安装的入站连接回收：raw 对端完成完整握手后，服务端停在安装前
- * 挂点——link 台账从未新增，server 按连接持有未移交的握手凭据；Close 取消 Pause
- * 后物理释放被 engine 一次性屏障扣住，第一次 Close(wait_release) 以短绝对期限到期
- * 且凭据未释放；放行后第二次 Close(wait_release) 成功，凭据在返回点已 Released，
- * 共享 Engine 仍 Running，raw 对端读到 EOF。 */
+/**
+ * 入站握手完成但尚未安装：Close 不等物理回收，Shutdown 等本地任务退出。
+ */
 void UninstalledInboundPublishReclaim()
 {
     std::atomic<bool> barrier_entered{false};
@@ -4754,46 +4618,21 @@ void UninstalledInboundPublishReclaim()
         ~ReleaseGuard() { flag.store(true, std::memory_order_release); }
     } release_guard{release_barrier};
 
-    /** 第一次 Close(wait_release)：屏障扣住期以短绝对期限到期，凭据未释放。 */
-    const auto short_deadline = Clock::now() + 800ms;
-    auto first = CallCo([&] {
-        return bbt_co_await b.server->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, short_deadline});
-    });
-    CHECK(!first);
-    CHECK(first.error().code == ErrorCode::TimedOut);
-    CHECK(barrier_entered.load(std::memory_order_acquire));
+    CHECK(b.server->Close());
+    CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }));
     CHECK(!handshakes[0].Released());
-
-    /** 放行屏障后第二次 Close(wait_release) 成功；凭据在返回点已释放。 */
     release_barrier.store(true, std::memory_order_release);
-    auto second = CallCo([&] {
-        return bbt_co_await b.server->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, Clock::now() + 5s});
-    });
-    CHECK(second);
+    CHECK(CallCo([&] { return bbt_co_await b.server->Shutdown(Clock::now() + 5s); }));
+    b.StopEngine();
+    CHECK(b.engine->Phase() == net::EnginePhase::Stopped && b.engine->CountConnections() == 0);
     CHECK(handshakes[0].Released());
-    CHECK(b.engine->Phase() == net::EnginePhase::Running);
-    CHECK(WaitUntil([&] { return b.engine->CountConnections() == 0; }, 3s));
-    CHECK(WaitUntil(
-        [&] {
-            const auto ledger = rpc::detail::ServerLedgerForTest(*b.server);
-            return ledger.links == 0 && ledger.handshakes == 0;
-        },
-        3s));
+    const auto ledger = rpc::detail::ServerLedgerForTest(*b.server);
+    CHECK(ledger.links == 0 && ledger.handshakes == 0);
     CHECK(peer.Eof());
-    std::cout
-        << "prepr inbound publish reclaim: handshake done never installed, wait_release TimedOut while held, ok after release, probe released\n";
 }
 
 /**
- * 握手成功但选举落败、从未安装的出站连接回收：同 peer identity 已有已安装入站
- * 赢家（本地身份大于对端，安装选举保留入站方向），另开 endpoint 的新出站握手在
- * 对端安装前挂点之后于选举中落败——该连接从未成为 link，仍由 establishing 台账持有。
- * engine 一次性屏障扣住它的物理释放，
- * 第一次 Close(wait_release) 以短绝对期限到期且凭据未释放；放行后第二次
- * Close(wait_release) 成功，凭据在返回点已 Released，共享 Engine 仍 Running，
- * 路由赢家保持原入站会话，触发拨号的调用以 owner 关闭收场而非拨号失败早退。
+ * 出站选举落败不替换入站赢家；用 socket 身份验证物理回收独立于 RPC 台账。
  */
 void OutboundElectionLoserReclaim()
 {
@@ -4841,39 +4680,22 @@ void OutboundElectionLoserReclaim()
     CHECK(gate->InFlight() == 1);
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }, 3s));
 
-    /* 5. 按 endpoint 锚定台账中的落败出站连接，不能误观察原入站赢家。 */
-    auto receipt = rpc::detail::LinkReleaseProbe::ForEstablishing(*a.client, b.Target());
-    CHECK(receipt.has_value());
-    CHECK(receipt->Identity() != winner->Identity());
-    CHECK(!receipt->Released());
+    /* 原赢家是入站；连到 b 的 listener 的客户端 fd 是落败出站连接。 */
+    bbt_net_test::SocketIdentity loser;
+    CHECK(bbt_net_test::CaptureEstablishedLoopbackClientSocket(b.address.Port(), loser));
+    CHECK(loser.IsOpen());
     CHECK(a.client->Stats().links == 1);
     auto winner_still = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "app-b");
     CHECK(winner_still.has_value());
     CHECK(winner_still->Identity() == winner->Identity());
     CHECK(!winner_still->Released());
 
-    /** 6. 按目标凭据两次 Close：两次返回点分别采样同一凭据。 */
-    const auto short_deadline = Clock::now() + 800ms;
-    auto staged = CallCo([&] {
-        auto first = bbt_co_await a.client->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, short_deadline});
-        CHECK(!first);
-        CHECK(first.error().code == ErrorCode::TimedOut);
-        CHECK(barrier_entered.load(std::memory_order_acquire)); // 到期首因：屏障扣住物理释放
-        CHECK(!receipt->Released());                            // 扣住期：落败凭据未释放
-
-        /** 放行屏障。 */
-        release_barrier.store(true, std::memory_order_release);
-
-        /** 放行后同一协程同一 owner 第二次 Close 返回点采样：凭据已释放，Engine 仍 Running。 */
-        auto second = bbt_co_await a.client->Close(
-            bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, Clock::now() + 5s});
-        CHECK(second);
-        CHECK(receipt->Released());
-        CHECK(a.engine->Phase() == net::EnginePhase::Running);
-        return bbt::infra::result<void>::ok();
-    });
-    CHECK(staged);
+    CHECK(a.client->Close());
+    CHECK(loser.IsOpen());
+    release_barrier.store(true, std::memory_order_release);
+    a.StopEngine();
+    CHECK(a.engine->Phase() == net::EnginePhase::Stopped && a.engine->CountConnections() == 0);
+    CHECK(loser.IsClosed());
 
     /**
      * 触发拨号的调用拿到赢家会话后被 owner 关闭结算：未提交 Closed、已提交
@@ -4882,23 +4704,12 @@ void OutboundElectionLoserReclaim()
     const auto pending_result = Get(pending);
     CHECK(!pending_result);
     CHECK(pending_result.error().code == ErrorCode::Closed || pending_result.error().code == ErrorCode::OutcomeUnknown);
-    std::cout << "prepr outbound loser reclaim: handshake done lost election never installed, wait_release TimedOut "
-                 "while held, ok after release, receipt released, winner unchanged\n";
+    std::cout << "outbound loser: Close did not wait; host reclaimed transport\n";
 }
 
-/** 默认关闭后的对象寿命回归（owner-lifetime 修复专项）：复用出站选举落败的正向
- * 场景——入站赢家已安装、新出站握手成功后选举落败从未安装，其 establishing
- * 记录保留、落败连接凭据被 engine 一次性屏障扣住仍待回收。随后只用默认
- * CloseOptions（Immediate、wait_release=false）关闭并释放全部业务句柄
- * （client/server facade）与临时强引用（凭据/探针副本），不加 Stats、不发起
- * 第二次 Close、不等物理回收：落败连接的回收由 engine 自然完成，共享 Engine
- * 全程保持 Running。寿命见证是非 owning 的 weak_ptr<SessionHooks>：该受控检查
- * 点控制器仅由 owner 台账持有（两个 facade 就绪后句柄副本即取即弃，use_count
- * 必须为 1；产品只在台账成员存一份，封口与析构只改控制器内部状态、从不重置
- * 成员），其过期即 owner 台账销毁。台账仅存的强引用是 SessionCore.owner 与
- * ServerState.owner，故台账销毁同时证明赢家会话核心（共享建立结果的最终
- * 载体）与全部会话强引用先行消亡——未清账的 establishing 记录与待回收连接
- * 不阻碍对象销毁，默认关闭后不依赖 Stats、二次 Close 或等待回收再次清账。 */
+/**
+ * 释放 RPC 句柄后，owner 应在 Engine 仍运行时被销毁；物理回收另由宿主确认。
+ */
 void OwnerLifetimeAfterDefaultClose()
 {
     AppHost b("app-b");
@@ -5025,21 +4836,16 @@ void OwnerLifetimeAfterDefaultClose()
     CHECK(gate->InFlight() == 1);
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }, 3s));
 
-    /*
-     * 共享建立结果与尚待回收的连接：establishing 记录保留、连接未释放、
-     * 路由赢家保持原入站会话。
-     */
-    auto receipt = rpc::detail::LinkReleaseProbe::ForEstablishing(*a_client, b.Target());
-    CHECK(receipt.has_value());
-    CHECK(receipt->Identity() != winner->Identity());
-    CHECK(!receipt->Released());
+    /* 逻辑台账可先出账；用 socket 身份独立锚定尚待回收的落败出站连接。 */
+    bbt_net_test::SocketIdentity loser;
+    CHECK(bbt_net_test::CaptureEstablishedLoopbackClientSocket(b.address.Port(), loser));
+    CHECK(loser.IsOpen());
     auto winner_still = rpc::detail::LinkReleaseProbe::ForPeer(*a_client, "app-b");
     CHECK(winner_still.has_value());
     CHECK(winner_still->Identity() == winner->Identity());
 
-    /** 默认 CloseOptions（Immediate、wait_release=false）关闭全部业务句柄。 */
-    CHECK(CloseClient(a_client, {}));
-    CHECK(CloseServer(a_server, {}));
+    CHECK(a_client->Close());
+    CHECK(a_server->Close());
 
     /** 触发拨号的调用拿到共享建立结果（赢家会话）后被 owner 关闭结算：未提交
      *  Closed、已提交 OutcomeUnknown——两者都排除拨号/握手失败早退。 */
@@ -5047,24 +4853,25 @@ void OwnerLifetimeAfterDefaultClose()
     CHECK(!pending_result);
     CHECK(pending_result.error().code == ErrorCode::Closed || pending_result.error().code == ErrorCode::OutcomeUnknown);
 
-    /** 释放全部业务句柄与临时强引用；释放点上落败连接仍待回收、establishing
-     *  记录未清账。 */
+    /**
+     * 释放全部业务句柄与临时强引用；此时落败连接仍待宿主回收。
+     */
     a_client.reset();
     a_server.reset();
     winner.reset();
     winner_still.reset();
-    CHECK(!receipt->Released());
-    receipt.reset();
+    CHECK(loser.IsOpen());
 
     /** 放行屏障后不加任何清账入口（无 Stats、无第二次 Close、无等待回收）：
      *  对象销毁只由非 owning 见证判定——检查点控制器过期即 owner 台账销毁。 */
     release_barrier.store(true, std::memory_order_release);
     CHECK(WaitUntil([&] { return owner_hooks_witness.expired(); }, 5s));
     CHECK(a_engine->Phase() == net::EnginePhase::Running);
-    CHECK(WaitUntil([&] { return a_engine->CountConnections() == 0; }, 3s));
 
     a_guard.Close();
-    std::cout << "prepr owner lifetime: default close with pending establishing record, handles released, hooks "
+    CHECK(a_engine->Phase() == net::EnginePhase::Stopped && a_engine->CountConnections() == 0);
+    CHECK(loser.IsClosed());
+    std::cout << "owner lifetime: default close with physical reclaim pending, handles released, hooks "
                  "witness expired, engine stayed running\n";
 }
 
@@ -5348,7 +5155,7 @@ void PrivateAttemptCallAutoSwap()
     CHECK(Get(marker));
 
     /** 7. 新连接干净收口：marker 之后无任何补发/重复帧。 */
-    (void)a.client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+    (void)a.client->Close();
     CHECK(WaitUntil([&] { return a.engine->CountConnections() == 0; }, 5s));
     const bool new_link_closed_without_traffic = dialer->Eof();
     CHECK(new_link_closed_without_traffic);
@@ -5406,8 +5213,9 @@ void PrivateAttemptSendAutoSwap()
     SendReplyOnPeer(*dialer, marker_frame, 2);
     CHECK(Get(marker));
 
-    (void)a.client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
-    CHECK(WaitUntil([&] { return a.engine->CountConnections() == 0; }, 5s));
+    (void)a.client->Close();
+    a.StopEngine();
+    CHECK(a.engine->Phase() == net::EnginePhase::Stopped && a.engine->CountConnections() == 0);
     const bool new_link_closed_without_traffic = dialer->Eof();
     CHECK(new_link_closed_without_traffic);
     std::cout << "private attempt send auto swap: barrier " << first_id << " -> wire " << target_frame.message_id
@@ -5466,8 +5274,9 @@ void PrivateAttemptExplicitTicketSwap()
     SendReplyOnPeer(*dialer, marker_frame, 2);
     CHECK(Get(marker));
 
-    (void)a.client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
-    CHECK(WaitUntil([&] { return a.engine->CountConnections() == 0; }, 5s));
+    (void)a.client->Close();
+    a.StopEngine();
+    CHECK(a.engine->Phase() == net::EnginePhase::Stopped && a.engine->CountConnections() == 0);
     const bool new_link_closed_without_traffic = dialer->Eof();
     CHECK(new_link_closed_without_traffic);
     std::cout << "private attempt explicit ticket swap: " << ticket << " unchanged across in-call link swap"

@@ -221,8 +221,9 @@ public:
      * 可在受管协程（50ms 分片、不占 Processer）或 native 宿主域调用；Processer
      * 线程上但不在协程内返回 `InvalidContext`。本对象自己的操作协程内调用不拒绝
      * （封口本身不等自身，Graceful 等的是其它已登记操作）。
-     * `wait_release=true` 时模式工作完成后在同一 `Close` 内继续等专属 HTTP Client
-     * 的连接真实退役到同一绝对期限（不续预算）。
+     * 过渡期 `wait_release=true` 只等本 Client 与专属 HTTP Client 的逻辑责任结算，
+     * 沿用同一绝对期限；底层 socket 物理回收由网络宿主 `Engine::Run()` 退出保证。
+     * 本签名随后将拆为 `Close()` / `Shutdown(deadline)`。
      * @param options 模式、首因与优雅关闭的有限绝对期限
      * @return 排空完成、已封口或相应错误
      */

@@ -88,17 +88,10 @@ int main()
         if (Until([] { return stage.load() == 1; })) {
             const std::size_t tasks_at_submit = server->Stats().tasks;
             std::printf("PHASE-A before_stop tasks=%zu\n", tasks_at_submit);
-            (void)server->Close(bbt::infra::CloseOptions::Immediate());
-            const bool first_wait = bool(server->Close(
-                bbt::infra::CloseOptions{
-                    bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 2s}));
+            (void)server->Close();
+            const bool first_wait = bool(server->Shutdown(std::chrono::steady_clock::now() + 2s));
             const std::size_t tasks_after_wait = server->Stats().tasks;
-            const bool listener_stopped = engine->AcceptingStopped();
-            std::printf(
-                "PHASE-A first_wait_stopped=%d tasks_after_wait=%zu listener_stopped=%d\n",
-                first_wait ? 1 : 0,
-                tasks_after_wait,
-                listener_stopped ? 1 : 0);
+            std::printf("PHASE-A first_drain=%d tasks_after_wait=%zu\n", first_wait ? 1 : 0, tasks_after_wait);
             permit = 1;
             starter.join();
             const auto tasks_after_start = server->Stats().tasks;
@@ -107,8 +100,7 @@ int main()
             /**
              * 即使错误实现已自行回收任务，迟到 Start 成功仍必须使回归失败。
              */
-            if (tasks_at_submit == 0 && first_wait && tasks_after_wait == 0 && listener_stopped && !start_ok
-                && tasks_after_start == 0) {
+            if (tasks_at_submit == 0 && first_wait && tasks_after_wait == 0 && !start_ok && tasks_after_start == 0) {
                 result = 0;
             } else {
                 result = 2;
@@ -136,9 +128,7 @@ int main()
      * 阶段 C：最终 WaitStopped 与资源收口
      */
     {
-        bool final_wait = bool(server->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 2s}));
+        bool final_wait = bool(server->Shutdown(std::chrono::steady_clock::now() + 2s));
         (void)engine->Close();
         runner.join();
         auto stats = server->Stats();

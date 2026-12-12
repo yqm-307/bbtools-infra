@@ -58,7 +58,7 @@ struct ServerHost {
 
     ~ServerHost()
     {
-        (void)server->Close(bbt::infra::CloseOptions::Immediate());
+        (void)server->Close();
         (void)engine->Close();
         if (runner.joinable()) {
             runner.join();
@@ -71,19 +71,14 @@ struct ServerHost {
     {
 
         /**
-         * 已 Close 时 Drain 会如实返回关闭原因，不能再当收口前奏；直接用
-         * Shutdown（未 Close 时）→ Close → WaitStopped 的收口序列。
+         * 收口序列：Shutdown 在有限期限内等本服务任务结算（Close 之后再调用同样
+         * 合法），随后显式 Close 封口；物理回收只由 Engine Run 返回 + Stopped 证明。
          */
-        if (!server->CloseReason().has_value()) {
-            CHECK(server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 3s)));
-            (void)server->Close(bbt::infra::CloseOptions::Immediate());
-        }
-        CHECK(server->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 3s}));
+        CHECK(server->Shutdown(std::chrono::steady_clock::now() + 3s));
+        (void)server->Close();
         auto stats = server->Stats();
         CHECK(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
-        CHECK(engine->AcceptingStopped());
+        CHECK(WaitUntil([&] { return engine->AcceptingStopped(); }));
         CHECK(engine->Phase() == net::EnginePhase::Running);
         (void)engine->Close();
         runner.join();
@@ -261,14 +256,7 @@ void StopAuthorization()
     std::shared_ptr<http::Server> server;
     ServerHost host([&](IncomingCallContext, http::IncomingRequest) {
         ++calls;
-        ExpectCode(
-            server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 1s)),
-            ErrorCode::InvalidContext);
-        ExpectCode(
-            server->Close(
-                bbt::infra::CloseOptions{
-                    bbt::infra::CloseMode::Graceful, true, {}, std::chrono::steady_clock::now() + 1s}),
-            ErrorCode::InvalidContext);
+        ExpectCode(server->Shutdown(std::chrono::steady_clock::now() + 1s), ErrorCode::InvalidContext);
         gate.Pause();
         return result<http::Response>::ok({200, {}, "authorized-reply"});
     });
@@ -288,14 +276,7 @@ void StopAuthorization()
      */
     peer.Send("GET /two HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(idle.Eof() && partial.Eof());
-    ExpectCode(
-        server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 20ms)),
-        ErrorCode::TimedOut);
-    ExpectCode(
-        server->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Graceful, true, {}, std::chrono::steady_clock::now() + 20ms}),
-        ErrorCode::TimedOut);
+    ExpectCode(server->Shutdown(std::chrono::steady_clock::now() + 20ms), ErrorCode::TimedOut);
     CHECK(calls == 1);
     gate.Release();
     CHECK(peer.Read().body == "authorized-reply");
@@ -332,7 +313,7 @@ void ReplyDrain()
     CHECK(gate.arrival.wait_for(3s) == std::future_status::ready);
     CHECK(returned && host.server->Stats().inflight == 1);
     host.server->StopAccepting();
-    auto drain = host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 20ms));
+    auto drain = host.server->Shutdown(std::chrono::steady_clock::now() + 20ms);
     const bool held = !drain && drain.error().code == ErrorCode::TimedOut;
 
     /**
@@ -357,21 +338,16 @@ void CloseTimeout()
     Peer peer(host.address);
     peer.Send("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
-    (void)host.server->Close(bbt::infra::CloseOptions::Immediate());
-    (void)host.server->Close(bbt::infra::CloseOptions::Immediate());
+    (void)host.server->Close();
+    (void)host.server->Close();
 
     /**
-     * Close 唤醒已登记的 Drain 等待：立即返回关闭原因，不再按 inflight 无限等。
+     * handler 仍阻塞时 Shutdown 不得谎报排空：到期如实 TimedOut，封口与首因
+     * 保持 Close 已发布的 Closed，不隐式升级、不把在途责任清零。
      */
-    auto drained = host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 20ms));
-    CHECK(!drained && drained.error().code == ErrorCode::Closed);
+    ExpectCode(host.server->Shutdown(std::chrono::steady_clock::now() + 20ms), ErrorCode::TimedOut);
     auto reason = host.server->CloseReason();
     CHECK(reason.has_value() && reason->code == ErrorCode::Closed);
-    ExpectCode(
-        host.server->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 20ms}),
-        ErrorCode::TimedOut);
 
     /**
      * Immediate 已让在途序号失败，但 handler 协程仍阻塞：inflight 名额保留到
@@ -401,9 +377,7 @@ void ShutdownDrain()
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
     CHECK(host.server->Stats().inflight == 1);
 
-    ExpectCode(
-        host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 50ms)),
-        ErrorCode::TimedOut);
+    ExpectCode(host.server->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
     auto first = host.server->CloseReason();
 
     /**
@@ -414,9 +388,8 @@ void ShutdownDrain()
     gate.Release();
     CHECK(peer.Read().body == "drained");
     CHECK(peer.Eof());
-    CHECK(host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s)));
-    (void)host.server->Close(
-        bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "owner shutdown complete")));
+    CHECK(host.server->Shutdown(std::chrono::steady_clock::now() + 2s));
+    (void)host.server->Close(MakeError(ErrorCode::Unavailable, "owner shutdown complete"));
     auto reason = host.server->CloseReason();
 
     /**
@@ -441,9 +414,7 @@ void ShutdownTimeout()
     Peer peer(host.address);
     peer.Send("GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
-    ExpectCode(
-        host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 50ms)),
-        ErrorCode::TimedOut);
+    ExpectCode(host.server->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
     CHECK(host.server->CloseReason().has_value());
     CHECK(calls == 1);
     gate.Release();
@@ -457,8 +428,7 @@ void ShutdownTimeout()
 }
 
 /**
- * Close 打断正在等待的 Shutdown：以「Shutdown 返回时 handler 仍在 inflight」
- * 证明等待被打断，并返回真实（自定义）关闭原因。
+ * Close 打断正在等待的 Shutdown，返回首次发布的原因，不等仍在运行的 handler。
  */
 void ShutdownInterruptedByClose()
 {
@@ -473,11 +443,8 @@ void ShutdownInterruptedByClose()
     peer.Send("GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
 
-    std::optional<result<void>> shutdown_result;
-    std::thread waiter([&] {
-        shutdown_result.emplace(
-            host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 10s)));
-    });
+    auto waiter =
+        std::async(std::launch::async, [&] { return host.server->Shutdown(std::chrono::steady_clock::now() + 5s); });
 
     /**
      * 屏障：优雅关闭已封口并发布首因（只读观察，不重复触发封口）。
@@ -487,16 +454,20 @@ void ShutdownInterruptedByClose()
     /**
      * 仍在排空
      */
-    CHECK(!shutdown_result.has_value());
-    (void)host.server->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "owner abort")));
-    waiter.join();
+    CHECK(waiter.wait_for(0ms) == std::future_status::timeout);
+    (void)host.server->Close(MakeError(ErrorCode::Unavailable, "owner abort"));
+    CHECK(waiter.wait_for(2s) == std::future_status::ready);
+    const auto interrupted = waiter.get();
+    CHECK(!interrupted && interrupted.error().code == ErrorCode::Closed);
+    CHECK(interrupted.error().message == "http server: closed by owner");
 
-    CHECK(shutdown_result.has_value());
-    CHECK(!*shutdown_result);
-    if (shutdown_result && !*shutdown_result) {
-        CHECK(shutdown_result->error().code == ErrorCode::Closed);
-        CHECK(shutdown_result->error().message == "http server: closed by owner");
-    }
+    /**
+     * 首因固定：Shutdown 封口时已发布默认 Closed，随后显式 Close(Unavailable)
+     * 只补不覆盖。
+     */
+    CHECK(host.server->CloseReason().has_value());
+    CHECK(host.server->CloseReason()->code == ErrorCode::Closed);
+    CHECK(host.server->CloseReason()->message == "http server: closed by owner");
 
     /**
      * handler 协程仍运行，放弃后额度未归还
@@ -507,6 +478,8 @@ void ShutdownInterruptedByClose()
      * handler 仍阻塞：确为 Close 打断
      */
     CHECK(!handler_done.load());
+    const auto settling = host.server->Shutdown(std::chrono::steady_clock::now() + 30ms);
+    CHECK(!settling && settling.error().code == ErrorCode::TimedOut);
     gate.Release();
     host.Finish();
 }
@@ -645,10 +618,8 @@ void StartAndCapacity()
         CHECK(made && engine->Phase() == net::EnginePhase::Idle);
         ExpectCode(made.value()->Start(), ErrorCode::InvalidContext);
         CHECK(made.value()->Stats().tasks == 0);
-        (void)made.value()->Close(bbt::infra::CloseOptions::Immediate());
-        (void)CHECK(made.value()->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 1s}));
+        (void)made.value()->Close();
+        CHECK(made.value()->Shutdown(std::chrono::steady_clock::now() + 1s));
     }
     http::ServerOptions options;
     options.limits.max_connections = 1;
@@ -659,9 +630,9 @@ void StartAndCapacity()
     CHECK(host.server->Stats().tasks == 0);
 
     /**
-     * 未 Start 的 Graceful 没有在途责任：封口即完成（不再要求先 StopAccepting）。
+     * 未 Start 的 Shutdown 没有在途责任：封口即完成（不再要求先 StopAccepting）。
      */
-    CHECK(host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 1s)));
+    CHECK(host.server->Shutdown(std::chrono::steady_clock::now() + 1s));
     CHECK(host.server->CloseReason().has_value());
     ExpectCode(host.server->Start(), ErrorCode::Closed);
     host.Finish();
@@ -682,7 +653,7 @@ void StartAndCapacity()
     }
 }
 
-void PhysicalCapacity()
+void LogicalCapacity()
 {
     NativeGate gate;
     http::ServerOptions options;
@@ -697,7 +668,7 @@ void PhysicalCapacity()
     CHECK(gate.arrival.wait_for(3s) == std::future_status::ready);
     CHECK(WaitUntil([&] { return host.server->Stats().tasks == 1; }));
     const auto held = host.server->Stats();
-    CHECK(held.sessions == 1 && held.retiring == 1 && held.inflight == 0);
+    CHECK(held.sessions == 0 && held.retiring == 0 && held.inflight == 0);
     Peer second(host.address);
     second.Send("GET /second HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
 
@@ -705,10 +676,8 @@ void PhysicalCapacity()
      * 第二连接进入另一真实 sub owner/handoff，第一 fd 仍被屏障扣留。
      */
     CHECK(WaitUntil([&] { return Access::ConnectionCount(*host.engine) == 2; }));
-    CHECK(host.server->Stats().accepted == 1 && host.server->Stats().requests == 1);
-    CHECK(host.server->Stats().sessions == 1);
-    gate.Open();
     CHECK(second.Read().body == "/second");
+    gate.Open();
     CHECK(first.Eof() && second.Eof());
     CHECK(host.server->Stats().accepted == 2 && host.server->Stats().requests == 2);
     host.Finish();
@@ -795,7 +764,7 @@ void PipelineOrder()
      * 前序未完成：B 的响应不得抢写
      */
     CHECK(peer.Quiet(150ms));
-    auto draining = host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 30ms));
+    auto draining = host.server->Shutdown(std::chrono::steady_clock::now() + 30ms);
     CHECK(!draining && draining.error().code == ErrorCode::TimedOut);
 
     /**
@@ -806,7 +775,7 @@ void PipelineOrder()
     CHECK(peer.Read().body == "A");
     CHECK(peer.Read().body == "B");
     CHECK(peer.Read().body == "/c");
-    CHECK(host.server->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 2s)));
+    CHECK(host.server->Shutdown(std::chrono::steady_clock::now() + 2s));
     host.Finish();
     OversizedLaterResponse();
 }
@@ -889,7 +858,7 @@ void PipelineCloseImmediate()
     CHECK(WaitUntil([&] { return gate_a.entered.load(); }));
     CHECK(WaitUntil([&] { return b_done.load(); }, 2s));
     CHECK(host.server->Stats().inflight == 2);
-    (void)host.server->Close(bbt::infra::CloseOptions::Immediate());
+    (void)host.server->Close();
 
     /**
      * 未写任何回复即明确放弃
@@ -1000,8 +969,8 @@ int Run(int argc, char** argv)
             StartAndCapacity();
         } else if (name == "server_start_without_accept_handoff") {
             StartWithoutAcceptHandoff();
-        } else if (name == "server_physical_capacity") {
-            PhysicalCapacity();
+        } else if (name == "server_logical_capacity") {
+            LogicalCapacity();
         } else if (name == "server_inflight_limit") {
             InflightLimit();
         } else if (name == "server_pipeline_order") {

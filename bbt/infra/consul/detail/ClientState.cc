@@ -92,7 +92,7 @@ std::shared_ptr<HealthDeliveryPause> ClientTestAccess::PauseHealthDelivery(const
 
 void Client::State::CompleteHttpClose() noexcept
 {
-    (void)http->Close(CloseOptions::Immediate(MakeError(ErrorCode::Closed, "consul: owned http client closed")));
+    (void)http->Close(MakeError(ErrorCode::Closed, "consul: owned http client closed"));
     bool published = false;
     {
         std::lock_guard<std::mutex> lock(mutex);

@@ -318,10 +318,10 @@ int bbtco_main()
 
     auto close_options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 5s);
     close_options.wait_release = true;
-    const auto stopped = transport->Close(close_options);
-    std::fprintf(stderr, "mcp-interop: http stopped=%d\n", static_cast<bool>(stopped));
+    const auto drained = transport->Close(close_options);
+    std::fprintf(stderr, "mcp-interop: http drained=%d\n", static_cast<bool>(drained));
     (void)server->Close();
-    return static_cast<bool>(stopped) ? 0 : 1;
+    return static_cast<bool>(drained) ? 0 : 1;
 }
 
 int bbtco_main_host_hook(bbt::coroutine::HostHookContext& ctx)

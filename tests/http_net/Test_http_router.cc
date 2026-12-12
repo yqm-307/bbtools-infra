@@ -177,11 +177,11 @@ struct ServerHost {
 
     void Finish()
     {
-        BOOST_REQUIRE(
-            server->Close(CloseOptions{CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 3s}));
+        BOOST_REQUIRE(server->Close());
+        BOOST_REQUIRE(server->Shutdown(std::chrono::steady_clock::now() + 3s));
         const auto stats = server->Stats();
         BOOST_REQUIRE(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
-        BOOST_REQUIRE(engine->AcceptingStopped());
+
         (void)engine->Close();
         runner.join();
         BOOST_REQUIRE(!run_error && engine->Phase() == net::EnginePhase::Stopped);

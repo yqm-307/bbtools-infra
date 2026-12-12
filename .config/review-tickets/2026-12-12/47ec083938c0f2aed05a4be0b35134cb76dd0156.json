@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-12",
+  "commit": "47ec083938c0f2aed05a4be0b35134cb76dd0156",
+  "base": "a5fb29beea631b3afd0a14b21b4d3af36963e296",
+  "result": "pass",
+  "reviewer": "reviewer（独立只读）：deleg_3a23894a、deleg_7d291389",
+  "summary": "原全量审查与定向复审合并覆盖阶段一 PR A。HTTP Shutdown 遇 Close 必须返回首因的 P1 与三项契约文档 P2 已闭环。提交门禁要求的后续改动仅为注释形态和空行；比对确认没有非注释改动。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "审查 HTTP、RPC、Redis 关闭语义、TLS 拨号接缝、Consul/MCP HTTP 过渡契约及对应回归。Release 非 live/perf 全量回归 525/525；HTTP 中断两例各重复 15 次全过；格式、文档与 diff 检查通过。未覆盖真实后端、SchemaValidator/Test_mcp_schema 与外部消费者。",
+      "evidence": {
+        "reviewer": "reviewer profile：全量审查 deleg_3a23894a，定向复审 PASS deleg_7d291389",
+        "scope": "a5fb29beea631b3afd0a14b21b4d3af36963e296..47ec083938c0f2aed05a4be0b35134cb76dd0156；全量快照 b95145a3fd5b94a3c62c0e20a41e43d5390ad0fe，复审快照 32e6c73750db8aa2c4829e8efca1a9eeb06fc1c5（tree d0105baec5d3ed0e23a8ee9025614786df929b1e）；提交相对复审快照仅调整注释形态和空行。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

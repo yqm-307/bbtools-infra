@@ -21,7 +21,7 @@
  *     400 -32020、Mcp-Method/Name 头不属于 legacy → 400；
  *   - loopback 默认：0.0.0.0 监听未 opt-in → Start 拒（UnsupportedRoute），
  *     显式 allow_non_loopback → Start 成功；
- *   - 生命周期：StopAccepting→Drain→Close→WaitStopped；SSE 进行中 Close
+ *   - 生命周期：Close(Graceful/Immediate) 的逻辑收尾；SSE 进行中 Close
  *     取消源、peer EOF。
  *
  * 无第三方测试框架；经 ${PROJECT_SOURCE_DIR}/bbt 消费内部面
@@ -284,6 +284,11 @@ struct McpHost {
         (void)transport->Close(
             bbt::infra::CloseOptions::Immediate(
                 bbt::infra::MakeError(bbt::infra::ErrorCode::Closed, "test host teardown")));
+        StopEngine();
+    }
+
+    void StopEngine()
+    {
         (void)engine->Close();
         if (runner.joinable())
             runner.join();
@@ -1249,6 +1254,8 @@ void SseBoundedQueueAndClose()
     CHECK(stopped);
     const auto late = host.server->PublishResourceChanged(uri);
     CHECK(late && late.value() == 0);
+    host.StopEngine();
+    CHECK(!host.run_error && host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
 }
 
 /**
@@ -1425,11 +1432,13 @@ void Lifecycle()
     const auto stopped = host.transport->Close(
         bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 5s});
     CHECK(stopped);
+    host.StopEngine();
+    CHECK(!host.run_error && host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
 }
 
 /**
  * 8) CloseOptions：无在途责任时 Graceful 成功；封口后新请求不再被服务；
- *    物理收口由 WaitStopped 证明（listener 停止 + 连接 Released）。
+ *    wait_release 只等逻辑收尾，物理回收在宿主停止后验证。
  */
 void CloseOptions()
 {
@@ -1505,9 +1514,9 @@ void CloseOptions()
     const auto reason = host.transport->CloseReason();
     CHECK(reason.has_value());
 
-    /**
+    /*
      * 首因固定 + 幂等：再次 Immediate 不覆盖、不失败；wait_release=true 让这次
-     * Close 在同一绝对期限内完成物理回收，不再依赖调用方另外 WaitStopped。
+     * Close 在同一绝对期限内完成逻辑收尾。
      */
     bbt::infra::CloseOptions immediate_release = bbt::infra::CloseOptions::Immediate();
     immediate_release.wait_release = true;
@@ -1516,8 +1525,7 @@ void CloseOptions()
     CHECK(host.transport->CloseReason().value().message == reason.value().message);
 
     /**
-     * 物理收口：listener 停止、本 server 连接 Released（WaitStopped 成功即该
-     * 凭据；连接是否可再建立不再由本用例断言——listener 已停）。
+     * 重复等待只观察逻辑结算，不要求 listener 或 socket 已物理回收。
      */
     const auto stopped = host.transport->Close(
         bbt::infra::CloseOptions{
@@ -1528,9 +1536,11 @@ void CloseOptions()
             bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + std::chrono::seconds{1}});
 
     /**
-     * 幂等：物理已落定即返回成功
+     * 幂等：逻辑已结算即返回成功。
      */
     CHECK(stopped_again);
+    host.StopEngine();
+    CHECK(!host.run_error && host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
 }
 
 // clang-format off

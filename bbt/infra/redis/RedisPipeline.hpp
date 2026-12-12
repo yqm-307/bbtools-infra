@@ -12,7 +12,7 @@
 #include <vector>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/redis/RedisTypes.hpp>
@@ -56,7 +56,7 @@ public:
     /**
      * @brief 仅支持非等待 Immediate；丢弃未接纳的整批，不中断已接纳的操作。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
 
 private:
     friend class RedisSession;

@@ -24,6 +24,6 @@ ctest --test-dir <build> -j1 -R '^example_http_net_consumer$' --no-tests=error -
 
 Redis/RPC 需要各自开关及锁定依赖前缀。Mongo 示例仅在 driver 模块存在时编译，未提供 URI 返回 77，不能算作真实后端通过。Redis 示例由新 Redis live harness 与同一独占容器运行。
 
-关闭按各模块契约执行，不把逻辑封口当成物理资源已回收。HTTP 服务端按 StopAccepting/Drain/Close/WaitStopped 收尾；Redis 由宿主最终排空；Mongo 保留 bounded worker 的同步 Close 语义。运行时按进程寿命存在，不以停止运行时替代资源收口。
+关闭按各模块契约执行，不把逻辑封口当成物理资源已回收。HTTP 和 RPC 示例使用 `Shutdown(deadline)` 等待逻辑排空；网络物理回收由宿主等待 `Engine::Run()` 返回。Mongo 的 worker 收口独立于网络宿主。运行时按进程寿命存在，不以停止运行时替代资源收口。
 
 模块契约见 [HTTP](../docs/guides/http-net.md)、[Redis](../docs/guides/redis-net.md)、[RPC](../docs/guides/rpc-net.md)、[config](../docs/guides/config-watch.md)。

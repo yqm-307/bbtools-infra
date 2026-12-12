@@ -140,10 +140,10 @@ struct Assembly {
     ~Assembly()
     {
         if (server) {
-            (void)server->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+            (void)server->Close();
         }
         if (client) {
-            (void)client->CloseImmediate(bbt::infra::CloseOptions::Immediate());
+            (void)client->Close();
         }
         (void)engine->Close();
         if (runner.joinable()) {
@@ -218,16 +218,14 @@ int RunServer()
     stdin_watcher.join();
     const bool normal_stop = stop.load();
 
-    /* 先交付示例应用已接纳的回复，再由 RPC 排空写责任并等待连接回收。 */
+    /* 先交付示例应用已接纳的回复，再由 RPC 排空写责任。 */
     const auto drain_deadline = Clock::now() + 3s;
     while (app.HasPendingAdmissions() && Clock::now() < drain_deadline) {
         app.PumpOnce();
         std::this_thread::sleep_for(1ms);
     }
     auto close_future = SubmitCo([&] {
-        auto options = bbt::infra::CloseOptions::Graceful(Clock::now() + 3s);
-        options.wait_release = true;
-        return bbt_co_await app.server->Close(options);
+        return bbt_co_await app.server->Shutdown(Clock::now() + 3s);
     });
     if (close_future.wait_for(5s) != std::future_status::ready) {
         return Fail("server graceful close hung");
