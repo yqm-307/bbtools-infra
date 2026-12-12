@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-12",
+  "commit": "1e9864a062e0b025eb41989b342df39d311cccb8",
+  "base": "70005829b60af7933341c7ed9fb6b40329cb8520",
+  "result": "pass",
+  "reviewer": "reviewer (deleg_399ec068/task-0)",
+  "summary": "独立审查通过。核对 pub c5345ce、toolkit f3cac32 及选测文档入口，保留本仓原有执行和 CI 规则。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "差异和链接检查、文档检查及 16 项单测通过。7142798..b6051bb 简报可复现，识别 Schema、Tools 两目标；未重跑历史构建和 CTest。",
+      "evidence": {
+        "reviewer": "reviewer (deleg_399ec068/task-0)",
+        "scope": "70005829b60af7933341c7ed9fb6b40329cb8520..1e9864a062e0b025eb41989b342df39d311cccb8 全部两笔提交：third-party/bbtools-pub 与 AGENTS.md"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {"rule_id": "R-101", "priority": "P3", "path": "AGENTS.md", "line": 26, "summary": "新行与相邻任务重复指向 testing.md，未复制正文。"},
+      {"rule_id": "R-105", "priority": "P3", "path": "AGENTS.md", "line": 26, "summary": "入口未单列 CI 选集边界；本地选测不替代 scripts/ci/changed_files.py 的 focused 映射。"}
+    ]
+  }
+}

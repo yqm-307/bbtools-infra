@@ -23,6 +23,7 @@
 | 架构契约与决策 | `docs/architecture/`（执行域、关闭、生命周期接缝、RPC 分层等）、`docs/decisions/`；跨仓架构基调见 `bbt-framework` 仓 `docs/architecture/distributed-framework-baseline.md` |
 | 编码约定与格式 | `docs/conventions.md`、`.clang-format`、`.editorconfig` |
 | 模块状态与示例 | `README.md` 模块表（交付状态真源，链到各模块 `docs/guides/*.md`）、`examples/` |
+| 为已提交的 C++ 或 CMake 改动选测 | 先按 `third-party/bbtools-pub/docs/cpp/build-and-test.md` 的「用改动影响简报选测」确定范围，再按 `docs/guides/testing.md` 执行。 |
 | 测试、开发与 CI | `docs/guides/testing.md`、`docs/guides/development.md`、`docs/guides/ci.md`（PR 唯一 required check 为 `result`；普通 PR 跑 smoke 与变更命中的 focused；真实 Redis/Mongo `live` job 走 `workflow_dispatch`） |
 | 本地 Git 门禁 | `.config/lint.toml`、`.config/bbt-git-hooks`（`git config --local core.hooksPath .config/bbt-git-hooks`，规则见 `third-party/bbtools-pub/tools/git-hooks/README.md`） |
 
