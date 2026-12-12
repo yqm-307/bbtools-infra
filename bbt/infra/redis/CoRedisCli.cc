@@ -1249,7 +1249,7 @@ struct CoRedisCli::State {
             std::move(args), options, false, std::move(lease), false, {}, RedisTransaction::Step::Queue, {}, true);
     }
 
-    result<void> ChangeSubscription(
+    bbt_co_async(result<void>) ChangeSubscription(
         const std::shared_ptr<Lease>& lease,
         std::vector<std::string> topics,
         bool subscribing,
@@ -1257,20 +1257,21 @@ struct CoRedisCli::State {
     {
         const auto executor = bbt::coroutine::GetLocalCoroutineId();
         if (executor == 0) {
-            return result<void>::err(ContextError());
+            bbt_co_return result<void>::err(ContextError());
         }
         std::unique_lock<std::mutex> lock(mutex);
         if (!subscribing && lease->unsubscribed && lease->status == LeaseState::Released) {
-            return result<void>::ok();
+            bbt_co_return result<void>::ok();
         }
         if (closed || session.lock() != lease || lease->status == LeaseState::Closing) {
-            return result<void>::err(ClosedError());
+            bbt_co_return result<void>::err(ClosedError());
         }
         if (busy || !lease->transaction.expired() || lease->transaction_phase != TransactionPhase::Clean) {
-            return result<void>::err(BusyError());
+            bbt_co_return result<void>::err(BusyError());
         }
         if (!resp3) {
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "redis: subscriptions require RESP3"));
+            bbt_co_return result<void>::err(
+                MakeError(ErrorCode::InvalidArgument, "redis: subscriptions require RESP3"));
         }
         if (!subscribing) {
             topics = lease->subscriptions;
@@ -1278,12 +1279,12 @@ struct CoRedisCli::State {
         SubscriptionAcks acks{{topics.begin(), topics.end()}, subscribing};
         if (topics.empty() || topics.size() >= static_cast<std::size_t>(std::numeric_limits<int>::max())
             || topics.size() != acks.remaining.size()) {
-            return result<void>::err(
+            bbt_co_return result<void>::err(
                 MakeError(ErrorCode::InvalidArgument, "redis: expected distinct subscription topics"));
         }
         if (broken || !connection || connection->IsClosed()) {
             SettleLease(lock, lease);
-            return result<void>::err(MakeError(ErrorCode::TransportError, "redis: subscription stream closed"));
+            bbt_co_return result<void>::err(MakeError(ErrorCode::TransportError, "redis: subscription stream closed"));
         }
         std::vector<std::string> args;
         args.reserve(topics.size() + 1);
@@ -1309,7 +1310,7 @@ struct CoRedisCli::State {
             }
             lease->status = LeaseState::Closing;
         }
-        return reply ? result<void>::ok() : result<void>::err(std::move(reply.error()));
+        bbt_co_return reply ? result<void>::ok() : result<void>::err(std::move(reply.error()));
     }
 
     result<RespValue> NextPush(const std::shared_ptr<Lease>& lease, const CallOptions& options, bool subscription_owner)
@@ -1838,7 +1839,7 @@ bbt_co_async(result<RedisSubscription>)
             if (!lease) {
                 return result<RedisSubscription>::err(ClosedError());
             }
-            auto started = lease->owner->ChangeSubscription(lease, std::move(topics), true, options);
+            auto started = bbt_co_await lease->owner->ChangeSubscription(lease, std::move(topics), true, options);
             if (!started) {
                 return result<RedisSubscription>::err(std::move(started.error()));
             }
@@ -1878,7 +1879,8 @@ bbt_co_async(result<RespValue>) RedisSubscription::Execute(std::vector<std::stri
 bbt_co_async(result<void>) RedisSubscription::Unsubscribe(const CallOptions& options)
 {
     return bbt_co_bind([lease = session_ ? session_->lease_ : nullptr, options]() -> result<void> {
-        return lease ? lease->owner->ChangeSubscription(lease, {}, false, options) : result<void>::err(ClosedError());
+        return lease ? bbt_co_await lease->owner->ChangeSubscription(lease, {}, false, options)
+                     : result<void>::err(ClosedError());
     });
 }
 

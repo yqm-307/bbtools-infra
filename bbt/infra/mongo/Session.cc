@@ -99,9 +99,11 @@ result<void> Session::Close(const CloseOptions& options)
     if (options.wait_release && detail::CurrentCloseWaitDomain() == detail::CloseWaitDomain::Invalid)
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "mongo session close cannot wait in this context"));
-    m_runtime->RequestSessionClose(*m_state);
+    const auto runtime = m_runtime;
+    const auto state = m_state;
+    runtime->RequestSessionClose(*state);
     return detail::FinishCloseWithRelease(
-        options, [this](auto deadline) { return m_runtime->WaitSessionReleased(*m_state, deadline); });
+        options, [runtime, state](auto deadline) { return runtime->WaitSessionReleased(*state, deadline); });
 }
 
 bool Session::IsClosed() const noexcept

@@ -688,6 +688,20 @@ void HeaderSecurityMatrix()
         Peer none(host.port);
         none.Send(HttpRequest(host, "POST", "/mcp", body, AcceptBoth()));
         CHECK(StatusOf(none.ReadResponse()) != 403);
+
+        /**
+         * A31: 重复 Origin 头（即使包含一个白名单值）必须拒绝，防止双 Origin 绕过。
+         */
+        Peer dup_origin(host.port);
+        dup_origin.Send(HttpRequest(
+            host,
+            "POST",
+            "/mcp",
+            body,
+            {{"Accept", "application/json, text/event-stream"},
+             {"Origin", "https://allowed.example"},
+             {"Origin", "https://evil.example"}}));
+        CHECK(StatusOf(dup_origin.ReadResponse()) == 403);
     }
 
     /**

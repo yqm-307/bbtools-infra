@@ -1,5 +1,7 @@
 #include <bbt/infra/config/Value.hpp>
 
+#include <cctype>
+
 namespace bbt::infra::config {
 
 Value Value::FromMap(Map entries) noexcept
@@ -96,6 +98,8 @@ result<double> Value::GetDouble(std::string_view key) const
     if (!raw)
         return result<double>::err(std::move(raw).error());
     const std::string& text = raw.value();
+    if (text.empty() || std::isspace(static_cast<unsigned char>(text.front())))
+        return result<double>::err(MakeError(ErrorCode::TypeMismatch, "config value not a double: " + text));
     errno = 0;
     char* end = nullptr;
     const double out = std::strtod(text.c_str(), &end);

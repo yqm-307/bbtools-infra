@@ -449,6 +449,8 @@ private:
                 if (now >= tick)
                     return Chunk::ok(std::optional<std::string>{std::string(kKeepaliveChunk)});
                 waiter = CoWaiter::Create();
+                if (!waiter)
+                    return Chunk::err(StreamError(ErrorCode::RuntimeUnavailable));
                 m_waiters.push_back(waiter);
             }
             CombinedWaitOptions wait;
@@ -610,15 +612,15 @@ struct McpHttpTransport::Impl {
         auto values = HeaderValues(request, kHeaderOrigin);
 
         /**
-         * 无 Origin：非浏览器客户端，放行
+         * 无 Origin：非浏览器客户端，放行；多个 Origin 头视为伪造直接拒绝。
          */
         if (values.empty())
             return true;
-        for (const auto v : values)
-            if (std::find(m_options.allowed_origins.begin(), m_options.allowed_origins.end(), std::string(Trim(v)))
-                != m_options.allowed_origins.end())
-                return true;
-        return false;
+        if (values.size() > 1)
+            return false;
+        return std::find(
+                   m_options.allowed_origins.begin(), m_options.allowed_origins.end(), std::string(Trim(values[0])))
+               != m_options.allowed_origins.end();
     }
 
     /**
@@ -712,27 +714,6 @@ struct McpHttpTransport::Impl {
         auto session = CreateSession(m_server);
 
         /**
-         * Sink 先于 dispatch 挂载：subscriptions/listen 的 ack 帧在 HandleFrame 内
-         * 同步经 sink 发出（订阅 MUST 先 ack）；等 dispatch 返回再接 sink 会丢掉它。
-         * 普通请求期间无订阅帧可路由（订阅在本会话不存在），捕获缓冲恒空。
-         */
-        struct Captured {
-            std::mutex mutex;
-            std::deque<std::string> frames;
-        };
-
-        auto captured = std::make_shared<Captured>();
-        {
-            std::weak_ptr<Captured> sink_target = captured;
-            session->SetNotificationSink([sink_target](const std::string& frame) {
-                if (auto target = sink_target.lock()) {
-                    std::lock_guard<std::mutex> lock(target->mutex);
-                    target->frames.push_back(frame);
-                }
-            });
-        }
-
-        /**
          * 帧预解析：检测 id/通知/信封（core 侧会重解析并完整校验；此处只为头
          * 门禁与响应路由）。解析失败仍放行给 core → 标准 -32700/-32600。
          */
@@ -759,8 +740,18 @@ struct McpHttpTransport::Impl {
                 return result<ServerReply>::ok(ServerReply{std::move(*gate)});
         }
 
+        /* subscriptions/listen 在 HandleFrame 前直接挂载 McpEventBody，消除临时 sink 切换丢失事件窗口。 */
+        std::shared_ptr<McpEventBody> event_body;
+        if (parsed && !parsed.value().notification && parsed.value().method == kMethodSubscriptionsListen) {
+            event_body =
+                std::make_shared<McpEventBody>(session, m_options.max_stream_events, m_options.keepalive_interval);
+            event_body->Attach();
+        }
+
         auto outcome = session->HandleFrame(request.body);
         if (!outcome) {
+            if (event_body)
+                event_body->Cancel();
 
             /**
              * 核心拒绝（未 Start/已 Close/超在途）：503 + JSON-RPC 错误 body。
@@ -772,23 +763,12 @@ struct McpHttpTransport::Impl {
         const DispatchOutcome& done = outcome.value();
 
         if (!done.has_response) {
-            if (parsed && !parsed.value().notification && parsed.value().method == kMethodSubscriptionsListen) {
-
-                /**
-                 * dispatch 期间捕获的帧（首个是 ack）预置流内；Attach 后新帧
-                 * 直接进 body 队列。ack_sent 已在 HandleFrame 内置位，之后
-                 * PublishResourceChanged 的事件经 sink 路由，无窗口丢失。
-                 */
-                std::lock_guard<std::mutex> lock(captured->mutex);
-                return result<ServerReply>::ok(
-                    ServerReply{MakeMcpEventBody(
-                        session,
-                        std::move(captured->frames),
-                        m_options.max_stream_events,
-                        m_options.keepalive_interval)});
-            }
+            if (event_body)
+                return result<ServerReply>::ok(ServerReply{std::move(event_body)});
             return result<ServerReply>::ok(ServerReply{Empty(202)});
         }
+        if (event_body)
+            event_body->Cancel();
 
         int status = 200;
 

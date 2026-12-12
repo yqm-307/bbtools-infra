@@ -34,26 +34,57 @@ bbt_co_async(result<ConnectionPool::Lease>)
     if (bbt::coroutine::GetLocalCoroutineId() == 0) {
         bbt_co_return result<Lease>::err(MakeError(ErrorCode::InvalidContext, "http pool: coroutine context required"));
     }
+    const auto coro_id = bbt::coroutine::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->phase != Phase::Open) {
             bbt_co_return result<Lease>::err(state->ClosedErrorLocked());
         }
         ++state->inflight;
-        ++state->operation_tasks[bbt::coroutine::GetLocalCoroutineId()];
+        ++state->operation_tasks[coro_id];
     }
+
+    class InflightGuard {
+    public:
+        InflightGuard(std::shared_ptr<State> state, std::uint64_t task_id) noexcept :
+            m_state(std::move(state)),
+            m_task_id(task_id)
+        {
+        }
+
+        InflightGuard(const InflightGuard&) = delete;
+        InflightGuard& operator=(const InflightGuard&) = delete;
+
+        void Release() noexcept { m_active = false; }
+
+        ~InflightGuard() noexcept
+        {
+            if (!m_active) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            --m_state->inflight;
+            auto task = m_state->operation_tasks.find(m_task_id);
+            if (task != m_state->operation_tasks.end() && --task->second == 0) {
+                m_state->operation_tasks.erase(task);
+            }
+            m_state->NotifyLocked();
+        }
+
+    private:
+        std::shared_ptr<State> m_state;
+        std::uint64_t m_task_id{0};
+        bool m_active{true};
+    };
+
+    InflightGuard guard(state, coro_id);
     auto lease_result = AcquireLease(state, origin, address, deadlines);
-    if (!lease_result) {
+    if (lease_result) {
 
         /**
-         * 唯一出口归还本操作的在途名额；成功路径的责任已随租借移交。
+         * 成功路径的在途名额责任已随 Lease 移交；失败或异常退出时由 guard 唯一归还。
          */
-        std::lock_guard<std::mutex> lock(state->mutex);
-        --state->inflight;
-        auto task = state->operation_tasks.find(bbt::coroutine::GetLocalCoroutineId());
-        if (--task->second == 0)
-            state->operation_tasks.erase(task);
-        state->cv.notify_all();
+        guard.Release();
     }
     bbt_co_return std::move(lease_result);
 }
@@ -350,7 +381,7 @@ void ConnectionPool::State::RetireLocked(Entry& entry)
     if (entry.connection) {
         (void)entry.connection->Close();
     }
-    cv.notify_all();
+    NotifyLocked();
 }
 
 bool ConnectionPool::State::TakeIdleLocked(const Origin& origin, std::shared_ptr<Http11Connection>& out)
@@ -385,7 +416,7 @@ void ConnectionPool::State::AdmitToIdleLocked(Entry& entry)
         entry.expire_at = limits.keepalive_expiry
                               ? StageDeadline(*limits.keepalive_expiry, bbt::coroutine::Deadline::max())
                               : std::chrono::steady_clock::time_point::max();
-        cv.notify_all();
+        NotifyLocked();
     } else {
         RetireLocked(entry);
     }
@@ -626,6 +657,53 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
     auto error = CheckCall(deadlines.total);
     std::shared_ptr<net::IConnection> connection;
     net::PhysicalDialReservation reservation;
+
+    class DialEntryGuard {
+    public:
+        DialEntryGuard(
+            std::shared_ptr<State> state,
+            Entry* entry,
+            std::shared_ptr<net::IConnection>& connection,
+            net::PhysicalDialReservation& reservation) noexcept :
+            m_state(std::move(state)),
+            m_entry(entry),
+            m_connection(connection),
+            m_reservation(reservation)
+        {
+        }
+
+        DialEntryGuard(const DialEntryGuard&) = delete;
+        DialEntryGuard& operator=(const DialEntryGuard&) = delete;
+
+        void Dismiss() noexcept { m_active = false; }
+
+        ~DialEntryGuard() noexcept
+        {
+            if (!m_active) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            if (m_connection) {
+                m_entry->connection = std::move(m_connection);
+                m_reservation.Reset();
+                m_state->RetireLocked(*m_entry);
+            } else {
+                m_reservation.Reset();
+                m_entry->phase = Entry::Phase::Retiring;
+            }
+            m_state->SweepLocked();
+            m_state->NotifyLocked();
+        }
+
+    private:
+        std::shared_ptr<State> m_state;
+        Entry* m_entry{nullptr};
+        std::shared_ptr<net::IConnection>& m_connection;
+        net::PhysicalDialReservation& m_reservation;
+        bool m_active{true};
+    };
+
+    DialEntryGuard dial_guard(state, dial_entry, connection, reservation);
     if (!error) {
         auto dial = net::DialAccess::Connect(
             *state->source,
@@ -640,10 +718,11 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
         }
     }
     std::lock_guard<std::mutex> lock(state->mutex);
+    dial_guard.Dismiss();
     if (error) {
+        reservation.Reset();
         dial_entry->phase = Entry::Phase::Retiring;
         state->SweepLocked();
-        reservation.Reset();
         state->NotifyLocked();
         if (error == std::errc::operation_canceled) {
             return result<Lease>::err(MakeError(ErrorCode::Cancelled, "http pool: connect cancelled"));
@@ -661,8 +740,8 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
     }
     dial_entry->connection = std::move(connection);
     if (state->phase != Phase::Open) {
-        state->RetireLocked(*dial_entry);
         reservation.Reset();
+        state->RetireLocked(*dial_entry);
         return result<Lease>::err(state->ClosedErrorLocked());
     }
     reservation.Reset();
@@ -702,7 +781,7 @@ void ConnectionPool::Lease::Release(bool healthy) noexcept
         state->operation_tasks.erase(task);
     auto* entry = state->FindLocked(http.get());
     if (!entry) {
-        state->cv.notify_all();
+        state->NotifyLocked();
         return;
     }
     if (!healthy || state->phase != Phase::Open) {

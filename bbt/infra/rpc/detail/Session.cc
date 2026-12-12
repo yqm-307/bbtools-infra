@@ -473,6 +473,23 @@ result<void> detail::ServerStart(const std::shared_ptr<ServerState>& state)
     std::shared_ptr<AdmissionQueue> queue = std::move(created).value();
     detail::AdmissionAccess::AttachQueue(queue, state);
 
+    /* 在启动 AcceptLoop 前先发布 queue，避免多线程调度器下早期建连看到空 queue。 */
+    bool sealed_before_start = false;
+    {
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (state->closed || state->draining) {
+            state->starting = false;
+            sealed_before_start = true;
+            state->close_signal->Notify();
+        } else {
+            state->queue = queue;
+        }
+    }
+    if (sealed_before_start) {
+        (void)queue->Close();
+        return ErrV(ErrorCode::Closed, "server closed during start");
+    }
+
     bool registered = false;
     if (!detail::ConsumeStartRegistrationFailureForTest()) {
         // NOLINTNEXTLINE(coroutine-sugar) -- accept task needs the explicit 128 KiB stack
@@ -502,7 +519,6 @@ result<void> detail::ServerStart(const std::shared_ptr<ServerState>& state)
         {
             std::lock_guard<std::mutex> lock(state->mu);
             state->starting = false;
-            state->queue = queue;
 
             /**
              * accept 任务已登记：即使同时被 Close/Seal 封口，物理收口也要
@@ -518,11 +534,6 @@ result<void> detail::ServerStart(const std::shared_ptr<ServerState>& state)
             state->close_signal->Notify();
         }
         if (sealed) {
-
-            /**
-             * Close/Seal 在注册窗口内封口：Seal 看不到尚未公布的 queue，
-             * 由这里补封；accept 任务进入循环前先看 stopping，会立即退出。
-             */
             (void)queue->Close();
             return ErrV(ErrorCode::Closed, "server closed during start");
         }
@@ -536,6 +547,7 @@ result<void> detail::ServerStart(const std::shared_ptr<ServerState>& state)
     {
         std::lock_guard<std::mutex> lock(state->mu);
         state->starting = false;
+        state->queue.reset();
         state->close_signal->Notify();
     }
     (void)queue->Close();

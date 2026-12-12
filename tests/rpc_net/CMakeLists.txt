@@ -51,7 +51,7 @@ foreach(_case v2s_roundtrip v2s_registered_route v2s_bidirectional v2s_send_acce
         v2s_client_input v2s_cancel_post_commit v2s_malformed_reply
         v2s_settle_publish_before_wait_ok v2s_settle_publish_before_wait_err
         v2s_settle_wait_then_publish_ok v2s_settle_wait_then_publish_err
-        v2s_settle_first_publish_wins v2s_ordered_call_cancel_middle v2s_settle_wait_timeout v2s_send_true_cancel_only_ends_wait
+        v2s_settle_first_publish_wins v2s_ordered_call_cancel_middle v2s_unordered_queued_timeout v2s_settle_wait_timeout v2s_send_true_cancel_only_ends_wait
         v2s_settle_wait_then_cancel v2s_settle_wait_then_timeout v2s_settle_wait_then_cancel_and_timeout
         v2s_send_no_acceptance_drain v2s_attempt_same_conn_old_end_call v2s_attempt_same_conn_old_end_send v2s_held_release_inbound_old_link v2s_held_release_outbound_old_link write_terminal_once
         v2s_prepr_auto_id_redial v2s_prepr_outbound_establish_reclaim v2s_prepr_inbound_handshake_reclaim

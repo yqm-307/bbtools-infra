@@ -359,22 +359,23 @@ void SessionCore::Kill(std::error_code reason)
     if (dead.exchange(true)) {
         return;
     }
+    std::vector<OutItem> dropped_items;
     {
         std::lock_guard<std::mutex> lock(out_mu);
         out_sealed = true;
         for (std::size_t lane = 0; lane != kLaneCount; ++lane) {
             while (!out_q[lane].empty()) {
-                auto item = TakeQueuedLocked(lane);
+                dropped_items.push_back(TakeQueuedLocked(lane));
                 ++out_lanes[lane].dropped;
-
-                /**
-                 * 队列项被 Kill 丢弃：发布 Closed 终态（未写出不能保留
-                 * 「成功终态已发布」的假象）并结算本条写责任。writer 手中
-                 * 在写的那条不在队列内，由 WriterLoop 终态路径正常结算。
-                 */
-                NoteWriteSettled(item, result<void>::err(Err(ErrorCode::Closed, "session killed before reply write")));
             }
         }
+    }
+    for (auto& item : dropped_items) {
+
+        /**
+         * 队列项被 Kill 丢弃：锁外发布 Closed 终态并结算写责任，避免持 out_mu 嵌套取 server->mu。
+         */
+        NoteWriteSettled(item, result<void>::err(Err(ErrorCode::Closed, "session killed before reply write")));
     }
     if (out_signal) {
         out_signal->Notify();

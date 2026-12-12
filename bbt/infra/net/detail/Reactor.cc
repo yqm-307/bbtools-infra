@@ -210,7 +210,11 @@ std::error_code Reactor::InstallOnOwner(const std::vector<Address>& addresses)
     if (m_installed.load()) {
         return {};
     }
-    m_driver->SetTickHook([this] { PumpOwner(); });
+    m_driver->SetTickHook([weak = weak_from_this()] {
+        if (auto self = weak.lock()) {
+            self->PumpOwner();
+        }
+    });
     std::error_code first;
     for (const auto& address : addresses) {
         std::error_code error;
@@ -436,8 +440,11 @@ void Reactor::AdoptFdOnOwner(
     if (adopt_error) {
         (void)fd.Close();
         m_impl->RecordError(adopt_error);
-        if (op)
+        if (op) {
             FailConnectOnOwner(op, adopt_error);
+        } else {
+            ResumeMainAccept();
+        }
         return;
     }
     m_impl->AddConnection();
@@ -453,6 +460,7 @@ void Reactor::AdoptFdOnOwner(
         if (m_impl->IsSealed()) {
             const auto canceled = std::make_error_code(std::errc::operation_canceled);
             connection->CancelControl();
+            RemoveConn(connection);
             FailConnectOnOwner(op, canceled);
             return;
         }
@@ -460,6 +468,9 @@ void Reactor::AdoptFdOnOwner(
         auto handler = m_impl->Handler();
         if (!op->Complete(connection, {}, handler != nullptr)) {
             connection->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
+            if (connection->Released()) {
+                RemoveConn(connection);
+            }
             FinishConnectCallback(op);
             return;
         }
@@ -489,6 +500,9 @@ void Reactor::AdoptFdOnOwner(
         if (m_impl->AcceptEnabled() && reservation) {
             if (!m_impl->CommitHandoff(connection, reservation)) {
                 connection->ShutdownOwner(std::make_error_code(std::errc::operation_canceled));
+                if (connection->Released()) {
+                    RemoveConn(connection);
+                }
                 return;
             }
         } else if (reservation) {
@@ -897,17 +911,18 @@ bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
             // 留在登记册中，重试完成后才能确认本 owner 的回执。
             return false;
         }
+        bool erased = false;
         {
             std::lock_guard<std::mutex> lock(m_membersMutex);
             const auto it = m_conns.find(id);
             if (it != m_conns.end() && it->second.core == core) {
                 m_conns.erase(it);
+                erased = true;
             }
         }
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_membersMutex);
-        m_impl->PublishConnectionCount(m_conns.size());
+        if (erased) {
+            m_impl->RemoveConnection();
+        }
     }
     if (m_pending_connect_callbacks == 0) {
         on_done();
@@ -987,10 +1002,15 @@ std::error_code Reactor::FinalizeControl()
         if (!core->Released()) {
             return std::make_error_code(std::errc::resource_unavailable_try_again);
         }
-        std::lock_guard<std::mutex> lock(m_membersMutex);
-        m_conns.erase(id);
+        bool erased = false;
+        {
+            std::lock_guard<std::mutex> lock(m_membersMutex);
+            erased = m_conns.erase(id) > 0;
+        }
+        if (erased) {
+            m_impl->RemoveConnection();
+        }
     }
-    m_impl->PublishConnectionCount(0);
     return {};
 }
 

@@ -183,6 +183,8 @@ struct McpServer::Impl {
      */
     class Admission {
     public:
+        Admission() noexcept = default;
+
         explicit Admission(Impl& server) noexcept :
             m_server(&server)
         {
@@ -194,8 +196,10 @@ struct McpServer::Impl {
         Admission& operator=(Admission&&) = delete;
         ~Admission();
 
+        void Activate(Impl& server) noexcept { m_server = &server; }
+
     private:
-        Impl* m_server;
+        Impl* m_server = nullptr;
     };
 
     result<void> Admit();
@@ -264,13 +268,6 @@ struct McpServer::Impl {
     result<DispatchOutcome> HandleSubscriptionsListen(McpSession& session, const JsonRpcRequest& request);
 
     /**
-     * 长请求名额转移：listen 帧自身的在途名额由 HandleFrame 的 RAII 持有并将在其
-     * 返回时释放；订阅登记按「允许一次同线程瞬时 +1（转移），稳态受 max 约束」
-     * 接纳（m_inflight > max 时才拒绝），避免同帧双计导致 max=1 时订阅永远无法成立。
-     */
-    result<void> AdmitForSubscription();
-
-    /**
      * 客户端 notifications/cancelled 的在途命中路由（**会话域**，语义见
      * CancelInflightForSession）。命中（发起 cancel 的会话在册订阅）：结束订阅并向
      * 该会话的 sink 发流结束响应（SubscriptionsListenResult，result._meta 带原
@@ -288,11 +285,11 @@ struct McpServer::Impl {
     void CancelInflightForSession(const McpSession& session, const RequestId& id);
 
     /**
-     * owner 生命周期（HandleFrame 登记 → 提交出口退休）。同会话同 id 已有在途 owner
-     * 时返回 nullptr（「重复在途 id 只接纳一次」；dedup_id 仅对可检出的 wire id 生效），
-     * 调用方以 -32600 拒绝重复帧、handler 不双调用。
+     * owner 生命周期（HandleFrame 登记 → 提交出口退休）。server 已封口返回 Closed；
+     * 同会话同 id 已有在途 owner 时返回 ok(nullptr)（「重复在途 id 只接纳一次」；
+     * dedup_id 仅对可检出的 wire id 生效），调用方以 -32600 拒绝重复帧、handler 不双调用。
      */
-    std::shared_ptr<RequestOwner> RegisterRequestOwner(
+    result<std::shared_ptr<RequestOwner>> RegisterRequestOwner(
         const McpSession& session,
         const RequestId& id,
         std::chrono::steady_clock::time_point deadline,
@@ -404,6 +401,7 @@ struct McpServer::Impl {
  */
 class McpSession {
 public:
+    ~McpSession();
     McpSession(const McpSession&) = delete;
     McpSession& operator=(const McpSession&) = delete;
 

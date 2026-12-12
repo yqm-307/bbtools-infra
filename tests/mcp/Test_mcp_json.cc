@@ -190,6 +190,20 @@ void TestExactIntegers()
         CHECK(!v.AsDouble() && v.AsDouble().error().domain_code == "mcp.json.precision");
     }
 
+    /**
+     * A34: 非数值类型调用 AsDouble 返回 mcp.json.type，不得误报 mcp.json.precision。
+     */
+    {
+        auto str_double = JsonValue("not-a-number").AsDouble();
+        CHECK(!str_double);
+        CHECK(str_double.error().code == ErrorCode::TypeMismatch);
+        CHECK(str_double.error().domain_code == "mcp.json.type");
+        auto bool_double = JsonValue(true).AsDouble();
+        CHECK(!bool_double);
+        CHECK(bool_double.error().code == ErrorCode::TypeMismatch);
+        CHECK(bool_double.error().domain_code == "mcp.json.type");
+    }
+
     auto u64max = JsonValue::Parse("18446744073709551615", kBig, kDeep);
     if (ParsedOk(u64max, __LINE__)) {
         JsonValue v = std::move(u64max).value();

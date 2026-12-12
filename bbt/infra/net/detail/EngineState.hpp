@@ -297,8 +297,6 @@ public:
 
     void RemoveConnection();
 
-    void PublishConnectionCount(std::size_t count) { conn_count.store(count); }
-
     bool AcceptEnabled() const { return accepts.Enabled(); }
 
     bool AcceptStopRequested() const { return accepts.StopRequested(); }

@@ -43,7 +43,9 @@ bbt_co_async(result<CursorBatch>) Cursor::NextBatch(const CursorOptions& options
 
 bbt_co_async(result<std::optional<Document>>) Cursor::Next(const CursorOptions& options, const CallOptions& call)
 {
-    auto batch = bbt_co_await NextBatch(options, call);
+    CursorOptions single = options;
+    single.batch_size = 1;
+    auto batch = bbt_co_await NextBatch(single, call);
     if (!batch)
         bbt_co_return result<std::optional<Document>>::err(std::move(batch).error());
     if (batch.value().documents.empty())
@@ -61,9 +63,11 @@ result<void> Cursor::Close(const CloseOptions& options)
     if (options.wait_release && detail::CurrentCloseWaitDomain() == detail::CloseWaitDomain::Invalid)
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "mongo cursor close cannot wait in this context"));
-    m_runtime->RequestCursorClose(*m_state);
+    const auto runtime = m_runtime;
+    const auto state = m_state;
+    runtime->RequestCursorClose(*state);
     return detail::FinishCloseWithRelease(
-        options, [this](auto deadline) { return m_runtime->WaitCursorReleased(*m_state, deadline); });
+        options, [runtime, state](auto deadline) { return runtime->WaitCursorReleased(*state, deadline); });
 }
 
 bool Cursor::IsClosed() const noexcept

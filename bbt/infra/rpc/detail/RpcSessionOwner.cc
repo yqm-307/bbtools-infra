@@ -542,7 +542,7 @@ result<Response> CallImpl(
     const auto status = session->WaitPending(*pending, options.deadline);
     std::optional<R> published;
     bool committed;
-    const bool withdraw = request.Sequence() == 0 && status != WaitStatus::TimedOut;
+    const bool withdraw = request.Sequence() == 0;
     {
         std::lock_guard<std::mutex> lock(session->pending_mu);
         committed = pending->phase == SessionCore::PendingWrite::Phase::Committed;

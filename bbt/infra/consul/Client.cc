@@ -646,6 +646,28 @@ std::optional<Error> Client::CloseReason() const noexcept
     return state->reason;
 }
 
+result<void> Client::WaitReleased(const std::shared_ptr<State>& state, bbt::coroutine::Deadline deadline)
+{
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->closed.load()) {
+            return result<void>::err(
+                MakeError(ErrorCode::InvalidArgument, "consul: Close or RequestClose before WaitStopped"));
+        }
+    }
+
+    /* 终态等待：调用方要的是真实回收，须等 terminal 而非仅在途归零。 */
+    auto waited = WaitUntil(state, deadline, true);
+    if (!waited) {
+        return waited;
+    }
+
+    /**
+     * 专属 HTTP Client 的连接真实退役：同一期限内观察，不与 adapter 终态混同。
+     */
+    return state->http->Close(bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, deadline});
+}
+
 result<void> Client::Close(const CloseOptions& options)
 {
     auto valid = bbt::infra::detail::ValidateCloseOptions(options);
@@ -657,47 +679,29 @@ result<void> Client::Close(const CloseOptions& options)
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "consul: Close requires coroutine or native host"));
     }
+    const auto state = m_state;
+    auto wait_released = [state](bbt::coroutine::Deadline deadline) -> result<void> {
+        return Client::WaitReleased(state, deadline);
+    };
     _BeginClose(
         bbt::infra::detail::SettleCloseError(options.reason, "consul: client closed by owner"),
         options.mode == CloseMode::Immediate);
     if (options.mode == CloseMode::Immediate) {
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [this](bbt::coroutine::Deadline deadline) { return _WaitReleased(deadline); });
+        return bbt::infra::detail::FinishCloseWithRelease(options, wait_released);
     }
 
     /**
      * 非终态等待：等的是已登记操作离开，不是等本对象真实回收。
      */
-    if (auto drained = WaitUntil(m_state, options.deadline, false); !drained) {
+    if (auto drained = WaitUntil(state, options.deadline, false); !drained) {
         return drained;
     }
-    return bbt::infra::detail::FinishCloseWithRelease(
-        options, [this](bbt::coroutine::Deadline deadline) { return _WaitReleased(deadline); });
+    return bbt::infra::detail::FinishCloseWithRelease(options, wait_released);
 }
 
 result<void> Client::_WaitReleased(bbt::coroutine::Deadline deadline)
 {
-    const auto state = m_state;
-    {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (!state->closed.load()) {
-            return result<void>::err(
-                MakeError(ErrorCode::InvalidArgument, "consul: Close or RequestClose before WaitStopped"));
-        }
-    }
-
-    /**
-     * 终态等待：调用方要的是真实回收，须等 terminal 而非仅在途归零。
-     */
-    auto waited = WaitUntil(state, deadline, true);
-    if (!waited) {
-        return waited;
-    }
-
-    /**
-     * 专属 HTTP Client 的连接真实退役：同一期限内观察，不与 adapter 终态混同。
-     */
-    return state->http->Close(bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, deadline});
+    return WaitReleased(m_state, deadline);
 }
 
 bool Client::IsClosed() const noexcept

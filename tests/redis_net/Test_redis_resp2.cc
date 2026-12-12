@@ -62,6 +62,23 @@ void CheckTypesAndOwnership()
     Check(
         error && error.value().GetType() == Type::Error && error.value().GetText() == "WRONGTYPE exact message",
         "top-level error stays a value");
+
+    /**
+     * A20: GetAttributedValue 仅允许 Attribute 类型，空/非空 Array 必须抛 bad_variant_access。
+     */
+    auto expect_bad_attr = [](const RespValue& v, const char* label) {
+        bool threw = false;
+        try {
+            (void)v.GetAttributedValue();
+        } catch (const std::bad_variant_access&) {
+            threw = true;
+        }
+        Check(threw, label);
+    };
+    expect_bad_attr(RespValue::Array({}), "empty array GetAttributedValue throws");
+    expect_bad_attr(RespValue::Array({RespValue::Integer(7)}), "non-empty array GetAttributedValue throws");
+    const auto attr = RespValue::Attribute({}, RespValue::Integer(42));
+    Check(attr.GetAttributedValue().GetInteger() == 42, "attribute GetAttributedValue returns wrapped value");
 }
 
 void CheckValueCodec()

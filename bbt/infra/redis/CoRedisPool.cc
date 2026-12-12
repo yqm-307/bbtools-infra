@@ -405,6 +405,23 @@ CoRedisPool::Borrow::Borrow(
 {
 }
 
+CoRedisPool::Borrow& CoRedisPool::Borrow::operator=(Borrow&& other) noexcept
+{
+    if (this == &other) {
+        return *this;
+    }
+    GiveBack();
+    client = std::move(other.client);
+    state_ = std::move(other.state_);
+    index_ = other.index_;
+    borrower_ = other.borrower_;
+    finished_ = other.finished_;
+    other.finished_ = true;
+    other.index_ = 0;
+    other.borrower_ = 0;
+    return *this;
+}
+
 /**
  * RAII 归还：无论命令成败，离开作用域即交还 State 的锁内 handoff/回队逻辑；
  * Retire 已置 finished_ 时本析构为空操作。

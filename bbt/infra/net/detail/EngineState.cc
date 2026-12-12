@@ -53,8 +53,11 @@ std::unique_lock<std::mutex> EngineControl::Lock() const
 
 void EngineImpl::RemoveConnection()
 {
-    if (conn_count.load() > 0)
-        conn_count.fetch_sub(1);
+    std::size_t current = conn_count.load(std::memory_order_relaxed);
+    while (current > 0
+           && !conn_count.compare_exchange_weak(
+               current, current - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
 }
 
 void EngineImpl::InvokeHook(HookPoint point) const
@@ -1781,8 +1784,8 @@ void EngineImpl::ResumeAcceptIfFree()
     if (!accepts.TryBeginResume()) {
         return;
     }
-    if (!main->TryPost([main, this] {
-            accepts.FinishResume();
+    if (!main->TryPost([main, impl = shared_from_this()] {
+            impl->accepts.FinishResume();
             main->ArmAcceptAll();
         })) {
         accepts.FinishResume();

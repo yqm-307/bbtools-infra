@@ -37,8 +37,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -253,12 +254,12 @@ struct McpStdioTransport::Impl {
     /**
      * 读协程 id（自等待判定）
      */
-    std::uint64_t m_reader_co_id = 0;
+    std::atomic<std::uint64_t> m_reader_co_id{0};
 
     /**
      * 写协程 id（自等待判定）
      */
-    std::uint64_t m_writer_co_id = 0;
+    std::atomic<std::uint64_t> m_writer_co_id{0};
 
     /**
      * 队列信号等待（纯信号 + Deadline 兜底）
@@ -273,6 +274,8 @@ struct McpStdioTransport::Impl {
     CombinedWaitStatus WaitSpace(std::size_t frame_size, std::chrono::milliseconds budget)
     {
         auto waiter = CoWaiter::Create();
+        if (!waiter)
+            return CombinedWaitStatus::RuntimeUnavailable;
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             if (m_output_sealed)
@@ -291,6 +294,8 @@ struct McpStdioTransport::Impl {
     CombinedWaitStatus WaitData()
     {
         auto waiter = CoWaiter::Create();
+        if (!waiter)
+            return CombinedWaitStatus::RuntimeUnavailable;
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             if (m_output_sealed || (m_input_sealed && m_admitted == 0) || !m_queue.empty())
@@ -393,6 +398,8 @@ struct McpStdioTransport::Impl {
     CombinedWaitStatus WaitFd(int fd, bool writeable)
     {
         auto waiter = CoWaiter::Create();
+        if (!waiter)
+            return CombinedWaitStatus::RuntimeUnavailable;
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             if (m_output_sealed || (!writeable && m_input_sealed))
@@ -582,7 +589,7 @@ struct McpStdioTransport::Impl {
         /**
          * 自等待判定依据
          */
-        m_reader_co_id = bbt::coroutine::GetLocalCoroutineId();
+        m_reader_co_id.store(bbt::coroutine::GetLocalCoroutineId(), std::memory_order_release);
         std::string line;
         line.reserve(4096);
         bool oversized = false;
@@ -670,7 +677,7 @@ struct McpStdioTransport::Impl {
         /**
          * 自等待判定依据
          */
-        m_writer_co_id = bbt::coroutine::GetLocalCoroutineId();
+        m_writer_co_id.store(bbt::coroutine::GetLocalCoroutineId(), std::memory_order_release);
         for (;;) {
             std::string frame;
             bool exit_now = false;
@@ -708,20 +715,29 @@ struct McpStdioTransport::Impl {
             bool failed = false;
             bool cancelled = false;
 
-            /**
-             * SIGPIPE 按线程屏蔽：写端读侧已关时 syscall 得到 EPIPE 而非进程终止。
-             */
-            sigset_t block, old;
-            ::sigemptyset(&block);
-            ::sigaddset(&block, SIGPIPE);
-            const bool mask_ok = ::pthread_sigmask(SIG_BLOCK, &block, &old) == 0;
             while (offset < frame.size()) {
                 {
                     std::lock_guard<std::mutex> lock(m_mtx);
                     if (m_output_sealed)
                         break;
                 }
+
+                /* SIGPIPE 仅围绕单次非挂起 SYS_write 短时屏蔽并立刻恢复，绝不跨越 WaitFd 协程挂起。 */
+                sigset_t block;
+                sigset_t old;
+                ::sigemptyset(&block);
+                ::sigaddset(&block, SIGPIPE);
+                const bool mask_ok = ::pthread_sigmask(SIG_BLOCK, &block, &old) == 0;
                 const ssize_t n = ::syscall(SYS_write, m_out_fd, frame.data() + offset, frame.size() - offset);
+                const int write_errno = (n < 0) ? errno : 0;
+                if (mask_ok) {
+                    if (write_errno == EPIPE && ::sigismember(&old, SIGPIPE) == 0) {
+                        timespec zero{};
+                        while (::sigtimedwait(&block, nullptr, &zero) < 0 && errno == EINTR) {
+                        }
+                    }
+                    ::pthread_sigmask(SIG_SETMASK, &old, nullptr);
+                }
                 if (n > 0) {
                     offset += static_cast<std::size_t>(n);
                     if (offset >= frame.size()) {
@@ -733,9 +749,9 @@ struct McpStdioTransport::Impl {
                     }
                     continue;
                 }
-                if (n < 0 && errno == EINTR)
+                if (n < 0 && write_errno == EINTR)
                     continue;
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (n < 0 && (write_errno == EAGAIN || write_errno == EWOULDBLOCK)) {
                     cancelled = WaitFd(m_out_fd, true) == CombinedWaitStatus::Cancelled;
                     if (cancelled)
                         break;
@@ -745,12 +761,10 @@ struct McpStdioTransport::Impl {
                     std::lock_guard<std::mutex> lock(m_mtx);
                     m_write_failed = true;
                 }
-                std::fprintf(stderr, "bbt.mcp.stdio: stdout write error (errno=%d)\n", errno);
+                std::fprintf(stderr, "bbt.mcp.stdio: stdout write error (errno=%d)\n", write_errno);
                 failed = true;
                 break;
             }
-            if (mask_ok)
-                ::pthread_sigmask(SIG_SETMASK, &old, nullptr);
             {
                 std::lock_guard<std::mutex> lock(m_mtx);
                 if (offset < frame.size())
@@ -944,6 +958,61 @@ struct McpStdioTransport::Impl {
         std::lock_guard<std::mutex> life_lock(m_life_mtx);
         return m_reason;
     }
+
+    static result<void> WaitReleased(const std::shared_ptr<Impl>& impl, bbt::coroutine::Deadline deadline)
+    {
+        if (!impl)
+            return result<void>::ok();
+        {
+            std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
+            if (!impl->m_seal_started)
+                return result<void>::err(
+                    MakeError(ErrorCode::InvalidArgument, "mcp.stdio: close before physical release wait"));
+            if (impl->m_closed_done)
+                return result<void>::ok();
+        }
+        const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
+        if (domain == bbt::infra::detail::CloseWaitDomain::Invalid)
+            return result<void>::err(
+                MakeError(ErrorCode::InvalidContext, "mcp.stdio: WaitStopped requires coroutine or native host"));
+        if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
+            std::unique_lock<std::mutex> lock(impl->m_life_mtx);
+            if (!impl->m_life_cv.wait_until(lock, deadline, [&] { return impl->m_closed_done; }))
+                return result<void>::err(MakeError(ErrorCode::TimedOut, "mcp.stdio: physical stop deadline expired"));
+            return result<void>::ok();
+        }
+
+        /**
+         * 协程域分片等待：读/写协程在别的 worker（或本协程让出后）继续推进到退出。
+         */
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
+                if (impl->m_closed_done)
+                    return result<void>::ok();
+            }
+            if (std::chrono::steady_clock::now() >= deadline)
+                return result<void>::err(MakeError(ErrorCode::TimedOut, "mcp.stdio: physical stop deadline expired"));
+            auto waiter = CoWaiter::Create();
+            if (!waiter)
+                return result<void>::err(
+                    MakeError(ErrorCode::RuntimeUnavailable, "mcp.stdio: stop wait signal unavailable"));
+            {
+                std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
+                if (impl->m_closed_done)
+                    return result<void>::ok();
+                impl->m_close_waiters.push_back(waiter);
+            }
+            auto slice = bbt::infra::detail::WaitCloseSlice(waiter, bbt::infra::detail::NextCloseSlice(deadline));
+            {
+                std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
+                auto& waiters = impl->m_close_waiters;
+                waiters.erase(std::remove(waiters.begin(), waiters.end(), waiter), waiters.end());
+            }
+            if (!slice)
+                return result<void>::err(std::move(slice).error());
+        }
+    }
 };
 
 std::shared_ptr<StdioTestPause> StdioTestAccess::Pause(McpStdioTransport& transport, Stage stage)
@@ -1106,11 +1175,16 @@ result<void> McpStdioTransport::Close(const CloseOptions& options)
      */
     if (waits) {
         const auto id = bbt::coroutine::GetLocalCoroutineId();
-        std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
-        if (id != 0 && (id == impl->m_reader_co_id || id == impl->m_writer_co_id))
+        if (id != 0
+            && (id == impl->m_reader_co_id.load(std::memory_order_acquire)
+                || id == impl->m_writer_co_id.load(std::memory_order_acquire)))
             return result<void>::err(
                 MakeError(ErrorCode::InvalidContext, "mcp.stdio: Close from transport loop waits on itself"));
     }
+
+    auto wait_released = [impl](bbt::coroutine::Deadline deadline) -> result<void> {
+        return Impl::WaitReleased(impl, deadline);
+    };
 
     impl->PublishReason(options.reason, "mcp.stdio: closed by owner");
     if (options.mode == CloseMode::Immediate) {
@@ -1122,8 +1196,7 @@ result<void> McpStdioTransport::Close(const CloseOptions& options)
          */
         impl->ForceAbandon();
         impl->BeginSeal(std::nullopt);
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [this](bbt::coroutine::Deadline deadline) { return _WaitReleased(deadline); });
+        return bbt::infra::detail::FinishCloseWithRelease(options, wait_released);
     }
 
     /**
@@ -1136,8 +1209,7 @@ result<void> McpStdioTransport::Close(const CloseOptions& options)
         if (!impl->m_settle_cv.wait_until(lock, options.deadline, [&] { return impl->SettledLocked(); }))
             return result<void>::err(MakeError(ErrorCode::TimedOut, "mcp.stdio: graceful close deadline expired"));
         lock.unlock();
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [this](bbt::coroutine::Deadline deadline) { return _WaitReleased(deadline); });
+        return bbt::infra::detail::FinishCloseWithRelease(options, wait_released);
     }
     for (;;) {
         {
@@ -1168,8 +1240,7 @@ result<void> McpStdioTransport::Close(const CloseOptions& options)
         if (!slice)
             return result<void>::err(std::move(slice).error());
     }
-    return bbt::infra::detail::FinishCloseWithRelease(
-        options, [this](bbt::coroutine::Deadline deadline) { return _WaitReleased(deadline); });
+    return bbt::infra::detail::FinishCloseWithRelease(options, wait_released);
 }
 
 void McpStdioTransport::_BeginClose(Error reason) noexcept
@@ -1189,58 +1260,7 @@ std::optional<Error> McpStdioTransport::CloseReason() const noexcept
 
 result<void> McpStdioTransport::_WaitReleased(bbt::coroutine::Deadline deadline)
 {
-    auto impl = m_impl;
-    if (!impl)
-        return result<void>::ok();
-    {
-        std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
-        if (!impl->m_seal_started)
-            return result<void>::err(
-                MakeError(ErrorCode::InvalidArgument, "mcp.stdio: close before physical release wait"));
-        if (impl->m_closed_done)
-            return result<void>::ok();
-    }
-    const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
-    if (domain == bbt::infra::detail::CloseWaitDomain::Invalid)
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "mcp.stdio: WaitStopped requires coroutine or native host"));
-    if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-        std::unique_lock<std::mutex> lock(impl->m_life_mtx);
-        if (!impl->m_life_cv.wait_until(lock, deadline, [&] { return impl->m_closed_done; }))
-            return result<void>::err(MakeError(ErrorCode::TimedOut, "mcp.stdio: physical stop deadline expired"));
-        return result<void>::ok();
-    }
-
-    /**
-     * 协程域分片等待：读/写协程在别的 worker（或本协程让出后）继续推进到退出。
-     */
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
-            if (impl->m_closed_done)
-                return result<void>::ok();
-        }
-        if (std::chrono::steady_clock::now() >= deadline)
-            return result<void>::err(MakeError(ErrorCode::TimedOut, "mcp.stdio: physical stop deadline expired"));
-        auto waiter = CoWaiter::Create();
-        if (!waiter)
-            return result<void>::err(
-                MakeError(ErrorCode::RuntimeUnavailable, "mcp.stdio: stop wait signal unavailable"));
-        {
-            std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
-            if (impl->m_closed_done)
-                return result<void>::ok();
-            impl->m_close_waiters.push_back(waiter);
-        }
-        auto slice = bbt::infra::detail::WaitCloseSlice(waiter, bbt::infra::detail::NextCloseSlice(deadline));
-        {
-            std::lock_guard<std::mutex> life_lock(impl->m_life_mtx);
-            auto& waiters = impl->m_close_waiters;
-            waiters.erase(std::remove(waiters.begin(), waiters.end(), waiter), waiters.end());
-        }
-        if (!slice)
-            return result<void>::err(std::move(slice).error());
-    }
+    return Impl::WaitReleased(m_impl, deadline);
 }
 
 bool McpStdioTransport::IsClosed() const noexcept

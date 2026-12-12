@@ -23,6 +23,7 @@
 #include <bbt/coroutine/sync/CoSignal.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
+#include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/detail/DialAccess.hpp>
@@ -546,7 +547,7 @@ class AdmissionQueueImpl final : public std::enable_shared_from_this<AdmissionQu
     friend class AdmissionAccess;
 
 private:
-    static void Work(std::shared_ptr<AdmissionQueueImpl> impl);
+    static bbt_co_async(void) Work(std::shared_ptr<AdmissionQueueImpl> impl);
 
     std::size_t max_items;
     std::size_t max_bytes;

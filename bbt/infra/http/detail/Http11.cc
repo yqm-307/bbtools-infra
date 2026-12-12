@@ -106,7 +106,7 @@ result<std::string> SerializeRequest(const PreparedRequest& request)
             boost::beast::http::verb::unknown, request.target_for_wire, 11u};
         message.method_string(request.method);
         for (const auto& header : request.headers) {
-            message.set(header.first, header.second);
+            message.insert(header.first, header.second);
         }
         message.body() = request.body;
         message.prepare_payload();

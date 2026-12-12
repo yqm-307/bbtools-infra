@@ -575,7 +575,7 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
             continue;
         }
         auto r = RunDriverCall(*op, cursors, sessions, streams);
-        if (op->m_cursor && op->m_cursor->lease && (!r || op->m_cursor_exhausted)) {
+        if (op->m_cursor && (!r || op->m_cursor_exhausted)) {
             if (!r)
                 op->m_cursor->closed.store(true);
             ReleaseCursor(*op->m_cursor);
@@ -587,13 +587,12 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
          * 事务标签）不释放，是否重试由调用方依标签决策。stream 任一失败即
          * driver 侧不可恢复（try_next 抛出后状态为 is_dead），封口并释放。
          */
-        if (op->m_session && op->m_session->lease
-            && (op->m_session->closed.load() || (op->m_kind == MongoOp::Kind::SessionCreate && !r))) {
+        if (op->m_session && (op->m_session->closed.load() || (op->m_kind == MongoOp::Kind::SessionCreate && !r))) {
             op->m_session->closed.store(true);
             ReleaseSession(*op->m_session);
             sessions.remove(op->m_session);
         }
-        if (op->m_stream && op->m_stream->lease && (!r || op->m_stream->closed.load())) {
+        if (op->m_stream && (!r || op->m_stream->closed.load())) {
             op->m_stream->closed.store(true);
             ReleaseStream(*op->m_stream);
             streams.remove(op->m_stream);
@@ -1172,17 +1171,16 @@ result<MongoOpOutcome> MongoRuntime::RunDriverCall(
 void MongoRuntime::Publish(const std::shared_ptr<MongoOp>& op, result<MongoOpOutcome> r)
 {
 
-    /**
-     * 完成回投共享 executor：io 域落定逻辑终态并唤醒协程。
-     */
-    bool posted = m_engine.TryPost([op, rr = std::move(r)]() mutable { op->Finish(std::move(rr)); });
+    /* 用 shared_ptr 承载结果，避免 TryPost 失败回退时对已移入闭包的对象再次 std::move。 */
+    auto payload = std::make_shared<result<MongoOpOutcome>>(std::move(r));
+    bool posted = m_engine.TryPost([op, payload]() mutable { op->Finish(std::move(*payload)); });
     if (!posted) {
 
         /**
          * 执行域不可达（引擎未启动/已封/post 分配失败）：worker 线程直接
          * 落定——CoWaiter::Notify 允许任意线程调用。
          */
-        op->Finish(std::move(r));
+        op->Finish(std::move(*payload));
     }
 }
 
@@ -1248,6 +1246,7 @@ result<void> MongoRuntime::Close(const CloseOptions& options)
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "mongo: Close requires coroutine or native host"));
 
+    const auto self = shared_from_this();
     BeginClose(bbt::infra::detail::SettleCloseError(options.reason, "mongo runtime closed by owner"));
     RequestFinalization();
     if (!options.wait_release)
@@ -1256,11 +1255,12 @@ result<void> MongoRuntime::Close(const CloseOptions& options)
     /**
      * 物理回收：同一绝对期限，等 finalizer 完成 worker 退出 + JoinWorkers + lease 归还。
      */
-    return WaitPhysicalClose(options.deadline);
+    return self->WaitPhysicalClose(options.deadline);
 }
 
 result<void> MongoRuntime::WaitPhysicalClose(bbt::coroutine::Deadline deadline)
 {
+    const auto self = shared_from_this();
 
     /**
      * finalizer 上下文由 Start 前置准备：本函数只等它的事实，不再按需建线程，
@@ -1278,8 +1278,8 @@ result<void> MongoRuntime::WaitPhysicalClose(bbt::coroutine::Deadline deadline)
         return result<void>::ok();
     }
     return WaitCloseProgress(
-        m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: physical stop deadline expired", [this] {
-            return m_state.load() == kClosed;
+        m_publish_mtx, m_publish_cv, m_publish_waiters, deadline, "mongo: physical stop deadline expired", [self] {
+            return self->m_state.load() == kClosed;
         });
 }
 

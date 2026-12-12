@@ -26,8 +26,10 @@ public:
 
     PhysicalDialReservation& operator=(PhysicalDialReservation&& other) noexcept
     {
-        Reset();
-        m_count = std::move(other.m_count);
+        if (this != &other) {
+            Reset();
+            m_count = std::move(other.m_count);
+        }
         return *this;
     }
 

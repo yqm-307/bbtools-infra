@@ -258,6 +258,7 @@ private:
         const std::shared_ptr<State>& state,
         bbt::coroutine::Deadline deadline,
         bool terminal) noexcept;
+    static result<void> WaitReleased(const std::shared_ptr<State>& state, bbt::coroutine::Deadline deadline);
 
     std::shared_ptr<State> m_state;
 };
