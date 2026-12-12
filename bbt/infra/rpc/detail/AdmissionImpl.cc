@@ -31,8 +31,8 @@ constexpr std::size_t kAdmissionWorkerStackBytes = 128 * 1024;
  */
 class OpenReplyGuard {
 public:
-    explicit OpenReplyGuard(const std::weak_ptr<ServerState>& server)
-        : server(server)
+    explicit OpenReplyGuard(const std::weak_ptr<ServerState>& server) :
+        server(server)
     {
     }
 

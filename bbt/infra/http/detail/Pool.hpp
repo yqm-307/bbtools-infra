@@ -102,10 +102,10 @@ public:
     private:
         friend class ConnectionPool;
 
-        Lease(std::shared_ptr<State> state, std::shared_ptr<Http11Connection> http) noexcept
-            : connection(std::move(http))
-            , m_state(std::move(state))
-            , m_task(bbt::coroutine::GetLocalCoroutineId())
+        Lease(std::shared_ptr<State> state, std::shared_ptr<Http11Connection> http) noexcept :
+            connection(std::move(http)),
+            m_state(std::move(state)),
+            m_task(bbt::coroutine::GetLocalCoroutineId())
         {
         }
 

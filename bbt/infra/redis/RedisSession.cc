@@ -692,8 +692,8 @@ struct RedisPipelineState {
     std::vector<std::vector<std::string>> commands;
     bool sealed = false;
 
-    explicit RedisPipelineState(std::shared_ptr<void> value)
-        : lease(std::move(value))
+    explicit RedisPipelineState(std::shared_ptr<void> value) :
+        lease(std::move(value))
     {
     }
 };

@@ -89,9 +89,9 @@ Deadline DeadlineAfter(std::chrono::milliseconds delta) noexcept
 // clang-format on
 
 struct McpStdioTransport::Impl {
-    Impl(std::shared_ptr<McpServer> server, StdioOptions options)
-        : m_server(std::move(server))
-        , m_options(options)
+    Impl(std::shared_ptr<McpServer> server, StdioOptions options) :
+        m_server(std::move(server)),
+        m_options(options)
     {
     }
 
@@ -1075,8 +1075,8 @@ result<std::shared_ptr<McpStdioTransport>> McpStdioTransport::Start(
         std::shared_ptr<McpStdioTransport>(new McpStdioTransport(std::move(impl))));
 }
 
-McpStdioTransport::McpStdioTransport(std::shared_ptr<Impl> impl) noexcept
-    : m_impl(std::move(impl))
+McpStdioTransport::McpStdioTransport(std::shared_ptr<Impl> impl) noexcept :
+    m_impl(std::move(impl))
 {
 }
 

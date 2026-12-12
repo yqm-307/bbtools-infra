@@ -32,8 +32,8 @@ class HandoffReservation;
 void DetailNoteHandlerError(EngineImpl* impl);
 
 struct Listener {
-    explicit Listener(asio::io_context& context)
-        : desc(context)
+    explicit Listener(asio::io_context& context) :
+        desc(context)
     {
     }
 
@@ -63,8 +63,8 @@ class EngineControl {
 public:
     class Guard {
     public:
-        explicit Guard(const EngineControl& control)
-            : m_lock(control.Lock())
+        explicit Guard(const EngineControl& control) :
+            m_lock(control.Lock())
         {
         }
 

@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-12",
+  "commit": "ca1d247c54ce3aedd9347d817235269d616bf3ed",
+  "base": "f9c8734e12a9649baef0517622541776bd82dcd3",
+  "result": "pass",
+  "reviewer": "independent-reviewer (run_id: 97c4b164-90d1-4180-9d07-7f4bcffcba5f)",
+  "summary": "独立只读审查 PASS（0 P0/P1/P2，1 P3 提交说明数字微差）：覆盖 f9c8734..ca1d247 的 .clang-format 同步（BeforeComma -> AfterColon，与 bbtools-pub a5b92e0 逐字节一致）及全仓 97/390 个 C/C++ 文件（178 hunk）机械重排；验证全部 97 文件去空白、C++ 词法 token 流、注释字节与预处理行 0 差异，check_format.sh 390/390 OK、check_format_diff.sh 与 check_docs.py 均通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "全量 97 文件 / 178 hunk 逐词法 token 验证零语义改动，PASS",
+      "evidence": {
+        "reviewer": "independent-reviewer (97c4b164-90d1-4180-9d07-7f4bcffcba5f)",
+        "scope": "f9c8734e12a9649baef0517622541776bd82dcd3..ca1d247c54ce3aedd9347d817235269d616bf3ed (.clang-format + 97 C/C++ files)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

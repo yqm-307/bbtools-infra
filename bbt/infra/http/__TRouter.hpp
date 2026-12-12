@@ -13,13 +13,13 @@ RouteBuilder<DependencyNodes...>::RouteBuilder(
     std::string path,
     Dependencies<DependencyNodes...> dependencies,
     std::vector<Middleware> middlewares,
-    bool invalid_middleware)
-    : m_router(router)
-    , m_method(std::move(method))
-    , m_path(std::move(path))
-    , m_dependencies(std::move(dependencies))
-    , m_middlewares(std::move(middlewares))
-    , m_invalid_middleware(invalid_middleware)
+    bool invalid_middleware) :
+    m_router(router),
+    m_method(std::move(method)),
+    m_path(std::move(path)),
+    m_dependencies(std::move(dependencies)),
+    m_middlewares(std::move(middlewares)),
+    m_invalid_middleware(invalid_middleware)
 {
 }
 

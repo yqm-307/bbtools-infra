@@ -380,8 +380,8 @@ std::atomic_bool g_dp_ns_cleanup_failed{false};
 
 class DpNsGuard {
 public:
-    explicit DpNsGuard(std::string dbname)
-        : m_db(std::move(dbname))
+    explicit DpNsGuard(std::string dbname) :
+        m_db(std::move(dbname))
     {
     }
 
@@ -502,8 +502,8 @@ class JoinGuard {
 public:
     JoinGuard() = default;
 
-    explicit JoinGuard(std::thread t)
-        : m_t(std::move(t))
+    explicit JoinGuard(std::thread t) :
+        m_t(std::move(t))
     {
     }
 
@@ -528,8 +528,8 @@ private:
  */
 class OwnerCloseGuard {
 public:
-    explicit OwnerCloseGuard(std::shared_ptr<mongo::MongoClient> db)
-        : m_db(std::move(db))
+    explicit OwnerCloseGuard(std::shared_ptr<mongo::MongoClient> db) :
+        m_db(std::move(db))
     {
     }
 

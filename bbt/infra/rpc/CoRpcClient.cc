@@ -10,8 +10,8 @@
 
 namespace bbt::infra::rpc {
 
-CoRpcClient::CoRpcClient(std::shared_ptr<SessionOwnerState> owner) noexcept
-    : m_owner(std::move(owner))
+CoRpcClient::CoRpcClient(std::shared_ptr<SessionOwnerState> owner) noexcept :
+    m_owner(std::move(owner))
 {
 }
 

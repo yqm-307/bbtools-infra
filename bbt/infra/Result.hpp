@@ -194,9 +194,9 @@ public:
      * @param format 载荷编码标识。
      * @param bytes 后端原始内容。
      */
-    RawErrorPayload(std::string_view format, const std::vector<std::uint8_t>& bytes)
-        : m_format(format)
-        , m_bytes(bytes)
+    RawErrorPayload(std::string_view format, const std::vector<std::uint8_t>& bytes) :
+        m_format(format),
+        m_bytes(bytes)
     {
     }
 

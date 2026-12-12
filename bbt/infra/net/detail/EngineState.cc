@@ -532,12 +532,12 @@ ConnectOp::ConnectOp(
     std::weak_ptr<Reactor> owner,
     bool awaitable,
     const std::shared_ptr<TestHooks>& hooks,
-    PhysicalDialReservation reservation)
-    : m_id(id)
-    , m_reactor(std::move(owner))
-    , m_testHooks(hooks)
-    , m_receive_pending(awaitable)
-    , m_dialReservation(std::move(reservation))
+    PhysicalDialReservation reservation) :
+    m_id(id),
+    m_reactor(std::move(owner)),
+    m_testHooks(hooks),
+    m_receive_pending(awaitable),
+    m_dialReservation(std::move(reservation))
 {
 }
 
@@ -945,9 +945,9 @@ std::error_code AcceptQueue::WaitAccepted(std::shared_ptr<Connection>& out, cons
     }
 }
 
-HandoffReservation::HandoffReservation(AcceptQueue& queue, bool counted)
-    : m_queue(&queue)
-    , m_credit(counted)
+HandoffReservation::HandoffReservation(AcceptQueue& queue, bool counted) :
+    m_queue(&queue),
+    m_credit(counted)
 {
 }
 
@@ -967,9 +967,9 @@ HandoffReservation::~HandoffReservation()
         m_queue->ReleaseHandoffReservation();
 }
 
-EngineImpl::EngineImpl(std::shared_ptr<RawHandler> raw_handler)
-    : handler(std::move(raw_handler))
-    , accepts(*this)
+EngineImpl::EngineImpl(std::shared_ptr<RawHandler> raw_handler) :
+    handler(std::move(raw_handler)),
+    accepts(*this)
 {
 }
 

@@ -69,9 +69,9 @@ struct BuildError : std::exception {
     SchemaErrorCode code;
     std::string msg;
 
-    BuildError(SchemaErrorCode c, std::string m)
-        : code(c)
-        , msg(std::move(m))
+    BuildError(SchemaErrorCode c, std::string m) :
+        code(c),
+        msg(std::move(m))
     {
     }
 
@@ -387,8 +387,8 @@ bool TryCompileIcu(std::string_view utf8, const char** err_name)
  */
 class IcuPattern {
 public:
-    explicit IcuPattern(std::string utf8)
-        : utf8_(std::move(utf8))
+    explicit IcuPattern(std::string utf8) :
+        utf8_(std::move(utf8))
     {
         std::string ecma;
         TranslateEcmaClasses(utf8_, &ecma);
@@ -654,8 +654,8 @@ struct SchemaValidator::Impl {
     Impl(
         const jsoncons::json& doc,
         const std::function<json(const jsoncons::uri&)>& resolver,
-        const jsoncons::jsonschema::evaluation_options& options)
-        : validator(jsoncons::jsonschema::make_json_schema(doc, resolver, options))
+        const jsoncons::jsonschema::evaluation_options& options) :
+        validator(jsoncons::jsonschema::make_json_schema(doc, resolver, options))
     {
     }
 

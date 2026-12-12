@@ -267,8 +267,8 @@ struct EngineRunner {
     std::error_code error;
     std::thread thread;
 
-    EngineRunner(Engine& target, EngineConfig config)
-        : engine(target)
+    EngineRunner(Engine& target, EngineConfig config) :
+        engine(target)
     {
         thread = std::thread([this, config]() mutable { error = engine.Run(config); });
     }
@@ -367,8 +367,8 @@ struct ConnFixture {
     NativeSocket peer;
     int fd{-1};
 
-    ConnFixture()
-        : runner(engine, PrepareConfig())
+    ConnFixture() :
+        runner(engine, PrepareConfig())
     {
         BOOST_REQUIRE_MESSAGE(
             WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, kWait), "engine 未进入 Running");

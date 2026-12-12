@@ -238,8 +238,8 @@ std::optional<std::uint16_t> PortMember(const boost::json::object& object, std::
  */
 class Client::OpScope {
 public:
-    explicit OpScope(std::shared_ptr<State> state)
-        : m_state(std::move(state))
+    explicit OpScope(std::shared_ptr<State> state) :
+        m_state(std::move(state))
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
         if (m_state->closed.load()) {
@@ -333,8 +333,8 @@ result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<bbt::infra::http:
     return result<std::shared_ptr<Client>>::ok(std::shared_ptr<Client>(new Client(state)));
 }
 
-Client::Client(std::shared_ptr<State> state) noexcept
-    : m_state(std::move(state))
+Client::Client(std::shared_ptr<State> state) noexcept :
+    m_state(std::move(state))
 {
 }
 

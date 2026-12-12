@@ -22,8 +22,8 @@ result<std::shared_ptr<MongoClient>> MongoClient::Create(MongoClientOptions opti
     return result<std::shared_ptr<MongoClient>>::ok(std::shared_ptr<MongoClient>(new MongoClient(std::move(runtime))));
 }
 
-MongoClient::MongoClient(std::shared_ptr<mongo_detail::MongoRuntime> runtime)
-    : m_runtime(std::move(runtime))
+MongoClient::MongoClient(std::shared_ptr<mongo_detail::MongoRuntime> runtime) :
+    m_runtime(std::move(runtime))
 {
 }
 
@@ -64,9 +64,9 @@ std::optional<Error> MongoClient::CloseReason() const noexcept
     return m_runtime->CloseReason();
 }
 
-Database::Database(std::shared_ptr<MongoClient> client, std::string name)
-    : m_client(std::move(client))
-    , m_name(std::move(name))
+Database::Database(std::shared_ptr<MongoClient> client, std::string name) :
+    m_client(std::move(client)),
+    m_name(std::move(name))
 {
 }
 

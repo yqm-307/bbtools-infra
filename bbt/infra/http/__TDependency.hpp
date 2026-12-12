@@ -78,15 +78,15 @@ result<std::shared_ptr<const T>> Dependency<T>::Resolve(detail::DependencyScope&
 }
 
 template <class T>
-Dependency<T>::Dependency(Factory factory)
-    : m_identity(std::make_shared<int>(0))
-    , m_factory(std::move(factory))
+Dependency<T>::Dependency(Factory factory) :
+    m_identity(std::make_shared<int>(0)),
+    m_factory(std::move(factory))
 {
 }
 
 template <class... Nodes>
-Dependencies<Nodes...>::Dependencies(std::tuple<Nodes...> declarations)
-    : m_declarations(std::move(declarations))
+Dependencies<Nodes...>::Dependencies(std::tuple<Nodes...> declarations) :
+    m_declarations(std::move(declarations))
 {
 }
 

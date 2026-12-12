@@ -4,10 +4,10 @@
 
 namespace bbt::infra::net {
 
-ReactorDriver::ReactorDriver(std::size_t tick_budget, std::chrono::microseconds tick_time_budget)
-    : m_tick_budget(tick_budget)
-    , m_tick_time_budget(tick_time_budget)
-    , m_guard(boost::asio::make_work_guard(m_context))
+ReactorDriver::ReactorDriver(std::size_t tick_budget, std::chrono::microseconds tick_time_budget) :
+    m_tick_budget(tick_budget),
+    m_tick_time_budget(tick_time_budget),
+    m_guard(boost::asio::make_work_guard(m_context))
 {
     if (tick_budget == 0) {
         throw std::invalid_argument("ReactorDriver tick budget must be positive");
@@ -114,8 +114,8 @@ namespace {
 struct OwnerCallGuard {
     std::atomic<int>* depth;
 
-    explicit OwnerCallGuard(std::atomic<int>* d)
-        : depth(d)
+    explicit OwnerCallGuard(std::atomic<int>* d) :
+        depth(d)
     {
         depth->fetch_add(1, std::memory_order_acq_rel);
     }

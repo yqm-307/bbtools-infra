@@ -77,8 +77,8 @@ struct ClientMetrics {
  */
 class LatencySink {
 public:
-    explicit LatencySink(std::size_t cap)
-        : m_cap(cap)
+    explicit LatencySink(std::size_t cap) :
+        m_cap(cap)
     {
         m_samples.reserve(cap);
         m_rng.seed(0x9e3779b9);

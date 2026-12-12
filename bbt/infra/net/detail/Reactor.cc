@@ -167,13 +167,13 @@ std::error_code ApplyListenerOptions(NativeSocket& socket, const NormalizedOptio
 /**
  * ---- Reactor definitions ----
  */
-Reactor::Reactor(EngineImpl* impl, std::size_t index, std::shared_ptr<ReactorDriver> driver)
-    : m_impl(impl)
-    , m_index(index)
-    , m_driver(std::move(driver))
-    , m_contextLease(m_driver)
-    , m_serviceSeal(impl->SealToken())
-    , m_wakeHooks(impl->Hooks())
+Reactor::Reactor(EngineImpl* impl, std::size_t index, std::shared_ptr<ReactorDriver> driver) :
+    m_impl(impl),
+    m_index(index),
+    m_driver(std::move(driver)),
+    m_contextLease(m_driver),
+    m_serviceSeal(impl->SealToken()),
+    m_wakeHooks(impl->Hooks())
 {
 }
 

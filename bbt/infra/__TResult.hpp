@@ -48,14 +48,14 @@ template <class T> inline const Error& result<T>::error() const&
 }
 
 template <class T>
-inline result<T>::result(OkTag, T value)
-    : m_data(std::in_place_index<0>, std::move(value))
+inline result<T>::result(OkTag, T value) :
+    m_data(std::in_place_index<0>, std::move(value))
 {
 }
 
 template <class T>
-inline result<T>::result(ErrTag, Error error)
-    : m_data(std::in_place_index<1>, std::move(error))
+inline result<T>::result(ErrTag, Error error) :
+    m_data(std::in_place_index<1>, std::move(error))
 {
 }
 

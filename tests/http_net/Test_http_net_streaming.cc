@@ -470,8 +470,8 @@ void ChunkedDisallowed()
  */
 class FailStartBody : public http::ResponseBody {
 public:
-    explicit FailStartBody(std::shared_ptr<ListBody> inner)
-        : m_inner(std::move(inner))
+    explicit FailStartBody(std::shared_ptr<ListBody> inner) :
+        m_inner(std::move(inner))
     {
     }
 

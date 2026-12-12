@@ -5,10 +5,10 @@
 
 namespace bbt::infra::net {
 
-OutboundQueue::OutboundQueue(std::size_t ring_bytes, std::size_t max_total_bytes, std::size_t max_segments)
-    : max_total_bytes_(max_total_bytes)
-    , max_segments_(max_segments)
-    , geometry_valid_(ring_bytes && ring_bytes <= max_total_bytes && max_segments)
+OutboundQueue::OutboundQueue(std::size_t ring_bytes, std::size_t max_total_bytes, std::size_t max_segments) :
+    max_total_bytes_(max_total_bytes),
+    max_segments_(max_segments),
+    geometry_valid_(ring_bytes && ring_bytes <= max_total_bytes && max_segments)
 {
     if (geometry_valid_) {
         storage_ = std::make_unique<char[]>(ring_bytes);
@@ -17,9 +17,9 @@ OutboundQueue::OutboundQueue(std::size_t ring_bytes, std::size_t max_total_bytes
     }
 }
 
-OutboundQueue::OutboundQueue(OutboundQueue&& other)
-    : max_total_bytes_(other.max_total_bytes_)
-    , max_segments_(other.max_segments_)
+OutboundQueue::OutboundQueue(OutboundQueue&& other) :
+    max_total_bytes_(other.max_total_bytes_),
+    max_segments_(other.max_segments_)
 {
     *this = std::move(other);
 }

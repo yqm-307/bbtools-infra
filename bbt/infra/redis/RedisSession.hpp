@@ -200,8 +200,8 @@ private:
         std::vector<std::vector<std::string>> commands,
         const CallOptions& options);
 
-    explicit RedisSession(std::shared_ptr<Lease> lease) noexcept
-        : lease_(std::move(lease))
+    explicit RedisSession(std::shared_ptr<Lease> lease) noexcept :
+        lease_(std::move(lease))
     {
     }
 

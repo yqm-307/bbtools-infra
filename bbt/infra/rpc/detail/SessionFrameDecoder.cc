@@ -14,8 +14,8 @@ class SessionFrameDecoder::Impl {
     friend class SessionFrameDecoder;
 
 public:
-    explicit Impl(std::size_t max_frame_bytes)
-        : max_frame_bytes(max_frame_bytes)
+    explicit Impl(std::size_t max_frame_bytes) :
+        max_frame_bytes(max_frame_bytes)
     {
     }
 
@@ -46,8 +46,8 @@ private:
     bool hello_phase{true};
 };
 
-SessionFrameDecoder::SessionFrameDecoder(std::size_t max_frame_bytes)
-    : m_impl(new Impl(max_frame_bytes))
+SessionFrameDecoder::SessionFrameDecoder(std::size_t max_frame_bytes) :
+    m_impl(new Impl(max_frame_bytes))
 {
 }
 

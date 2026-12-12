@@ -480,8 +480,8 @@ private:
     std::function<void()> register_barrier;
 };
 
-Server::Server(std::shared_ptr<State> state) noexcept
-    : m_state(std::move(state))
+Server::Server(std::shared_ptr<State> state) noexcept :
+    m_state(std::move(state))
 {
 }
 
@@ -818,8 +818,8 @@ Server::State::TaskLease::~TaskLease()
     m_state->NotifyLocked();
 }
 
-Server::State::TaskMark::TaskMark(std::shared_ptr<State> target)
-    : m_state(std::move(target))
+Server::State::TaskMark::TaskMark(std::shared_ptr<State> target) :
+    m_state(std::move(target))
 {
     m_id = bbt::coroutine::GetLocalCoroutineId();
     if (m_id != 0) {

@@ -150,10 +150,10 @@ struct Host {
     std::error_code run_error;
     std::thread loop;
 
-    explicit Host(bool listen = true, std::shared_ptr<net::RawHandler> handler = {})
-        : engine(net::Engine::Create(std::move(handler)))
-        , client(std::make_shared<net::TcpClient>(engine))
-        , server(std::make_shared<net::TcpServer>(engine))
+    explicit Host(bool listen = true, std::shared_ptr<net::RawHandler> handler = {}) :
+        engine(net::Engine::Create(std::move(handler))),
+        client(std::make_shared<net::TcpClient>(engine)),
+        server(std::make_shared<net::TcpServer>(engine))
     {
         net::EngineConfig config;
         net::EngineTestAccess::ClearConnectInjection(*engine);

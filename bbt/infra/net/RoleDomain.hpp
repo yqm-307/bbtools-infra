@@ -30,8 +30,8 @@ private:
     friend class TcpClient;
     friend class TcpServer;
 
-    explicit RoleDomain(const std::shared_ptr<const void>& owner) noexcept
-        : m_owner(owner)
+    explicit RoleDomain(const std::shared_ptr<const void>& owner) noexcept :
+        m_owner(owner)
     {
     }
 

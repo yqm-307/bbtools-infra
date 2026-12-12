@@ -39,8 +39,8 @@ private:
     friend class Connection;
     friend class PhysicalDialBudget;
 
-    explicit PhysicalDialReservation(std::shared_ptr<std::atomic_size_t> count) noexcept
-        : m_count(std::move(count))
+    explicit PhysicalDialReservation(std::shared_ptr<std::atomic_size_t> count) noexcept :
+        m_count(std::move(count))
     {
         m_count->fetch_add(1, std::memory_order_relaxed);
     }
@@ -68,8 +68,8 @@ private:
  */
 class PhysicalDialBudget {
 public:
-    PhysicalDialBudget()
-        : m_count(std::make_shared<std::atomic_size_t>(0))
+    PhysicalDialBudget() :
+        m_count(std::make_shared<std::atomic_size_t>(0))
     {
     }
 

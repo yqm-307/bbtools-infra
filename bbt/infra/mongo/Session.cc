@@ -12,10 +12,10 @@ namespace bbt::infra::mongo {
 Session::Session(
     std::shared_ptr<MongoClient> client,
     std::shared_ptr<mongo_detail::MongoRuntime> runtime,
-    std::shared_ptr<mongo_detail::MongoSessionState> state)
-    : m_client(std::move(client))
-    , m_runtime(std::move(runtime))
-    , m_state(std::move(state))
+    std::shared_ptr<mongo_detail::MongoSessionState> state) :
+    m_client(std::move(client)),
+    m_runtime(std::move(runtime)),
+    m_state(std::move(state))
 {
 }
 

@@ -2,8 +2,8 @@
 
 namespace bbt::infra::net {
 
-FdHandle::FdHandle(int fd)
-    : m_fd(fd)
+FdHandle::FdHandle(int fd) :
+    m_fd(fd)
 {
 }
 
@@ -12,8 +12,8 @@ FdHandle::~FdHandle()
     Close();
 }
 
-FdHandle::FdHandle(FdHandle&& other) noexcept
-    : m_fd(other.m_fd)
+FdHandle::FdHandle(FdHandle&& other) noexcept :
+    m_fd(other.m_fd)
 {
     other.m_fd = -1;
 }

@@ -13,8 +13,8 @@
 
 namespace bbt::infra::net {
 
-TcpClient::TcpClient(std::shared_ptr<Engine> engine)
-    : m_engine(std::move(engine))
+TcpClient::TcpClient(std::shared_ptr<Engine> engine) :
+    m_engine(std::move(engine))
 {
     if (!m_engine)
         throw std::invalid_argument("TcpClient requires an Engine");

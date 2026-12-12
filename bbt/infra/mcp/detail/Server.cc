@@ -2,8 +2,8 @@
 
 namespace bbt::infra::mcp {
 
-RequestOwner::RequestOwner(RequestId id)
-    : request_id(std::move(id))
+RequestOwner::RequestOwner(RequestId id) :
+    request_id(std::move(id))
 {
 }
 
@@ -72,8 +72,8 @@ void RequestOwner::TestResetCounters() noexcept
     s_test_closed.store(0, std::memory_order_relaxed);
 }
 
-McpServer::Impl::Admission::Admission(Admission&& other) noexcept
-    : m_server(other.m_server)
+McpServer::Impl::Admission::Admission(Admission&& other) noexcept :
+    m_server(other.m_server)
 {
     other.m_server = nullptr;
 }

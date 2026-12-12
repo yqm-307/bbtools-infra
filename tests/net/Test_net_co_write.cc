@@ -143,8 +143,8 @@ struct EngineRunner {
     std::error_code error;
     std::thread thread;
 
-    EngineRunner(Engine& target, EngineConfig config)
-        : engine(target)
+    EngineRunner(Engine& target, EngineConfig config) :
+        engine(target)
     {
         thread = std::thread([this, config]() mutable { error = engine.Run(config); });
     }

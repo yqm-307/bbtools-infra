@@ -89,13 +89,13 @@ class Document {
 public:
     Document() = default;
 
-    explicit Document(std::vector<std::uint8_t> bytes)
-        : m_bytes(std::move(bytes))
+    explicit Document(std::vector<std::uint8_t> bytes) :
+        m_bytes(std::move(bytes))
     {
     }
 
-    Document(std::initializer_list<std::uint8_t> bytes)
-        : m_bytes(bytes)
+    Document(std::initializer_list<std::uint8_t> bytes) :
+        m_bytes(bytes)
     {
     }
 
@@ -216,9 +216,9 @@ public:
 private:
     friend struct mongo_detail::BsonAccess;
 
-    Bson(Document envelope, BsonType type)
-        : m_envelope(std::move(envelope))
-        , m_type(type)
+    Bson(Document envelope, BsonType type) :
+        m_envelope(std::move(envelope)),
+        m_type(type)
     {
     }
 

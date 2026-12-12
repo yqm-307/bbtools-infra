@@ -593,10 +593,10 @@ public:
 private:
     class Flight {
     public:
-        Flight(SessionHooks& hooks, std::size_t index, std::optional<SessionHooks::PauseWaits::iterator> pause)
-            : hooks(hooks)
-            , index(index)
-            , pause(pause)
+        Flight(SessionHooks& hooks, std::size_t index, std::optional<SessionHooks::PauseWaits::iterator> pause) :
+            hooks(hooks),
+            index(index),
+            pause(pause)
         {
         }
 

@@ -9,8 +9,8 @@
 
 namespace bbt::infra::net {
 
-TcpServer::TcpServer(std::shared_ptr<Engine> engine)
-    : m_engine(std::move(engine))
+TcpServer::TcpServer(std::shared_ptr<Engine> engine) :
+    m_engine(std::move(engine))
 {
     if (!m_engine)
         throw std::invalid_argument("TcpServer requires an Engine");

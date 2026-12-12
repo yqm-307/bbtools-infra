@@ -4,8 +4,8 @@
 
 namespace bbt::infra::redis {
 
-RedisTransaction::RedisTransaction(std::shared_ptr<State> state) noexcept
-    : state_(std::move(state))
+RedisTransaction::RedisTransaction(std::shared_ptr<State> state) noexcept :
+    state_(std::move(state))
 {
 }
 

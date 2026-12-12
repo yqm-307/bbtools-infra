@@ -232,8 +232,8 @@ namespace {
 
 class PollTaskExit {
 public:
-    explicit PollTaskExit(std::shared_ptr<LoopExitSignal> signal)
-        : m_signal(std::move(signal))
+    explicit PollTaskExit(std::shared_ptr<LoopExitSignal> signal) :
+        m_signal(std::move(signal))
     {
     }
 
@@ -297,8 +297,8 @@ void RunWatchLoop(const std::weak_ptr<Watcher::Impl>& weak, bbt::coroutine::sync
 }
 // clang-format on
 
-Watcher::Watcher(std::shared_ptr<Impl> impl)
-    : m_impl(std::move(impl))
+Watcher::Watcher(std::shared_ptr<Impl> impl) :
+    m_impl(std::move(impl))
 {
 }
 

@@ -29,7 +29,7 @@ EmptyLineBeforeAccessModifier: Always
 AlignTrailingComments:
   Kind: Always
   OverEmptyLines: 1
-BreakConstructorInitializers: BeforeComma
+BreakConstructorInitializers: AfterColon
 PackConstructorInitializers: Never
 AlignAfterOpenBracket: AlwaysBreak
 # 长函数签名优先在左括号后断行，让返回类型和函数名留在一起，每行一个参数。

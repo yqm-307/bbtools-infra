@@ -59,10 +59,10 @@ struct Connection::WriteEntry {
 };
 
 struct Connection::WriteLedger {
-    WriteLedger(std::size_t bytes, std::size_t ops)
-        : queue(std::min<std::size_t>(bytes, 64 * 1024), bytes, ops)
-        , intervals(ops)
-        , completions(ops)
+    WriteLedger(std::size_t bytes, std::size_t ops) :
+        queue(std::min<std::size_t>(bytes, 64 * 1024), bytes, ops),
+        intervals(ops),
+        completions(ops)
     {
     }
 
@@ -105,20 +105,20 @@ Connection::Connection(
     std::shared_ptr<TestHooks> hooks,
     std::weak_ptr<Reactor> owner,
     std::unique_ptr<ConnectionSocket> socket,
-    std::shared_ptr<RawHandler> handler)
-    : m_id(id)
-    , m_owner(std::move(owner))
-    , m_testHooks(std::move(hooks))
-    , m_owner_released(!socket)
-    , m_service_sealed(std::move(sealed))
-    , m_waiters(std::make_unique<WaitSet>())
-    , m_receive(std::make_unique<ReceiveRing>(inbound, *m_waiters, m_testHooks, this))
-    , m_outbound_max(outbound)
-    , m_max_ops(max_ops)
-    , m_writes(std::make_unique<WriteLedger>(outbound, max_ops))
-    , m_socket(std::move(socket))
-    , m_observedFd(m_socket ? m_socket->descriptor.native_handle() : -1)
-    , m_handler(std::move(handler))
+    std::shared_ptr<RawHandler> handler) :
+    m_id(id),
+    m_owner(std::move(owner)),
+    m_testHooks(std::move(hooks)),
+    m_owner_released(!socket),
+    m_service_sealed(std::move(sealed)),
+    m_waiters(std::make_unique<WaitSet>()),
+    m_receive(std::make_unique<ReceiveRing>(inbound, *m_waiters, m_testHooks, this)),
+    m_outbound_max(outbound),
+    m_max_ops(max_ops),
+    m_writes(std::make_unique<WriteLedger>(outbound, max_ops)),
+    m_socket(std::move(socket)),
+    m_observedFd(m_socket ? m_socket->descriptor.native_handle() : -1),
+    m_handler(std::move(handler))
 {
 }
 
@@ -361,8 +361,8 @@ std::error_code Connection::WaitClosed(const bbt::coroutine::WaitOptions& option
     }
 }
 
-Connection::WriteGuard::WriteGuard(Connection& state, bool try_lock)
-    : m_state(state)
+Connection::WriteGuard::WriteGuard(Connection& state, bool try_lock) :
+    m_state(state)
 {
     if (try_lock) {
         m_ownsLock = m_state._TryWriteLock();

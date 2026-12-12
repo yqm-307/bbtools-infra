@@ -14,9 +14,9 @@
 
 namespace bbt::infra::consul {
 
-Client::State::State(std::shared_ptr<bbt::infra::http::Client> client, Options opts)
-    : http(std::move(client))
-    , options(std::move(opts))
+Client::State::State(std::shared_ptr<bbt::infra::http::Client> client, Options opts) :
+    http(std::move(client)),
+    options(std::move(opts))
 {
 }
 

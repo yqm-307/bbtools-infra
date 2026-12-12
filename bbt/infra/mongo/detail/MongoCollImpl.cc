@@ -369,9 +369,9 @@ bbt_co_async(result<std::vector<mongo::Document>>) MongoCollImpl::FindAll(
     });
 }
 
-MongoCollImpl::MongoCollImpl(std::shared_ptr<mongo::MongoClient> client, MongoTarget target)
-    : m_client(std::move(client))
-    , m_target(std::move(target))
+MongoCollImpl::MongoCollImpl(std::shared_ptr<mongo::MongoClient> client, MongoTarget target) :
+    m_client(std::move(client)),
+    m_target(std::move(target))
 {
 }
 

@@ -1537,9 +1537,9 @@ void MongoRuntime::FinalizeOnce() noexcept
 
 namespace bbt::infra::mongo_detail {
 
-MongoRuntime::MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info)
-    : m_config(std::move(config))
-    , m_info(std::move(info))
+MongoRuntime::MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info) :
+    m_config(std::move(config)),
+    m_info(std::move(info))
 {
 }
 

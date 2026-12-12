@@ -207,8 +207,8 @@ private:
         static constexpr Type type = Tag::type;
         std::string value;
 
-        explicit TextValue(std::string text)
-            : value(std::move(text))
+        explicit TextValue(std::string text) :
+            value(std::move(text))
         {
         }
     };
@@ -239,8 +239,8 @@ private:
         static constexpr Type type = Tag::type;
         Elements values;
 
-        explicit AggregateValue(Elements elements)
-            : values(std::move(elements))
+        explicit AggregateValue(Elements elements) :
+            values(std::move(elements))
         {
         }
     };
@@ -272,8 +272,8 @@ private:
         return RespValue{AggregateValue<Tag>{std::move(elements)}};
     }
 
-    explicit RespValue(Payload payload)
-        : m_payload(std::move(payload))
+    explicit RespValue(Payload payload) :
+        m_payload(std::move(payload))
     {
     }
 
