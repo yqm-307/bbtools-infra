@@ -174,8 +174,9 @@ inline void SentinelStaleHandoff()
 
     const auto fresh = host.Call([&] { return bbt_co_await pool->Get("generation-probe", Until()); });
     CHECK(fresh && fresh.value() && *fresh.value() == "new");
-    CHECK(host.Call([&] { return pool->Close({CloseMode::Immediate, true, {}, Until().deadline}); }));
-    CHECK(host.engine->CountConnections() == 0);
+    CHECK(pool->Close());
+    CHECK(pool->IsClosed());
+    CHECK(host.engine->Phase() == net::EnginePhase::Running);
     new_master.Join();
     sentinel.Join();
     host.Finish();

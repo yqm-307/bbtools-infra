@@ -1031,13 +1031,20 @@ result<void> McpHttpTransport::Close(const CloseOptions& options)
      * 顺序反了会让 server 已封口期间仍接纳新帧。
      */
     m_impl->m_closed.store(true, std::memory_order_release);
-    return m_impl->m_http->Close(options);
+    if (options.mode == CloseMode::Graceful) {
+        return m_impl->m_http->Shutdown(options.deadline, options.reason);
+    }
+    auto closed = m_impl->m_http->Close(options.reason);
+    if (!closed || !options.wait_release) {
+        return closed;
+    }
+    return m_impl->m_http->Shutdown(options.deadline);
 }
 
 void McpHttpTransport::_BeginClose(Error reason) noexcept
 {
     m_impl->m_closed.store(true, std::memory_order_release);
-    (void)m_impl->m_http->Close(bbt::infra::CloseOptions::Immediate(std::move(reason)));
+    (void)m_impl->m_http->Close(std::move(reason));
 }
 
 std::optional<Error> McpHttpTransport::CloseReason() const noexcept
@@ -1047,7 +1054,7 @@ std::optional<Error> McpHttpTransport::CloseReason() const noexcept
 
 result<void> McpHttpTransport::_WaitReleased(bbt::coroutine::Deadline deadline)
 {
-    return m_impl->m_http->Close(bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, deadline});
+    return m_impl->m_http->Shutdown(deadline);
 }
 
 bool McpHttpTransport::IsClosed() const noexcept

@@ -1129,9 +1129,9 @@ void CaseCloseContract(Host& host)
             return true;
         });
 
-        /**
+        /*
          * 预取消：统一关闭等待把取消如实映射为 Cancelled（不空转重试、不伪造
-         * 进度）；封口已生效，在途责任仍在，物理收口留给后续 WaitStopped。
+         * 进度）；封口已生效，在途责任仍由后续逻辑等待结算。
          */
         std::optional<bbt::infra::result<void>> first_result;
         std::optional<bbt::infra::result<void>> second_result;
@@ -1168,7 +1168,7 @@ void CaseCloseContract(Host& host)
                 true,
                 {},
                 std::chrono::steady_clock::now() + std::chrono::milliseconds{100}});
-        expect(!still && still.error().code == ErrorCode::TimedOut, "cancel: 在途未归零时 WaitStopped TimedOut");
+        expect(!still && still.error().code == ErrorCode::TimedOut, "cancel: 在途未归零时 wait_release TimedOut");
 
         peer.Release();
         auto snapshot = Get(op);
@@ -1179,7 +1179,7 @@ void CaseCloseContract(Host& host)
                 true,
                 {},
                 std::chrono::steady_clock::now() + std::chrono::seconds{5}});
-        expect(static_cast<bool>(stopped), "cancel: 归零后物理收口");
+        expect(static_cast<bool>(stopped), "cancel: 归零后逻辑收尾");
         stop_ticker.store(true);
         CHECK(Get(ticker));
     }
@@ -1225,14 +1225,14 @@ void CaseCloseContract(Host& host)
                 true,
                 {},
                 std::chrono::steady_clock::now() + std::chrono::milliseconds{100}});
-        expect(!still && still.error().code == ErrorCode::TimedOut, "options: 在途未归零时 WaitStopped TimedOut");
+        expect(!still && still.error().code == ErrorCode::TimedOut, "options: 在途未归零时 wait_release TimedOut");
 
         peer.Release();
         auto snapshot = Get(op);
         expect(static_cast<bool>(snapshot), "options: 在飞操作正常完成");
 
         /**
-         * wait_release=true：同一 Close 内继续等专属 HTTP Client 连接真实退役。
+         * wait_release=true 只等本层与专属 HTTP Client 的逻辑责任结算。
          */
         auto settled_options =
             bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::seconds{2});
@@ -1245,7 +1245,7 @@ void CaseCloseContract(Host& host)
                 true,
                 {},
                 std::chrono::steady_clock::now() + std::chrono::seconds{5}});
-        expect(static_cast<bool>(stopped), "options: 专属 HTTP Client 物理退役");
+        expect(static_cast<bool>(stopped), "options: 专属 HTTP Client 逻辑结算");
         const auto reason = client.CloseReason();
         expect(reason.has_value(), "options: 收口后首因仍可读");
         auto again = client.Close(bbt::infra::CloseOptions::Immediate());
@@ -1304,7 +1304,7 @@ void CaseCloseContract(Host& host)
                 true,
                 {},
                 std::chrono::steady_clock::now() + std::chrono::seconds{5}});
-        expect(static_cast<bool>(stopped), "options: Immediate 后物理收口可达");
+        expect(static_cast<bool>(stopped), "options: Immediate 后逻辑收尾可达");
     }
 
     /**
@@ -1357,7 +1357,7 @@ void CaseCloseContract(Host& host)
         release.deadline = std::chrono::steady_clock::now() + 5s;
         CHECK(client.Close(release));
         CHECK(Await(host, [&] { return client.Close(release); }));
-        std::cout << "health delivery: response parsed, Immediate retained first cause, physical close complete\n";
+        std::cout << "health delivery: response parsed, Immediate retained first cause, logical close complete\n";
     }
 
     CHECK(all_ok);

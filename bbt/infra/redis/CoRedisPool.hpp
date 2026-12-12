@@ -19,7 +19,7 @@
 #include <vector>
 
 #include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/ISource.hpp>
@@ -43,7 +43,6 @@ class CoRedisPool final : public IRedisCli {
 private:
     void _CloseConnections() noexcept;
     void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "redis pool: closed by owner")) noexcept;
-    bbt_co_async(result<void>) _WaitReleased(bbt::coroutine::Deadline deadline);
 
     friend struct PoolTestAccess;
     struct State;
@@ -271,37 +270,25 @@ public:
     bbt_co_async(result<HashEntries>) HGetAll(std::string_view key, const CallOptions& options) override;
 
     /**
-     * @brief 只读查询逻辑封口：Close(CloseOptions) 已生效为 true；不代表连接已物理回收。
+     * @brief 是否已逻辑封口，不代表连接已物理回收。
      */
     bool IsClosed() const noexcept override;
 
     /**
-     * @brief 统一逻辑关闭入口（受管协程内 bbt_co_await 消费）。
-     *
-     * - `Immediate`：封口、唤醒全部排队者并同步关闭持有连接，不等待在途命令。
-     * - `Graceful`：封口并拒绝排队者，等已借出连接全部归还后再关闭持有连接；
-     *   到期只返回 `TimedOut` 并保留已借出责任，不自动升级。
-     * - `wait_release=true`：模式工作完成后在同一 `Close` 内继续等池槽真实关闭
-     *   到同一绝对期限；false 时物理事实仍由 `Close(wait_release=true)` 证明。
-     *
-     * 本池已借出连接/命令执行的协程内调用（自等待）在副作用前返回
-     * InvalidContext。重复调用幂等、首因固定；Graceful → Immediate 升级由任一
-     * 次 Immediate/Close(Immediate) 触发。
-     * @param options 模式、首因与优雅关闭的有限绝对期限。
+     * @brief 立即拒绝新借用并关闭持有连接，不等在途命令。
      */
-    result<void> Close(const CloseOptions& options = {}) override;
+    result<void> Close(std::optional<Error> reason = std::nullopt) override;
+
+    /**
+     * 封口并在有限期限内等待连接归还及建连结算；超时不会强制关闭。
+     */
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 private:
     /**
      * @brief 池内借出一条连接（快路径或 FIFO 等待 handoff），命令包装共用。
      */
     static bbt_co_async(result<Borrow>) Acquire(const std::shared_ptr<State>& state, const CallOptions& options);
-
-    /**
-     * 物理收口等待的共享实现：只依赖池状态，供 wait_release=true 的 Close 与
-     * 内部收口等待使用（协程挂起后不再访问 this）。
-     */
-    static result<void> WaitStoppedOn(const std::shared_ptr<State>& state, bbt::coroutine::Deadline deadline);
 
     /**
      * 命令包装共用样板（定义在 .cc，仅本翻译单元实例化）：借还语义与 Acquire/

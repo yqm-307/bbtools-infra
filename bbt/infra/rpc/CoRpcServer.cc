@@ -87,18 +87,16 @@ result<void> CoRpcServer::Start()
     return detail::ServerStart(m_state);
 }
 
-bbt_co_async(result<void>) CoRpcServer::Close(const CloseOptions& options)
+bbt_co_async(result<void>) CoRpcServer::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     const auto state = m_state;
-    const auto close_options = options;
-    bbt_co_return detail::ServerClose(state, close_options);
+    bbt_co_return detail::ServerShutdown(state, deadline, reason);
 }
 
-result<void> CoRpcServer::CloseImmediate(const CloseOptions& options)
+result<void> CoRpcServer::Close(std::optional<Error> reason)
 {
-    auto immediate = CloseOptions::Immediate();
-    immediate.reason = options.reason;
-    return detail::ServerClose(m_state, immediate);
+    detail::ServerSeal(m_state, SettleCloseReason(reason, "rpc server: closed by owner"));
+    return result<void>::ok();
 }
 
 CoRpcServer::~CoRpcServer() noexcept

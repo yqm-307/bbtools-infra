@@ -106,11 +106,8 @@ void UseAll()
     route_limit.burst_tokens = 1;
     route_limit.refill_per_second = 1.0;
     (void)route_limit;
-    const auto immediate = bbt::infra::CloseOptions::Immediate();
-    const auto graceful =
-        bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
-    (void)immediate;
-    (void)graceful;
+    (void)&bbt::infra::rpc::CoRpcClient::Close;
+    (void)&bbt::infra::rpc::CoRpcServer::Shutdown;
 }
 
 // clang-format off

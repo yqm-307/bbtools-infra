@@ -14,7 +14,7 @@
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/http/Client.hpp>
@@ -123,8 +123,8 @@ struct ServerOptions {
 /**
  * @brief 服务端观测快照。
  *
- * accepted/requests 是累计数；sessions 是活 session 与未物理回收的退役连接，
- * 两者共占额度；retiring 是已请求关闭但尚未真实回收的连接；inflight 覆盖授权到
+ * accepted/requests 是累计数；sessions 是尚有任务责任的会话；retiring 是其中已
+ * 请求关闭的会话，不指示物理回收。inflight 覆盖授权到
  * 回复写终态或明确放弃，放弃时 handler 仍存活则额度保留到其退出；tasks 是
  * accept/reader/writer/请求执行等受管协程寿命，不含 传输层 driver。
  */
@@ -204,24 +204,14 @@ public:
     void StopAccepting() noexcept;
 
     /**
-     * @brief 统一关闭入口；Immediate 不等待时任意线程可调用。
-     *
-     * - `Immediate`：封新、强封本 Server 连接、取消活动流源（恰好一次）、发布
-     *   首个关闭原因并唤醒等待者；不等待 handler、不停止传输执行域。
-     * - `Graceful`：封新并发布首个原因，然后在绝对期限前排空已授权请求
-     *   （handler 返回且回复写终态/明确放弃）；到期只返回 `TimedOut` 并保留
-     *   已接纳责任，不自动升级。
-     * - `wait_release=true`：模式工作完成后在同一 `Close` 内继续等连接
-     *   `Released()` 与 callback 销毁到同一绝对期限；false 时物理事实仍由
-     *   `Close(wait_release=true)` 证明。
-     *
-     * 需要等待时，本对象已接纳的 handler/session 任务内调用（自等待）在副作用前返回
-     * `InvalidContext`。重复调用幂等、首因固定；`Graceful → Immediate` 升级由
-     * 任一次 Immediate/Close(Immediate) 触发，反向不允许。
-     * @param options 模式、首因与优雅关闭的有限绝对期限
-     * @return 排空完成、已关闭或相应错误
+     * @brief 任意线程立即封口并取消活动流，不等 handler 退出或物理回收。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * 封口后在有限期限内等待本服务任务结算；超时不强制关闭。
+     */
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。

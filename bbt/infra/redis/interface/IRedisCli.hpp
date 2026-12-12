@@ -3,7 +3,6 @@
  * @brief 单连接与连接池共享的 Redis 消费接口；不暴露具体连接或池的装配方式。
  */
 #pragma once
-#include <bbt/infra/CloseOptions.hpp>
 
 #include <chrono>
 #include <cstdint>
@@ -156,7 +155,7 @@ public:
      * 宿主最终须 Close 全部 client、Close(Immediate) Engine、join Run 且核 Stopped、
      * 等登记的全部 API 任务完成并释放捕获。
      */
-    virtual result<void> Close(const CloseOptions& options = {}) = 0;
+    virtual result<void> Close(std::optional<Error> reason = std::nullopt) = 0;
 
     /**
      * @brief 只读查询逻辑封口：Close() 已生效为 true；不代表连接已物理回收。

@@ -9,7 +9,7 @@
 #include <string_view>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
@@ -99,28 +99,12 @@ bool SessionOwnerSealed(const SessionOwnerState& owner) noexcept;
 std::optional<Error> SessionOwnerCloseReason(const SessionOwnerState& owner);
 
 /**
- * @brief owner 统一关闭入口（实现唯一在 detail/Session.cc）。
- *
- * 与公共 CloseOptions 同义：
- *   - Immediate：立即 Seal；仅在 wait_release 时再等物理收口。
- *   - Graceful：先置 Draining（与 Call/Send 接纳同门拒新）并发布首个原因，
- *     等 active_ops 与建立中记录全部归还后 Seal；到期返回 TimedOut 并保留
- *     责任，不自动升级。
- *
- * 等待经 owner->close_signal（CoWaiter）以绝对期限 + 每轮
- * min(deadline, now+50ms) 分片；调用方须在受管协程内调用，非协程上下文在
- * 无副作用前返回 InvalidContext。本 owner 已接纳调用的协程内调用（自等待）
- * 在副作用前返回 InvalidContext。
+ * @brief 拒绝新 Call/Send，限时等待逻辑责任结算。立即封口走 SessionOwnerSeal。
  */
-result<void> SessionOwnerClose(const std::shared_ptr<SessionOwnerState>& owner, const CloseOptions& options);
-
-/**
- * @brief owner 物理收口等待：已封口后等台账 link 租约与建立中记录归还。
- * 逐轮重驱各 link 的真实 Released 观察；到期返回 TimedOut 并保留责任。
- */
-result<void> SessionOwnerWaitStopped(
+result<void> SessionOwnerShutdown(
     const std::shared_ptr<SessionOwnerState>& owner,
-    bbt::coroutine::Deadline deadline);
+    bbt::coroutine::Deadline deadline,
+    const std::optional<Error>& reason);
 
 /**
  * Call/Send 的接纳责任：与 Closed/Draining 同门（owner->mu）拒绝或计数；
@@ -133,20 +117,18 @@ void SessionOwnerEndOperation(const std::shared_ptr<SessionOwnerState>& owner) n
 /**
  * @brief Server 生命周期入口（实现唯一在 detail/Session.cc）。
  *
- * Seal 是立即逻辑封口并发布原因，不等待物理收口。Close 与
- * SessionOwnerClose 同构：Immediate 立即 Seal；Graceful 先 StopAccepting +
- * Draining 拒新并发布首因，等 `DrainedLocked()` 逻辑排空（admission、队列和
- * 已登记 link 的写责任归零）后 Seal；到期返回 TimedOut 并保留责任。
- * WaitStopped 只等 `StoppedLocked()` 物理收口（listener/accept task、握手、
- * session 责任与 connection Released）。
+ * Seal 立即封口。Shutdown 停接纳后限时等待 admission、回复和写责任结算，
+ * 不观察网络物理回收。
  */
 void ServerSeal(const std::shared_ptr<ServerState>& state, Error reason) noexcept;
 bool ServerClosed(const ServerState& state) noexcept;
 std::optional<Error> ServerCloseReason(const ServerState& state);
 void ServerStopAccepting(const std::shared_ptr<ServerState>& state) noexcept;
 result<void> ServerStart(const std::shared_ptr<ServerState>& state);
-result<void> ServerClose(const std::shared_ptr<ServerState>& state, const CloseOptions& options);
-result<void> ServerWaitStopped(const std::shared_ptr<ServerState>& state, bbt::coroutine::Deadline deadline);
+result<void> ServerShutdown(
+    const std::shared_ptr<ServerState>& state,
+    bbt::coroutine::Deadline deadline,
+    const std::optional<Error>& reason);
 
 /**
  * @brief Server 入站状态装配（实现唯一在 detail/Session.cc）。

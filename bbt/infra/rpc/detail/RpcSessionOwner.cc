@@ -103,7 +103,7 @@ result<std::shared_ptr<SessionCore>> InstallSession(
             return R::err(Err(ErrorCode::Overloaded, "max sessions reached"));
         }
 
-        const LinkLease lease{session, session->connection};
+        const LinkLease lease{session};
         // 所有可分配步骤先于发布；失败时原握手台账仍持有连接。
         owner->link_leases.reserve(owner->link_leases.size() + 1);
         if (inbound) {
@@ -122,7 +122,7 @@ result<std::shared_ptr<SessionCore>> InstallSession(
         owner->link_leases.push_back(lease);
         if (inbound) {
             inbound->links.push_back(lease);
-            inbound->handshakes.at(lease.conn.get()).conn = {};
+            inbound->handshakes.at(session->connection.get()).conn = {};
         } else {
             establishing->reserved = false;
             establishing->conn = {};
@@ -175,18 +175,14 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     bbt::coroutine::Deadline deadline)
 {
     using R = result<std::shared_ptr<SessionCore>>;
-    auto dial = net::DialAccess::Connect(*owner->source, target, {deadline}, establishing->dial);
-    auto dial_error = dial.error;
-    auto connection = std::move(dial.connection);
-    auto reservation = std::move(dial.reservation);
+    auto [dial_error, connection] = owner->source->Connect(target, {deadline});
     {
         std::lock_guard<std::mutex> lock(owner->mu);
         if (dial_error) {
-            reservation.Reset();
+
             return R::err(detail::TcpCallError(dial_error, "connect failed", false));
         }
         establishing->conn = connection;
-        reservation.Reset();
         if (owner->closed) {
             return R::err(Err(ErrorCode::Closed, "owner closed"));
         }

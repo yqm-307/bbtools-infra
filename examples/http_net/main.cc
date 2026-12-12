@@ -155,16 +155,11 @@ int bbtco_main()
     std::cout << "new Client -> new Server accepted=" << stats.accepted << " requests=" << stats.requests
               << " peer_requests=" << peer_requests->load() << " GET=200,404 POST=echo reuse=1\n";
 
-    Check(static_cast<bool>(client->Close(bbt::infra::CloseOptions::Graceful(Soon()))), "client close");
-    server->StopAccepting();
-    Check(static_cast<bool>(server->Close(bbt::infra::CloseOptions::Graceful(Soon()))), "Drain includes replies");
-    (void)server->Close(bbt::infra::CloseOptions::Immediate());
-    Check(
-        static_cast<bool>(server->Close(bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, Soon()})),
-        "HTTP physical stop");
+    Check(static_cast<bool>(client->Shutdown(Soon())), "client shutdown");
+    Check(static_cast<bool>(server->Shutdown(Soon())), "drain includes replies");
     stats = server->Stats();
-    Check(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0 && engine->AcceptingStopped(), "HTTP receipt");
-    std::cout << "HTTP stopped tasks=0 sessions=0 inflight=0 listener_stopped=1\n";
+    Check(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0, "HTTP logical drain");
+    std::cout << "HTTP drained tasks=0 sessions=0 inflight=0\n";
 
     /**
      * 业务责任已收口。主任务返回后，宿主负责本代引擎的物理收口。

@@ -72,8 +72,12 @@ void ExpectTlsEnd(SSL* ssl)
 void CloseTlsClient(Host& host, const std::shared_ptr<Client>& client)
 {
     CHECK(client->Close());
-    CHECK(WaitUntil([&] { return client->Released(); }));
-    CHECK(host.engine->CountConnections() == 0);
+    CHECK(client->IsClosed());
+
+    /**
+     * Redis Close is logical only; the engine's Run() return is the sole physical
+     * reclamation point, so socket/connection counting stays in host.Finish().
+     */
     CHECK(host.engine->Phase() == net::EnginePhase::Running);
 }
 
@@ -213,6 +217,9 @@ void TlsHandshakeExit(std::string_view mode)
         : mode == "timeout" ? ErrorCode::TimedOut
                             : ErrorCode::Closed);
     CheckTlsError(connected.error(), RequestPhase::NotStarted, 0);
+    if (mode == "close") {
+        CHECK(client.value()->IsClosed());
+    }
     CloseTlsClient(host, client.value());
     peer.Join();
     host.Finish();
@@ -244,9 +251,9 @@ void TlsPoolRepair()
     ExpectCode(host.Call([&] { return bbt_co_await pool.value()->Ping(Until()); }), ErrorCode::Overloaded);
     CHECK(host.Call([&] { return bbt_co_await pool.value()->Connect(Until()); }));
     CHECK(host.Call([&] { return bbt_co_await pool.value()->Ping(Until()); }));
-    CHECK(
-        host.Call([&] { return pool.value()->Close({bbt::infra::CloseMode::Immediate, true, {}, Until().deadline}); }));
-    CHECK(host.engine->CountConnections() == 0);
+    CHECK(pool.value()->Close());
+    CHECK(pool.value()->IsClosed());
+    CHECK(host.engine->Phase() == net::EnginePhase::Running);
     peer.Join();
     host.Finish();
 }

@@ -28,9 +28,9 @@ foreach(_case connect_failure_owned seal_during_connect_start close_invalidates_
         transaction_exec_disconnect transaction_exec_timeout transaction_exec_cancel transaction_exec_close
         set_options_contract expire_ttl_contract incr_family_contract hash_contract
         handshake_auth_select pool_new_commands pool_handshake_auth hgetall_protocol_faults
-        close_during_handshake lazy_command_argument_ownership close_options
+        close_during_handshake lazy_command_argument_ownership close_shutdown
         session_select_no_cross_borrow session_auth_no_cross_borrow
-        pipeline_framing_break_zero_write pipeline_truncated_write_items pipeline_close_options_admission
+        pipeline_framing_break_zero_write pipeline_truncated_write_items pipeline_close_admission
         resp3_typed_live resp3_attribute_projection)
     add_test(NAME redis.net.${_case} COMMAND Test_redis_net_contract ${_case})
     set_tests_properties(redis.net.${_case} PROPERTIES TIMEOUT 30 LABELS "unit")

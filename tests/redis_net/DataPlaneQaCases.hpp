@@ -6,7 +6,7 @@
  * - docs/decisions/0027-redis-session-and-raw-execution.md：Session 占用物理连接
  *   期间的 SELECT/AUTH 等连接级上下文只属于该 Session；归还池槽后，下一借用方
  *   不得继承。Pipeline 的每一项各自保留 RequestPhase/transferred_bytes，终态后
- *   不可再执行；非法 CloseOptions 在产生副作用前拒绝。
+ *   不可再执行；Close 只有非等待封口，已提交批次不被中断。
  * - docs/decisions/0027-redis-session-and-raw-execution.md 与
  *   docs/decisions/0028-redis-tls-transport.md：完整命令边界才算提交，
  *   命令未开始写（零字节）时是 NotStarted，写出部分字节时是 Writing。
@@ -405,11 +405,11 @@ void PipelineTruncatedWriteItems()
 }
 
 /**
- * Pipeline 接纳与关闭：非法 CloseOptions 在副作用前拒绝（仍可追加/执行）；
- * 并发 Execute 只有一个被接纳；执行中的 Append 不得进入已提交批次；
- * 终态后 Append/Execute 均拒绝且不产生线路字节。
+ * Pipeline 接纳与关闭：Close 只有非等待形态（无选项可校验），未执行批次被立即
+ * 封口丢弃；并发 Execute 只有一个被接纳；执行中的 Append 不得进入已提交批次，
+ * Close 也不得中断已接纳批次；终态后 Append/Execute 均拒绝且不产生线路字节。
  */
-void PipelineCloseOptionsAdmission()
+void PipelineCloseAdmission()
 {
     std::atomic<int> received{0};
     std::atomic<bool> release{false};
@@ -420,8 +420,6 @@ void PipelineCloseOptionsAdmission()
         received.store(2);
         CHECK(WaitUntil([&] { return release.load(); }));
         CHECK(Peer::Send(fd, "+PONG\r\n$1\r\nx\r\n"));
-        CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"PING"}));
-        CHECK(Peer::Send(fd, "+PONG\r\n"));
         CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"PING"}));
         CHECK(Peer::Send(fd, "+PONG\r\n"));
         char tail[256];
@@ -436,24 +434,19 @@ void PipelineCloseOptionsAdmission()
     auto session = std::move(acquired).value();
 
     /*
-     * 未执行的 Pipeline：两次非法 CloseOptions 都必须在副作用前拒绝，
-     * 之后仍能追加并成功执行。
+     * 未执行的 Pipeline：Close 立即封口并丢弃整批，可重复调用；之后
+     * Append/Execute 都被拒绝，且不会产生任何线路字节。
      */
     auto open = session.BeginPipeline();
     CHECK(open);
-    const auto unbounded = open.value().Close(bbt::infra::CloseOptions::Graceful(bbt::coroutine::Deadline::max()));
-    if (unbounded) {
-        std::cerr << "unbounded_graceful_accepted\n";
-    }
-    ExpectCode(unbounded, ErrorCode::InvalidArgument);
-    bbt::infra::CloseOptions waiting = bbt::infra::CloseOptions::Immediate();
-    waiting.wait_release = true;
-    ExpectCode(open.value().Close(waiting), ErrorCode::InvalidArgument);
-    CHECK(open.value().Append({"PING"}));
+    CHECK(open.value().Close());
+    CHECK(open.value().Close());
+    CHECK(!open.value().Append({"PING"}));
+    ExpectCode(host.Call([&] { return bbt_co_await open.value().Execute(Until()); }), ErrorCode::Closed);
 
     /*
      * 执行中的批次：并发 Execute 只接纳一个；Append 不进已提交批次；
-     * 非法 CloseOptions 仍被拒绝。
+     * 已提交批次的 Close 不中断在途执行，且可重复调用。
      */
     auto busy = session.BeginPipeline();
     CHECK(busy);
@@ -468,9 +461,8 @@ void PipelineCloseOptionsAdmission()
         std::cerr << "append_while_executing_accepted\n";
     }
     CHECK(!appended);
-    ExpectCode(
-        busy.value().Close(bbt::infra::CloseOptions::Graceful(bbt::coroutine::Deadline::max())),
-        ErrorCode::InvalidArgument);
+    CHECK(busy.value().Close());
+    CHECK(busy.value().Close());
     release.store(true);
 
     auto first_result = Get(first);
@@ -484,8 +476,9 @@ void PipelineCloseOptionsAdmission()
     CHECK(!busy.value().Append({"PING"}));
     ExpectCode(host.Call([&] { return bbt_co_await busy.value().Execute(Until()); }), ErrorCode::Closed);
 
-    const auto open_result = host.Call([&] { return bbt_co_await open.value().Execute(Until()); });
-    CHECK(open_result && open_result.value().items.size() == 1);
+    /*
+     * 已封口的 open 批次从不写线；对端只在结束时看到 session 的一次 PING，随后 EOF。
+     */
     const auto pong = host.Call([&] { return bbt_co_await session.Execute({"PING"}, Until()); });
     CHECK(pong && pong.value().GetText() == "PONG");
     CHECK(session.Close());
@@ -493,7 +486,8 @@ void PipelineCloseOptionsAdmission()
     peer.Join();
     CHECK(no_extra.load());
     host.Finish();
-    std::cout << "pipeline_close_options invalid_side_effect_free=1 single_admission=1 append_rejected=1\n";
+    std::cout << "pipeline_close_admission unexecuted_discarded=1 accepted_batch_not_interrupted=1 "
+                 "terminal_rejects=1 no_extra_bytes=1\n";
 }
 
 /**

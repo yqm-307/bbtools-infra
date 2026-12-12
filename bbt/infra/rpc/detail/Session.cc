@@ -49,7 +49,6 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
         server->close_signal->Notify();
     };
     for (;;) {
-        bool reject_pending;
         {
             std::lock_guard<std::mutex> lock(server->mu);
             if (server->stopping) {
@@ -58,11 +57,6 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
                 return;
             }
             server->ReapReleasedLocked();
-            reject_pending = static_cast<bool>(server->rejected_accept);
-        }
-        if (reject_pending) {
-            bbtco_sleep(10);
-            continue;
         }
         auto [accept_error, accepted] = server->acceptor->Accept();
         if (accept_error) {
@@ -104,9 +98,6 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
                 } catch (...) {
                     reject = true;
                 }
-            }
-            if (reject) {
-                server->rejected_accept = accepted;
             }
         }
         if (reject) {
@@ -319,7 +310,7 @@ result<void> OwnerWaitSettled(const std::shared_ptr<SessionOwnerState>& owner, b
         {
             std::lock_guard<std::mutex> lock(owner->mu);
             owner->ReapReleasedLocked();
-            if (owner->TeardownLocked()) {
+            if (owner->DrainedLocked() && owner->TeardownLocked()) {
                 return result<void>::ok();
             }
         }
@@ -360,7 +351,7 @@ result<void> ServerWaitDrained(const std::shared_ptr<ServerState>& state, bbt::c
     }
 }
 
-result<void> WaitServerReleased(const std::shared_ptr<ServerState>& state, bbt::coroutine::Deadline deadline)
+result<void> WaitServerSettled(const std::shared_ptr<ServerState>& state, bbt::coroutine::Deadline deadline)
 {
     for (;;) {
         {
@@ -597,9 +588,7 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
                 handshakes.push_back(handshake.conn);
             }
         }
-        if (state->rejected_accept) {
-            handshakes.push_back(state->rejected_accept);
-        }
+
         state->close_signal->Notify();
     }
     SessionHookAccess::NotifyClosing(*state->owner->hooks, state.get());
@@ -615,13 +604,16 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
     }
 }
 
-result<void> detail::SessionOwnerClose(const std::shared_ptr<SessionOwnerState>& owner, const CloseOptions& options)
+result<void> detail::SessionOwnerShutdown(
+    const std::shared_ptr<SessionOwnerState>& owner,
+    bbt::coroutine::Deadline deadline,
+    const std::optional<Error>& requested_reason)
 {
-    if (const auto valid = bbt::infra::detail::ValidateCloseOptions(options); !valid) {
-        return result<void>::err(valid.error());
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return ErrV(ErrorCode::InvalidArgument, "rpc client: Shutdown requires a finite deadline");
     }
-    if ((options.mode == CloseMode::Graceful || options.wait_release) && !bbt::coroutine::IsInCoroutineContext()) {
-        return ErrV(ErrorCode::InvalidContext, "rpc client: Close requires coroutine context");
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return ErrV(ErrorCode::InvalidContext, "rpc client: Shutdown requires coroutine context");
     }
     const auto self = bbt::coroutine::GetLocalCoroutineId();
     {
@@ -630,31 +622,15 @@ result<void> detail::SessionOwnerClose(const std::shared_ptr<SessionOwnerState>&
         /**
          * 自等待拒绝先于任何封口副作用：已接纳调用的协程不能等自己归还。
          */
-        if ((options.mode == CloseMode::Graceful || options.wait_release) && self != 0
-            && owner->operation_tasks.find(self) != owner->operation_tasks.end()) {
+        if (self != 0 && owner->operation_tasks.find(self) != owner->operation_tasks.end()) {
             return ErrV(ErrorCode::InvalidContext, "rpc client: Close rejected from an admitted call");
         }
     }
-    const auto reason = SettleCloseReason(options.reason, "rpc client: closed by owner");
-    if (options.mode == CloseMode::Immediate) {
-        SessionOwnerSeal(owner, reason);
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [owner](bbt::coroutine::Deadline deadline) { return SessionOwnerWaitStopped(owner, deadline); });
-    }
-    bool already_closed = false;
+    const auto reason = SettleCloseReason(requested_reason, "rpc client: closed by owner");
+    bool already_closed;
     {
         std::lock_guard<std::mutex> lock(owner->mu);
-        if (owner->closed) {
-
-            /**
-             * 已被立即关闭：排空则继续可能需要的物理等待，否则如实返回首个关闭原因。
-             */
-            if (!owner->DrainedLocked()) {
-                return result<void>::err(
-                    owner->close_reason ? *owner->close_reason : Err(ErrorCode::Closed, "rpc client: closed"));
-            }
-            already_closed = true;
-        }
+        already_closed = owner->closed;
         if (!already_closed) {
 
             /**
@@ -670,74 +646,39 @@ result<void> detail::SessionOwnerClose(const std::shared_ptr<SessionOwnerState>&
         }
     }
     if (already_closed) {
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [owner](bbt::coroutine::Deadline deadline) { return SessionOwnerWaitStopped(owner, deadline); });
+        return OwnerWaitSettled(owner, deadline);
     }
     SessionHookAccess::NotifyClosing(*owner->hooks);
-    if (const auto drained = OwnerWaitDrained(owner, options.deadline); !drained) {
+    if (const auto drained = OwnerWaitDrained(owner, deadline); !drained) {
         return drained;
     }
     SessionOwnerSeal(owner, reason);
-    return bbt::infra::detail::FinishCloseWithRelease(
-        options, [owner](bbt::coroutine::Deadline deadline) { return SessionOwnerWaitStopped(owner, deadline); });
-}
-
-result<void> detail::SessionOwnerWaitStopped(
-    const std::shared_ptr<SessionOwnerState>& owner,
-    bbt::coroutine::Deadline deadline)
-{
-    if (!bbt::coroutine::IsInCoroutineContext()) {
-        return ErrV(ErrorCode::InvalidContext, "rpc client: WaitStopped requires coroutine context");
-    }
-    const auto self = bbt::coroutine::GetLocalCoroutineId();
-    {
-        std::lock_guard<std::mutex> lock(owner->mu);
-
-        /**
-         * 自等待拒绝先于封口状态判断：已接纳调用的协程不能等自己归还。
-         */
-        if (self != 0 && owner->operation_tasks.find(self) != owner->operation_tasks.end()) {
-            return ErrV(ErrorCode::InvalidContext, "rpc client: WaitStopped rejected from an admitted call");
-        }
-        if (!owner->closed) {
-            return ErrV(ErrorCode::InvalidArgument, "rpc client: close before WaitStopped");
-        }
-    }
     return OwnerWaitSettled(owner, deadline);
 }
 
-result<void> detail::ServerClose(const std::shared_ptr<ServerState>& state, const CloseOptions& options)
+result<void> detail::ServerShutdown(
+    const std::shared_ptr<ServerState>& state,
+    bbt::coroutine::Deadline deadline,
+    const std::optional<Error>& requested_reason)
 {
-    if (const auto valid = bbt::infra::detail::ValidateCloseOptions(options); !valid) {
-        return result<void>::err(valid.error());
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return ErrV(ErrorCode::InvalidArgument, "rpc server: Shutdown requires a finite deadline");
     }
-    if ((options.mode == CloseMode::Graceful || options.wait_release) && !bbt::coroutine::IsInCoroutineContext()) {
-        return ErrV(ErrorCode::InvalidContext, "rpc server: Close requires coroutine context");
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return ErrV(ErrorCode::InvalidContext, "rpc server: Shutdown requires coroutine context");
     }
     const auto self = bbt::coroutine::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(state->mu);
-        if ((options.mode == CloseMode::Graceful || options.wait_release) && self != 0
-            && state->responsibility_tasks.find(self) != state->responsibility_tasks.end()) {
+        if (self != 0 && state->responsibility_tasks.find(self) != state->responsibility_tasks.end()) {
             return ErrV(ErrorCode::InvalidContext, "rpc server: Close rejected from an admitted handler task");
         }
     }
-    const auto reason = SettleCloseReason(options.reason, "rpc server: closed by owner");
-    if (options.mode == CloseMode::Immediate) {
-        ServerSeal(state, reason);
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [state](bbt::coroutine::Deadline deadline) { return WaitServerReleased(state, deadline); });
-    }
-    bool already_closed = false;
+    const auto reason = SettleCloseReason(requested_reason, "rpc server: closed by owner");
+    bool already_closed;
     {
         std::lock_guard<std::mutex> lock(state->mu);
-        if (state->closed) {
-            if (!state->DrainedLocked()) {
-                return result<void>::err(
-                    state->close_reason ? *state->close_reason : Err(ErrorCode::Closed, "rpc server: closed"));
-            }
-            already_closed = true;
-        }
+        already_closed = state->closed;
         if (!already_closed) {
             if (!state->close_reason) {
                 state->close_reason = reason;
@@ -754,8 +695,7 @@ result<void> detail::ServerClose(const std::shared_ptr<ServerState>& state, cons
         }
     }
     if (already_closed) {
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [state](bbt::coroutine::Deadline deadline) { return WaitServerReleased(state, deadline); });
+        return WaitServerSettled(state, deadline);
     }
     SessionHookAccess::NotifyClosing(*state->owner->hooks, state.get());
 
@@ -763,34 +703,11 @@ result<void> detail::ServerClose(const std::shared_ptr<ServerState>& state, cons
      * 拒新：stopping + admission 封口；原因已在同门发布。
      */
     ServerStopAccepting(state);
-    if (const auto drained = ServerWaitDrained(state, options.deadline); !drained) {
+    if (const auto drained = ServerWaitDrained(state, deadline); !drained) {
         return drained;
     }
     ServerSeal(state, reason);
-    return bbt::infra::detail::FinishCloseWithRelease(
-        options, [state](bbt::coroutine::Deadline deadline) { return WaitServerReleased(state, deadline); });
-}
-
-result<void> detail::ServerWaitStopped(const std::shared_ptr<ServerState>& state, bbt::coroutine::Deadline deadline)
-{
-    if (!bbt::coroutine::IsInCoroutineContext()) {
-        return ErrV(ErrorCode::InvalidContext, "rpc server: WaitStopped requires coroutine context");
-    }
-    const auto self = bbt::coroutine::GetLocalCoroutineId();
-    {
-        std::lock_guard<std::mutex> lock(state->mu);
-
-        /**
-         * 自等待拒绝先于封口状态判断：已授权 handler 任务不能等自己回收。
-         */
-        if (self != 0 && state->responsibility_tasks.find(self) != state->responsibility_tasks.end()) {
-            return ErrV(ErrorCode::InvalidContext, "rpc server: WaitStopped rejected from an admitted handler task");
-        }
-        if (!state->closed) {
-            return ErrV(ErrorCode::InvalidArgument, "rpc server: close before WaitStopped");
-        }
-    }
-    return WaitServerReleased(state, deadline);
+    return WaitServerSettled(state, deadline);
 }
 
 bool detail::ServerClosed(const ServerState& state) noexcept

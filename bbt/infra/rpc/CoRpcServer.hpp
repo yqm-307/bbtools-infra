@@ -3,7 +3,7 @@
  * @brief 双向 RPC 会话入站服务端，与 CoRpcClient 共享会话 owner。
  *
  * 接纳、路由、回复与写责任由会话台账管理；上层提供同步 admission
- * handler 或可挂起的注册路由。CloseOptions 指定关闭模式、期限与回收等待。
+ * handler 或可挂起的注册路由。Close 立即封口，Shutdown 逻辑排空。
  * Engine 的运行与收口归应用。
  */
 #pragma once
@@ -17,7 +17,7 @@
 
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/coroutine/object/CoObject.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
@@ -128,30 +128,14 @@ public:
     result<void> Start();
 
     /**
-     * @brief 统一关闭入口（受管协程内 bbt_co_await 消费）。
-     *
-     * 模式、首因与绝对期限唯一由 CloseOptions 表达：
-     *   - Immediate：立即逻辑封口并发布首个关闭原因（幂等、不可重开）；停止
-     *     接纳、admission 封口、在途 link 强制关闭，不等待。
-     *   - Graceful：封新并发布首个原因，等 admission 队列、已授权 reply/lease
-     *     与写责任真实归还；到期只返回 TimedOut 并保留责任，不自动升级。
-     *   - wait_release=true：模式工作完成后在同一 Close 内继续等 session 物理
-     *     close 与 retiring lease 出账到同一绝对期限（不续预算）。
-     *
-     * 本 Server 已授权的 handler 任务内调用（自等待）在副作用前返回
-     * InvalidContext。重复调用幂等、首因固定；Graceful → Immediate 升级由任一
-     * 次 Immediate/Close(Immediate) 触发。
-     * @param options 模式、首因与优雅关闭的有限绝对期限。
+     * @brief 任意线程立即停止接纳并封口在途连接，不等待物理回收。
      */
-    bbt_co_async(result<void>) Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
-     * @brief native 控制线程使用的立即关闭入口，不等待异步收口。
-     *
-     * 只使用 options.reason。需要等待 handler、reply 或 session
-     * 物理回收时必须使用 Close 并通过 bbt_co_await 消费。
+     * 拒新后在受管协程内限时等待队列、已接纳回复及写责任归还。
      */
-    result<void> CloseImmediate(const CloseOptions& options = CloseOptions::Immediate());
+    bbt_co_async(result<void>) Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询本 Server 是否已逻辑封口。

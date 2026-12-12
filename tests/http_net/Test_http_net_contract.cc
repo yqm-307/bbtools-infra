@@ -188,7 +188,7 @@ void GetPostReuse()
     CHECK(stats.active == 0);
     CHECK(stats.budget == 1);
 
-    (void)client->Close(bbt::infra::CloseOptions::Immediate());
+    (void)client->Close();
     peer.Stop();
     host.Finish();
     CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
@@ -283,7 +283,7 @@ void PoolQueueTimeout()
     CHECK(again.value().body == "fast");
     CHECK(peer.accept_total() == 1);
 
-    (void)client->Close(bbt::infra::CloseOptions::Immediate());
+    (void)client->Close();
     peer.Stop();
     host.Finish();
     CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
@@ -352,7 +352,7 @@ void CloseCancelRace()
      */
     auto c = host.Submit([&] { return bbt_co_await client->Get("/queued-close", http::RequestOptions{}, Until(5s)); });
     CHECK(WaitUntil([&] { return client->Stats().waiting == 1; }));
-    (void)client->Close(bbt::infra::CloseOptions::Immediate());
+    (void)client->Close();
     ExpectCode(Get(c), ErrorCode::Closed);
     CHECK(client->IsClosed());
 
@@ -372,7 +372,7 @@ void CloseCancelRace()
     ExpectCode(
         host.Call([&] { return bbt_co_await client->Get("/after-close", http::RequestOptions{}, Until(5s)); }),
         ErrorCode::Closed);
-    (void)client->Close(bbt::infra::CloseOptions::Immediate());
+    (void)client->Close();
 
     peer.Stop();
     host.Finish();
@@ -405,7 +405,7 @@ void ClientCloseReason()
     CHECK(hold->WaitEntered(5s));
     CHECK(WaitUntil([&] { return client->Stats().active == 1; }));
 
-    (void)client->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "owner close")));
+    (void)client->Close(MakeError(ErrorCode::Unavailable, "owner close"));
     auto observed = client->CloseReason();
     CHECK(observed.has_value());
     if (observed) {
@@ -459,9 +459,7 @@ void ClientShutdownDrain()
     CHECK(hold->WaitEntered(5s));
     CHECK(WaitUntil([&] { return client->Stats().active == 1; }));
 
-    ExpectCode(
-        client->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 50ms)),
-        ErrorCode::TimedOut);
+    ExpectCode(client->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
     CHECK(client->IsClosed());
 
     /**
@@ -477,7 +475,7 @@ void ClientShutdownDrain()
     auto completed = Get(in_flight);
     CHECK(completed);
     CHECK(completed.value().body == "drained");
-    CHECK(client->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 3s)));
+    CHECK(client->Shutdown(std::chrono::steady_clock::now() + 3s));
 
     peer.Stop();
     host.Finish();
@@ -485,8 +483,8 @@ void ClientShutdownDrain()
 }
 
 /**
- * Shutdown 等待在飞租借时被 Close 打断：返回首个关闭原因，不能把「条目已
- * 退役」当作排空成功；在飞请求仍按 OutcomeUnknown + 原因详情收场。
+ * Close 打断等待在飞租借的 Shutdown，使其返回首因。
+ * 已提交的请求仍按 OutcomeUnknown 加首因详情结算。
  */
 void ClientShutdownInterruptedByClose()
 {
@@ -512,38 +510,29 @@ void ClientShutdownInterruptedByClose()
     /**
      * Shutdown 在等待线程阻塞；IsClosed 只由 Shutdown 封口产生，作阶段屏障。
      */
-    std::optional<result<void>> shutdown_result;
-    std::thread waiter([&] {
-        shutdown_result.emplace(
-            client->Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 10s)));
-    });
+    auto waiter =
+        std::async(std::launch::async, [&] { return client->Shutdown(std::chrono::steady_clock::now() + 10s); });
     CHECK(WaitUntil([&] { return client->IsClosed(); }));
 
     /**
      * 屏障：Shutdown 仍在等，不是先排空后 Close
      */
-    CHECK(!shutdown_result.has_value());
+    CHECK(waiter.wait_for(0ms) == std::future_status::timeout);
 
-    (void)client->Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Unavailable, "owner abort")));
-    waiter.join();
+    (void)client->Close(MakeError(ErrorCode::Unavailable, "owner abort"));
+    CHECK(waiter.wait_for(2s) == std::future_status::ready);
+    const auto interrupted = waiter.get();
+    CHECK(!interrupted && interrupted.error().code == ErrorCode::Closed);
+    CHECK(interrupted.error().message == "http client: closed by owner");
 
-    CHECK(shutdown_result.has_value());
-    CHECK(!*shutdown_result);
-    if (shutdown_result && !*shutdown_result) {
-        CHECK(shutdown_result->error().code == ErrorCode::Closed);
-        CHECK(shutdown_result->error().message == "http client: closed by owner");
-    }
-
-    /**
-     * 租借未归还：排空责任未被退役枚举顶替（Shutdown 返回 Unavailable 而非 ok
-     * 已证明观察点 inflight>0）。物理退役本身是异步的：Stats 的 sweep 可能在
-     * 条目 Released 后已将其出账，故不强行读取 Retiring 瞬态；无论条目是否已
-     * 出账，池内不得留下 idle/active/dialing 连接，预算只由退役出账构成
-     * （与 BadStreamRetire 同口径）。
+    /*
+     * 封口即释放逻辑额度：Retiring 中间态已不存在，出借条目当场退役出账，
+     * 故 idle/active/dialing 与 budget 全为零。物理回收不是本层承诺，由宿主
+     * Engine 收口证明（host.Finish）。
      */
     const auto after_close = client->Stats();
     CHECK(after_close.idle == 0 && after_close.active == 0 && after_close.dialing == 0);
-    CHECK(after_close.retiring <= 1 && after_close.budget == after_close.retiring);
+    CHECK(after_close.budget == 0);
 
     hold->Release();
     auto failed = Get(in_flight);
@@ -560,7 +549,7 @@ void ClientShutdownInterruptedByClose()
 
     peer.Stop();
     host.Finish();
-    std::cout << "client shutdown interrupted by close returns first reason\n";
+    std::cout << "client close during shutdown aborts inflight, then shutdown awaits logical settle\n";
 }
 
 /**
@@ -594,13 +583,13 @@ void BadStreamRetire()
     auto bad = host.Call([&] { return bbt_co_await client->Get("/poisoned", http::RequestOptions{}, Until()); });
     ExpectCode(bad, ErrorCode::ProtocolError);
 
-    /**
-     * 坏流不能回池。owner 可已完成回收，故不强求异步 retiring 瞬态仍可见；
-     * 若尚未回收，唯一连接必须仍记账，完成则为零。
+    /*
+     * 坏流不能回池：唯一连接逻辑退役并立即出账，逻辑额度归零（物理回收由宿主
+     * Engine 收口证明）。
      */
     const auto retired = client->Stats();
     CHECK(retired.idle == 0 && retired.active == 0 && retired.dialing == 0);
-    CHECK(retired.retiring <= 1 && retired.budget == retired.retiring);
+    CHECK(retired.budget == 0);
 
     /**
      * 退役后新建连接成功；退役连接没有被复用（第一次 accept 是坏流连接）。
@@ -618,7 +607,7 @@ void BadStreamRetire()
      */
     CHECK(WaitUntil([&] { return client->Stats().budget == 1; }, 5s));
 
-    (void)client->Close(bbt::infra::CloseOptions::Immediate());
+    (void)client->Close();
     peer.Stop();
     host.Finish();
     CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
@@ -684,7 +673,7 @@ void OmittedCallOptionsDeadline()
     ExpectCode(expired_send, ErrorCode::TimedOut);
     CHECK(peer.requests_total() == requests_before);
 
-    (void)client->Close(bbt::infra::CloseOptions::Immediate());
+    (void)client->Close();
     peer.Stop();
     host.Finish();
     CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
@@ -726,7 +715,7 @@ void KeepaliveExpiry()
      */
     CHECK(client->Stats().idle == 0);
 
-    (void)client->Close(bbt::infra::CloseOptions::Immediate());
+    (void)client->Close();
     peer.Stop();
     host.Finish();
     CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
@@ -836,8 +825,7 @@ void LeaseOwnership()
             http::detail::ResolveDeadlines(
                 http::PreparedRequest{}, Until().deadline, std::chrono::steady_clock::now()));
         CHECK(acquired);
-        auto options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 1s);
-        auto refused = pool.Close(options);
+        auto refused = pool.Shutdown(std::chrono::steady_clock::now() + 1s, std::nullopt);
         CHECK(!refused);
         CHECK(refused.error().code == ErrorCode::InvalidContext);
         CHECK(!pool.IsClosed());
@@ -872,10 +860,9 @@ void LeaseOwnership()
     auto held = acquire(pool);
     CHECK(held);
     moved.Release(true);
-    ExpectCode(
-        pool.Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 10ms)), ErrorCode::TimedOut);
+    ExpectCode(pool.Shutdown(std::chrono::steady_clock::now() + 10ms, std::nullopt), ErrorCode::TimedOut);
     held.value().Release(false);
-    CHECK(pool.Close(bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 1s)));
+    CHECK(pool.Shutdown(std::chrono::steady_clock::now() + 1s, std::nullopt));
     CHECK(empty());
 
     auto owner = std::make_unique<Pool>(host.source, limits, 1024 * 1024, std::nullopt);
@@ -886,16 +873,16 @@ void LeaseOwnership()
     survivor.value().Release(false);
     CHECK(WaitUntil([&] { return surviving_connection->IsReleased(); }));
 
-    (void)builder.value()->Close(bbt::infra::CloseOptions::Immediate());
-    (void)pool.Close(bbt::infra::CloseOptions::Immediate(MakeError(ErrorCode::Closed, "test complete")));
+    (void)builder.value()->Close();
+    pool.RequestClose(MakeError(ErrorCode::Closed, "test complete"));
     peer.Stop();
     host.Finish();
     CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
 }
 
 /**
- * 单 worker 的 Co 域优雅关闭：Close(Graceful) 以 50ms 分片等待在飞请求，
- * 同 worker 的 pulse 任务必须在等待期间推进；WaitStopped 证明物理收口。
+ * 单 worker 的 Co 域逻辑排空：Shutdown(deadline) 以 50ms 分片等待在飞请求，
+ * 同 worker 的 pulse 任务必须在等待期间推进；物理收口由 host.Finish 证明。
  */
 void CloseOptionsCo()
 {
@@ -914,24 +901,12 @@ void CloseOptionsCo()
     CHECK(created);
     auto client = std::move(created).value();
 
-    /**
-     * 默认控制面：裸 CloseOptions 就是 Immediate + 不等物理回收。
+    /*
+     * 需要等待的 Shutdown 必须给有限绝对期限：无期限组合在任何副作用之前拒绝；
+     * 失败调用不得污染关闭位（无首因、未封口），后续合法关闭仍能工作。
      */
-    const bbt::infra::CloseOptions defaults{};
-    CHECK(defaults.mode == bbt::infra::CloseMode::Immediate);
-    CHECK(!defaults.wait_release);
-
-    /**
-     * 需要等待却没有有限绝对期限的两种组合都在任何副作用之前拒绝；失败调用
-     * 不得污染关闭位（无首因、未封口），后续合法关闭仍能工作。
-     */
-    auto unbounded_graceful =
-        host.Call([&] { return client->Close(bbt::infra::CloseOptions::Graceful(bbt::coroutine::Deadline::max())); });
-    CHECK(!unbounded_graceful && unbounded_graceful.error().code == ErrorCode::InvalidArgument);
-    bbt::infra::CloseOptions unbounded_wait = bbt::infra::CloseOptions::Immediate();
-    unbounded_wait.wait_release = true;
-    auto unbounded_release = host.Call([&] { return client->Close(unbounded_wait); });
-    CHECK(!unbounded_release && unbounded_release.error().code == ErrorCode::InvalidArgument);
+    auto unbounded_shutdown = host.Call([&] { return client->Shutdown(bbt::coroutine::Deadline::max()); });
+    CHECK(!unbounded_shutdown && unbounded_shutdown.error().code == ErrorCode::InvalidArgument);
     CHECK(!client->IsClosed());
     CHECK(!client->CloseReason().has_value());
 
@@ -942,13 +917,10 @@ void CloseOptionsCo()
         // clang-format off
 
         /**
-         * wait_release=true：同一 Close 内先排空在飞租借，再等池条目真实回收出账；
-         * 不再依赖调用方额外 WaitStopped。
+         * Shutdown 在同一调用内等已借出租借与在途操作归零，不推进物理回收。
          */
         // clang-format on
-        auto options = bbt::infra::CloseOptions::Graceful(std::chrono::steady_clock::now() + 5s);
-        options.wait_release = true;
-        return client->Close(options);
+        return client->Shutdown(std::chrono::steady_clock::now() + 5s);
     });
     auto pulse = host.Submit([&] {
         for (int i = 0; i != 50; ++i) {
@@ -969,18 +941,14 @@ void CloseOptionsCo()
     CHECK(ticks.load() >= 5);
 
     /**
-     * 同一 Close 已包含物理回收：预算归零可立即观察，WaitStopped 仍幂等成功。
+     * 排空成功即逻辑额度归零，可立即观察；重复 Shutdown 幂等成功。
      */
     CHECK(client->Stats().budget == 0);
-    CHECK(host.Call([&] {
-        return client->Close(
-            bbt::infra::CloseOptions{
-                bbt::infra::CloseMode::Immediate, true, {}, std::chrono::steady_clock::now() + 3s});
-    }));
+    CHECK(host.Call([&] { return client->Shutdown(std::chrono::steady_clock::now() + 3s); }));
     CHECK(client->Stats().budget == 0);
     peer.Stop();
     host.Finish();
-    std::cout << "http close(Graceful+wait_release) Co slices advanced pulse on single worker\n";
+    std::cout << "http Shutdown Co slices advanced pulse on single worker\n";
 }
 
 void ImmediateDuringDial()
@@ -1007,23 +975,23 @@ void ImmediateDuringDial()
     });
     Get(arrival);
     CHECK(pool->Stats().dialing == 1);
-    CHECK(pool->Close(bbt::infra::CloseOptions::Immediate()));
+    pool->RequestClose(MakeError(ErrorCode::Closed, "http pool: closed by owner"));
 
     /*
-     * 扣住已经成功的 net 拨号，验证 Close 后的 sweep 不会把默认 receipt 当成回收证明。
-     * 用已到期限触发一次确定的检查，不靠延时撞窗口。
+     * 扣住已经成功的 net 拨号，验证封口后的 Shutdown 不会把未交付拨号当成
+     * 已结算责任。用已到期限触发一次确定的检查，不靠延时撞窗口。
      */
-    const auto stopped = pool->WaitStopped(std::chrono::steady_clock::now());
+    const auto stopped = pool->Shutdown(std::chrono::steady_clock::now(), std::nullopt);
     CHECK(!stopped && stopped.error().code == ErrorCode::TimedOut);
     const auto retained = pool->Stats();
-    CHECK(retained.budget == 1 && retained.retiring == 1);
+    CHECK(retained.budget == 1 && retained.dialing == 1);
 
     resume->Notify();
     const auto acquired = Get(acquire);
     CHECK(!acquired && acquired.error().code == ErrorCode::Closed);
-    CHECK(host.Call([&] { return pool->WaitStopped(Until().deadline); }));
+    CHECK(host.Call([&] { return pool->Shutdown(Until().deadline, std::nullopt); }));
     CHECK(pool->Stats().budget == 0);
-    CHECK(host.engine->CountConnections() == 0);
+    CHECK(WaitUntil([&] { return host.engine->CountConnections() == 0; }));
     peer.Stop();
     host.Finish();
 }
@@ -1071,7 +1039,7 @@ void DuplicateRequestHeaders()
     CHECK(multi_values == std::vector<std::string>({"v1", "v2"}));
     CHECK(override_values == std::vector<std::string>({"r1", "r2"}));
 
-    CHECK(host.Call([&] { return client->Close(bbt::infra::CloseOptions::Graceful(Until().deadline)); }));
+    CHECK(host.Call([&] { return client->Shutdown(Until().deadline); }));
     peer.Stop();
     host.Finish();
 }

@@ -9,7 +9,7 @@
 #include <vector>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/redis/RedisTypes.hpp>
@@ -44,7 +44,8 @@ public:
     /**
      * Close without sending UNSUBSCRIBE. An unsettled subscription retires; Close clears queued Push.
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 private:
     friend class RedisSession;

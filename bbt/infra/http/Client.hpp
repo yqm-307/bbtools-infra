@@ -31,7 +31,6 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
@@ -53,11 +52,11 @@ using QueryParams = std::vector<std::pair<std::string, std::string>>;
 /**
  * @brief 连接池配额。
  *
- * 全局配额（active+idle+dialing+retiring 计入 max_connections），无每 origin
+ * 全局配额（active+idle+dialing 计入 max_connections），无每 origin
  * 限额。max_queue 是排队人数上界，满即 Overloaded（不静默无限排队）。
  *
- * max_connections 含在飞、空闲、建连中与退役中；max_keepalive_connections 是空闲
- * 保活上限；keepalive_expiry 为 nullopt 表示不过期，过期在池 sweep 中惰性判定。
+ * max_keepalive_connections 是空闲保活上限；keepalive_expiry 为 nullopt 表示不过期，
+ * 过期在池 sweep 中惰性判定。
  */
 struct PoolLimits {
     std::size_t max_connections{8};
@@ -288,9 +287,8 @@ struct PreparedRequest {
 /**
  * @brief 连接池观测快照（产品公开面，供容量/退役验证）。
  *
- * active 是在飞请求占用；idle 空闲可复用；dialing 建连中；retiring 已请求关闭、
- * 真实回收凭据尚未完成；waiting 是排队等待者；budget 为以上连接之和，受
- * max_connections 约束。
+ * active 是在飞请求占用；idle 空闲可复用；dialing 建连中；waiting 是排队等待者。
+ * budget 为前三种连接之和，受 max_connections 约束。retiring 不再参与记账，恒为零。
  */
 struct PoolStats {
     std::size_t active{0};
@@ -411,21 +409,14 @@ public:
     // clang-format on
 
     /**
-     * @brief 统一关闭入口；Immediate 不等待时任意线程可调用。
-     *
-     * - `Immediate`：等价 `Close(Immediate)`，不等待在飞请求。
-     * - `Graceful`：封新、拒绝排队者并发布首因，然后在绝对期限前等已借出租借
-     *   与在途操作归零；排空后退役池内剩余条目。到期只返回 `TimedOut` 并保留
-     *   在途责任，不自动升级。
-     * - `wait_release=true`：模式工作完成后在同一 `Close` 内继续等池条目按
-     *   真实回收出账到同一绝对期限；false 时物理事实仍由 `Close(wait_release=true)` 证明。
-     *
-     * 重复调用幂等、首因固定；`Graceful → Immediate` 升级由任一次
-     * Immediate/Close(Immediate) 触发。不关闭连接来源。
-     * @param options 模式、首因与优雅关闭的有限绝对期限
-     * @return 排空完成、已关闭或相应错误
+     * @brief 任意线程立即封口、取消在途请求；不等待物理回收，不关闭连接来源。
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * 封口后在有限期限内等待在途责任结算；超时不强制关闭。
+     */
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 非 Open 即 true：优雅关闭置 Draining 后同样报已封口。
@@ -444,7 +435,6 @@ public:
 
 private:
     void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "http client: closed by owner")) noexcept;
-    result<void> _WaitReleased(bbt::coroutine::Deadline deadline);
 
     struct State;
     explicit Client(std::shared_ptr<State> state) noexcept;

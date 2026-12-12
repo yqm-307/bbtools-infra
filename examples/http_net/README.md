@@ -4,7 +4,7 @@
 
 主任务结束时，`OnMainTaskDone` 回调对共享 Engine 调用 `Close()`。`Run` 返回后由宿主检查 `Stopped`。出错且仍为 `Closing` 时，宿主调用 `FinalizeNative()` 重试一次，并保留 `Run` 失败的退出结果。参见[宿主关闭契约](../../docs/architecture/native-lifecycle-seam-contract.md#4-关闭与回收)。
 
-示例经 loopback TCP 发出 GET/404/POST 并检查连接复用。服务端通过 `StopAccepting`、`Close(Graceful)` 和 `Close(wait_release=true)` 收口。handler 闭包按值持有请求计数的共享状态，可以安全跨过主任务退栈。
+示例经 loopback TCP 发出 GET/404/POST 并检查连接复用。HTTP Client 与 Server 分别用 `Shutdown(deadline)` 排空各自责任，物理回收由宿主在 `Engine::Run()` 返回后检查。handler 闭包按值持有请求计数的共享状态，可以安全跨过主任务退栈。
 
 依赖 `BBT_INFRA_HTTP_NET=ON`。在本机 loopback 上运行，无需外部服务。
 
@@ -22,7 +22,7 @@ ctest --test-dir build -j1 -R '^example_http_net_consumer$' --output-on-failure 
 
 ```
 new Client -> new Server accepted=1 requests=3 peer_requests=3 GET=200,404 POST=echo reuse=1
-HTTP stopped tasks=0 sessions=0 inflight=0 listener_stopped=1
+HTTP drained tasks=0 sessions=0 inflight=0
 network stopped engine_run_returned=1 phase=Stopped connections=0
 ```
 

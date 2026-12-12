@@ -178,12 +178,12 @@ struct CoRedisPool::State {
      */
     std::optional<Error> close_reason;
     bbt::coroutine::sync::CoSignal graceful_ready;
-    bbt::coroutine::sync::CoWaiter::SPtr release_progress = bbt::coroutine::sync::CoWaiter::Create();
+
     std::function<void(int)> wait_hook;
     std::vector<Slot> slots;
     std::uint64_t generation{0};
 
-    /* 物理额度不随逻辑槽清空。每个数据槽与独立 Sentinel 控制面各有一个额度。 */
+    /* 保存各槽及 Sentinel 控制面的当前 client，供封口时中断建连。 */
     std::vector<std::shared_ptr<CoRedisCli>> data_dials;
     std::shared_ptr<CoRedisCli> control_dial;
 
@@ -221,31 +221,14 @@ struct CoRedisPool::State {
         waiters.clear();
     }
 
-    result<void> TrackDial(
-        std::shared_ptr<CoRedisCli>& entry,
-        const std::shared_ptr<CoRedisCli>& candidate,
-        bbt::coroutine::Deadline deadline)
+    result<void> TrackDial(std::shared_ptr<CoRedisCli>& entry, const std::shared_ptr<CoRedisCli>& candidate)
     {
-        for (;;) {
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (closed) {
-                    return result<void>::err(ClosedError());
-                }
-                if (!entry || entry->Released()) {
-                    entry = candidate;
-                    return result<void>::ok();
-                }
-            }
-            if (std::chrono::steady_clock::now() >= deadline) {
-                return result<void>::err(MakeError(ErrorCode::TimedOut, "redis pool: previous dial still retiring"));
-            }
-            auto waited =
-                bbt::infra::detail::WaitCloseSlice(release_progress, bbt::infra::detail::NextCloseSlice(deadline));
-            if (!waited) {
-                return result<void>::err(std::move(waited.error()));
-            }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (closed) {
+            return result<void>::err(ClosedError());
         }
+        entry = candidate;
+        return result<void>::ok();
     }
 
     void CloseTrackedDials() const
@@ -317,15 +300,8 @@ struct CoRedisPool::State {
         /**
          * 封口后不能新增借用。Immediate 也结束 Graceful 等待，但不等于归零。
          */
-        if (closed && (borrowed == 0 || immediate)) {
+        if (closed && ((borrowed == 0 && !connecting) || immediate)) {
             graceful_ready.Notify();
-        }
-    }
-
-    void NotifyReleaseProgressLocked() noexcept
-    {
-        if (release_progress) {
-            release_progress->Notify();
         }
     }
 
@@ -334,7 +310,6 @@ struct CoRedisPool::State {
         --borrowed;
         if (closed && borrowed == 0) {
             NotifyGracefulReadyLocked();
-            NotifyReleaseProgressLocked();
         }
     }
 
@@ -585,9 +560,7 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
                 }
                 std::lock_guard<std::mutex> lock(state->mutex);
                 state->connecting = false;
-                if (state->closed) {
-                    state->NotifyReleaseProgressLocked();
-                }
+                state->NotifyGracefulReadyLocked();
             }
         } cleanup{state, established};
 
@@ -599,9 +572,7 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
                 state->source,
                 *state->options.sentinel,
                 options,
-                [state, deadline = options.deadline](const auto& control) {
-                    return state->TrackDial(state->control_dial, control, deadline);
-                });
+                [state](const auto& control) { return state->TrackDial(state->control_dial, control); });
             if (!master) {
                 return result<void>::err(std::move(master.error()));
             }
@@ -649,7 +620,7 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
                 return result<void>::err(std::move(created.error()));
             }
             auto client = std::move(created).value();
-            if (auto tracked = state->TrackDial(state->data_dials[index], client, options.deadline); !tracked) {
+            if (auto tracked = state->TrackDial(state->data_dials[index], client); !tracked) {
                 return result<void>::err(std::move(tracked.error()));
             }
             established.push_back(client);
@@ -746,7 +717,6 @@ void CoRedisPool::_CloseConnections() noexcept
              */
             slots.swap(state->slots);
             state->NotifyGracefulReadyLocked();
-            state->NotifyReleaseProgressLocked();
         }
     } catch (...) {
 
@@ -765,15 +735,23 @@ void CoRedisPool::_CloseConnections() noexcept
     }
 }
 
-result<void> CoRedisPool::Close(const CloseOptions& options)
+result<void> CoRedisPool::Close(std::optional<Error> reason)
+{
+    _BeginClose(bbt::infra::detail::SettleCloseError(reason, "redis pool: closed by owner"));
+    _CloseConnections();
+    return result<void>::ok();
+}
+
+result<void> CoRedisPool::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     const auto state = state_;
-    if (const auto valid = bbt::infra::detail::ValidateCloseOptions(options); !valid) {
-        return result<void>::err(valid.error());
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidArgument, "redis pool: Shutdown requires a finite deadline"));
     }
-    const bool waits = options.mode == CloseMode::Graceful || options.wait_release;
-    if (waits && !bbt::coroutine::IsInCoroutineContext()) {
-        return result<void>::err(MakeError(ErrorCode::InvalidContext, "redis pool: Close requires coroutine context"));
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "redis pool: Shutdown requires coroutine context"));
     }
     const auto self = bbt::coroutine::GetLocalCoroutineId();
     {
@@ -782,25 +760,18 @@ result<void> CoRedisPool::Close(const CloseOptions& options)
         /**
          * 自等待拒绝先于任何封口副作用：借出连接/执行命令的协程不能等自己归还。
          */
-        if (waits && state->borrowers.find(self) != state->borrowers.end()) {
+        if (state->borrowers.find(self) != state->borrowers.end()) {
             return result<void>::err(
                 MakeError(ErrorCode::InvalidContext, "redis pool: Close rejected from a borrowed connection"));
         }
     }
-    const auto reason = bbt::infra::detail::SettleCloseError(options.reason, "redis pool: closed by owner");
-    if (options.mode == CloseMode::Immediate) {
-        _BeginClose(reason);
-        _CloseConnections();
-        return bbt::infra::detail::FinishCloseWithRelease(
-            options, [state](bbt::coroutine::Deadline deadline) { return WaitStoppedOn(state, deadline); });
-    }
-    _BeginClose(reason);
+    _BeginClose(bbt::infra::detail::SettleCloseError(reason, "redis pool: closed by owner"));
     using bbt::coroutine::WaitStatus;
     {
         std::unique_lock<std::mutex> lock(state->mutex);
-        if (state->borrowed != 0 && !state->immediate) {
+        if ((state->borrowed != 0 || state->connecting) && !state->immediate) {
             lock.unlock();
-            switch (state->graceful_ready.Wait({options.deadline})) {
+            switch (state->graceful_ready.Wait({deadline})) {
             case WaitStatus::Completed:
             case WaitStatus::TimedOut:
                 break;
@@ -814,7 +785,7 @@ result<void> CoRedisPool::Close(const CloseOptions& options)
             }
             lock.lock();
         }
-        if (state->borrowed != 0) {
+        if (state->borrowed != 0 || state->connecting) {
             if (state->immediate) {
                 return result<void>::err(*state->close_reason);
             }
@@ -829,58 +800,9 @@ result<void> CoRedisPool::Close(const CloseOptions& options)
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         slots.swap(state->slots);
-        state->NotifyReleaseProgressLocked();
     }
     state->CloseTrackedDials();
-    return bbt::infra::detail::FinishCloseWithRelease(
-        options, [state](bbt::coroutine::Deadline deadline) { return WaitStoppedOn(state, deadline); });
-}
-
-bbt_co_async(result<void>) CoRedisPool::_WaitReleased(bbt::coroutine::Deadline deadline)
-{
-    const auto state = state_;
-    bbt_co_return WaitStoppedOn(state, deadline);
-}
-
-result<void> CoRedisPool::WaitStoppedOn(const std::shared_ptr<State>& state, bbt::coroutine::Deadline deadline)
-{
-    if (!bbt::coroutine::IsInCoroutineContext()) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "redis pool: WaitStopped requires coroutine context"));
-    }
-    {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (!state->closed) {
-            return result<void>::err(MakeError(ErrorCode::InvalidArgument, "redis pool: close before WaitStopped"));
-        }
-        if (state->borrowers.count(bbt::coroutine::GetLocalCoroutineId()) != 0) {
-            return result<void>::err(MakeError(ErrorCode::InvalidContext, "redis pool: cannot wait for own borrow"));
-        }
-    }
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->slots.empty() && state->borrowed == 0 && !state->connecting
-                && (!state->control_dial || state->control_dial->Released())
-                && std::all_of(state->data_dials.begin(), state->data_dials.end(), [](const auto& client) {
-                       return !client || client->Released();
-                   })) {
-                return result<void>::ok();
-            }
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return result<void>::err(MakeError(ErrorCode::TimedOut, "redis pool: physical stop deadline expired"));
-        }
-
-        /**
-         * Engine 不向池发布 fd 退役回执；局部进展通知不能替代分片复查。
-         */
-        auto waited =
-            bbt::infra::detail::WaitCloseSlice(state->release_progress, bbt::infra::detail::NextCloseSlice(deadline));
-        if (!waited) {
-            return result<void>::err(waited.error());
-        }
-    }
+    return result<void>::ok();
 }
 
 bool CoRedisPool::IsClosed() const noexcept

@@ -53,6 +53,7 @@ public:
 
 private:
     friend struct DialAccess;
+    friend struct TlsDialHook;
     PhysicalDialResult ConnectPhysical(
         const Address& address,
         const bbt::coroutine::WaitOptions& options,

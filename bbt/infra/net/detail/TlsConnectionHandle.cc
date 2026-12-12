@@ -16,6 +16,7 @@
 
 #include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/detail/DialAccess.hpp>
+#include <bbt/infra/net/detail/TlsDialHook.hpp>
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
 #include <bbt/infra/net/Error.hpp>
@@ -731,8 +732,38 @@ TlsSource::TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options) 
 
 std::error_code DialAccess::PreflightTlsConfiguration(const TlsSource& source) noexcept
 {
+    return TlsDialHook::PreflightConfig(source);
+}
+
+std::error_code TlsDialHook::PreflightConfig(const TlsSource& source) noexcept
+{
     const auto& context = *source.m_context;
     return context.client_configuration_rejected ? std::make_error_code(std::errc::invalid_argument) : context.error;
+}
+
+ConnectionResult TlsDialHook::ConnectWithTransportHook(
+    TlsSource& source,
+    const Address& address,
+    const WaitOptions& options,
+    const std::function<void(const std::shared_ptr<IConnection>&)>& on_transport)
+{
+    if (const auto gate = RequireCoroutineContext())
+        return {gate, {}};
+    if (const auto error = PreflightConfig(source))
+        return {error, {}};
+
+    auto result = source.m_source->Connect(address, options);
+    const auto& [error, connection] = result;
+    if (!error && connection && on_transport) {
+        try {
+            on_transport(connection);
+        } catch (...) {
+            (void)connection->Close();
+            throw;
+        }
+    }
+    const auto& context = *source.m_context;
+    return TlsConnectionHandle::Wrap(std::move(result), context, HandshakeOptions(options, context.handshake_timeout));
 }
 
 bool TlsSource::SupportsTransportHandoff() const noexcept

@@ -13,7 +13,7 @@
 
 #include <bbt/infra/NetError.hpp>
 #include <bbt/infra/detail/CloseWait.hpp>
-#include <bbt/infra/detail/DialAccess.hpp>
+#include <bbt/infra/net/detail/TlsDialHook.hpp>
 #include <bbt/infra/net/TlsSource.hpp>
 #include "detail/RedisDetail.hpp"
 
@@ -434,11 +434,6 @@ struct CoRedisCli::State {
     std::optional<redis_detail::Resp3Reader> resp3;
     PushQueue unleased_pushes;
 
-    /* 未交付的拨号由来源持有额度；交付后通过连接状态观察回收。 */
-    net::PhysicalDialBudget dials;
-
-    std::shared_ptr<net::IConnection> tracked_connection;
-    const bbt::coroutine::sync::CoWaiter::SPtr release_progress = bbt::coroutine::sync::CoWaiter::Create();
     std::optional<Error> close_reason;
     bool closed{false};
     bool busy{false};
@@ -478,11 +473,6 @@ struct CoRedisCli::State {
             }
         }
     };
-
-    bool PhysicalReleasedLocked() const
-    {
-        return dials.Empty() && (!tracked_connection || tracked_connection->IsReleased());
-    }
 
     void CloseConnectionLocked()
     {
@@ -638,49 +628,24 @@ struct CoRedisCli::State {
             }
         }
         Active active{*this};
-        for (;;) {
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (closed) {
-                    bbt_co_return result<void>::err(ClosedError());
-                }
-                if (PhysicalReleasedLocked()) {
-                    tracked_connection.reset();
-                    break;
-                }
+        const auto publish_handshake_transport = [this](const std::shared_ptr<net::IConnection>& transport) noexcept {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                (void)transport->Close();
+            } else {
+                tls_handshake_transport = transport;
             }
-            if (std::chrono::steady_clock::now() >= options.deadline) {
-                bbt_co_return result<void>::err(MakeError(ErrorCode::TimedOut, "redis: previous dial still retiring"));
-            }
-            auto waited = bbt::infra::detail::WaitCloseSlice(
-                release_progress, bbt::infra::detail::NextCloseSlice(options.deadline));
-            if (!waited) {
-                bbt_co_return result<void>::err(std::move(waited.error()));
-            }
-        }
-        auto dial = net::DialAccess::Connect(
-            *source, address, {options.deadline}, dials, [this](const auto& transport) noexcept {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (closed) {
-                    (void)transport->Close();
-                } else {
-                    tls_handshake_transport = transport;
-                }
-            });
-        auto dial_error = dial.error;
-        auto delivered = std::move(dial.connection);
-        auto reservation = std::move(dial.reservation);
+        };
+        auto* tls = dynamic_cast<net::TlsSource*>(source.get());
+        auto [dial_error, delivered] = tls ? net::TlsDialHook::ConnectWithTransportHook(
+                                                 *tls, address, {options.deadline}, publish_handshake_transport)
+                                           : source->Connect(address, {options.deadline});
         std::shared_ptr<net::IConnection> local;
         {
             std::lock_guard<std::mutex> lock(mutex);
 
-            /**
-             * 先发布物理观察句柄，再归还来源交还的额度。
-             */
-            tracked_connection = delivered;
             broken = broken || bool(tls_handshake_transport) || bool(delivered);
             tls_handshake_transport.reset();
-            reservation.Reset();
             if (closed) {
                 if (delivered) {
                     (void)delivered->Close();
@@ -1570,8 +1535,10 @@ result<std::shared_ptr<CoRedisCli>> CoRedisCli::Create(
         net::TlsClientOptions options{name, tls.ca_file, tls.certificate_file, tls.private_key_file};
         options.allow_tls13 = true;
         auto tls_source = std::make_shared<net::TlsSource>(std::move(source), std::move(options));
-        tls_configuration_error = net::DialAccess::PreflightTlsConfiguration(*tls_source);
         source = std::move(tls_source);
+    }
+    if (const auto* tls = dynamic_cast<const net::TlsSource*>(source.get())) {
+        tls_configuration_error = net::TlsDialHook::PreflightConfig(*tls);
     }
     auto state =
         std::make_shared<State>(std::move(source), std::move(address), std::move(handshake), tls_configuration_error);
@@ -1594,7 +1561,6 @@ void CoRedisCli::_CloseConnection(Error reason) noexcept
      */
     state->closed = true;
     state->CloseConnectionLocked();
-    state->release_progress->Notify();
     if (!state->busy) {
         state->ResetStream();
     }
@@ -1731,10 +1697,10 @@ bbt_co_async(result<RespValue>) RedisTransaction::Execute(
         });
 }
 
-result<void> RedisTransaction::Close(const CloseOptions& options)
+result<void> RedisTransaction::Close(std::optional<Error> reason)
 {
     const auto state = state_;
-    return RedisSession::CloseLease(state ? state->lease : nullptr, options, state);
+    return RedisSession::CloseLease(state ? state->lease : nullptr, std::nullopt, reason, state);
 }
 
 RedisSession::State RedisSession::GetState() const noexcept
@@ -1746,24 +1712,27 @@ RedisSession::State RedisSession::GetState() const noexcept
     return lease_->status;
 }
 
-result<void> RedisSession::Close(const CloseOptions& options)
+result<void> RedisSession::Close(std::optional<Error> reason)
 {
-    return CloseLease(lease_, options);
+    return CloseLease(lease_, std::nullopt, reason);
+}
+
+result<void> RedisSession::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+{
+    return CloseLease(lease_, deadline, reason);
 }
 
 result<void> RedisSession::CloseLease(
     std::shared_ptr<Lease> lease,
-    const CloseOptions& options,
+    std::optional<bbt::coroutine::Deadline> deadline,
+    const std::optional<Error>& reason,
     const std::shared_ptr<RedisTransaction::State>& transaction)
 {
-    if (options.wait_release) {
+    if (deadline == bbt::coroutine::Deadline::max()) {
         return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis session: owner handles physical release"));
+            MakeError(ErrorCode::InvalidArgument, "redis session: Shutdown requires a finite deadline"));
     }
-    if (const auto valid = bbt::infra::detail::ValidateCloseOptions(options); !valid) {
-        return result<void>::err(valid.error());
-    }
-    const bool immediate = options.mode == CloseMode::Immediate;
+    const bool immediate = !deadline;
     if (!immediate && !bbt::coroutine::IsInCoroutineContext()) {
         return result<void>::err(ContextError());
     }
@@ -1790,8 +1759,7 @@ result<void> RedisSession::CloseLease(
                 MakeError(ErrorCode::InvalidContext, "redis session: cannot wait for own operation"));
         }
         if (!lease->close_reason) {
-            lease->close_reason =
-                bbt::infra::detail::SettleCloseError(options.reason, "redis session: closed by owner");
+            lease->close_reason = bbt::infra::detail::SettleCloseError(reason, "redis session: closed by owner");
         }
         owner->CloseLease(lock, lease, immediate);
     }
@@ -1799,7 +1767,7 @@ result<void> RedisSession::CloseLease(
         return result<void>::ok();
     }
     using bbt::coroutine::WaitStatus;
-    switch (lease->settled.Wait({options.deadline})) {
+    switch (lease->settled.Wait({*deadline})) {
     case WaitStatus::Completed:
         return result<void>::ok();
     case WaitStatus::TimedOut:
@@ -1884,18 +1852,32 @@ bbt_co_async(result<void>) RedisSubscription::Unsubscribe(const CallOptions& opt
     });
 }
 
-result<void> RedisSubscription::Close(const CloseOptions& options)
+result<void> RedisSubscription::Close(std::optional<Error> reason)
 {
     if (!session_) {
         return result<void>::ok();
     }
-    auto closed = session_->Close(options);
+    auto closed = session_->Close(std::move(reason));
     if (closed) {
         const auto& lease = session_->lease_;
         std::lock_guard<std::mutex> lock(lease->owner->mutex);
         lease->pushes.Clear();
     }
     return closed;
+}
+
+result<void> RedisSubscription::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+{
+    if (!session_) {
+        return RedisSession::CloseLease(nullptr, deadline, reason);
+    }
+    auto drained = session_->Shutdown(deadline, std::move(reason));
+    if (drained) {
+        const auto& lease = session_->lease_;
+        std::lock_guard<std::mutex> lock(lease->owner->mutex);
+        lease->pushes.Clear();
+    }
+    return drained;
 }
 
 bbt_co_async(result<RespValue>) RedisSession::ExecuteChecked(
@@ -2177,12 +2159,9 @@ bbt_co_async(result<HashEntries>) CoRedisCli::HGetAll(std::string_view key, cons
 namespace bbt::infra::redis
 
 {
-result<void> CoRedisCli::Close(const CloseOptions& options)
+result<void> CoRedisCli::Close(std::optional<Error> reason)
 {
-    if (options.mode != CloseMode::Immediate || options.wait_release)
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis client: graceful/release waiting unsupported"));
-    _CloseConnection(bbt::infra::detail::SettleCloseError(options.reason, "redis: client closed by owner"));
+    _CloseConnection(bbt::infra::detail::SettleCloseError(reason, "redis: client closed by owner"));
     return result<void>::ok();
 }
 
@@ -2191,12 +2170,6 @@ result<void> CoRedisCli::Close(const CloseOptions& options)
 // clang-format on
 
 namespace bbt::infra::redis {
-bool CoRedisCli::Released() const noexcept
-{
-    const auto state = state_;
-    std::lock_guard<std::mutex> lock(state->mutex);
-    return !state->busy && state->PhysicalReleasedLocked();
-}
 
 std::optional<Error> CoRedisCli::CloseReason() const noexcept
 {

@@ -1,6 +1,8 @@
 # 关闭控制面（CloseOptions）与 HTTP 请求责任契约
 
-统一公开关闭操作为 `Close(options)`；没有公开 `RequestClose` 或配套 `WaitStopped`。默认 `CloseOptions{}` 为 Immediate、不等待物理回收。稳定取舍见 [ADR 0023](../decisions/0023-single-close.md)。共享 Engine 的主线程宿主归 [宿主契约](native-lifecycle-seam-contract.md)。
+本页保留 [ADR 0023](../decisions/0023-single-close.md) 的旧契约，供尚未迁移的模块使用。默认 `CloseOptions{}` 为 Immediate、不等待物理回收。共享 Engine 的主线程宿主归 [宿主契约](native-lifecycle-seam-contract.md)。
+
+HTTP、RPC 和 Redis 已退出下面表格中的旧关闭控制面：`Close(reason)` 立即封口，不等待；有排空职责的类型另提供有限 `Shutdown(deadline, reason)`，只等逻辑责任结算。RPC 的 `Shutdown` 需要协程消费；Redis 单连接、Pipeline 和 Transaction 不提供 `Shutdown`。网络物理回收由宿主关闭 Engine 并等 `Run()` 返回 `Stopped`。Consul Client 和 MCP HTTP Transport 暂保留 `Close(CloseOptions)`；其 `wait_release` 只等本层与 HTTP 的逻辑责任结算，不再等待 socket 或 listener 回收。
 
 ## 1. 输入与执行域
 
@@ -29,15 +31,10 @@ result<void> Close(const CloseOptions& options = {});
 
 | 对象 | Graceful 等待责任 | 物理回收与支持域 |
 |---|---|---|
-| http::Server | 已授权请求的 handler 返回及回复写终态/明确放弃 | 连接 Released、listener AcceptingStopped、session/callback 退出；Co/native |
-| http::Client / detail Pool | 已借出 Lease 与排队等待者 | 池条目真实退役、Connection Released；Co/native |
-| rpc::CoRpcServer / CoRpcClient | admission、调用、回复写责任 | session/link/retiring lease 真实出账；等待限 Co |
-| redis::CoRedisPool | 借出连接归还与排队获取者 | slots 退役且 borrowed 归零；等待限 Co |
-| redis::CoRedisCli | 不支持 Graceful | 单连接只支持 Immediate、不等待；不支持 wait_release |
 | config::Watcher | 已授权 callback 完成 | 轮询协程退出；wait_release 仅 native 宿主，Co 组合副作用前拒绝 |
-| consul::Client | Graceful 等在途请求发布结果；Immediate 中断专属 HTTP，迟到成功不交付 | 专属 HTTP Client 连接退役；Co/native |
-| MCP HTTP transport | 委托 http::Server | 同 HTTP Server，不关闭 acceptor 背后的共享网络执行域 |
-| net::IAcceptor / net::TcpServer | 提供 Accept、StopAccepting 与 AcceptingStopped；不承载 CloseOptions、执行域状态或协议关闭原因 | 停止接纳并回收未交付责任；不关闭已交付连接；协议服务以 AcceptingStopped 和自身任务状态确认收口 |
+| consul::Client | Graceful 等在途请求发布结果；Immediate 中断专属 HTTP，迟到成功不交付 | 本层及专属 HTTP Client 逻辑结算；Co/native |
+| MCP HTTP transport | 委托 http::Server | 本层及 HTTP Server 逻辑结算；不关闭共享网络执行域 |
+| net::IAcceptor / net::TcpServer | 提供 Accept、StopAccepting 与 AcceptingStopped；不承载 CloseOptions、执行域状态或协议关闭原因 | 停止接纳并回收未交付责任；不关闭已交付连接；AcceptingStopped 仅证明接纳侧收口 |
 | MCP stdio transport | 已接纳请求写终态、输出队列及 writer 当前帧均结算 | reader/writer 退出、sink 卸载、O_NONBLOCK 还原；Co/native |
 | mongo::MongoClient | 不提供独立的 Graceful 阶段 | `Immediate` 封口；`wait_release=true` 等 native finalizer 完成 worker 退出、join、lease 归还；Co/native 等信号，不在 Co worker join |
 | net::Connection / net::IConnection | 无业务排空责任，不支持 Graceful | Immediate 可选 `wait_release`；`IConnection` 的逻辑关闭等待见下表。等待限受管协程，非等待可从任意合法域发起 |
@@ -76,8 +73,8 @@ net 返回 `std::error_code`，协议 adapter 返回 `result<void>`；不强行�
 - inflight 从接纳开始，直到回复写终态或明确放弃才结算；handler 返回本身不减 inflight。放弃时仍存活的任务保留额度到退出。
 - 写失败、断连或 Immediate 令所有未写序号明确失败/放弃并唤醒等待者，不重试、不重排；流源至少保活至写终态或取消，Cancel 恰好一次。
 - 请求数、队列、字节与流时长均有界；完成响应发布入队前校验字节上限，writer 保留防御性校验。
-- Graceful 到期保留连接、响应与任务责任；wait_release 在同一调用内继续等真实释放，不清计数冒充完成。
+- `Shutdown` 到期保留连接、响应与任务责任；组件不把逻辑结算冒充物理回收。
 
 ## 5. 验证与消费
 
-消费者不得拼接「发起关闭 + 等待关闭」。需要物理回收时直接设置 `wait_release=true` 和有限 deadline。非法组合、副作用前域拒绝、自等待、首因、显式升级、超时保留责任与真实物理终态分别验证；并发用例先用屏障证明进入目标阶段。真实 Redis/Mongo/Consul 后端未运行时不可标为 Passed。
+仍承诺本对象物理等待的旧入口使用 `wait_release=true` 和有限 deadline；已迁移的 adapter 由网络宿主确认物理回收。非法组合、副作用前域拒绝、自等待、首因、显式升级、超时保留责任与真实物理终态分别验证；并发用例先用屏障证明进入目标阶段。真实 Redis/Mongo/Consul 后端未运行时不可标为 Passed。

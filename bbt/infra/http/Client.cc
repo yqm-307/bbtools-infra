@@ -9,6 +9,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/Processer.hpp>
+#include <bbt/infra/detail/CloseWait.hpp>
 
 #include <bbt/infra/http/detail/Http11.hpp>
 #include <bbt/infra/http/detail/Pool.hpp>
@@ -703,7 +704,7 @@ void Client::_BeginClose(Error reason) noexcept
         return;
     }
     try {
-        (void)state->pool.Close(bbt::infra::CloseOptions::Immediate(std::move(reason)));
+        state->pool.RequestClose(std::move(reason));
     } catch (...) {
 
         /**
@@ -712,13 +713,10 @@ void Client::_BeginClose(Error reason) noexcept
     }
 }
 
-result<void> Client::Close(const CloseOptions& options)
+result<void> Client::Close(std::optional<Error> reason)
 {
-    const auto state = m_state;
-    if (!state) {
-        return result<void>::err(MakeError(ErrorCode::Closed, "http client: closed"));
-    }
-    return state->pool.Close(options);
+    _BeginClose(bbt::infra::detail::SettleCloseError(reason, "http client: closed by owner"));
+    return result<void>::ok();
 }
 
 bool Client::IsClosed() const noexcept
@@ -733,13 +731,13 @@ std::optional<Error> Client::CloseReason() const noexcept
     return state ? state->pool.CloseReason() : std::nullopt;
 }
 
-result<void> Client::_WaitReleased(bbt::coroutine::Deadline deadline)
+result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     const auto state = m_state;
     if (!state) {
         return result<void>::err(MakeError(ErrorCode::Closed, "http client: closed"));
     }
-    return state->pool.Close(bbt::infra::CloseOptions{bbt::infra::CloseMode::Immediate, true, {}, deadline});
+    return state->pool.Shutdown(deadline, reason);
 }
 
 PoolStats Client::Stats() const noexcept

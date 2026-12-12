@@ -753,12 +753,8 @@ bbt_co_async(result<RedisPipelineResult>) RedisPipeline::Execute(const CallOptio
     });
 }
 
-result<void> RedisPipeline::Close(const CloseOptions& options)
+result<void> RedisPipeline::Close(std::optional<Error>)
 {
-    if (options.mode != CloseMode::Immediate || options.wait_release) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis pipeline: graceful/release waiting unsupported"));
-    }
     if (state_) {
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->sealed = true;

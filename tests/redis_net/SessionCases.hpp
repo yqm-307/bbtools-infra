@@ -136,9 +136,7 @@ void SessionSingleLease()
     CHECK(session.GetState() == SessionState::Executing);
     ExpectCode(host.Call([&] { return bbt_co_await SessionAccess::Ping(session, Until()); }), ErrorCode::Overloaded);
     auto deferred = SessionAccess::Ping(session, Until());
-    ExpectCode(
-        host.Call([&] { return session.Close(bbt::infra::CloseOptions::Graceful(Until(30ms).deadline)); }),
-        ErrorCode::TimedOut);
+    ExpectCode(host.Call([&] { return session.Shutdown(Until(30ms).deadline); }), ErrorCode::TimedOut);
     CHECK(session.GetState() == SessionState::Closing);
     CHECK(!session.Released());
     ExpectCode(host.Call([&] { return bbt_co_await client->Ping(Until()); }), ErrorCode::Overloaded);
@@ -202,17 +200,11 @@ void SessionPoolHandoff()
 
     auto last = host.Call([&] { return bbt_co_await pool->AcquireSession(Until()); });
     CHECK(last);
-    ExpectCode(
-        host.Call([&] { return pool->Close(bbt::infra::CloseOptions::Graceful(Until(30ms).deadline)); }),
-        ErrorCode::TimedOut);
+    ExpectCode(host.Call([&] { return pool->Shutdown(Until(30ms).deadline); }), ErrorCode::TimedOut);
     CHECK(last.value().GetState() == SessionState::Leased);
     ExpectCode(host.Call([&] { return bbt_co_await pool->AcquireSession(Until()); }), ErrorCode::Closed);
     CHECK(last.value().Close());
-    CHECK(host.Call([&] {
-        auto options = bbt::infra::CloseOptions::Graceful(Until().deadline);
-        options.wait_release = true;
-        return pool->Close(options);
-    }));
+    CHECK(host.Call([&] { return pool->Shutdown(Until().deadline); }));
     CHECK(host.engine->Phase() == net::EnginePhase::Running);
     peer.Join();
     host.Finish();
@@ -243,9 +235,7 @@ void SessionRetireAndRepair()
     CHECK(WaitUntil([&] { return active_peer.load() == 1; }));
     auto queued = host.Submit([&] { return bbt_co_await pool->Ping(Until()); });
     CHECK(WaitUntil([&] { return PoolAccess::Queued(*pool) == 1; }));
-    ExpectCode(
-        host.Call([&] { return lease.value().Close(bbt::infra::CloseOptions::Graceful(Until(30ms).deadline)); }),
-        ErrorCode::TimedOut);
+    ExpectCode(host.Call([&] { return lease.value().Shutdown(Until(30ms).deadline); }), ErrorCode::TimedOut);
     CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));
     CHECK(PoolAccess::Queued(*pool) == 1);
     CHECK(host.engine->CountConnections() == 1);
@@ -272,12 +262,7 @@ void SessionRetireAndRepair()
     CheckUnknown(interrupted.error(), "Closed");
     ExpectCode(Get(rejected), ErrorCode::Closed);
     CHECK(replacement.value().GetState() == SessionState::Retired);
-    CHECK(host.Call([&] {
-        auto options = bbt::infra::CloseOptions{};
-        options.wait_release = true;
-        options.deadline = Until().deadline;
-        return pool->Close(options);
-    }));
+    CHECK(host.Call([&] { return pool->Shutdown(Until().deadline); }));
     CHECK(host.engine->Phase() == net::EnginePhase::Running);
     peer.Join();
     host.Finish();

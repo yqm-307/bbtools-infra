@@ -65,18 +65,16 @@ CoRpcClient::~CoRpcClient() noexcept
     detail::SessionOwnerSeal(m_owner, SettleCloseReason(std::nullopt, "rpc client: closed by owner"));
 }
 
-bbt_co_async(result<void>) CoRpcClient::Close(const CloseOptions& options)
+bbt_co_async(result<void>) CoRpcClient::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     const auto owner = m_owner;
-    const auto close_options = options;
-    bbt_co_return detail::SessionOwnerClose(owner, close_options);
+    bbt_co_return detail::SessionOwnerShutdown(owner, deadline, reason);
 }
 
-result<void> CoRpcClient::CloseImmediate(const CloseOptions& options)
+result<void> CoRpcClient::Close(std::optional<Error> reason)
 {
-    auto immediate = CloseOptions::Immediate();
-    immediate.reason = options.reason;
-    return detail::SessionOwnerClose(m_owner, immediate);
+    detail::SessionOwnerSeal(m_owner, SettleCloseReason(reason, "rpc client: closed by owner"));
+    return result<void>::ok();
 }
 
 bool CoRpcClient::IsClosed() const noexcept

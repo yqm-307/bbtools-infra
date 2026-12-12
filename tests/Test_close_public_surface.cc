@@ -34,7 +34,7 @@ template <class T>
 struct HasWaitStopped<T, std::void_t<decltype(std::declval<T&>().WaitStopped(bbt::coroutine::Deadline{}))>>
     : std::true_type {};
 
-template <class T> constexpr bool SingleClose()
+template <class T> constexpr bool LegacyClose()
 {
     static_assert(!HasRequestClose<T>::value, "RequestClose must not be public");
     static_assert(!HasWaitStopped<T>::value, "WaitStopped must not be public");
@@ -42,23 +42,54 @@ template <class T> constexpr bool SingleClose()
     return !std::is_void_v<CloseResult>;
 }
 
-static_assert(SingleClose<bbt::infra::http::Client>());
-static_assert(SingleClose<bbt::infra::http::Server>());
-static_assert(SingleClose<bbt::infra::config::Watcher>());
-static_assert(SingleClose<bbt::infra::mongo::MongoClient>());
-static_assert(SingleClose<bbt::infra::redis::CoRedisCli>());
-static_assert(SingleClose<bbt::infra::redis::CoRedisPool>());
-static_assert(SingleClose<bbt::infra::rpc::CoRpcClient>());
-static_assert(SingleClose<bbt::infra::rpc::CoRpcServer>());
-static_assert(SingleClose<bbt::infra::net::Connection>());
-static_assert(SingleClose<bbt::infra::net::IConnection>());
-static_assert(SingleClose<bbt::infra::net::Engine>());
+template <class T, class = void> struct HasOptionsClose : std::false_type {};
+
+template <class T>
+struct HasOptionsClose<T, std::void_t<decltype(std::declval<T&>().Close(bbt::infra::CloseOptions{}))>>
+    : std::true_type {};
+
+template <class T, class = void> struct HasCloseImmediate : std::false_type {};
+
+template <class T>
+struct HasCloseImmediate<T, std::void_t<decltype(std::declval<T&>().CloseImmediate())>> : std::true_type {};
+
+template <class T, class = void> struct HasShutdown : std::false_type {};
+
+template <class T>
+struct HasShutdown<T, std::void_t<decltype(std::declval<T&>().Shutdown(bbt::coroutine::Deadline{}, std::nullopt))>>
+    : std::true_type {};
+
+template <class T, bool SupportsShutdown> constexpr bool SplitClose()
+{
+    static_assert(!HasOptionsClose<T>::value && !HasCloseImmediate<T>::value);
+    static_assert(!HasRequestClose<T>::value && !HasWaitStopped<T>::value);
+    static_assert(HasShutdown<T>::value == SupportsShutdown);
+    static_assert(std::is_same_v<decltype(std::declval<T&>().Close()), bbt::infra::result<void>>);
+    return std::is_same_v<decltype(std::declval<T&>().Close(std::nullopt)), bbt::infra::result<void>>;
+}
+
+static_assert(SplitClose<bbt::infra::http::Client, true>());
+static_assert(SplitClose<bbt::infra::http::Server, true>());
+static_assert(SplitClose<bbt::infra::rpc::CoRpcClient, true>());
+static_assert(SplitClose<bbt::infra::rpc::CoRpcServer, true>());
+static_assert(SplitClose<bbt::infra::redis::IRedisCli, false>());
+static_assert(SplitClose<bbt::infra::redis::CoRedisCli, false>());
+static_assert(SplitClose<bbt::infra::redis::CoRedisPool, true>());
+static_assert(SplitClose<bbt::infra::redis::RedisSession, true>());
+static_assert(SplitClose<bbt::infra::redis::RedisSubscription, true>());
+static_assert(SplitClose<bbt::infra::redis::RedisPipeline, false>());
+static_assert(SplitClose<bbt::infra::redis::RedisTransaction, false>());
+static_assert(LegacyClose<bbt::infra::config::Watcher>());
+static_assert(LegacyClose<bbt::infra::mongo::MongoClient>());
+static_assert(LegacyClose<bbt::infra::net::Connection>());
+static_assert(LegacyClose<bbt::infra::net::IConnection>());
+static_assert(LegacyClose<bbt::infra::net::Engine>());
 #ifdef BBT_CLOSE_MCP
-static_assert(SingleClose<bbt::infra::mcp::McpHttpTransport>());
-static_assert(SingleClose<bbt::infra::mcp::McpStdioTransport>());
+static_assert(LegacyClose<bbt::infra::mcp::McpHttpTransport>());
+static_assert(LegacyClose<bbt::infra::mcp::McpStdioTransport>());
 #endif
 #ifdef BBT_CLOSE_CONSUL
-static_assert(SingleClose<bbt::infra::consul::Client>());
+static_assert(LegacyClose<bbt::infra::consul::Client>());
 #endif
 // clang-format off
 }

@@ -35,12 +35,12 @@ LoadValue(redis::IRedisCli& client, std::string_view key, const CallOptions& opt
 
 - `Execute(args, options) -> result<RespValue>`：原始命令，参数二进制安全；Redis 错误回复作为 `RespValue` 的 Error 值返回，连接继续可用。
 - 类型化数据族（List、Set、Sorted Set、Bitmap、HyperLogLog、单流 Stream 读写与 XACK、SCAN 族、Script、Function）按命令映射合法 RESP2/RESP3 回复。例如 `SMEMBERS` 接受 Set，`ZSCORE` 接受 Double，`ZRANGE WITHSCORES` 接受成员与分数成对的数组，`XREAD`/`XREADGROUP` 接受单流 Map。类型化投影忽略回复及其元素的 Attribute 元数据，返回 `RespValue` 的成功回复保留 Attribute。顶层 Redis 错误映射为 `RemoteError`。
-- `BeginPipeline`（返回 `RedisPipeline`）在消费惰性 `Execute` 时封口并取走整批，写前检查和编码，再一次写出并按序读取回复。每项的 `Reply`、`Error`、`Writing`、`Unknown` 或 `NotStarted` 及 `transferred_bytes` 按本项编码范围结算。整体 `terminal_error` 记录批次累计字节数。Pipeline 的 `Close` 仅支持非等待 Immediate，丢弃尚未接纳的批次，已接纳操作由 Session 结算。
+- `BeginPipeline`（返回 `RedisPipeline`）在消费惰性 `Execute` 时封口并取走整批，写前检查和编码，再一次写出并按序读取回复。每项的 `Reply`、`Error`、`Writing`、`Unknown` 或 `NotStarted` 及 `transferred_bytes` 按本项编码范围结算。整体 `terminal_error` 记录批次累计字节数。Pipeline 的 `Close` 不等待，丢弃尚未接纳的批次，已接纳操作由 Session 结算。
 - `BeginTransaction`（经 `RedisTransaction`）：WATCH/MULTI/EXEC/DISCARD 期间独占该 Session；未完成的 WATCH/MULTI 在归还前退役连接。
 - `NextPush`：RESP3 下读取 Push，单读者、无后台线程；Push 队列上限 64 帧、32 MiB（账面值），溢出退役连接。
 - `Subscribe(topics)`（仅 RESP3，`&&` 转移 Session）：返回 `RedisSubscription`，提供 `NextPush`、`Execute` 与 `Unsubscribe`；`Unsubscribe` 等全部确认后才结算 Session，未确认清理的关闭退役连接，不自动重订阅。
 
-`Released()` 只表示逻辑结算，不是物理回收证据，与[关闭与宿主收尾](#关闭与宿主收尾)一致。
+Session 的 `Released()` 只表示逻辑结算，不是物理回收证据；单连接 `CoRedisCli` 不提供 `Released()`。
 
 普通一问一答入口在写前以 `InvalidArgument` 拒绝可能破坏请求与回复对应关系的命令，包括 `MONITOR`、`CLIENT REPLY`、订阅控制、复制流及切换 RESP 版本的 `HELLO`。Pipeline 中任一命令触发该限制时，整批零写入。订阅控制由专用订阅入口负责。
 
@@ -75,7 +75,7 @@ hiredis 用于 RESP2 reader 和命令编码；锁定版本不能正确解析 RES
 
 ## 调用语义
 
-`Create(source, address)` 只装配，不拨号；空 `ISource`、无效地址或 Unix 地址返回 InvalidArgument。单连接和池都由宿主注入 `std::shared_ptr<net::ISource>`；TCP 装配使用 `net::TcpClient`，其 Engine 由宿主以 `RuntimeProgress::Independent` 启动且不得带 RawHandler。Redis 通过角色交付的 `IConnection` 读写、关闭并观察物理回收，不接管宿主 handler。地址由 `net::Address::Ip` 注入，接受数值 IPv4/IPv6，不执行 DNS。参见 [TCP 连接角色层](../architecture/tcp-role-layer.md)。
+`Create(source, address)` 只装配，不拨号；空 `ISource`、无效地址或 Unix 地址返回 InvalidArgument。单连接和池都由宿主注入 `std::shared_ptr<net::ISource>`；TCP 装配使用 `net::TcpClient`，其 Engine 由宿主以 `RuntimeProgress::Independent` 启动且不得带 RawHandler。Redis 通过角色交付的 `IConnection` 读写并请求关闭，不接管宿主 handler。地址由 `net::Address::Ip` 注入，接受数值 IPv4/IPv6，不执行 DNS。参见 [TCP 连接角色层](../architecture/tcp-role-layer.md)。
 
 `Create(source, address, RedisHandshake)` 可配置 Redis 握手。`password` 为空时不发 AUTH；`username` 为空时用单参数 AUTH。`database` 为 -1 时不发 SELECT，其他合法值为 0..`kMaxDatabase`（1000000）。每次物理建连后按 AUTH、`HELLO 3`（仅 `protocol=Resp3`）、SELECT 顺序进行，共用同一绝对 deadline；AUTH 和 SELECT 要求 `+OK`，`HELLO 3` 要求包含整数 `proto=3` 的 map，不回退 RESP2。任一步失败均不发布可用连接，服务端握手拒绝不回显原文。并发 `Close` 胜出时 `Connect` 不返回成功。
 
@@ -131,22 +131,22 @@ PEXPIRE 只接受 0/1，PTTL、INCR 族与 HSET 只接受整数，握手 AUTH/SE
 
 ## 池（CoRedisPool）
 
-`CoRedisPool::Create(source, address, {connections, max_waiters, handshake})` 只装配；`connections` 是固定数据槽数，须大于零；`max_waiters=0` 时无空槽即拒绝排队。显式 `Connect` 把所有目标槽建好后才发布，部分失败关闭本次新建客户端；并发 `Connect` 返回 Overloaded，无坏槽且未配置 Sentinel 时重复调用幂等。每个数据槽（含修复、重建）使用 `PoolOptions::handshake`。同一槽的新拨号须等前一次未交付拨号或旧 fd 物理回收，且沿用 `Connect` 的绝对 deadline。`PoolOptions` 保持聚合类型，支持 `{}`、`{connections}`、`{connections, max_waiters}` 及默认构造后赋值。
+`CoRedisPool::Create(source, address, {connections, max_waiters, handshake})` 只装配；`connections` 是固定数据槽数，须大于零；`max_waiters=0` 时无空槽即拒绝排队。显式 `Connect` 把所有目标槽建好后才发布，部分失败关闭本次新建客户端；并发 `Connect` 返回 Overloaded，无坏槽且未配置 Sentinel 时重复调用幂等。每个数据槽（含修复、重建）使用 `PoolOptions::handshake`。同一槽的新拨号不等旧 fd 物理回收，并沿用 `Connect` 的绝对 deadline。`PoolOptions` 保持聚合类型，支持 `{}`、`{connections}`、`{connections, max_waiters}` 及默认构造后赋值。
 
 每个命令（与单连接同签名，含 SET 选项重载、Expire/Ttl、INCR 族与 Hash 全部命令）内部借一条连接执行后 RAII 归还，业务无需手动 Acquire；借与命令执行共用同一绝对 deadline。池满时有界 FIFO 排队：归还方锁内 handoff 连接并 Notify 队首等待者；超时、协程取消与 Close 分别可区分（TimedOut/Cancelled/Closed），等待者不遗失；离场时已收到的 handoff 连接转交回池。
 
 命令退出后按单连接实际流状态判断：传输/协议等破坏流的失败关闭该连接并退役归属 slot，坏流不回池；完整 RemoteError、参数错误及零接纳且流仍健康的失败正常归还；slot 由显式 `Connect` 重建（只建坏 slot），无自动重发命令或后台重连。`Close` 并发安全幂等不可重开：立即逻辑封口、唤醒全部等待者并关闭持有 client，不关 source 背后的共享网络执行域，不假装物理排空；in-flight 命令按单连接语义保留 OutcomeUnknown。
 
-Sentinel（[ADR 0029](../decisions/0029-redis-sentinel-topology.md)）：`PoolOptions::sentinel` 配置按顺序尝试的地址列表、master 名和独立握手配置。每次显式 `Connect` 先经 `SENTINEL get-master-addr-by-name` 重新发现数据地址；master 变化时关闭所有旧槽（含在借槽），重建完整后才发布新 generation。控制 client 不参与借用，最多单独占用一个物理额度。数据与控制面需要不同 TLS 身份或一侧为明文时，注入普通 TCP source，分别设置各自的 `RedisHandshake::tls`。不后台监听、自动重连或重放命令。
+Sentinel（[ADR 0029](../decisions/0029-redis-sentinel-topology.md)）：`PoolOptions::sentinel` 配置按顺序尝试的地址列表、master 名和独立握手配置。每次显式 `Connect` 先经 `SENTINEL get-master-addr-by-name` 重新发现数据地址；master 变化时关闭所有旧槽（含在借槽），重建完整后才发布新 generation。控制 client 不参与借用，有独立于数据槽的控制连接。数据与控制面需要不同 TLS 身份或一侧为明文时，注入普通 TCP source，分别设置各自的 `RedisHandshake::tls`。不后台监听、自动重连或重放命令。
 
 ## 关闭与宿主收尾
 
-- 唯一关闭签名是接口的 `result<void> Close(const CloseOptions& options = {})`（单连接与池同签名，没有 `Close(Immediate)`/`Close(wait_release=true)` 形式的重载）。池：`Immediate` 封口、唤醒排队者并同步请求关闭池内全部连接（`_CloseConnections` 交换 `slots`，含在借 slot 的 client），但不 join 在途命令、不假称物理回归；`Graceful` 封口并拒绝排队者，等已借出连接全部归还后才关闭持有连接，到期只返回 `TimedOut` 并保留借出责任，不自动升级；后续或并发 Graceful 使用各自新的有限绝对期限继续等待，不覆盖首因；`wait_release=true` 在同一调用内以同一绝对期限继续等池槽与池自有 client 真实 `Released()`。
-- 单连接 `CoRedisCli` 消费同一 `CloseOptions`，但只支持 `Immediate` 且不支持 `wait_release`：`Graceful`/`wait_release` 在副作用前返回 `InvalidArgument`。`Close()` 无参等价 `CloseOptions{}`（Immediate）；`_CloseConnection` 只做逻辑封口并请求已发布连接关闭，返回不证明 fd、在途拨号或命令任务已回收，物理事实仍由 `Released()` 与宿主排空证明。
-- 借出连接的协程内调用 `Close`（Graceful 或 wait_release=true）是自等待，在副作用前返回 `InvalidContext`；首因固定，`Graceful → Immediate` 升级由任一次 Immediate（同一 `Close(CloseOptions)` 入口）触发。
-- `IsClosed` 在池与单连接上都只表示逻辑封口；任何 `Close` 返回都不替代物理回收证据。
+- `Close(reason)` 立即封口：池唤醒排队者并请求关闭持有的连接；单连接请求关闭连接，不等待命令、拨号或 fd 回收。
+- 池、Session 和 Subscription 另提供 `Shutdown(deadline, reason)`，要求受管协程与有限绝对期限，只等待逻辑责任结算。池等待已借出连接归还；到期只返回 `TimedOut`，不自动升级。单连接、Pipeline 和 Transaction 不提供 `Shutdown`。
+- 持有池借用责任的协程不得对池自等待，副作用前返回 `InvalidContext`；显式 `Close` 可打断优雅排空，首因固定。
+- `IsClosed` 只表示逻辑封口；物理回收由宿主关闭 Engine、等待 `Run()` 返回且状态为 `Stopped` 后确认。
 
-单连接和池均要求来源实现 `IPhysicalDialSource`，不支持时在拨号前返回映射后的 `operation_not_supported`。未交付的失败拨号由 net owner 持有预留至实际回收；交付后 Redis 先记下 `IConnection`，再归还预留，并通过 `IsReleased()` 确认回收。同一额度不会因逻辑关闭提前复用。关闭可中断已拿到 TCP transport 的 TLS 握手；尚未交付的 TCP 拨号可能继续到原 deadline 或 owner 完成，迟到连接由封口检查关闭。库没有后台 owner 协程；宿主须登记并排空所有 API 任务。
+单连接和池通过 `ISource::Connect` 拨号，不要求来源提供物理回收凭据。由 Redis 发起的 TLS 握手在拿到 TCP transport 后可被 `Close` 中断；尚未交付的 TCP 拨号可能继续到原 deadline 或底层完成，迟到连接由封口检查关闭。物理回收由宿主 Engine 收口；库没有后台 owner 协程，宿主须登记并排空所有 API 任务。
 
 最终收尾由普通 native 宿主执行：停止接纳业务、Close 所有 client、整体 Engine Close(Immediate)、等待 Run 返回并 join，确认 Phase 是 Stopped 及检查错误；运行时继续推进直至全部登记任务完成、任务捕获与 client 释放，随后核对 fd/driver/未交付拨号等资源。Run 返回但仍 Closing 不构成排空；CountConnections==0 和 IsClosed 也不能单独证明完成。没有 coroutine Stop/restart。示例在所有局部业务资源收口后以 `_Exit` 结束进程寿命 runtime，不验证全局静态析构；测试统一复用 `tests/net/ProcessRuntimeTestMain.hpp` 的退出边界。
 

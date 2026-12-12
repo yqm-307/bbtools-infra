@@ -9,7 +9,7 @@
 #include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/infra/CloseOptions.hpp>
+
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/redis/RedisTypes.hpp>
@@ -39,7 +39,7 @@ public:
     /**
      * Abandoning server-side transaction state retires the Session's connection.
      */
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
 
 private:
     friend class CoRedisCli;

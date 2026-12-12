@@ -59,9 +59,9 @@ private:
 };
 
 /**
- * 透明代理来源：只转发，物理能力与结果原样透传，不改变任何 adapter 语义。
+ * 在 TLS 建连完成后包装业务句柄，只实现 ISource。
  */
-class ProxySource final : public net::ISource, public net::IPhysicalDialSource {
+class ProxySource final : public net::ISource {
 public:
     explicit ProxySource(std::shared_ptr<net::ISource> source) :
         m_source(std::move(source))
@@ -70,31 +70,13 @@ public:
 
     net::ConnectionResult Connect(const net::Address& address, const bbt::coroutine::WaitOptions& options) override
     {
-        return m_source->Connect(address, options);
-    }
-
-    bool SupportsTransportHandoff() const noexcept override
-    {
-        const auto* physical = dynamic_cast<const net::IPhysicalDialSource*>(m_source.get());
-        return physical && physical->SupportsTransportHandoff();
-    }
-
-    net::PhysicalDialResult ConnectPhysical(
-        const net::Address& address,
-        const bbt::coroutine::WaitOptions& options,
-        net::PhysicalDialReservation reservation) override
-    {
-        auto* physical = dynamic_cast<net::IPhysicalDialSource*>(m_source.get());
-        if (!physical) {
-            return {std::make_error_code(std::errc::operation_not_supported), {}, {}, {}};
+        auto [error, connection] = m_source->Connect(address, options);
+        if (error) {
+            return {error, {}};
         }
-        auto forwarded_options = options;
-        auto result = physical->ConnectPhysical(address, forwarded_options, std::move(reservation));
-        ++physical_calls;
-        auto forwarded = std::make_shared<ForwardedConnection>(std::move(result.connection));
+        auto forwarded = std::make_shared<ForwardedConnection>(std::move(connection));
         last_connection = forwarded;
-        result.connection = std::move(forwarded);
-        return result;
+        return {std::error_code{}, std::move(forwarded)};
     }
 
     bool IsRunning() const noexcept override { return m_source->IsRunning(); }
@@ -103,7 +85,6 @@ public:
 
     net::RoleDomain GetDomain() const noexcept override { return m_source->GetDomain(); }
 
-    std::atomic<unsigned> physical_calls{0};
     std::weak_ptr<net::IConnection> last_connection;
 
 private:
@@ -161,9 +142,7 @@ int main()
         Certificate identity;
         Host host;
 
-        /* 成功路径同样经过透明代理包装：TLS 能力经代理透传，结果按能力交付。 */
-        auto proxy = std::make_shared<ProxySource>(host.client);
-        std::shared_ptr<net::ISource> source = std::make_shared<net::TlsSource>(proxy, identity.Client());
+        auto proxy = std::make_shared<ProxySource>(std::make_shared<net::TlsSource>(host.client, identity.Client()));
         std::shared_ptr<net::IAcceptor> acceptor = std::make_shared<net::TlsAcceptor>(host.server, identity.Server());
         auto server = http::Server::Create(acceptor, [](auto, http::IncomingRequest request) {
             return bbt::infra::result<http::Response>::ok({200, {}, request.target});
@@ -173,7 +152,7 @@ int main()
         CheckHandshakePeer(host.Address(), identity, true);
         http::ClientOptions options;
         options.base_url = "http://127.0.0.1:" + std::to_string(host.Address().Port());
-        auto client = http::Client::Create(source, options);
+        auto client = http::Client::Create(proxy, options);
         TLS_CHECK(client);
         auto response = Take(StartCo([&] {
             bbt::infra::CallOptions call;
@@ -181,15 +160,15 @@ int main()
             return bbt_co_await client.value()->Get("/tls", {}, call);
         }));
         TLS_CHECK(response && response.value().status_code == 200 && response.value().body == "/tls");
-        TLS_CHECK(proxy->physical_calls.load() >= 1);
+
         auto business_connection = proxy->last_connection.lock();
         TLS_CHECK(business_connection);
         TLS_CHECK(!std::dynamic_pointer_cast<net::TcpConnectionHandle>(business_connection));
         auto forwarded = std::dynamic_pointer_cast<ForwardedConnection>(business_connection);
         TLS_CHECK(forwarded && forwarded->read_calls.load() > 0);
-        TLS_CHECK(client.value()->Close(bbt::infra::CloseOptions::Immediate()));
+        TLS_CHECK(client.value()->Close());
         TLS_CHECK(forwarded->close_calls.load() > 0);
         std::cout << "tls proxy business connection=forwarded read=1 close=1 transport=preserved\n";
-        TLS_CHECK(server.value()->Close(bbt::infra::CloseOptions::Immediate()));
+        TLS_CHECK(server.value()->Close());
     });
 }
