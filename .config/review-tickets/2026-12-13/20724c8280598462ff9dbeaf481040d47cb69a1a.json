@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "commit": "20724c8280598462ff9dbeaf481040d47cb69a1a",
+  "base": "f3c3179d0e2a031d353c8178e0bd3c0710554bdb",
+  "result": "pass",
+  "reviewer": "reviewer（独立只读）：deleg_a18d3d24、deleg_1c88098f",
+  "summary": "PR #191 首轮 CI 的 CoAccept 物理回收测试失败在本地复现。将 fd 观察移到 native 测试线程，保持 socket 身份、期限及 Engine 停机前的断言，无生产代码改动；独立复审和注释格式复核均通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "通过独立复审确认测试判别力、future 同步与 socket 记录寿命。主会话实测原失败用例修后 150/150、相关回归 16/16、非 live/perf 全量 525/525（含 MCP Schema）。审查员未运行构建或测试；最后一次增量只改注释排版。",
+      "evidence": {
+        "reviewer": "deleg_a18d3d24：单文件修复 PASS；deleg_1c88098f：提交钩子要求的注释排版增量 PASS。",
+        "scope": "f3c3179d0e2a031d353c8178e0bd3c0710554bdb..20724c8280598462ff9dbeaf481040d47cb69a1a；快照 dc5e7ac078dac07e0fbb6544b66e46b9d7599305 和 21db26831627e57c6be62c0cd9e78cc792139833；最终 tree 4c3175cd304816e5b714025c799101ea936de4f4。此前阶段 3 全量审查记录见 a33fac54b0aee0ba7d7850f8e26df6af19f543fd 的票据。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {"rule_id":"R-604","priority":"P3","path":"tests/net/detail/Test_net_buffer_oom.cc","line":549,"summary":"本例验证原 fd 回收；owner 回收标记和计数归零由独立 reclaim 用例覆盖。"},
+      {"rule_id":"R-409","priority":"P3","path":"tests/net/detail/Test_net_buffer_oom.cc","line":132,"summary":"native 线程的测试 WaitUntil 仍沿用既有 yield 自旋，不改变生产调度。"}
+    ]
+  }
+}
