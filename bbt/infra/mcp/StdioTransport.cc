@@ -37,8 +37,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -729,8 +730,14 @@ struct McpStdioTransport::Impl {
                 const bool mask_ok = ::pthread_sigmask(SIG_BLOCK, &block, &old) == 0;
                 const ssize_t n = ::syscall(SYS_write, m_out_fd, frame.data() + offset, frame.size() - offset);
                 const int write_errno = (n < 0) ? errno : 0;
-                if (mask_ok)
+                if (mask_ok) {
+                    if (write_errno == EPIPE && ::sigismember(&old, SIGPIPE) == 0) {
+                        timespec zero{};
+                        while (::sigtimedwait(&block, nullptr, &zero) < 0 && errno == EINTR) {
+                        }
+                    }
                     ::pthread_sigmask(SIG_SETMASK, &old, nullptr);
+                }
                 if (n > 0) {
                     offset += static_cast<std::size_t>(n);
                     if (offset >= frame.size()) {

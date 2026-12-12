@@ -660,9 +660,14 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
 
     class DialEntryGuard {
     public:
-        DialEntryGuard(std::shared_ptr<State> state, Entry* entry, net::PhysicalDialReservation& reservation) noexcept :
+        DialEntryGuard(
+            std::shared_ptr<State> state,
+            Entry* entry,
+            std::shared_ptr<net::IConnection>& connection,
+            net::PhysicalDialReservation& reservation) noexcept :
             m_state(std::move(state)),
             m_entry(entry),
+            m_connection(connection),
             m_reservation(reservation)
         {
         }
@@ -677,9 +682,15 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
             if (!m_active) {
                 return;
             }
-            m_reservation.Reset();
             std::lock_guard<std::mutex> lock(m_state->mutex);
-            m_entry->phase = Entry::Phase::Retiring;
+            if (m_connection) {
+                m_entry->connection = std::move(m_connection);
+                m_reservation.Reset();
+                m_state->RetireLocked(*m_entry);
+            } else {
+                m_reservation.Reset();
+                m_entry->phase = Entry::Phase::Retiring;
+            }
             m_state->SweepLocked();
             m_state->NotifyLocked();
         }
@@ -687,11 +698,12 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
     private:
         std::shared_ptr<State> m_state;
         Entry* m_entry{nullptr};
+        std::shared_ptr<net::IConnection>& m_connection;
         net::PhysicalDialReservation& m_reservation;
         bool m_active{true};
     };
 
-    DialEntryGuard dial_guard(state, dial_entry, reservation);
+    DialEntryGuard dial_guard(state, dial_entry, connection, reservation);
     if (!error) {
         auto dial = net::DialAccess::Connect(
             *state->source,

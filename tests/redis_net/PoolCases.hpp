@@ -104,8 +104,12 @@ void PoolStages()
         held1 = std::move(held2);
         auto* self = &held1;
         held1 = std::move(*self);
+        CHECK(held1.client != nullptr);
         auto b3 = host.Call([&] { return bbt_co_await PoolAccess::Take(*pool, Until()); });
         CHECK(b3);
+        CHECK(held1.client != b3.value().client);
+        auto b4 = host.Call([&] { return bbt_co_await PoolAccess::Take(*pool, Until(50ms)); });
+        ExpectCode(b4, ErrorCode::TimedOut);
     }
     CHECK(host.Call([&] { return bbt_co_await pool->Ping(Until()); }));
     (void)pool->Close();

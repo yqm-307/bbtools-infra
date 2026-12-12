@@ -183,6 +183,8 @@ struct McpServer::Impl {
      */
     class Admission {
     public:
+        Admission() noexcept = default;
+
         explicit Admission(Impl& server) noexcept :
             m_server(&server)
         {
@@ -194,8 +196,10 @@ struct McpServer::Impl {
         Admission& operator=(Admission&&) = delete;
         ~Admission();
 
+        void Activate(Impl& server) noexcept { m_server = &server; }
+
     private:
-        Impl* m_server;
+        Impl* m_server = nullptr;
     };
 
     result<void> Admit();

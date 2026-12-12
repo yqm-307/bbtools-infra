@@ -1668,8 +1668,11 @@ result<DispatchOutcome> McpServer::Impl::HandleSubscriptionsListen(McpSession& s
 
     std::size_t token = 0;
 
-    /* entry 声明于锁外：若 emplace 抛异常，先释放 m_mutex 再析构 Admission，避免重入死锁。 */
-    std::unique_ptr<SubscriptionEntry> entry;
+    /**
+     * 锁外预分配且持有未激活的 Admission，emplace 成功后才 noexcept 激活，杜绝异常展开重入自锁。
+     */
+    auto entry = std::make_unique<SubscriptionEntry>(
+        SubscriptionEntry{request.id, &session, false, false, false, accepted.resource_uris, false, Admission{}});
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_started)
@@ -1692,11 +1695,11 @@ result<DispatchOutcome> McpServer::Impl::HandleSubscriptionsListen(McpSession& s
         if (m_inflight > m_options.max_inflight_requests)
             return result<DispatchOutcome>::err(
                 MakeCoreError(ErrorCode::Overloaded, "mcp.server.overloaded", "max in-flight requests reached"));
-        entry = std::make_unique<SubscriptionEntry>(SubscriptionEntry{
-            request.id, &session, false, false, false, accepted.resource_uris, false, Admission(*this)});
-        ++m_inflight;
         token = m_next_subscription_token++;
-        m_subscriptions.emplace(token, std::move(entry));
+        auto [it, inserted] = m_subscriptions.emplace(token, std::move(entry));
+        (void)inserted;
+        ++m_inflight;
+        it->second->admission.Activate(*this);
     }
 
     /**
