@@ -1212,7 +1212,7 @@ public:
         return {data.size(), {}};
     }
 
-    std::error_code Close(const net::ConnectionCloseOptions& = {}, std::error_code = {}) override { return {}; }
+    std::error_code Close(std::error_code = {}) override { return {}; }
 
     net::ConnectionStatus Status() const override { return {}; }
 };

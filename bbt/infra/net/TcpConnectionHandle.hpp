@@ -1,5 +1,4 @@
 #pragma once
-#include <bbt/infra/CloseOptions.hpp>
 
 /**
  * @file TcpConnectionHandle.hpp
@@ -37,7 +36,7 @@ public:
     explicit TcpConnectionHandle(std::shared_ptr<Connection> connection) noexcept;
 
     /**
-     * @brief 析构不隐式 Close(Immediate)，也不等物理回收。
+     * @brief 析构不隐式 Close()，也不等物理回收。
      */
     ~TcpConnectionHandle() override = default;
 
@@ -80,9 +79,9 @@ public:
         const bbt::coroutine::WaitOptions& options = {}) override;
 
     /**
-     * @brief 按选项发起封口或只观察逻辑终态。
+     * @brief 立即发起逻辑关闭，固定首个原因，不等待物理回收。
      */
-    std::error_code Close(const ConnectionCloseOptions& options = {}, std::error_code reason = {}) override;
+    std::error_code Close(std::error_code reason = {}) override;
 
     /**
      * @brief 返回状态投影副本；契约见 IConnection::Status。

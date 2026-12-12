@@ -33,7 +33,6 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
-#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/net/LoadBalancing.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
@@ -451,10 +450,6 @@ void Reactor::AdoptFdOnOwner(
 
     if (op) {
 
-        /**
-         * 即使协程放弃领取，预留也跟随已接管 socket 的实体直到真实关闭。
-         */
-        connection->AdoptDialReservation(std::move(op->m_dialReservation));
         op->AuthorizeDelivery();
         InvokePreAuthBarrier();
         if (m_impl->IsSealed()) {
@@ -683,7 +678,6 @@ void Reactor::DeliverConnectOnOwner(FdHandle fd, const std::shared_ptr<ConnectOp
 
 void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::error_code error)
 {
-    op->m_dialReservation.Reset();
     auto handler = m_impl->Handler();
     if (handler) {
 
@@ -953,8 +947,7 @@ void Reactor::StopAcceptingOnOwner()
     /**
      * 保留不可变地址元数据，避免与启动控制线程读取地址快照并发擦除；
      * 物理 fd 已关闭，最终解绑后由 FinalizeControl 释放对象。
-     * 物理关闭确认后才置位：AcceptingStopped()==true 等价于本代 listener 全部
-     * 真实关闭（并行路径：控制域同代解绑收口亦调用 MarkAcceptStopDone）。
+     * 关闭后发布内部完成标记，防止控制域重复提交停监听。
      */
     m_impl->MarkAcceptStopDone();
 }
@@ -982,7 +975,6 @@ std::error_code Reactor::FinalizeControl()
         op.m_timer.reset();
         op.m_descriptor.reset();
         (void)op.m_delivery_fd.Close();
-        op.m_dialReservation.Reset();
         op.Seal(true);
     }
     // 同步解绑后由控制域独占收口。每条连接实际关闭后才移除登记。

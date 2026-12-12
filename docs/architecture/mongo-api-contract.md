@@ -116,7 +116,8 @@ public:
     result<std::shared_ptr<Database>> GetDatabase(std::string name);
     bbt_co_async(result<std::shared_ptr<Session>>) StartSession(const SessionOptions& options, const CallOptions& call);
     bbt_co_async(result<std::shared_ptr<ChangeStream>>) Watch(const ChangeStreamOptions& options, const CallOptions& call);
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
     bool IsClosed() const noexcept;
     std::optional<Error> CloseReason() const noexcept;
 };
@@ -291,7 +292,7 @@ public:
     bbt_co_async(result<std::optional<Document>>) Next(
         const CursorOptions& options,
         const CallOptions& call);
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
     bool IsClosed() const noexcept;
 };
 ```
@@ -417,7 +418,7 @@ public:
         const CallOptions& call);
     bbt_co_async(result<CommitResult>) CommitTransaction(const CallOptions& call);
     bbt_co_async(result<void>) AbortTransaction(const CallOptions& call);
-    result<void> Close(const CloseOptions& options = {});
+    result<void> Close(std::optional<Error> reason = std::nullopt);
 };
 ```
 

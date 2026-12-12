@@ -2131,7 +2131,7 @@ static void WriteTerminalNoAlloc()
      */
     CHECK(!connection->AsyncWrite("inflight"));
     g_fail_alloc = true;
-    const auto close_error = connection->Close({}, std::make_error_code(std::errc::operation_canceled));
+    const auto close_error = connection->Close(std::make_error_code(std::errc::operation_canceled));
     g_fail_alloc = false;
     CHECK(!close_error);
     CHECK(WaitUntil([&] { return handler->closed.load() == 1; }, 3000ms));
@@ -2785,7 +2785,7 @@ static void CoWouldBlockClosedRace()
      * 空 ring WouldBlock 与 Add 之间发布终态：夹具无 owner，
      * Close 的真实收口路径本地发布闭环。
      */
-    (void)connection->Close({}, std::make_error_code(std::errc::operation_canceled));
+    (void)connection->Close(std::make_error_code(std::errc::operation_canceled));
     closed.store(true);
     Get(task);
     hooks->Arm(HookPoint::BeforeDataWaiter, {}, false);
@@ -4436,8 +4436,8 @@ static void RequestCloseWriteErrorIntent()
         const auto reason = std::make_error_code(std::errc::operation_canceled);
         CHECK(!connection->AsyncWrite("pending"));
         CHECK(connection->WriteAcceptance() == AcceptanceState::Open);
-        CHECK(!connection->Close({}, reason));
-        CHECK(!connection->Close({}, std::make_error_code(std::errc::permission_denied)));
+        CHECK(!connection->Close(reason));
+        CHECK(!connection->Close(std::make_error_code(std::errc::permission_denied)));
         CHECK(connection->CloseReason() == reason);
         CHECK(connection->WriteAcceptance() == AcceptanceState::Closed);
         CHECK(connection->AsyncWrite("new") == make_error_code(NetErrc::Closed));
@@ -4445,14 +4445,14 @@ static void RequestCloseWriteErrorIntent()
         /* 默认 reason 也是固定值：先空后非空，空原因不被覆盖。 */
         auto default_reason = ConnectionTestAccess::Make(1003, 64, 64, 4, nullptr);
         CHECK(!default_reason->Close({}));
-        CHECK(!default_reason->Close({}, reason));
+        CHECK(!default_reason->Close(reason));
         CHECK(!default_reason->CloseReason());
         CHECK(default_reason->Closed());
 
         /**
          * 请求即逻辑终态：CloseRequested 后幂等，重复请求不复活不降级。
          */
-        CHECK(!default_reason->Close({}, std::make_error_code(std::errc::io_error)));
+        CHECK(!default_reason->Close(std::make_error_code(std::errc::io_error)));
         CHECK(default_reason->Closed());
     }
 
@@ -4524,7 +4524,7 @@ static void SealedWriteErrorReadPublication()
     StartRuntime(1);
 
     /*
-     * 写侧终态不等于读终态已发布；close 通道登记后的等待者被真实唤醒；
+     * 写侧终态不等于读终态已发布；
      * 已入库尾部先于 EOF 交付；首次关闭原因（含默认空）固定不被覆盖。
      * 夹具无 owner，Close 的真实收口路径本地发布闭环。
      */
@@ -4535,28 +4535,8 @@ static void SealedWriteErrorReadPublication()
     ReceiveInto(connection, input.ring_fd);
     CHECK(!connection->AsyncWrite("pending"));
 
-    std::atomic<bool> registered{false};
-    hooks->Arm(HookPoint::AfterCloseRegistered, [&] { registered.store(true); }, false);
-    std::atomic<int> wait_result{-1};
-    auto task = Task([&] {
-        TcpConnectionHandle conn{connection};
-        const auto error = conn.Close(ConnectionCloseOptions::ObserveClosed(Until(2000ms)));
-        if (!error) {
-            wait_result.store(0);
-        } else {
-            wait_result.store(error.value());
-        }
-    });
-    CHECK(WaitUntil([&] { return registered.load(); }, 1000ms));
-
-    /**
-     * 等待确已登记后才发布终态：登记前的空窗口内读侧无 EOF。
-     */
     CHECK(!connection->ReadEof());
-    (void)connection->Close({});
-    Get(task);
-    hooks->Arm(HookPoint::AfterCloseRegistered, {}, false);
-    CHECK(wait_result.load() == 0);
+    CHECK(!connection->Close());
     CHECK(connection->Closed());
     CHECK(!connection->CloseReason());
 
@@ -4573,9 +4553,9 @@ static void SealedWriteErrorReadPublication()
     /**
      * 重复关闭不覆盖首次空原因、不重复发布。
      */
-    (void)connection->Close({}, std::make_error_code(std::errc::io_error));
+    (void)connection->Close(std::make_error_code(std::errc::io_error));
     CHECK(!connection->CloseReason());
-    std::cout << "sealed_write_error_read_publication close_waiter=completed tail_before_eof=1\n";
+    std::cout << "sealed_write_error_read_publication tail_before_eof=1\n";
 }
 
 static void RequestCloseWriteReadiness()
@@ -4692,7 +4672,7 @@ static void RequestCloseWriteReadiness()
                 return;
             }
             (void)connection->Close();
-            (void)connection->Close({}, std::make_error_code(std::errc::permission_denied));
+            (void)connection->Close(std::make_error_code(std::errc::permission_denied));
         },
         false);
     close_armed.store(true);
@@ -4717,7 +4697,7 @@ static void RequestCloseWriteReadiness()
     std::string tail;
     CHECK(connection->TryRead(tail).status == ReadStatus::Ok && tail == "tail");
     CHECK(connection->TryRead(tail).status == ReadStatus::Eof);
-    (void)connection->Close({}, std::make_error_code(std::errc::io_error));
+    (void)connection->Close(std::make_error_code(std::errc::io_error));
     CHECK(connection->Closed() && !connection->CloseReason());
     CHECK(connection->WriteAcceptance() == AcceptanceState::Closed);
     runner.CloseAndJoin();
@@ -5337,17 +5317,17 @@ static void WaitSetNotifyBeforeAfterAdd()
 
     auto task = Task([&] {
         auto rc = WaitChange(
-            set, WaitLane::Close, Until(500ms), [] { return false; }, nullptr, [&] { registered.store(true); });
+            set, WaitLane::Connect, Until(500ms), [] { return false; }, nullptr, [&] { registered.store(true); });
         status.store(rc.status);
     });
 
     /** 登记前的通知：快照为空，不得保留给本轮 */
-    set.Notify(WaitLane::Close);
+    set.Notify(WaitLane::Connect);
     CHECK(WaitUntil([&] { return registered.load(); }, 1000ms));
     CHECK(registered.load());
 
     /** 登记后的通知：必须唤醒本轮等待者 */
-    set.Notify(WaitLane::Close);
+    set.Notify(WaitLane::Connect);
     Get(task);
     CHECK(status.load() == bbt::coroutine::WaitStatus::Completed);
     std::cout << "waitset_notify_before_after_add early_lost=ok late_woke=ok\n";
@@ -5384,24 +5364,24 @@ static void WaitSetRemoveThenNotifyNextRound()
     WaitSet set;
 
     auto w = CreateWaiter();
-    CHECK(set.Add(WaitLane::Close, w));
+    CHECK(set.Add(WaitLane::Connect, w));
     std::atomic<bbt::coroutine::WaitStatus> status{bbt::coroutine::WaitStatus::InvalidContext};
     auto task = Task([&] { status.store(w->Wait(Until(2000ms))); });
     std::this_thread::sleep_for(50ms); // 进入等待阶段
 
     /** 移除后再通知：快照不含 w，w 不得被唤醒 */
-    set.Remove(WaitLane::Close, w);
-    set.Notify(WaitLane::Close);
+    set.Remove(WaitLane::Connect, w);
+    set.Notify(WaitLane::Connect);
     Get(task);
     CHECK(status.load() == bbt::coroutine::WaitStatus::TimedOut);
 
     /** 下一轮新等待者可正常唤醒 */
     auto w2 = CreateWaiter();
-    CHECK(set.Add(WaitLane::Close, w2));
+    CHECK(set.Add(WaitLane::Connect, w2));
     std::atomic<bbt::coroutine::WaitStatus> status2{bbt::coroutine::WaitStatus::InvalidContext};
     auto task2 = Task([&] { status2.store(w2->Wait(Until(2000ms))); });
     std::this_thread::sleep_for(50ms);
-    set.Notify(WaitLane::Close);
+    set.Notify(WaitLane::Connect);
     Get(task2);
     CHECK(status2.load() == bbt::coroutine::WaitStatus::Completed);
     std::cout << "waitset_remove_then_notify_next_round removed_not_woken=ok next_round_woke=ok\n";
@@ -5566,33 +5546,6 @@ static void WaitSetMultiWriterCapacityFifo()
     runner.CloseAndJoin();
     CHECK(!runner.error);
     std::cout << "waitset_multi_writer_capacity_fifo blocks=4 once_each=ok\n";
-}
-
-/** 多个 WaitClosed 同时被唤醒：Close 通道不丢后到登记者。 */
-static void WaitSetMultiWaitClosedAllWoken()
-{
-    StartRuntime(1);
-    auto connection = ConnectionTestAccess::Make(1, 4096, 1024, 4, nullptr);
-    const int count = 6;
-    std::atomic<int> completed{0};
-    std::vector<std::future<void>> tasks;
-    for (int i = 0; i < count; ++i) {
-        tasks.push_back(Task([&] {
-            TcpConnectionHandle conn{connection};
-            std::error_code ec = conn.Close(ConnectionCloseOptions::ObserveClosed(Until(5000ms)));
-            if (!ec) {
-                completed.fetch_add(1);
-            }
-        }));
-    }
-    std::this_thread::sleep_for(50ms); // 全部进入 Close 通道等待
-    (void)connection->Close({}, std::make_error_code(std::errc::operation_canceled));
-    for (auto& t : tasks) {
-        Get(t);
-    }
-    CHECK(completed.load() == count);
-    CHECK(connection->Closed());
-    std::cout << "waitset_multi_waitclosed_all_woken count=" << count << " all_woke=ok\n";
 }
 
 static int RunCases(int argc, char** argv)
@@ -5766,8 +5719,6 @@ static int RunCases(int argc, char** argv)
             WaitSetConcurrentReaders();
         } else if (test == "waitset_multi_writer_capacity_fifo") {
             WaitSetMultiWriterCapacityFifo();
-        } else if (test == "waitset_multi_waitclosed_all_woken") {
-            WaitSetMultiWaitClosedAllWoken();
         } else {
             throw std::runtime_error("unknown test: " + test);
         }

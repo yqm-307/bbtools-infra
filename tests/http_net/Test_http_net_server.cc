@@ -78,7 +78,6 @@ struct ServerHost {
         (void)server->Close();
         auto stats = server->Stats();
         CHECK(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
-        CHECK(WaitUntil([&] { return engine->AcceptingStopped(); }));
         CHECK(engine->Phase() == net::EnginePhase::Running);
         (void)engine->Close();
         runner.join();

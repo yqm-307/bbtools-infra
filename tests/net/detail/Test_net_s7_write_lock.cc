@@ -836,7 +836,7 @@ BOOST_AUTO_TEST_CASE(every_locked_exit_passes_retry_point)
                     error = fx.conn->LastWriteError(nullptr);
                     break;
                 case ExitKind::CloseOp:
-                    error = fx.conn->Close({}, kOpCanceled);
+                    error = fx.conn->Close(kOpCanceled);
                     break;
                 }
                 op_error.store(error.value());

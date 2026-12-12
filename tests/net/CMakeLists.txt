@@ -150,8 +150,7 @@ target_link_options(Test_net_ico_write_close PRIVATE -rdynamic -Wl,--wrap=sendms
 foreach(_case member_write_done async_write_fire
         write_unsubmitted_timeout write_accepted_timeout write_accepted_cancel
         op_wait_partial_error write_zero_len close_default_reason
-        facade_released_op_queryable waitclosed_driver_failed
-        waitclosed_late_no_miss status_projection)
+        facade_released_op_queryable driver_failed_publishes_closed status_projection)
     add_test(NAME net.ico_${_case} COMMAND Test_net_ico_write_close ${_case})
     set_tests_properties(net.ico_${_case} PROPERTIES TIMEOUT 60
         LABELS "unit"
@@ -200,7 +199,7 @@ foreach(_case        ring_alloc_no_consume hub_early_notify_retained
         write_ready_unlock_reschedule
         waitset_per_channel_full_independent waitset_notify_before_after_add waitset_timedout_wins_late_ready
         waitset_remove_then_notify_next_round waitset_concurrent_readers waitset_multi_writer_capacity_fifo
-        waitset_multi_waitclosed_all_woken)
+        )
     add_test(NAME net.${_case} COMMAND Test_net_contract_regressions ${_case})
     set_tests_properties(net.${_case} PROPERTIES TIMEOUT 45
         LABELS "unit")

@@ -21,7 +21,6 @@
 
 namespace bbt::infra::net {
 
-class ConnectionCloseOptions;
 class Buffer;
 class Engine;
 
@@ -31,7 +30,6 @@ class Engine;
  * 不创建 Processer。非法域返回 operation_not_permitted。
  */
 std::error_code RequireCoroutineContext();
-std::error_code CheckConnectionClose(const ConnectionCloseOptions& options, std::error_code native_reason);
 
 /**
  * WaitStatus → net 错误码（Completed 返回空）。逐项映射实际上游枚举：
@@ -57,10 +55,6 @@ struct CoAccess {
         std::shared_ptr<Connection> connection,
         std::string data,
         const bbt::coroutine::WaitOptions& options);
-    static std::error_code WaitClosed(
-        std::shared_ptr<Connection> connection,
-        const bbt::coroutine::WaitOptions& options);
-
     /**
      * 提交：只用于无 handler 的 Engine（否则 operation_not_supported 且零提交）。
      */

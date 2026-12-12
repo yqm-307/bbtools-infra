@@ -24,18 +24,16 @@ struct TlsServerOptions {
  * @brief TLS server over an acceptor that delivers TCP connections. Loads a PEM certificate chain
  * and private key and uses TLS 1.2 AEAD suites. An empty client_ca_file disables client authentication.
  *
- * Only a successful handshake yields a connection. A failed peer handshake returns protocol_error with
- * the original TCP reclaim receipt, allowing the accept loop to continue. The handshake has its own bounded
- * budget. Native TLS types are private. See IConnection::CoWrite for TLS retirement.
+ * Only a successful handshake yields a connection. A peer protocol error closes the TCP connection
+ * and returns protocol_error, allowing the accept loop to continue. The handshake has a bounded budget.
+ * Native TLS types are private. See IConnection::CoWrite for TLS retirement.
  */
 class TlsAcceptor final : public IAcceptor {
 public:
     TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options);
     ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
 
-    void StopAccepting() noexcept override { m_acceptor->StopAccepting(); }
-
-    bool AcceptingStopped() const noexcept override { return m_acceptor->AcceptingStopped(); }
+    void Close() noexcept override { m_acceptor->Close(); }
 
     std::error_code LocalAddresses(std::vector<Address>& out) const override { return m_acceptor->LocalAddresses(out); }
 

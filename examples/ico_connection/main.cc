@@ -29,16 +29,13 @@ int bbtco_main()
     Check(!write_error && written == payload.size(), "server CoWrite");
     Check(loopback::CoReadBytes(client, hello.size(), Soon()) == hello, "client CoRead echo");
 
-    Check(!client.Close(net::ConnectionCloseOptions::WaitClosed(Soon())), "client logical close");
-    const auto status = client.Status();
-    Check(status.closed && status.write == net::AcceptanceState::Closed && client.IsClosed(), "client closed status");
+    Check(!client.Close(), "client close request");
+    Check(client.AsyncWrite("late") == net::NetErrc::Closed, "client sealed");
     const auto [tail, read_error] = server.CoRead(Soon());
     Check(tail.Empty() && read_error == net::NetErrc::Eof, "server peer EOF");
-    Check(
-        !server.Close(net::ConnectionCloseOptions::WaitClosed(Soon())) && server.Status().closed,
-        "server logical close");
-    std::cout << "ico_connection dial=ok write_report=ok read_buffer=ok wait_closed=ok status=ok "
-                 "server_read=ok server_write=ok server_waitclosed=ok failures=0\n";
+    Check(!server.Close(), "server close request");
+    std::cout << "ico_connection dial=ok write_report=ok read_buffer=ok close=ok sealed=ok "
+                 "server_read=ok server_write=ok server_close=ok failures=0\n";
     return 0;
 }
 

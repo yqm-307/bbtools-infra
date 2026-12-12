@@ -86,34 +86,33 @@ struct Assembly {
         }
         client = std::move(made_client).value();
 
-        rpc::ServerOptions so;
-        std::error_code error;
-        so.SetListenAddress(net::Address::Ip("127.0.0.1", 0, error));
-        if (error) {
-            return false;
-        }
-        auto acceptor = std::make_shared<net::TcpServer>(engine);
-        if (acceptor->EnableAcceptHandoff(std::min<std::size_t>(so.MaxConnections(), 64))) {
-            return false;
-        }
-        auto made = rpc::CoRpcServer::Create(
-            acceptor,
-            client,
-            [this](rpc::AdmissionItem&& item) -> bbt::infra::result<void> {
-                std::lock_guard<std::mutex> lock(mu);
-                admitted.push_back(std::move(item));
-                return bbt::infra::result<void>::ok();
-            },
-            so);
-        if (!made) {
-            return false;
-        }
-        server = std::move(made).value();
-
         net::EngineConfig config;
         config.runtime_progress = net::RuntimeProgress::Independent;
         config.options.num_event_loop = 1;
         if (listen) {
+            rpc::ServerOptions so;
+            std::error_code error;
+            so.SetListenAddress(net::Address::Ip("127.0.0.1", 0, error));
+            if (error) {
+                return false;
+            }
+            auto acceptor = std::make_shared<net::TcpServer>(engine);
+            if (acceptor->EnableAcceptHandoff(std::min<std::size_t>(so.MaxConnections(), 64))) {
+                return false;
+            }
+            auto made = rpc::CoRpcServer::Create(
+                acceptor,
+                client,
+                [this](rpc::AdmissionItem&& item) -> bbt::infra::result<void> {
+                    std::lock_guard<std::mutex> lock(mu);
+                    admitted.push_back(std::move(item));
+                    return bbt::infra::result<void>::ok();
+                },
+                so);
+            if (!made) {
+                return false;
+            }
+            server = std::move(made).value();
             config.listen_addresses = {so.ListenAddress()};
         }
         runner = std::thread([this, config] { run_error = engine->Run(config); });
@@ -124,10 +123,10 @@ struct Assembly {
             }
             std::this_thread::sleep_for(1ms);
         }
-        if (!server->Start()) {
-            return false;
-        }
-        if (listen) {
+        if (server) {
+            if (!server->Start()) {
+                return false;
+            }
             auto local = server->LocalAddress();
             if (!local) {
                 return false;

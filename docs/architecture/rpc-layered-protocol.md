@@ -50,12 +50,7 @@ codec/PositionalCodec.hpp                   payload 位置参数 codec，不被�
 
 ## 5. 关闭语义
 
-客户端与服务端均通过 `Close(const CloseOptions&)` 关闭。模式、首因、绝对期限与物理回收遵循[统一关闭契约](close-options-contract.md)。
-
-RPC 服务端排空已接纳的请求、回复、lease 与写责任。Graceful 到期时返回 `TimedOut` 并保留在途责任。`wait_release` 在同一期限内等待本对象责任退出及真实 `Released`，不等待 source/acceptor 背后的共享网络执行域退出。执行域和调用示例见 [RPC 指南](../guides/rpc-net.md)。
-
-- 会话 owner 在拨号前占 `MaxSessions` 并预留同地址，成功安装后由 link 租约接管；被替换的 link 只退出路由索引，仍占额度直到收口。需要物理拨号预算时经 `DialAccess::Connect` 检测 `IPhysicalDialSource`，显式传递 `PhysicalDialReservation`。若连接已交付但未安装，由会话 owner 关闭并按 `IsReleased()` 清账；不支持 capability 的 source 在拨号前返回 `operation_not_supported`。此前不新建同地址拨号。
-- 服务端从 `CoAccept` 成功交付起负责入站连接。握手安装时同一事务将连接交给会话 owner 并登记服务端 link 租约，握手任务仍须退出；未安装的连接由握手台账保留到释放。服务端 `MaxConnections` 覆盖握手和入站 link 退役期；超额或封口竞态下，至多额外保留一条已交付、待拒绝连接，未释放前不再领取新的连接。未交付的 accept 仍由 net 负责。
+客户端与服务端均用 `Close(reason)` 非阻塞封口，或用 `Shutdown(deadline, reason)` 在受管协程中限时排空已接纳请求、回复及写责任。超时保留在途责任，不关闭共享 Engine。网络物理收口由宿主负责，见[关闭契约](close-options-contract.md)。
 
 ## 6. 测试与证据
 
@@ -76,7 +71,7 @@ RPC 服务端排空已接纳的请求、回复、lease 与写责任。Graceful �
 
 - `rpc::Client` / `rpc::Server`：由 `CoRpcClient` / `CoRpcServer` 取代；直接包含对应的 `CoRpcClient.hpp` / `CoRpcServer.hpp`，旧 `Client.hpp` / `Server.hpp` 转发头已删除。
 - `RpcPayload.hpp/.cc` 兼容空壳已删除；位置参数编码能力保留在 `codec/PositionalCodec.hpp/.cc`，调用方直接包含 `codec/PositionalCodec.hpp`。
-- 旧的分阶段关闭入口已收敛为 `Close(const CloseOptions&)`。
+- 关闭与有期限的排空分别使用 `Close` 与 `Shutdown`。
 - V1：`RpcEnvelope`、`IRpcTransport` seam、旧 HTTP/TCP adapter、`BBT_INFRA_RPC_TCP`、`bbt/infra/rpc_tcp/`（依据 [ADR 0022](../decisions/0022-rpc-single-protocol.md)）。
 
 ## 8. 未落地（不是现状）

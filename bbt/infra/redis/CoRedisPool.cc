@@ -745,9 +745,10 @@ result<void> CoRedisPool::Close(std::optional<Error> reason)
 result<void> CoRedisPool::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     const auto state = state_;
-    if (deadline == bbt::coroutine::Deadline::max()) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidArgument, "redis pool: Shutdown requires a finite deadline"));
+    if (auto valid =
+            bbt::infra::detail::ValidateShutdownDeadline(deadline, "redis pool: Shutdown requires a finite deadline");
+        !valid) {
+        return valid;
     }
     if (!bbt::coroutine::IsInCoroutineContext()) {
         return result<void>::err(

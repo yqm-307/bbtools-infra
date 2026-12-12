@@ -159,21 +159,17 @@ void Roundtrip()
         TLS_CHECK(wire_bytes == request.size() + 3 * kOverhead && !cleartext_seen);
         TLS_CHECK(!std::get<1>(server)->AsyncWrite("encrypted reply"));
         TLS_CHECK(ReadBytes(*std::get<1>(client), 15) == "encrypted reply");
-        TLS_CHECK(
-            std::get<1>(client)->Close(net::ConnectionCloseOptions::ObserveClosed(Until(30ms))) == errc::timed_out);
-        TLS_CHECK(!std::get<1>(client)->IsClosed() && !std::get<1>(client)->IsReleased());
-        TLS_CHECK(dialed.IsOpen());
-        TLS_CHECK(
-            std::get<1>(client)->Close(bbt::infra::CloseOptions::Graceful(Until().deadline)) == errc::invalid_argument);
+        TLS_CHECK(!std::get<1>(client)->IsClosed() && dialed.IsOpen());
         WriteBytes(*std::get<1>(client), "tail");
         TLS_CHECK(ReadBytes(*std::get<1>(server), 4) == "tail");
         Release(client);
-        TLS_CHECK(dialed.IsClosed());
         auto [rest, eof] = std::get<1>(server)->CoRead(Until());
         TLS_CHECK(rest.Empty() && eof == errc::protocol_error);
         RejectRetry(*std::get<1>(server));
         Release(server);
     }));
+    pair.dialer.Stop();
+    TLS_CHECK(dialed.IsClosed());
 }
 
 void HandshakeRejected(std::string_view kind)
@@ -336,7 +332,6 @@ void MutualTls(std::string_view kind)
         Release(client);
         const auto [tail, error] = std::get<1>(server)->CoRead(Until());
         TLS_CHECK(tail.Empty() && error == errc::protocol_error);
-        TLS_CHECK(!std::get<1>(server)->Close(net::ConnectionCloseOptions::ObserveClosed(Until())));
         Release(server);
     }));
 }
@@ -364,7 +359,7 @@ void WriteCase(std::string_view kind)
         if (pressure)
             TLS_CHECK(std::get<1>(client)->AsyncWrite("must not queue") == errc::no_buffer_space);
         if (deferred) {
-            TLS_CHECK(!std::get<1>(client)->IsClosed() && !std::get<1>(client)->IsReleased());
+            TLS_CHECK(!std::get<1>(client)->IsClosed());
             TLS_CHECK(dialed.IsOpen());
             send_failure = EPIPE;
         }
@@ -395,22 +390,22 @@ void WriteCase(std::string_view kind)
         TLS_CHECK(wire_bytes == prefix && !cleartext_seen);
         TLS_CHECK(encrypted_records == (partial ? 2u : 1u));
         if (pressure) {
-            TLS_CHECK(!std::get<1>(client)->IsClosed() && !std::get<1>(client)->IsReleased());
+            TLS_CHECK(!std::get<1>(client)->IsClosed());
             TLS_CHECK(dialed.IsOpen());
             wire_budget = 65536;
             Take(StartCo([&] {
                 WriteBytes(*std::get<1>(client), "reused");
                 TLS_CHECK(ReadBytes(*std::get<1>(server), 12) == "queuedreused");
                 Release(client);
-                TLS_CHECK(dialed.IsClosed());
                 Release(server);
             }));
             TLS_CHECK(wire_bytes == 12 + 2 * kOverhead);
             TLS_CHECK(encrypted_records == 2);
+            pair.dialer.Stop();
+            TLS_CHECK(dialed.IsClosed());
             return;
         }
         Take(StartCo([&] {
-            TLS_CHECK(!std::get<1>(client)->Close(net::ConnectionCloseOptions::ObserveClosed(Until())));
             RejectRetry(*std::get<1>(client));
             TLS_CHECK(wire_bytes == prefix);
             if (partial)
@@ -418,7 +413,6 @@ void WriteCase(std::string_view kind)
             auto [tail, error] = std::get<1>(server)->CoRead(Until());
             TLS_CHECK(tail.Empty() && error && error != errc::timed_out);
             Release(client);
-            TLS_CHECK(dialed.IsClosed());
             Release(server);
             TLS_CHECK(wire_bytes == prefix);
             TLS_CHECK(encrypted_records == (partial ? 2u : 1u));
@@ -431,6 +425,8 @@ void WriteCase(std::string_view kind)
         Release(fresh);
         Release(peer);
     }));
+    pair.dialer.Stop();
+    TLS_CHECK(dialed.IsClosed());
 }
 
 void BadPeerThenGoodPeer()
@@ -468,13 +464,6 @@ void ReleaseFence()
     auto client = Take(std::move(connecting));
     Delivered(client);
     Delivered(server);
-    auto registered = bbt_net_test::ObserveRegistration(*dialer.engine, net::HookPoint::AfterCloseRegistered);
-    bbt_net_test::CancelTarget target;
-    auto waiting = StartCo(target.Protect(
-        [conn = std::get<1>(client)] { return conn->Close(net::ConnectionCloseOptions::ObserveClosed(Until())); }));
-    TLS_CHECK(registered.wait_for(3s) == std::future_status::ready);
-    target.RequestCancel();
-    TLS_CHECK(Take(std::move(waiting)) == errc::operation_canceled);
     Take(StartCo([&] {
         WriteBytes(*std::get<1>(client), "alive");
         TLS_CHECK(ReadBytes(*std::get<1>(server), 5) == "alive");
@@ -491,13 +480,7 @@ void ReleaseFence()
         TLS_CHECK(std::get<1>(server)->IsClosed());
         TLS_CHECK(socket.IsClosed());
 
-        /**
-         * OnClose runs after the fd closes, but before the owner publishes release.
-         */
-        TLS_CHECK(!std::get<1>(server)->IsReleased());
-        Take(StartCo(
-            [&] { TLS_CHECK(!std::get<1>(server)->Close(net::ConnectionCloseOptions::ObserveClosed(Until()))); }));
-        TLS_CHECK(!std::get<1>(server)->Close({}, std::make_error_code(errc::permission_denied)));
+        TLS_CHECK(!std::get<1>(server)->Close(std::make_error_code(errc::permission_denied)));
         const auto [count, error] = Take(std::move(writing));
         TLS_CHECK(count == 0 && error == errc::broken_pipe);
         const auto calls = send_calls.load();

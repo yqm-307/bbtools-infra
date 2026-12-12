@@ -32,6 +32,7 @@ public:
         std::size_t outbound,
         std::size_t max_ops,
         std::shared_ptr<TestHooks> hooks);
+    static bool OwnerReclaimed(const Connection& connection) noexcept;
     static ReadResult Receive(const std::shared_ptr<Connection>& connection, int fd, std::size_t budget);
 
     /**

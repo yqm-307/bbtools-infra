@@ -64,6 +64,7 @@ public:
      */
     static void SetAuthBarriers(Engine& engine, std::function<void()> pre_auth, std::function<void()> post_auth);
     static std::size_t ConnectionCount(Engine& engine);
+    static bool ListenerStopComplete(const Engine& engine) noexcept;
 
     /**
      * 测试屏障：recv 已提交、释放数据锁后调用（正常为空）。

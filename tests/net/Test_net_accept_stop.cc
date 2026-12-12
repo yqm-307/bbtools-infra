@@ -1,6 +1,6 @@
 
 /**
- * net 接纳独立封口验证（RequestStopAccepting / AcceptingStopped）：
+ * net 接纳独立封口验证（Shutdown）：
  * 只封监听/交接授权，真实 listener 物理关闭后才 stopped，已交付连接读写
  * 继续可用，CoAccept 被唤醒并取消，Run 前/Starting 封口不重开，client-only
  * 拨号不受影响，Failed 与最终 RequestClose 的收口保留责任。
@@ -263,8 +263,8 @@ void StopRunningDeliveredConnRW()
     CHECK(WaitUntil([&] { return accepted_ready.load(); }, 5000ms));
     CHECK(accept_result.load() == 0);
 
-    engine.RequestStopAccepting();
-    CHECK(WaitUntil([&] { return engine.AcceptingStopped(); }, 5000ms));
+    engine.Shutdown();
+    CHECK(WaitUntil([&] { return EngineTestAccess::ListenerStopComplete(engine); }, 5000ms));
 
     /**
      * listener 物理停用：原真实地址再连被拒绝，不是"Running/计数为0"的替代。
@@ -325,7 +325,7 @@ void StopRunningDeliveredConnRW()
     runner.CloseAndJoin();
     CHECK(!runner.error);
     CHECK(engine.Phase() == EnginePhase::Stopped);
-    CHECK(engine.AcceptingStopped());
+    CHECK(EngineTestAccess::ListenerStopComplete(engine));
     std::cout << "stop_running_delivered_conn_rw ok" << std::endl;
 }
 
@@ -358,7 +358,7 @@ void StopWakesCoAcceptWaiters()
         }
     });
     CHECK(WaitUntil([&] { return waiter_registered.load(); }, 3000ms));
-    engine.RequestStopAccepting();
+    engine.Shutdown();
     Get(task);
     CHECK(result.load() == static_cast<int>(std::errc::operation_canceled));
 
@@ -366,7 +366,7 @@ void StopWakesCoAcceptWaiters()
      * out 未被覆盖
      */
     CHECK(!out);
-    CHECK(WaitUntil([&] { return engine.AcceptingStopped(); }, 5000ms));
+    CHECK(WaitUntil([&] { return EngineTestAccess::ListenerStopComplete(engine); }, 5000ms));
     CHECK(PortRefused(addresses[0]));
     runner.CloseAndJoin();
     CHECK(!runner.error);
@@ -387,8 +387,8 @@ void StopLateCoAcceptRejected()
         Engine idle(std::make_shared<NullHandler>());
         EngineTestAccess::ClearConnectInjection(idle);
         CHECK(!idle.EnableAcceptHandoff(4));
-        idle.RequestStopAccepting();
-        CHECK(idle.AcceptingStopped());
+        idle.Shutdown();
+        CHECK(EngineTestAccess::ListenerStopComplete(idle));
         CHECK(idle.Phase() == EnginePhase::Idle);
         std::atomic<int> co_result{-2};
         std::shared_ptr<Connection> co_out;
@@ -407,7 +407,7 @@ void StopLateCoAcceptRejected()
         runner.CloseAndJoin();
         CHECK(runner.error == std::make_error_code(std::errc::operation_canceled));
         CHECK(idle.Phase() == EnginePhase::Stopped);
-        CHECK(idle.AcceptingStopped());
+        CHECK(EngineTestAccess::ListenerStopComplete(idle));
         CHECK(PortRefused(address));
         std::vector<Address> snap;
         CHECK(idle.LocalAddresses(snap) == std::make_error_code(std::errc::operation_not_permitted));
@@ -426,8 +426,8 @@ void StopLateCoAcceptRejected()
         CHECK(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 3000ms));
         std::vector<Address> addresses;
         CHECK(!engine.LocalAddresses(addresses));
-        engine.RequestStopAccepting();
-        CHECK(WaitUntil([&] { return engine.AcceptingStopped(); }, 5000ms));
+        engine.Shutdown();
+        CHECK(WaitUntil([&] { return EngineTestAccess::ListenerStopComplete(engine); }, 5000ms));
         std::atomic<int> co_result{-2};
         std::shared_ptr<Connection> co_out;
         auto task = Task([&] {
@@ -458,15 +458,15 @@ void StopBeforeRunNoListener()
     Engine engine(std::make_shared<NullHandler>());
     EngineTestAccess::ClearConnectInjection(engine);
     CHECK(!engine.EnableAcceptHandoff(4));
-    engine.RequestStopAccepting();
+    engine.Shutdown();
     CHECK(engine.Phase() == EnginePhase::Idle);
-    CHECK(engine.AcceptingStopped());
+    CHECK(EngineTestAccess::ListenerStopComplete(engine));
     EngineRunner runner(engine, ServerConfig(address));
     CHECK(WaitUntil([&] { return runner.returned.load(); }, 5000ms));
     runner.CloseAndJoin();
     CHECK(runner.error == std::make_error_code(std::errc::operation_canceled));
     CHECK(engine.Phase() == EnginePhase::Stopped);
-    CHECK(engine.AcceptingStopped());
+    CHECK(EngineTestAccess::ListenerStopComplete(engine));
     CHECK(PortRefused(address));
     std::vector<Address> snap;
     CHECK(engine.LocalAddresses(snap) == std::make_error_code(std::errc::operation_not_permitted));
@@ -487,13 +487,13 @@ void StopClientOnlyDialContinues(bool before_run = false)
 
     EngineTestAccess::ClearConnectInjection(client);
     if (before_run) {
-        client.RequestStopAccepting();
-        CHECK(client.AcceptingStopped());
+        client.Shutdown();
+        CHECK(EngineTestAccess::ListenerStopComplete(client));
     }
     EngineRunner runner(client, ClientConfig());
     CHECK(WaitUntil([&] { return client.Phase() == EnginePhase::Running; }, 3000ms));
-    client.RequestStopAccepting();
-    CHECK(client.AcceptingStopped());
+    client.Shutdown();
+    CHECK(EngineTestAccess::ListenerStopComplete(client));
 
     std::atomic<int> dial_result{-2}, exchange_result{-2};
     std::shared_ptr<Connection> connection;
@@ -578,7 +578,7 @@ void StopPostFailureRetry()
          * posted latch 仍持有：控制域不能抢先成功重交，能直接观察拒投后的物理事实。
          */
         // clang-format on
-        CHECK(!engine.AcceptingStopped());
+        CHECK(!EngineTestAccess::ListenerStopComplete(engine));
         auto still_listening = ConnectClient(address);
         CHECK(!still_listening.Close());
         failure_observed = true;
@@ -588,9 +588,9 @@ void StopPostFailureRetry()
     std::vector<Address> addresses;
     CHECK(!engine.LocalAddresses(addresses) && addresses.size() == 1);
     address = addresses.front();
-    engine.RequestStopAccepting();
+    engine.Shutdown();
     CHECK(failure_observed);
-    CHECK(WaitUntil([&] { return engine.AcceptingStopped(); }, 3000ms));
+    CHECK(WaitUntil([&] { return EngineTestAccess::ListenerStopComplete(engine); }, 3000ms));
     CHECK(PortRefused(address));
     runner.CloseAndJoin();
     CHECK(!runner.error && engine.CountConnections() == 0);
@@ -615,7 +615,7 @@ void StopRepeatAndConcurrent()
     std::vector<std::thread> threads;
     for (int i = 0; i < 8; ++i) {
         threads.emplace_back([&] {
-            engine.RequestStopAccepting();
+            engine.Shutdown();
             calls.fetch_add(1);
         });
     }
@@ -623,14 +623,14 @@ void StopRepeatAndConcurrent()
         t.join();
     }
     CHECK(calls.load() == 8);
-    CHECK(engine.AcceptingStopped());
+    CHECK(EngineTestAccess::ListenerStopComplete(engine));
     CHECK(PortRefused(addresses[0]));
 
     /**
      * 反复请求：幂等，不重开监听。
      */
-    engine.RequestStopAccepting();
-    CHECK(engine.AcceptingStopped());
+    engine.Shutdown();
+    CHECK(EngineTestAccess::ListenerStopComplete(engine));
     CHECK(PortRefused(addresses[0]));
     runner.CloseAndJoin();
     CHECK(!runner.error);
@@ -656,12 +656,12 @@ void StopDuringStartingRace()
      * 先证实公共 Starting 相位，再停止；安装延迟只是扩大窗口，不是阶段证据。
      */
     CHECK(WaitUntil([&] { return engine.Phase() == EnginePhase::Starting; }, 3000ms));
-    engine.RequestStopAccepting();
+    engine.Shutdown();
     CHECK(WaitUntil([&] { return runner.returned.load(); }, 10000ms));
     runner.CloseAndJoin();
     CHECK(runner.error == std::make_error_code(std::errc::operation_canceled));
     CHECK(engine.Phase() == EnginePhase::Stopped);
-    CHECK(engine.AcceptingStopped());
+    CHECK(EngineTestAccess::ListenerStopComplete(engine));
     CHECK(PortRefused(address));
     std::cout << "stop_during_starting_race ok" << std::endl;
 }
@@ -676,7 +676,7 @@ void StopWithDriverFailed()
     CHECK(!engine.EnableAcceptHandoff(4));
     EngineRunner runner(engine, ServerConfig(address));
     CHECK(WaitUntil([&] { return engine.Phase() == EnginePhase::Running; }, 3000ms));
-    engine.RequestStopAccepting();
+    engine.Shutdown();
     CHECK(!EngineTestAccess::InjectDriverFailure(engine));
     CHECK(WaitUntil([&] { return engine.Phase() != EnginePhase::Running; }, 10000ms));
     runner.CloseAndJoin();
@@ -690,7 +690,7 @@ void StopWithDriverFailed()
     /**
      * Failed 同代同步解绑后的控制域：全部本代 listener 已物理关。
      */
-    CHECK(engine.AcceptingStopped());
+    CHECK(EngineTestAccess::ListenerStopComplete(engine));
     CHECK(engine.CountConnections() == 0);
     CHECK(EngineTestAccess::FirstConnectionFd(engine) == -1);
     CHECK(PortRefused(address));
@@ -715,14 +715,14 @@ void StopUndeliveredHandoffReclaimed()
      */
     auto client = ConnectClient(addresses[0]);
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectionCount(engine) == 1; }, 3000ms));
-    engine.RequestStopAccepting();
+    engine.Shutdown();
 
     /**
      * 门后未交付 handoff 连接被退役并物理关闭。
      */
     CHECK(WaitUntil([&] { return EngineTestAccess::ConnectionCount(engine) == 0; }, 5000ms));
     CHECK(EngineTestAccess::FirstConnectionFd(engine) == -1);
-    CHECK(engine.AcceptingStopped());
+    CHECK(EngineTestAccess::ListenerStopComplete(engine));
     CHECK(PortRefused(addresses[0]));
 
     /**

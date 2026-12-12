@@ -96,15 +96,6 @@ BOOST_AUTO_TEST_CASE(non_co_connection_ready_paths_do_not_consume)
     BOOST_CHECK(std::get<0>(read).Empty());
     BOOST_CHECK(std::get<1>(written) == std::errc::operation_not_permitted);
     BOOST_CHECK_EQUAL(std::get<0>(written), 0U);
-    BOOST_CHECK(connection.Close(net::ConnectionCloseOptions::ObserveClosed({})) == std::errc::operation_not_permitted);
-    BOOST_CHECK(
-        connection.Close(net::ConnectionCloseOptions::WaitClosed({}), std::make_error_code(std::errc::broken_pipe))
-        == std::errc::operation_not_permitted);
-    BOOST_CHECK(!net::ConnectionTestAccess::Inspect(state).close_requested);
-    OnCo([&] {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
-        BOOST_CHECK(connection.Close(net::ConnectionCloseOptions::ObserveClosed({deadline})) == std::errc::timed_out);
-    });
     BOOST_CHECK(!net::ConnectionTestAccess::Inspect(state).close_requested);
     const auto after = connection.Status();
     BOOST_CHECK_EQUAL(after.readable_bytes, before.readable_bytes);
@@ -123,8 +114,6 @@ BOOST_AUTO_TEST_CASE(non_co_connection_ready_paths_do_not_consume)
     (void)connection.Close();
     (void)connection.Close();
     BOOST_CHECK(connection.Status().closed);
-    BOOST_CHECK(connection.Close(net::ConnectionCloseOptions::ObserveClosed({})) == std::errc::operation_not_permitted);
-    OnCo([&] { BOOST_CHECK(!connection.Close(net::ConnectionCloseOptions::ObserveClosed({}))); });
 }
 
 BOOST_AUTO_TEST_CASE(engine_observation_does_not_require_co_or_own_engine)

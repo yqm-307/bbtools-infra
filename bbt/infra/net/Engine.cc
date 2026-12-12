@@ -33,7 +33,6 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
-#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/net/LoadBalancing.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
@@ -63,19 +62,14 @@ Engine::~Engine()
     (void)FinalizeNative();
 }
 
-std::error_code Engine::Close(const CloseOptions& options) noexcept
+std::error_code Engine::Close() noexcept
 {
-    return m_impl->Close(options);
+    return m_impl->Close();
 }
 
-void Engine::RequestStopAccepting() noexcept
+void Engine::Shutdown() noexcept
 {
-    m_impl->RequestStopAccepting();
-}
-
-bool Engine::AcceptingStopped() const noexcept
-{
-    return m_impl->AcceptingStopped();
+    m_impl->Shutdown();
 }
 
 EnginePhase Engine::Phase() const noexcept
@@ -148,8 +142,8 @@ std::error_code Engine::AsyncConnect(const Address& address, std::uint64_t& out_
 /**
  * ---- Co 成员入口（docs/decisions/0012-icoconn-member-interface.md）：薄转发到既有私有步骤，不新增第二路径。----
  * 判定优先级依次为门禁、终态、配置。
- * 成员形态返回 TcpResult{error, conn}：失败不交付连接，成功连接通过 Released()
- * 观察物理回收。
+ * 成员形态返回 TcpResult{error, conn}：失败不交付连接；最终物理回收由宿主等待
+ * Run 返回并确认 Phase 为 Stopped。
  */
 Engine::TcpResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
 {
@@ -174,14 +168,6 @@ Engine::TcpResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
 
 Engine::TcpResult Engine::CoDial(const Address& address, const bbt::coroutine::WaitOptions& options)
 {
-    return _Dial(address, options, {});
-}
-
-Engine::TcpResult Engine::_Dial(
-    const Address& address,
-    const bbt::coroutine::WaitOptions& options,
-    PhysicalDialReservation reservation)
-{
     TcpResult result;
 
     /**
@@ -194,7 +180,7 @@ Engine::TcpResult Engine::_Dial(
 
     const auto impl = m_impl;
     std::shared_ptr<ConnectOp> op;
-    if (const auto error = impl->StartConnect(address, op, true, std::move(reservation))) {
+    if (const auto error = impl->StartConnect(address, op, true)) {
         result.error = error;
         return result;
     }

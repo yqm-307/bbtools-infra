@@ -15,7 +15,7 @@ namespace http = bbt::infra::http;
 
 namespace {
 
-class ForwardingSource final : public net::ISource, public net::IPhysicalDialSource {
+class ForwardingSource final : public net::ISource {
 public:
     explicit ForwardingSource(std::shared_ptr<net::ISource> source) :
         m_source(std::move(source))
@@ -25,37 +25,7 @@ public:
     net::ConnectionResult Connect(const net::Address& address, const bbt::coroutine::WaitOptions& options) override
     {
         ++plain_connect_calls;
-        auto result = m_source->Connect(address, options);
-        if (const auto tcp = std::dynamic_pointer_cast<net::TcpConnectionHandle>(std::get<1>(result))) {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_transport = tcp->Raw();
-        }
-        return result;
-    }
-
-    bool SupportsTransportHandoff() const noexcept override
-    {
-        const auto* physical = dynamic_cast<const net::IPhysicalDialSource*>(m_source.get());
-        return physical && physical->SupportsTransportHandoff();
-    }
-
-    net::PhysicalDialResult ConnectPhysical(
-        const net::Address& address,
-        const bbt::coroutine::WaitOptions& options,
-        net::PhysicalDialReservation reservation) override
-    {
-        auto* physical = dynamic_cast<net::IPhysicalDialSource*>(m_source.get());
-        if (!physical) {
-            return {std::make_error_code(std::errc::operation_not_supported), {}, {}, {}};
-        }
-        auto forwarded_options = options;
-        auto result = physical->ConnectPhysical(address, forwarded_options, std::move(reservation));
-        ++physical_calls;
-        if (result.transport) {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_transport = result.transport;
-        }
-        return result;
+        return m_source->Connect(address, options);
     }
 
     bool IsRunning() const noexcept override { return m_source->IsRunning(); }
@@ -64,23 +34,10 @@ public:
 
     net::RoleDomain GetDomain() const noexcept override { return m_source->GetDomain(); }
 
-    /**
-     * 观察首次拨号的 transport 是否已物理收口；只持弱引用，不延长其寿命。
-     */
-    bool OriginalReleased()
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        const auto transport = m_transport.lock();
-        return !transport || transport->Released();
-    }
-
     std::atomic<unsigned> plain_connect_calls{0};
-    std::atomic<unsigned> physical_calls{0};
 
 private:
     std::shared_ptr<net::ISource> m_source;
-    std::mutex m_mutex;
-    std::weak_ptr<net::Connection> m_transport;
 };
 
 enum class SourcePath { Direct, Forwarded };
@@ -122,7 +79,7 @@ struct Fixture {
 /**
  * 能力显式声明，使用例到达来源的真实拒绝，而不是被拨号前的能力检查提前挡下。
  */
-class RefusingSource final : public bbt::infra::net::ISource, public bbt::infra::net::IPhysicalDialSource {
+class RefusingSource final : public bbt::infra::net::ISource {
 public:
     bbt::infra::net::ConnectionResult Connect(
         const bbt::infra::net::Address&,
@@ -130,17 +87,6 @@ public:
     {
         ++connect_calls;
         return {std::make_error_code(std::errc::connection_refused), nullptr};
-    }
-
-    bool SupportsTransportHandoff() const noexcept override { return true; }
-
-    net::PhysicalDialResult ConnectPhysical(
-        const net::Address&,
-        const bbt::coroutine::WaitOptions&,
-        net::PhysicalDialReservation) override
-    {
-        ++connect_calls;
-        return {std::make_error_code(std::errc::connection_refused), {}, {}, {}};
     }
 
     bool IsRunning() const noexcept override { return true; }
@@ -207,7 +153,7 @@ void SourceNeedsOnlyConnect(bool tls)
     auto control_result = host.Call([&] { return bbt_co_await control->Get("/control", {}, Until()); });
     CHECK(!control_result);
     CHECK(control_result.error().backend_code == result.error().backend_code);
-    CHECK(capable->physical_calls.load() == 0 && capable->plain_connect_calls.load() == 1);
+    CHECK(capable->plain_connect_calls.load() == 1);
     CHECK(control->Stats().budget == 0 && control->Stats().dialing == 0);
     CHECK(control->Close());
 
@@ -218,7 +164,7 @@ void SourceNeedsOnlyConnect(bool tls)
  * TLS 代理：下层已接纳真实拨号，但握手在明文对端上失败。
  * 握手失败即释放逻辑名额；原始 fd 在宿主收口时回收。
  */
-void TlsProxyHandshakeFailureReleasesPhysical()
+void TlsProxyHandshakeFailureReleasesBudget()
 {
     Host host;
     HttpPeer peer;
@@ -238,7 +184,6 @@ void TlsProxyHandshakeFailureReleasesPhysical()
     request.SetConnectTimeout(3000ms);
     auto result = host.Call([&] { return bbt_co_await client->Get("/tls", request, Until()); });
     CHECK(!result);
-    CHECK(forward->physical_calls.load() == 0);
     CHECK(forward->plain_connect_calls.load() == 1);
     CHECK(peer.accept_total() == 1);
     CHECK(WaitUntil([&] { return client->Stats().budget == 0; }));
@@ -248,7 +193,6 @@ void TlsProxyHandshakeFailureReleasesPhysical()
     CHECK(client->Close());
     peer.Stop();
     host.Finish();
-    CHECK(forward->OriginalReleased());
 }
 
 void FailedDialReleasesBudget()
@@ -801,7 +745,6 @@ void AbandonHoldsInflight()
             (void)server->Close();
             const auto stats = server->Stats();
             CHECK(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
-            CHECK(WaitUntil([&] { return engine->AcceptingStopped(); }));
             (void)engine->Close();
             runner.join();
             CHECK(!run_error && engine->Phase() == net::EnginePhase::Stopped);
@@ -1091,7 +1034,7 @@ int Run(int argc, char** argv)
         } else if (mode == "tls_source_connect_only") {
             SourceNeedsOnlyConnect(true);
         } else if (mode == "tls_proxy_handshake_failure") {
-            TlsProxyHandshakeFailureReleasesPhysical();
+            TlsProxyHandshakeFailureReleasesBudget();
         } else {
             CHECK(false);
         }

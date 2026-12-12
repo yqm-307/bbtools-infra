@@ -666,7 +666,7 @@ static void CoWriteAfterClose()
         auto side = AcceptOne(server, handler);
 
         const auto canceled = std::make_error_code(std::errc::operation_canceled);
-        CHECK(!side.conn->Close({}, canceled));
+        CHECK(!side.conn->Close(canceled));
         auto write = StartCo([&] {
             TcpConnectionHandle co_conn{side.conn};
             return co_conn.CoWrite(std::string(8, 'm'), Until(3000ms));
@@ -683,7 +683,7 @@ static void CoWriteAfterClose()
         /**
          * 重复关闭幂等，首次原因保留；关闭终态真实到达。
          */
-        CHECK(!side.conn->Close({}, std::make_error_code(std::errc::operation_not_permitted)));
+        CHECK(!side.conn->Close(std::make_error_code(std::errc::operation_not_permitted)));
         CHECK(side.conn->CloseReason() == canceled);
         CHECK(WaitUntil([&] { return side.conn->Closed(); }, 5000ms));
 
@@ -715,7 +715,7 @@ static void CoWriteAfterClose()
          */
         CHECK(WaitUntil([&] { return g_wire_bytes.load() == 16; }, 5000ms));
         const std::error_code close_reason(ECONNRESET, std::system_category());
-        CHECK(!side.conn->Close({}, close_reason));
+        CHECK(!side.conn->Close(close_reason));
 
         const auto report = Take(write);
         CHECK(std::get<0>(report) == 16);
@@ -741,7 +741,7 @@ static void CoWriteAfterClose()
         /**
          * 重复关闭幂等，首次原因保留。
          */
-        CHECK(!side.conn->Close({}, std::make_error_code(std::errc::operation_canceled)));
+        CHECK(!side.conn->Close(std::make_error_code(std::errc::operation_canceled)));
         CHECK(side.conn->CloseReason() == close_reason);
         CHECK(WaitUntil([&] { return side.conn->Closed(); }, 5000ms));
 

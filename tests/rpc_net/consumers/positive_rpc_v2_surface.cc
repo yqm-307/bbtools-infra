@@ -95,9 +95,7 @@ void UseAll()
     (void)ValidateSessionFrame(frame);
     (void)Route();
 
-    /**
-     * 统一关闭面：CloseOptions 是唯一保留的关闭输入。
-     */
+    /* 立即封口与有期限的责任结算是独立入口。 */
     bbt::infra::rpc::CoRpcClient* client_owner = nullptr;
     bbt::infra::rpc::CoRpcServer* server_owner = nullptr;
     (void)client_owner;

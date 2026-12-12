@@ -19,7 +19,6 @@
  * 本文件除公共头外只经 detail/TestAccess、detail/CoInternal、detail/EngineTestAccess
  * 注入交错与内部状态；这些接缝不回到公共面，也不被公共 consumer 引用。
  */
-#include <bbt/infra/CloseOptions.hpp>
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/IConnection.hpp>
@@ -748,7 +747,7 @@ static void WriteOutputReuse()
         void OnClose(std::shared_ptr<Connection> raw, std::error_code reason) override
         {
             close_reason = reason;
-            closed_before_release = raw->Closed() && !raw->Released();
+            closed_before_release = raw->Closed() && !ConnectionTestAccess::OwnerReclaimed(*raw);
         }
     };
 
@@ -866,11 +865,11 @@ static void WriteOutputReuse()
         CHECK(!sent && error == std::errc::broken_pipe);
     });
     Get(failed);
-    CHECK(!raw->Released());
+    CHECK(!ConnectionTestAccess::OwnerReclaimed(*raw));
     const auto first = std::make_error_code(std::errc::operation_canceled);
-    CHECK(!raw->Close({}, first));
-    CHECK(!raw->Close({}, std::make_error_code(std::errc::permission_denied)));
-    CHECK(WaitUntil([&] { return raw->Released(); }, 3000ms));
+    CHECK(!raw->Close(first));
+    CHECK(!raw->Close(std::make_error_code(std::errc::permission_denied)));
+    CHECK(WaitUntil([&] { return ConnectionTestAccess::OwnerReclaimed(*raw); }, 3000ms));
     runner.CloseAndJoin();
     CHECK(!runner.error && handler->closed_before_release && handler->close_reason == first);
     CHECK(raw->Closed() && raw->CloseReason() == first);
@@ -1447,11 +1446,7 @@ static void ConnectFailureCleanup()
         auto warmup_task = Task([&] {
             auto res = client.CoDial(address, Until(3000ms));
             CHECK(!res.error && res.connection.Valid());
-            auto options = bbt::infra::CloseOptions::Immediate();
-            options.wait_release = true;
-            options.deadline = Until(3000ms).deadline;
-            CHECK(!res.connection.Close(options));
-            CHECK(res.connection.IsReleased());
+            CHECK(!res.connection.Close());
         });
         Get(warmup_task);
         wait_for_cleanup();

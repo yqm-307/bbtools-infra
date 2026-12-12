@@ -85,8 +85,7 @@ public:
      * @brief 物理 fd 关闭后由 owner 通知，同一连接最多一次。
      *
      * reason 是 owner 发布的关闭原因。本回调只证明 fd 已关闭，并不代表本连接的全部责任已清理：
-     * raw 回调或 Co 等待者可能仍在进行。物理出账的事实以 Connection::Released() 为准；
-     * 已交付连接以 Connection::Released() 为准。不得在本回调内把它当作已真。
+     * 本回调及其后的 owner 收尾仍属网络执行域。宿主以 Engine 的 Stopped 确认最终回收。
      * driver 进入 Failed 时冻结收口，不调用本回调。
      */
     virtual void OnClose(std::shared_ptr<Connection> connection, std::error_code reason)

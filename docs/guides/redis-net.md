@@ -148,7 +148,7 @@ Sentinel（[ADR 0029](../decisions/0029-redis-sentinel-topology.md)）：`PoolOp
 
 单连接和池通过 `ISource::Connect` 拨号，不要求来源提供物理回收凭据。由 Redis 发起的 TLS 握手在拿到 TCP transport 后可被 `Close` 中断；尚未交付的 TCP 拨号可能继续到原 deadline 或底层完成，迟到连接由封口检查关闭。物理回收由宿主 Engine 收口；库没有后台 owner 协程，宿主须登记并排空所有 API 任务。
 
-最终收尾由普通 native 宿主执行：停止接纳业务、Close 所有 client、整体 Engine Close(Immediate)、等待 Run 返回并 join，确认 Phase 是 Stopped 及检查错误；运行时继续推进直至全部登记任务完成、任务捕获与 client 释放，随后核对 fd/driver/未交付拨号等资源。Run 返回但仍 Closing 不构成排空；CountConnections==0 和 IsClosed 也不能单独证明完成。没有 coroutine Stop/restart。示例在所有局部业务资源收口后以 `_Exit` 结束进程寿命 runtime，不验证全局静态析构；测试统一复用 `tests/net/ProcessRuntimeTestMain.hpp` 的退出边界。
+最终收尾由普通 native 宿主执行：停止接纳业务、Close 所有 client、整体 Engine Close()、等待 Run 返回并 join，确认 Phase 是 Stopped 及检查错误；运行时继续推进直至全部登记任务完成、任务捕获与 client 释放，随后核对 fd/driver/未交付拨号等资源。Run 返回但仍 Closing 不构成排空；CountConnections==0 和 IsClosed 也不能单独证明完成。没有 coroutine Stop/restart。示例在所有局部业务资源收口后以 `_Exit` 结束进程寿命 runtime，不验证全局静态析构；测试统一复用 `tests/net/ProcessRuntimeTestMain.hpp` 的退出边界。
 
 ## 兼容性
 

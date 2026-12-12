@@ -16,7 +16,7 @@
 
 namespace bbt::infra::net {
 
-enum class WaitLane { Data, Release, Write, Close, Connect, Accept, Count };
+enum class WaitLane { Data, Release, Write, Connect, Accept, Count };
 
 class WaitSet {
 public:

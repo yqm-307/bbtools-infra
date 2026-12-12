@@ -96,7 +96,7 @@ result<std::shared_ptr<SessionCore>> InstallSession(
                 inbound_lock.unlock();
             }
             lock.unlock();
-            (void)session->connection->Close({}, std::make_error_code(std::errc::connection_reset));
+            (void)session->connection->Close(std::make_error_code(std::errc::connection_reset));
             return R::ok(evicted);
         }
         if (!establishing && owner->OccupiedLocked() >= owner->options.MaxSessions()) {

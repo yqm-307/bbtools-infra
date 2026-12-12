@@ -14,8 +14,6 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
-#include <bbt/infra/detail/CloseWait.hpp>
-#include <bbt/infra/detail/DialAccess.hpp>
 #include <bbt/infra/net/detail/TlsDialHook.hpp>
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
@@ -255,19 +253,13 @@ private:
 
 class TlsConnectionHandle final : public IConnection {
 public:
-    static ConnectionResult Wrap(
-        ConnectionResult result,
-        const TlsContext& context,
-        const WaitOptions& options,
-        std::shared_ptr<Connection> transport = {})
+    static ConnectionResult Wrap(ConnectionResult result, const TlsContext& context, const WaitOptions& options)
     {
         auto& [error, connection] = result;
         if (error)
             return result;
-        if (!transport) {
-            if (auto tcp = std::dynamic_pointer_cast<TcpConnectionHandle>(connection))
-                transport = tcp->Raw();
-        }
+        const auto tcp = std::dynamic_pointer_cast<TcpConnectionHandle>(connection);
+        auto transport = tcp ? tcp->Raw() : nullptr;
         try {
             if (context.error) {
                 error = context.error;
@@ -290,7 +282,7 @@ public:
             error = std::make_error_code(std::errc::not_enough_memory);
         }
         if (connection)
-            connection->Close({}, error);
+            connection->Close(error);
         connection.reset();
         return result;
     }
@@ -426,19 +418,11 @@ public:
         return key_update ? std::make_error_code(kPressure) : std::error_code{};
     }
 
-    std::error_code Close(const ConnectionCloseOptions& options, std::error_code reason) override
+    std::error_code Close(std::error_code reason) override
     {
-        if (const auto error = CheckConnectionClose(options, reason))
-            return error;
-        if (options.GetIntent() == ConnectionCloseOptions::Intent::Observe)
-            return m_tcp->Close(options);
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            Retire(reason ? reason : make_error_code(NetErrc::Closed), reason);
-        }
-        if (options.GetIntent() == ConnectionCloseOptions::Intent::RequestAndWait)
-            return m_tcp->Close(ConnectionCloseOptions::ObserveClosed(options.LogicalWait()));
-        return options.RequestOptions().wait_release ? m_tcp->Close(options, reason) : std::error_code{};
+        std::lock_guard<std::mutex> lock(m_mutex);
+        Retire(reason ? reason : make_error_code(NetErrc::Closed), reason);
+        return {};
     }
 
     ConnectionStatus Status() const override
@@ -518,7 +502,7 @@ private:
         if (!m_terminal) {
             m_terminal = error;
             m_record.Clear();
-            m_tcp->Close({}, close_reason);
+            m_tcp->Close(close_reason);
             m_waiters.Notify(WaitLane::Release);
         }
         return error;
@@ -730,11 +714,6 @@ TlsSource::TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options) 
         throw std::invalid_argument("TlsSource requires a TCP source");
 }
 
-std::error_code DialAccess::PreflightTlsConfiguration(const TlsSource& source) noexcept
-{
-    return TlsDialHook::PreflightConfig(source);
-}
-
 std::error_code TlsDialHook::PreflightConfig(const TlsSource& source) noexcept
 {
     const auto& context = *source.m_context;
@@ -766,67 +745,12 @@ ConnectionResult TlsDialHook::ConnectWithTransportHook(
     return TlsConnectionHandle::Wrap(std::move(result), context, HandshakeOptions(options, context.handshake_timeout));
 }
 
-bool TlsSource::SupportsTransportHandoff() const noexcept
-{
-    const auto* physical = dynamic_cast<const IPhysicalDialSource*>(m_source.get());
-    return physical && physical->SupportsTransportHandoff();
-}
-
 ConnectionResult TlsSource::Connect(const Address& address, const WaitOptions& options)
 {
     if (const auto gate = RequireCoroutineContext())
         return {gate, {}};
     return TlsConnectionHandle::Wrap(
         m_source->Connect(address, options), *m_context, HandshakeOptions(options, m_context->handshake_timeout));
-}
-
-PhysicalDialResult TlsSource::ConnectPhysical(
-    const Address& address,
-    const WaitOptions& options,
-    PhysicalDialReservation reservation)
-{
-    return ConnectPhysical(address, options, std::move(reservation), {});
-}
-
-PhysicalDialResult TlsSource::ConnectPhysical(
-    const Address& address,
-    const WaitOptions& options,
-    PhysicalDialReservation reservation,
-    const std::function<void(const std::shared_ptr<IConnection>&)>& on_transport)
-{
-    PhysicalDialResult result;
-    if (const auto gate = RequireCoroutineContext()) {
-        result.error = gate;
-        return result;
-    }
-    auto* physical = dynamic_cast<IPhysicalDialSource*>(m_source.get());
-    if (!physical || !physical->SupportsTransportHandoff()) {
-        result.error = std::make_error_code(std::errc::operation_not_supported);
-        return result;
-    }
-    auto tcp = physical->ConnectPhysical(address, options, std::move(reservation));
-    if (tcp.error)
-        return {tcp.error, {}, {}, {}};
-    auto transport = tcp.transport;
-    if (!transport) {
-        if (tcp.connection)
-            (void)tcp.connection->Close();
-        return {std::make_error_code(std::errc::operation_not_supported), {}, {}, {}};
-    }
-    transport->AdoptDialReservation(std::move(tcp.reservation));
-    if (on_transport)
-        on_transport(tcp.connection);
-    auto wrapped = TlsConnectionHandle::Wrap(
-        {std::error_code{}, tcp.connection},
-        *m_context,
-        HandshakeOptions(options, m_context->handshake_timeout),
-        transport);
-    if (std::get<0>(wrapped))
-        return {std::get<0>(wrapped), {}, {}, {}};
-    result.connection = std::move(std::get<1>(wrapped));
-    result.transport = transport;
-    result.reservation = transport->TakeDialReservation();
-    return result;
 }
 
 TlsAcceptor::TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options) :

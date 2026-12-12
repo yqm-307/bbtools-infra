@@ -9,15 +9,15 @@
                        ▲ 包装
 TlsSource / TlsAcceptor ──下层必须交付──> ISource / IAcceptor（TCP 角色）──> TcpConnectionHandle
        │ 交付
-       └──> IConnection（TLS 视图，IsReleased 观察 TCP owner）
+       └──> IConnection（TLS 视图，复用底层 TCP 连接）
 ```
 
 ## 1. 组合
 
 - `TlsSource` 实现 `ISource`，`TlsAcceptor` 实现 `IAcceptor`。两者的构造参数是下层角色与 TLS 选项，下层为空时抛出 `std::invalid_argument`。
 - 下层必须交付 `TcpConnectionHandle`（实现中以 `dynamic_pointer_cast` 检查）。否则结果为 `operation_not_supported`，已交付的连接被关闭。
-- 生命周期与身份转发给下层：`TlsSource` 转发 `IsRunning`、`IsStopped`、`GetDomain`；`TlsAcceptor` 转发 `StopAccepting`、`AcceptingStopped`、`LocalAddresses`、`GetDomain`。`AcceptingStopped` 只用于确认 listener 的物理收口。
-- 物理拨号中，预留在 TLS 握手前交回 TCP owner；成功交付 `IConnection` 时再归还给 adapter，握手失败则由 TCP owner 清理后释放。需要中断握手的内部 adapter 可同步登记仅用于 Close 的 TCP 句柄，不接管读写或预算。
+- `TlsSource` 转发下层状态与身份；`TlsAcceptor` 转发 `Close`、`LocalAddresses` 和 `GetDomain`。`Close` 停接纳，不关闭已交付连接。
+- 握手失败会关闭底层 TCP 连接，物理回收仍由 TCP owner 负责。需要中断握手的内部 adapter 可同步登记仅用于 `Close` 的 TCP 句柄，不接管读写。
 
 ## 2. 没有第二运行时
 
@@ -93,13 +93,7 @@ TLS 绑定后，TCP 连接的写生产者槽位只属于 TLS 记录。`Connectio
 
 ## 8. 关闭、等待、物理回收与凭据
 
-| 观察点 | 语义 | 不代表 |
-|---|---|---|
-| `Close()`，默认 Immediate 且不等待 | TLS 先本地标记终态，不输出 `close_notify`；以 `reason` 请求 TCP 立即关闭，原因为空时不补默认值（与 TCP `Close` 一致）；首个原因保留 | 不等待物理回收；不冲刷未发完的写 |
-| `Close(wait_release=true)` | 同上，并在 TCP owner 上等待物理回收；要求受管协程与有限期限 | 仅接受 Immediate；其它模式（如 `Graceful`）或协议原因在封口前返回 `invalid_argument` |
-| `Close(ConnectionCloseOptions::ObserveClosed(options))` | 等待下层 TCP 的逻辑关闭终态 | 不等物理回收，不消费数据 |
-| `IsReleased()` 与 `Status().released` | 底层 fd 已真实关闭且 owner 清理完成 | 不由 逻辑关闭等待 推出 |
-
+`Close(reason)` 标记 TLS 终态并请求 TCP 关闭，不冲刷未发写或发送 `close_notify`，不等待物理回收。原生首因（包括空原因）固定。网络物理收口由宿主等待 Engine 完成。
 
 `Status()` 在 TCP 投影上叠加 TLS 状态：`readable_bytes` 为 TLS 明文缓冲，`read_eof` 与 `read_error` 来自 TLS 终态；TLS 终态且接纳仍为 Open 时，写状态显示为 Settling。
 
@@ -119,7 +113,7 @@ TLS 绑定后，TCP 连接的写生产者槽位只属于 TLS 记录。`Connectio
 
 用户已批准一项例外，并且只作用于 TLS 绑定连接的写路径：加密后的任何超时、取消、传输错误或记录未发完，都永久停用该连接。
 
-它不改变普通 TCP 写的撤销与连接可用性，以及逻辑关闭等待和 `IsReleased` 的观察含义。
+它不改变普通 TCP 写的撤销与连接可用性。`Close(reason)` 不等待物理回收；宿主等待 `Engine::Run()` 返回且 `Phase() == Stopped`，确认网络资源已回收。
 
 ## 12. 测试与证书归属
 

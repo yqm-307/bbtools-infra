@@ -24,6 +24,11 @@ std::shared_ptr<Connection> ConnectionTestAccess::Make(
         new Connection(id, inbound, outbound, max_ops, {}, std::move(hooks), {}, {}, {}));
 }
 
+bool ConnectionTestAccess::OwnerReclaimed(const Connection& connection) noexcept
+{
+    return connection.Released();
+}
+
 ReadResult ConnectionTestAccess::Receive(const std::shared_ptr<Connection>& connection, int fd, std::size_t budget)
 {
     return connection->m_receive->Receive(fd, budget);

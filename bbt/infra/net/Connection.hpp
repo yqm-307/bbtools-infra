@@ -1,7 +1,5 @@
 #pragma once
 
-#include <bbt/infra/net/PhysicalDial.hpp>
-
 /**
  * @file Connection.hpp
  * @brief 已建 TCP 连接。调用方共享实体而不共享 socket 的回收责任。
@@ -13,7 +11,7 @@
 #include <optional>
 #include <string_view>
 #include <tuple>
-#include <bbt/infra/CloseOptions.hpp>
+#include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/net/Buffer.hpp>
 #include <bbt/infra/net/Types.hpp>
 
@@ -104,22 +102,13 @@ public:
     std::error_code CloseReason() const;
 
     /**
-     * @brief 物理回收观察。
-     *
-     * 有效句柄仅在底层 fd 已物理关闭，且 owner 清理完对本连接的资源责任后才返回 true。
-     * Closed() 是逻辑接纳的终态，可能早于物理收口，例如请求封口后 fd 仍由 owner 持有。
-     * Released() 不替代 Closed()。
-     */
-    bool Released() const noexcept;
-
-    /**
      * @brief 请求封口：立即拒绝新写并唤醒 owner。
      *
      * 物理 fd 关闭、已接收的尾部数据入库、最终读 EOF 与 OnClose，均由 owner 完成。请求之后读侧
      * 可能短暂返回 WouldBlock，在已接收字节交付之前不会返回 EOF。该操作幂等。首次请求的 reason
      * （包括默认的 {}）被固定，之后的请求不覆盖，已达到的关闭状态不会回退。
      */
-    std::error_code Close(const CloseOptions& options = {}, std::error_code reason = {});
+    std::error_code Close(std::error_code reason = {});
 
 private:
     friend class Engine;
@@ -127,7 +116,6 @@ private:
     friend class TlsConnectionHandle;
     friend class TcpClient;
     friend class TlsSource;
-    friend struct DialAccess;
     friend struct CoAccess;
     friend class ConnectionTestAccess;
     friend class ReceiveRing;
@@ -152,7 +140,6 @@ private:
         std::string_view data,
         const bbt::coroutine::WaitOptions&,
         bool tls_record = false);
-    std::error_code WaitClosed(const bbt::coroutine::WaitOptions&);
     std::error_code SubmitWrite(std::string_view, std::uint64_t&, WriteWait* = nullptr, bool tls_record = false);
     bool CanAcceptWrite(std::size_t);
     std::error_code WriteAdmissionLocked(std::size_t bytes, bool tls_record) const;
@@ -182,9 +169,7 @@ private:
     bool DeliverTerminalOwner();
     void ShutdownOwner(std::error_code reason);
     void CancelControl();
-    PhysicalDialReservation TakeDialReservation() noexcept;
-    void AdoptDialReservation(PhysicalDialReservation reservation) noexcept;
-    void ReleaseDialReservationOwner() noexcept;
+    bool Released() const noexcept;
 
     int Fd() const noexcept { return m_observedFd.load(); }
 
@@ -207,10 +192,6 @@ private:
     std::error_code m_last_error;
     std::uint64_t m_last_error_op{0};
     std::uint64_t m_next_op{1};
-
-    /* 发布前只由 owner 安装；归还可与外层成功交付并发。 */
-    mutable std::mutex m_dial_mutex;
-    std::shared_ptr<std::atomic_size_t> m_dialReservation;
 
     /* 仅 owner 或同步解绑后的控制域访问；在发布 Released 之前销毁。 */
     std::unique_ptr<ConnectionSocket> m_socket;

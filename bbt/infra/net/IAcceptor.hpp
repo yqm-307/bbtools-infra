@@ -32,12 +32,7 @@ public:
     /**
      * @brief 不可逆地停止新接纳，不关闭已交付连接；不等待、幂等。
      */
-    virtual void StopAccepting() noexcept = 0;
-
-    /**
-     * @brief 观察 listener 已物理关闭且接纳等待者已唤醒；不是连接回收凭据。
-     */
-    virtual bool AcceptingStopped() const noexcept = 0;
+    virtual void Close() noexcept = 0;
 
     /**
      * @brief 查询实际绑定地址，不改变监听状态。

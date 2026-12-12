@@ -5,7 +5,6 @@
 #include <bbt/coroutine/coroutine.hpp>
 
 #include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/detail/CloseWait.hpp>
 #include <bbt/infra/net/Error.hpp>
 #include <bbt/infra/net/detail/EngineState.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
@@ -32,20 +31,6 @@ std::error_code RequireCoroutineContext()
      * 与 ICoObject::RequireCoroutine 同源判定：不构造 CoObject、不缓存 TLS。
      */
     return bbt::coroutine::IsInCoroutineContext() ? std::error_code{} : InvalidContext();
-}
-
-std::error_code CheckConnectionClose(const ConnectionCloseOptions& options, std::error_code native_reason)
-{
-    const auto intent = options.GetIntent();
-    const auto& request = options.RequestOptions();
-    if (request.mode != CloseMode::Immediate || request.reason || !bbt::infra::detail::ValidateCloseOptions(request)
-        || (intent == ConnectionCloseOptions::Intent::Observe && native_reason))
-        return std::make_error_code(std::errc::invalid_argument);
-    if (intent != ConnectionCloseOptions::Intent::Request || request.wait_release) {
-        if (const auto gate = RequireCoroutineContext())
-            return gate;
-    }
-    return {};
 }
 
 std::error_code WaitStatusError(bbt::coroutine::WaitStatus status)
@@ -96,13 +81,6 @@ std::tuple<std::size_t, std::error_code> CoAccess::Write(
     if (!connection)
         return {0, make_error_code(NetErrc::Closed)};
     return connection->Write(data, options);
-}
-
-std::error_code CoAccess::WaitClosed(std::shared_ptr<Connection> connection, const bbt::coroutine::WaitOptions& options)
-{
-    if (auto gate = RequireCoroutineContext())
-        return gate;
-    return connection ? connection->WaitClosed(options) : std::error_code{};
 }
 
 std::error_code CoAccess::SubmitConnect(Engine& engine, const Address& address, std::uint64_t& out_connect_id)

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "commit": "a33fac54b0aee0ba7d7850f8e26df6af19f543fd",
+  "base": "2d98f6ecfb92e899b857a802ab03952444360e25",
+  "result": "pass",
+  "reviewer": "reviewer（独立只读）：deleg_a14351ba、deleg_e13ed09e",
+  "summary": "首轮独立审查覆盖阶段 3 产品及契约，条件通过；定向复审核实 F1–F4 和 RPC 示例启动修复，通过且无 P0/P1 阻断。代码提交与最终复审树完全一致。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "覆盖 net 关闭与回收所有权、Engine 停接、未交付资源、TLS/Redis 接缝、链接闭包、公共面门禁、文档及定向修复。主会话实测 Release 非 live/perf 525/525（含 MCP Schema）、RPC 示例 100/100、7 项关闭回归各 5 次通过；格式、文档和 diff 检查通过。审查员未运行构建或测试；未覆盖 live、perf 或 framework 下游。",
+      "evidence": {
+        "reviewer": "deleg_a14351ba 全量条件 PASS；deleg_e13ed09e 对 10 文件增量及直接调用链确认 PASS。",
+        "scope": "2d98f6ecfb92e899b857a802ab03952444360e25..a33fac54b0aee0ba7d7850f8e26df6af19f543fd；首轮快照 d4b50cd7d9cf6c6a7dc24f92624aebad18b8fd5b，定向快照 2d5058eb0196d4256455a1553329b373fd7b2110；最终 tree e69d5ebbedffac564937aab75d0cc9a1187e6238。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      "阶段 5 / P2：docs/architecture/gnet-network-execution.md §4、§10.1 仍有连接 Close 等待选项及旧 ReclaimReceipt 的历史表述混在现行契约中。",
+      "阶段 5 / P3：bbt/infra/net/Engine.hpp:260 仍使用旧的‘未完成操作的回收凭据’措辞。",
+      "阶段 5 / P3：examples/rpc_net/session_main.cc 文件头仍称两侧均装配 RPC Server，实际仅监听端装配。",
+      "阶段 5 / P3：examples/rpc_net/README.md 同样需要同步监听端与纯客户端的角色区别。"
+    ]
+  }
+}

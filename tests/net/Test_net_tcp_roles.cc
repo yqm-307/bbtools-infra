@@ -139,7 +139,6 @@ void ExpectDelivered(const net::ConnectionResult& result)
     const auto& [error, connection] = result;
     CHECK(!error);
     CHECK(connection && connection->Valid());
-    CHECK(!connection->IsReleased());
 }
 
 void Exchange(net::IConnection& sender, net::IConnection& receiver, const std::string& bytes)
@@ -194,25 +193,18 @@ void CheckRoundtrip()
     armed->store(true);
     auto waiting = StartCo([&] { return acceptor.Accept(Until(5s)); });
     Take(registered->get_future());
-    acceptor.StopAccepting();
-    acceptor.StopAccepting();
+    acceptor.Close();
+    acceptor.Close();
     ExpectFailure(Take(std::move(waiting)), std::errc::operation_canceled);
-    Await([&] { return acceptor.AcceptingStopped(); });
     CHECK(!source.IsStopped());
-    CHECK(!dial_connection->IsReleased() && !accept_connection->IsReleased());
     Take(StartCo([&] {
         ExpectFailure(acceptor.Accept(Until(1s)), std::errc::operation_canceled);
         Exchange(*accept_connection, *dial_connection, "reply after stop");
-        bbt::infra::CloseOptions close;
-        close.wait_release = true;
-        close.deadline = Until(3s).deadline;
-        CHECK(!dial_connection->Close(close));
-        CHECK(dial_connection->IsReleased());
-        CHECK(!accept_connection->Close(close));
-        CHECK(accept_connection->IsReleased());
+        CHECK(!dial_connection->Close());
+        CHECK(!accept_connection->Close());
     }));
     host.Join();
-    CHECK(!host.run_error && source.IsStopped());
+    CHECK(!host.run_error && source.IsStopped() && host.engine->CountConnections() == 0);
 }
 
 void CheckWaitFailures()
@@ -248,7 +240,6 @@ void CheckWaitFailures()
     const auto canceled = Take(std::move(canceled_dial));
     ExpectFailure(canceled, std::errc::operation_canceled);
     CHECK(!std::get<1>(peer)->Close());
-    Await([&] { return std::get<1>(peer)->IsReleased(); });
 
     auto dial = StartCo([client = host.client, address]() mutable { return client.Connect(address, Until(300ms)); });
     peer = Take(StartCo([&] { return host.server.Accept(Until(1s)); }));
@@ -256,7 +247,6 @@ void CheckWaitFailures()
     const auto timed_out = Take(std::move(dial));
     ExpectFailure(timed_out, std::errc::timed_out);
     CHECK(!std::get<1>(peer)->Close());
-    Await([&] { return std::get<1>(peer)->IsReleased(); });
     host.Join();
     CHECK(!host.run_error);
 }
