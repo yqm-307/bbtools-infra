@@ -168,10 +168,6 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
         }
         item.reply = detail::AdmissionAccess::MakeReply(impl);
     }
-    {
-        std::lock_guard<std::mutex> lock(out_mu);
-        ++stats.inflight;
-    }
     const auto item_lane = LaneIndex(item.request.Traffic());
 
     /**
@@ -201,7 +197,6 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
         {
             std::lock_guard<std::mutex> slock(out_mu);
             ++stats.dropped;
-            --stats.inflight;
         }
 
         /**
@@ -270,7 +265,6 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
         {
             std::lock_guard<std::mutex> lock(out_mu);
             ++stats.dropped;
-            --stats.inflight;
         }
     }
 }
@@ -481,9 +475,31 @@ private:
     bbt::coroutine::detail::CoroutineId m_id{0};
 };
 
-void RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::RpcHandler handler, AdmissionItem item)
+class RouteLeaseGuard {
+public:
+    explicit RouteLeaseGuard(std::shared_ptr<AdmissionLease> lease) noexcept :
+        m_lease(std::move(lease))
+    {
+    }
+
+    ~RouteLeaseGuard() noexcept
+    {
+        if (m_lease) {
+            m_lease->Release();
+        }
+    }
+
+    RouteLeaseGuard(const RouteLeaseGuard&) = delete;
+    RouteLeaseGuard& operator=(const RouteLeaseGuard&) = delete;
+
+private:
+    std::shared_ptr<AdmissionLease> m_lease;
+};
+
+bbt_co_async(void) RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::RpcHandler handler, AdmissionItem item)
 {
     RouteResponsibility responsibility(std::move(server));
+    RouteLeaseGuard lease_guard(std::move(item.lease));
     try {
         auto response = bbt_co_await handler(std::move(item.request));
         if (item.reply) {
@@ -502,9 +518,7 @@ void RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::RpcHandler handl
             (void)completion;
         }
     }
-    if (item.lease) {
-        item.lease->Release();
-    }
+    bbt_co_return_void;
 }
 
 } // namespace
@@ -541,7 +555,7 @@ result<void> detail::DispatchAdmission(const std::shared_ptr<ServerState>& serve
     g_scheduler->RegistCoroutineTask(
         128 * 1024,
         [server, handler = std::move(route_handler), item = std::move(item)]() mutable {
-            RunRoute(server, std::move(handler), std::move(item));
+            bbt_co_await RunRoute(server, std::move(handler), std::move(item));
         },
         registered);
     if (!registered) {

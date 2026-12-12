@@ -152,7 +152,10 @@ public:
             std::move(m_payload));
     }
 
-    const RespValue& GetAttributedValue() const& { return GetElements().back(); }
+    const RespValue& GetAttributedValue() const&
+    {
+        return std::get<AggregateValue<AttributeTag>>(m_payload).values.back();
+    }
 
 private:
     struct NilValue {

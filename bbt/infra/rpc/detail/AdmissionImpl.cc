@@ -55,7 +55,7 @@ private:
 }
 // clang-format on
 
-void detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueueImpl> impl)
+bbt_co_async(void) detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueueImpl> impl)
 {
     for (;;) {
         AdmissionItem item;
@@ -77,9 +77,11 @@ void detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueueImpl> impl)
                 std::lock_guard<std::mutex> lock(impl->mu);
                 if (impl->closed && impl->queue.empty()) {
                     if (auto server = impl->server.lock()) {
-                        server->close_signal->Notify();
+                        if (server->close_signal) {
+                            server->close_signal->Notify();
+                        }
                     }
-                    return;
+                    bbt_co_return_void;
                 }
             }
             const auto status = impl->signal->WaitWithCallback({}, [impl] {
@@ -185,7 +187,7 @@ result<std::shared_ptr<AdmissionQueue>> AdmissionQueue::Create(
     bool registered = false;
     // NOLINTNEXTLINE(coroutine-sugar) -- admission worker needs the explicit 128 KiB stack
     g_scheduler->RegistCoroutineTask(
-        kAdmissionWorkerStackBytes, [impl] { detail::AdmissionQueueImpl::Work(impl); }, registered);
+        kAdmissionWorkerStackBytes, [impl] { bbt_co_await detail::AdmissionQueueImpl::Work(impl); }, registered);
     if (!registered) {
         return R::err(Err(ErrorCode::RuntimeUnavailable, "admission worker registration failed"));
     }
@@ -248,16 +250,7 @@ result<void> AdmissionQueue::Admit(AdmissionItem item)
         }
     }
 
-    /**
-     * dropped 记账移出 impl->mu 临界区：锁序统一为 server->mu → impl->mu
-     * （ServerClose/Stats 持 server->mu 时可经 queue 观察面取 impl->mu；
-     * 反向在 impl->mu 内再取 server->mu 构成闭环死锁）。
-     */
     if (over_cap) {
-        if (auto server = m_impl->server.lock()) {
-            std::lock_guard<std::mutex> slock(server->mu);
-            ++server->dropped[lane];
-        }
         return ErrV(ErrorCode::Overloaded, "admission queue full");
     }
     m_impl->signal->Notify();

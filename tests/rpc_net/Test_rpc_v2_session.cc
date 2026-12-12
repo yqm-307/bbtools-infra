@@ -432,6 +432,12 @@ void Bidirectional()
     CHECK(WaitUntil([&] { return a.client->Stats().links == 1 && b.client->Stats().links == 1; }, 3s));
     CHECK(a.client->Stats().links == 1);
     CHECK(b.client->Stats().links == 1);
+
+    /**
+     * A14: 入站请求不得污染出向 inflight 计数。
+     */
+    CHECK(a.client->Stats().service.inflight == 0);
+    CHECK(b.client->Stats().service.inflight == 0);
     std::cout << "bidirectional one shared link a=1 b=1\n";
 }
 
@@ -1757,6 +1763,11 @@ void AdmissionBytes()
     auto rejected = CallCo([&] { return bbt_co_await a.client->Call(b.Target(), heavy, UntilMs(3s)); });
     CHECK(!rejected);
     CHECK(rejected.error().code == ErrorCode::Overloaded);
+
+    /**
+     * A19: 队列超限拒绝只计一次 dropped，不得在 Admit 与 AdmitInbound 双计。
+     */
+    CHECK(b.server->Stats().service.dropped == 1);
 
     /**
      * 小请求（无 metadata、小 payload）仍被接纳——字节计费精确而非粗拒。
@@ -5739,6 +5750,44 @@ void SettleWaitThenCancelAndTimeout()
     std::cout << "settle wait then cancel+timeout -> Wait returns Cancelled (cancel wins)\n";
 }
 
+/**
+ * A15: 无序 Call 在出站排队期间超时须撤回，不得让 WriterLoop 持过期 deadline 写 socket 打断共享连接。
+ */
+void UnorderedQueuedTimeoutPreservesLink()
+{
+    AppHost a("unord-a"), b("unord-b");
+    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
+    b.ProcessAdmitted(Echo);
+    CHECK(Get(boot));
+
+    auto gate = std::make_shared<HookGate>();
+    gate->Arm(a, HookPoint::BeforeWrite);
+    auto c1 = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("c1", 0, ""), UntilMs(5s)); });
+    CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite) == 1; }));
+
+    auto timed_out =
+        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("u2", 0, ""), UntilMs(100ms)); });
+    const auto r_timeout = Get(timed_out);
+    CHECK(!r_timeout);
+    CHECK(r_timeout.error().code == ErrorCode::TimedOut);
+
+    gate->Release();
+    CHECK(WaitUntil([&] { return b.calls.load() == 2; }, 5s));
+    b.ProcessAdmitted(Echo);
+    const auto r1 = Get(c1);
+    CHECK(r1 && r1.value().RequestId() == "c1");
+
+    auto after = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("c3", 0, ""), UntilMs(5s)); });
+    CHECK(WaitUntil([&] { return b.calls.load() == 3; }, 5s));
+    b.ProcessAdmitted(Echo);
+    const auto r3 = Get(after);
+    CHECK(r3 && r3.value().RequestId() == "c3");
+    CHECK(a.client->Stats().links == 1);
+    CHECK(b.server->Stats().accepted_connections == 1);
+    std::cout << "unordered queued timeout withdrew item and preserved shared link\n";
+}
+
 int RunCase(const std::string& mode)
 {
     const bool single_worker =
@@ -5888,6 +5937,8 @@ int RunCase(const std::string& mode)
         SettleFirstPublishWins();
     } else if (mode == "v2s_ordered_call_cancel_middle") {
         OrderedCallCancelMiddle();
+    } else if (mode == "v2s_unordered_queued_timeout") {
+        UnorderedQueuedTimeoutPreservesLink();
     } else if (mode == "v2s_send_true_cancel_only_ends_wait") {
         SendTrueCancelOnlyEndsWait();
     } else if (mode == "v2s_settle_wait_then_cancel") {

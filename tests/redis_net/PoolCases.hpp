@@ -91,6 +91,23 @@ void PoolStages()
      */
     CHECK(order.size() == 2 && PoolAccess::Queued(*pool) == 0);
     CHECK(host.Call([&] { return bbt_co_await pool->Ping(Until()); }));
+
+    /**
+     * A12: Borrow 移动赋值覆盖活跃借用前须归还旧槽位，且自移动赋值不提前归还。
+     */
+    {
+        auto b1 = host.Call([&] { return bbt_co_await PoolAccess::Take(*pool, Until()); });
+        auto b2 = host.Call([&] { return bbt_co_await PoolAccess::Take(*pool, Until()); });
+        CHECK(b1 && b2);
+        auto held1 = std::move(b1).value();
+        auto held2 = std::move(b2).value();
+        held1 = std::move(held2);
+        auto* self = &held1;
+        held1 = std::move(*self);
+        auto b3 = host.Call([&] { return bbt_co_await PoolAccess::Take(*pool, Until()); });
+        CHECK(b3);
+    }
+    CHECK(host.Call([&] { return bbt_co_await pool->Ping(Until()); }));
     (void)pool->Close();
     pool.reset();
     Get(server);

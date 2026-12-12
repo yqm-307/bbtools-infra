@@ -85,9 +85,9 @@ public:
         Borrow(Borrow&&) noexcept = default;
 
         /**
-         * @brief 转移借用句柄（默认成员语义，不触碰池内状态）。
+         * @brief 覆盖前先按流健康状态归还旧槽位，再接管目标借用句柄。
          */
-        Borrow& operator=(Borrow&&) noexcept = default;
+        Borrow& operator=(Borrow&& other) noexcept;
 
         /**
          * @brief 按流健康状态归还连接，见类说明。
