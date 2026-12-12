@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-12",
+  "commit": "1feac07249d67ea096ea651a93326e9471bb599b",
+  "base": "1fbf1bd61dd0c602469869823bbc69cfacd06e3b",
+  "result": "pass",
+  "reviewer": "independent-reviewer (run_id: 1bc02a72-6ca2-4ae1-ae65-6071dd226b51)",
+  "summary": "独立只读复审 PASS（0 P0/P1/P2/P3）：覆盖 origin/main..1feac07249d6 的 third-party/bbtools-pub 升级至 1649a93、AGENTS.md B 方案瘦身与 docs/guides/development.md、docs/conventions.md 主干合入边界对齐；check_docs.py、check-bbtools-docs.py 与单测全通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "首轮 1 P2/2 P3 全部闭合，定向复审 PASS（0 问题）",
+      "evidence": {
+        "reviewer": "independent-reviewer (1bc02a72-6ca2-4ae1-ae65-6071dd226b51)",
+        "scope": "origin/main..1feac07249d67ea096ea651a93326e9471bb599b (third-party/bbtools-pub, AGENTS.md, docs/guides/development.md, docs/conventions.md)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
