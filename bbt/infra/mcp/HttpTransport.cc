@@ -282,10 +282,10 @@ Response Empty(int status)
  */
 class McpEventBody : public http::ResponseBody, public std::enable_shared_from_this<McpEventBody> {
 public:
-    McpEventBody(std::shared_ptr<McpSession> session, std::size_t max_events, std::chrono::milliseconds keepalive)
-        : m_session(std::move(session))
-        , m_max_events(max_events)
-        , m_keepalive(keepalive)
+    McpEventBody(std::shared_ptr<McpSession> session, std::size_t max_events, std::chrono::milliseconds keepalive) :
+        m_session(std::move(session)),
+        m_max_events(max_events),
+        m_keepalive(keepalive)
     {
     }
 
@@ -532,10 +532,10 @@ std::shared_ptr<http::ResponseBody> MakeMcpEventBody(
 }
 
 struct McpHttpTransport::Impl {
-    Impl(std::shared_ptr<McpServer> server, std::shared_ptr<net::IAcceptor> acceptor, McpHttpOptions options)
-        : m_server(std::move(server))
-        , m_acceptor(std::move(acceptor))
-        , m_options(std::move(options))
+    Impl(std::shared_ptr<McpServer> server, std::shared_ptr<net::IAcceptor> acceptor, McpHttpOptions options) :
+        m_server(std::move(server)),
+        m_acceptor(std::move(acceptor)),
+        m_options(std::move(options))
     {
     }
 
@@ -555,8 +555,8 @@ struct McpHttpTransport::Impl {
     std::unordered_set<bbt::coroutine::detail::CoroutineId> m_handler_tasks;
 
     struct HandlerTaskMark {
-        explicit HandlerTaskMark(Impl* impl)
-            : owner(impl)
+        explicit HandlerTaskMark(Impl* impl) :
+            owner(impl)
         {
             id = bbt::coroutine::GetLocalCoroutineId();
             if (id != 0) {
@@ -980,8 +980,8 @@ result<std::shared_ptr<McpHttpTransport>> McpHttpTransport::Create(
     return R::ok(std::shared_ptr<McpHttpTransport>(new McpHttpTransport(std::move(impl))));
 }
 
-McpHttpTransport::McpHttpTransport(std::shared_ptr<Impl> impl) noexcept
-    : m_impl(std::move(impl))
+McpHttpTransport::McpHttpTransport(std::shared_ptr<Impl> impl) noexcept :
+    m_impl(std::move(impl))
 {
 }
 

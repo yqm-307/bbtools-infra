@@ -35,8 +35,8 @@ public:
      * @brief 以给定 payload 构造响应（关联字段留待 setter 填充）。
      * @param payload 响应 payload 字节
      */
-    explicit Response(std::vector<std::uint8_t> payload)
-        : m_payload(std::move(payload))
+    explicit Response(std::vector<std::uint8_t> payload) :
+        m_payload(std::move(payload))
     {
     }
 

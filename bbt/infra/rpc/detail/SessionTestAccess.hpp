@@ -34,8 +34,8 @@ public:
     bool Released() const { return m_conn->IsReleased(); }
 
 private:
-    explicit LinkReleaseProbe(const std::shared_ptr<net::IConnection>& conn)
-        : m_conn(conn)
+    explicit LinkReleaseProbe(const std::shared_ptr<net::IConnection>& conn) :
+        m_conn(conn)
     {
     }
 

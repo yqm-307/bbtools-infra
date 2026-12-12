@@ -21,9 +21,9 @@ struct StdioTestAccess {
     enum class WriterWait { EmptyQueue, WritableFd };
 
     struct WriterCancel {
-        WriterCancel(WriterWait target, std::function<void()> cancel_current)
-            : wait(target)
-            , request_cancel(std::move(cancel_current))
+        WriterCancel(WriterWait target, std::function<void()> cancel_current) :
+            wait(target),
+            request_cancel(std::move(cancel_current))
         {
         }
 

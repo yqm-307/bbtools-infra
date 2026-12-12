@@ -10,8 +10,8 @@ namespace bbt_net_test {
  */
 class SocketIdentity {
 public:
-    explicit SocketIdentity(int fd = -1)
-        : m_fd(fd)
+    explicit SocketIdentity(int fd = -1) :
+        m_fd(fd)
     {
         m_valid = fd >= 0 && ::fstat(fd, &m_stat) == 0 && S_ISSOCK(m_stat.st_mode);
     }

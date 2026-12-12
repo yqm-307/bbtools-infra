@@ -21,8 +21,8 @@ namespace {
 
 class ForwardedConnection final : public net::IConnection {
 public:
-    explicit ForwardedConnection(std::shared_ptr<net::IConnection> inner)
-        : m_inner(std::move(inner))
+    explicit ForwardedConnection(std::shared_ptr<net::IConnection> inner) :
+        m_inner(std::move(inner))
     {
     }
 
@@ -63,8 +63,8 @@ private:
  */
 class ProxySource final : public net::ISource, public net::IPhysicalDialSource {
 public:
-    explicit ProxySource(std::shared_ptr<net::ISource> source)
-        : m_source(std::move(source))
+    explicit ProxySource(std::shared_ptr<net::ISource> source) :
+        m_source(std::move(source))
     {
     }
 

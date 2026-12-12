@@ -132,8 +132,8 @@ inline std::size_t SocketCount()
  */
 class Watchdog {
 public:
-    Watchdog()
-        : m_thread([this] {
+    Watchdog() :
+        m_thread([this] {
             std::unique_lock<std::mutex> lock(m_mutex);
             if (!m_cv.wait_for(lock, 20s, [this] { return m_done; })) {
                 std::cerr << "FAIL watchdog: bounded test did not finish\n" << std::flush;
@@ -167,8 +167,8 @@ struct Gate {
     std::atomic<bool> entered{false};
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
 
-    Gate()
-        : waiter(bbt::coroutine::sync::CoWaiter::Create())
+    Gate() :
+        waiter(bbt::coroutine::sync::CoWaiter::Create())
     {
         CHECK(waiter);
     }
@@ -205,9 +205,9 @@ public:
     std::error_code run_error;
     std::atomic<bool> run_returned{false};
 
-    explicit Host(std::shared_ptr<net::RawHandler> handler = {}, net::Options options = {})
-        : engine(net::Engine::Create(std::move(handler)))
-        , source(std::make_shared<net::TcpClient>(engine))
+    explicit Host(std::shared_ptr<net::RawHandler> handler = {}, net::Options options = {}) :
+        engine(net::Engine::Create(std::move(handler))),
+        source(std::make_shared<net::TcpClient>(engine))
     {
         Access::ClearConnectInjection(*engine);
         net::EngineConfig config;
@@ -339,8 +339,8 @@ using Reply = std::unique_ptr<redisReply, decltype(&freeReplyObject)>;
 
 class RealRedis {
 public:
-    RealRedis()
-        : m_context(redisConnectWithTimeout("127.0.0.1", RedisPort(), timeval{2, 0}), &redisFree)
+    RealRedis() :
+        m_context(redisConnectWithTimeout("127.0.0.1", RedisPort(), timeval{2, 0}), &redisFree)
     {
         CHECK(m_context && m_context->err == 0);
         CHECK(redisSetTimeout(m_context.get(), timeval{2, 0}) == REDIS_OK);

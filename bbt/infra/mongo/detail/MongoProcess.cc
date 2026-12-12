@@ -47,9 +47,9 @@ MongoProcessState& ProcessState()
 }
 // clang-format on
 
-MongoReplyCapture::MongoReplyCapture(Kind kind) noexcept
-    : m_kind(kind)
-    , m_previous(g_reply_capture)
+MongoReplyCapture::MongoReplyCapture(Kind kind) noexcept :
+    m_kind(kind),
+    m_previous(g_reply_capture)
 {
     g_reply_capture = this;
 }
@@ -149,9 +149,9 @@ result<std::shared_ptr<MongoPoolLease>> AcquireMongoPool(const std::string& effe
 
 namespace bbt::infra::mongo_detail {
 
-MongoPoolLease::MongoPoolLease(std::shared_ptr<mongocxx::v1::instance> inst, mongocxx::v1::uri u)
-    : instance(std::move(inst))
-    , pool(std::move(u), ReplyMonitoringOptions())
+MongoPoolLease::MongoPoolLease(std::shared_ptr<mongocxx::v1::instance> inst, mongocxx::v1::uri u) :
+    instance(std::move(inst)),
+    pool(std::move(u), ReplyMonitoringOptions())
 {
 }
 

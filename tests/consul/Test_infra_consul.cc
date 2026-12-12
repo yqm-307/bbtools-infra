@@ -66,8 +66,8 @@ using namespace std::chrono_literals;
  */
 class BoundedWatchdog {
 public:
-    explicit BoundedWatchdog(std::chrono::milliseconds budget)
-        : m_thread([this, budget] {
+    explicit BoundedWatchdog(std::chrono::milliseconds budget) :
+        m_thread([this, budget] {
             std::unique_lock<std::mutex> lock(m_mutex);
             if (!m_cv.wait_for(lock, budget, [this] { return m_done; })) {
                 std::cerr << "FAIL watchdog: bounded test did not finish\n" << std::flush;
@@ -211,9 +211,9 @@ public:
         std::string body;
     };
 
-    explicit CannedPeer(std::string response, bool hold = false)
-        : m_response(std::move(response))
-        , m_hold(hold)
+    explicit CannedPeer(std::string response, bool hold = false) :
+        m_response(std::move(response)),
+        m_hold(hold)
     {
         m_listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         CHECK(m_listener >= 0);
@@ -439,9 +439,9 @@ private:
  */
 class ConsulAgent {
 public:
-    ConsulAgent(std::string binary, std::filesystem::path data_dir)
-        : m_binary(std::move(binary))
-        , m_data_dir(std::move(data_dir))
+    ConsulAgent(std::string binary, std::filesystem::path data_dir) :
+        m_binary(std::move(binary)),
+        m_data_dir(std::move(data_dir))
     {
         m_http_port = FreeTcpPort();
         m_serf_lan = FreeTcpPort();

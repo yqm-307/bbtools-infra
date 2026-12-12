@@ -12,8 +12,8 @@
 
 namespace bbt::infra::rpc {
 
-CoRpcServer::CoRpcServer(std::shared_ptr<ServerState> state) noexcept
-    : m_state(std::move(state))
+CoRpcServer::CoRpcServer(std::shared_ptr<ServerState> state) noexcept :
+    m_state(std::move(state))
 {
 }
 

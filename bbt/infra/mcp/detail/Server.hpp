@@ -183,8 +183,8 @@ struct McpServer::Impl {
      */
     class Admission {
     public:
-        explicit Admission(Impl& server) noexcept
-            : m_server(&server)
+        explicit Admission(Impl& server) noexcept :
+            m_server(&server)
         {
         }
 
@@ -474,8 +474,8 @@ private:
     friend class McpServer;
     friend std::shared_ptr<McpSession> CreateSession(const std::shared_ptr<McpServer>& server);
 
-    explicit McpSession(std::shared_ptr<McpServer::Impl> core)
-        : m_core(std::move(core))
+    explicit McpSession(std::shared_ptr<McpServer::Impl> core) :
+        m_core(std::move(core))
     {
     }
 

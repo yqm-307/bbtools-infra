@@ -5,10 +5,10 @@
 
 namespace bbt::infra::config {
 
-MemorySource::MemorySource(std::string ns, std::string key)
-    : m_ns(std::move(ns))
-    , m_key(std::move(key))
-    , m_source("memory:" + m_ns + "/" + m_key)
+MemorySource::MemorySource(std::string ns, std::string key) :
+    m_ns(std::move(ns)),
+    m_key(std::move(key)),
+    m_source("memory:" + m_ns + "/" + m_key)
 {
     m_current.ns = m_ns;
     m_current.key = m_key;

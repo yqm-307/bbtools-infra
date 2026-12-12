@@ -12,12 +12,12 @@ ReceiveRing::ReceiveRing(
     std::size_t max_bytes,
     WaitSet& waiters,
     std::shared_ptr<TestHooks> hooks,
-    const Connection* ownerWake)
-    : m_ring(max_bytes)
-    , m_max_bytes(max_bytes)
-    , m_waiters(waiters)
-    , m_ownerWake(ownerWake)
-    , m_testHooks(std::move(hooks))
+    const Connection* ownerWake) :
+    m_ring(max_bytes),
+    m_max_bytes(max_bytes),
+    m_waiters(waiters),
+    m_ownerWake(ownerWake),
+    m_testHooks(std::move(hooks))
 {
 }
 

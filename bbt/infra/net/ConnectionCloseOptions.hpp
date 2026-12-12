@@ -18,8 +18,8 @@ public:
     /**
      * 接受已有的通用 Immediate / wait_release 选项；不把协议 reason 当作 native reason。
      */
-    ConnectionCloseOptions(bbt::infra::CloseOptions options)
-        : m_request(std::move(options))
+    ConnectionCloseOptions(bbt::infra::CloseOptions options) :
+        m_request(std::move(options))
     {
     }
 
@@ -46,8 +46,8 @@ public:
     bbt::coroutine::WaitOptions LogicalWait() const noexcept { return {m_request.deadline}; }
 
 private:
-    ConnectionCloseOptions(Intent intent, bbt::coroutine::WaitOptions wait)
-        : m_intent(intent)
+    ConnectionCloseOptions(Intent intent, bbt::coroutine::WaitOptions wait) :
+        m_intent(intent)
     {
         m_request.deadline = wait.deadline;
     }

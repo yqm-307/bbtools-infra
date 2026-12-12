@@ -2,9 +2,9 @@
 
 namespace bbt::infra::net {
 
-EventSnapshot::EventSnapshot(EventSnapshot&& other) noexcept
-    : data_(std::move(other.data_))
-    , cursor_(std::exchange(other.cursor_, 0))
+EventSnapshot::EventSnapshot(EventSnapshot&& other) noexcept :
+    data_(std::move(other.data_)),
+    cursor_(std::exchange(other.cursor_, 0))
 {
 }
 
@@ -36,20 +36,20 @@ std::error_code EventSnapshot::Consume(std::size_t n, std::string& out)
     return {};
 }
 
-EventSnapshot::EventSnapshot(std::string data)
-    : data_(std::move(data))
+EventSnapshot::EventSnapshot(std::string data) :
+    data_(std::move(data))
 {
 }
 
-EventRingBuffer::EventRingBuffer(std::size_t max_bytes) noexcept
-    : storage_(max_bytes)
-    , max_bytes_(max_bytes)
+EventRingBuffer::EventRingBuffer(std::size_t max_bytes) noexcept :
+    storage_(max_bytes),
+    max_bytes_(max_bytes)
 {
 }
 
-EventRingBuffer::EventRingBuffer(EventRingBuffer&& other) noexcept
-    : storage_(std::move(other.storage_))
-    , max_bytes_(other.max_bytes_)
+EventRingBuffer::EventRingBuffer(EventRingBuffer&& other) noexcept :
+    storage_(std::move(other.storage_)),
+    max_bytes_(other.max_bytes_)
 {
 }
 

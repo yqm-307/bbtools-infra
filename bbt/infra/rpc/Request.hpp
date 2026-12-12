@@ -101,9 +101,9 @@ public:
      * @param service 服务名
      * @param method 方法名
      */
-    Request(std::string service, std::string method)
-        : m_service(std::move(service))
-        , m_method(std::move(method))
+    Request(std::string service, std::string method) :
+        m_service(std::move(service)),
+        m_method(std::move(method))
     {
     }
 

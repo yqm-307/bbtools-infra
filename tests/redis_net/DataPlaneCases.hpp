@@ -56,8 +56,8 @@ std::shared_ptr<Pool> MakePoolWith(
  */
 class AdminRedis {
 public:
-    explicit AdminRedis(int port)
-        : m_context(redisConnectWithTimeout("127.0.0.1", port, timeval{2, 0}), &redisFree)
+    explicit AdminRedis(int port) :
+        m_context(redisConnectWithTimeout("127.0.0.1", port, timeval{2, 0}), &redisFree)
     {
         CHECK(m_context && m_context->err == 0);
         CHECK(redisSetTimeout(m_context.get(), timeval{2, 0}) == REDIS_OK);
@@ -145,8 +145,8 @@ private:
  */
 class ScopedAclUser {
 public:
-    ScopedAclUser(AdminRedis& admin, const std::string& prefix, const std::vector<std::string>& commands)
-        : m_admin(admin)
+    ScopedAclUser(AdminRedis& admin, const std::string& prefix, const std::vector<std::string>& commands) :
+        m_admin(admin)
     {
         std::random_device rnd;
         m_user = "bbt-acl-" + std::to_string(getpid()) + "-" + std::to_string(rnd());
@@ -207,10 +207,10 @@ private:
  */
 class ScopedDbKey {
 public:
-    ScopedDbKey(AdminRedis& admin, std::string key, int db = 2)
-        : m_admin(admin)
-        , m_db(std::to_string(db))
-        , m_key(std::move(key))
+    ScopedDbKey(AdminRedis& admin, std::string key, int db = 2) :
+        m_admin(admin),
+        m_db(std::to_string(db)),
+        m_key(std::move(key))
     {
     }
 

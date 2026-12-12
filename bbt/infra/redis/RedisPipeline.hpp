@@ -61,8 +61,8 @@ public:
 private:
     friend class RedisSession;
 
-    explicit RedisPipeline(std::shared_ptr<detail::RedisPipelineState> state) noexcept
-        : state_(std::move(state))
+    explicit RedisPipeline(std::shared_ptr<detail::RedisPipelineState> state) noexcept :
+        state_(std::move(state))
     {
     }
 

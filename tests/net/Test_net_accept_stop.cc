@@ -132,8 +132,8 @@ struct EngineRunner {
     std::atomic<bool> returned{false};
     std::thread thread;
 
-    EngineRunner(Engine& target, EngineConfig config)
-        : engine(target)
+    EngineRunner(Engine& target, EngineConfig config) :
+        engine(target)
     {
         thread = std::thread([this, config]() mutable {
             error = engine.Run(config);

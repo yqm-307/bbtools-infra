@@ -19,8 +19,8 @@ struct Buffer::WriteStorage {
 Buffer::Buffer() noexcept = default;
 Buffer::~Buffer() = default;
 
-Buffer::Buffer(Buffer&& other) noexcept
-    : Buffer()
+Buffer::Buffer(Buffer&& other) noexcept :
+    Buffer()
 {
     *this = std::move(other);
 }
@@ -374,9 +374,9 @@ Buffer& Buffer::operator>>(double& value)
     return *this;
 }
 
-Buffer::Buffer(std::shared_ptr<void> backing, std::vector<BufferSegment> segments)
-    : m_backing(std::move(backing))
-    , m_segments(std::move(segments))
+Buffer::Buffer(std::shared_ptr<void> backing, std::vector<BufferSegment> segments) :
+    m_backing(std::move(backing)),
+    m_segments(std::move(segments))
 {
     for (const auto& segment : m_segments) {
         m_sourceBytes += segment.size;

@@ -289,9 +289,9 @@ result<std::size_t> ParseCursor(const std::optional<JsonValue>& params, std::siz
 /**
  * 核心实现
  */
-McpServer::Impl::Impl(ServerOptions options)
-    : m_options(std::move(options))
-    , m_advertised({std::string(kProtocolVersion2026_07_28), std::string(kProtocolVersion2025_11_25)})
+McpServer::Impl::Impl(ServerOptions options) :
+    m_options(std::move(options)),
+    m_advertised({std::string(kProtocolVersion2026_07_28), std::string(kProtocolVersion2025_11_25)})
 {
 }
 
@@ -1528,8 +1528,8 @@ result<DispatchOutcome> McpServer::Impl::DispatchBusiness(
 /**
  * 公共 McpServer（薄转发；公共面类型都在 include/）
  */
-McpServer::McpServer(ServerOptions options)
-    : m_impl(std::make_shared<Impl>(std::move(options)))
+McpServer::McpServer(ServerOptions options) :
+    m_impl(std::make_shared<Impl>(std::move(options)))
 {
 }
 

@@ -88,11 +88,11 @@ ParseResult Parse(std::string_view content)
 }
 // clang-format on
 
-FileSource::FileSource(std::string path, std::string ns, std::string key)
-    : m_path(std::move(path))
-    , m_ns(std::move(ns))
-    , m_key(std::move(key))
-    , m_source("file:" + m_path)
+FileSource::FileSource(std::string path, std::string ns, std::string key) :
+    m_path(std::move(path)),
+    m_ns(std::move(ns)),
+    m_key(std::move(key)),
+    m_source("file:" + m_path)
 {
 }
 

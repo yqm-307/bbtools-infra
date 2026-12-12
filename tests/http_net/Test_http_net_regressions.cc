@@ -17,8 +17,8 @@ namespace {
 
 class ForwardingSource final : public net::ISource, public net::IPhysicalDialSource {
 public:
-    explicit ForwardingSource(std::shared_ptr<net::ISource> source)
-        : m_source(std::move(source))
+    explicit ForwardingSource(std::shared_ptr<net::ISource> source) :
+        m_source(std::move(source))
     {
     }
 
@@ -149,8 +149,8 @@ public:
 
 class CountingSource final : public bbt::infra::net::ISource {
 public:
-    explicit CountingSource(std::shared_ptr<net::ISource> source)
-        : m_source(std::move(source))
+    explicit CountingSource(std::shared_ptr<net::ISource> source) :
+        m_source(std::move(source))
     {
     }
 

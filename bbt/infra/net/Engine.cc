@@ -48,8 +48,8 @@ namespace bbt::infra::net {
 /**
  * ---- Engine ----
  */
-Engine::Engine(std::shared_ptr<RawHandler> handler)
-    : m_impl(std::make_shared<EngineImpl>(std::move(handler)))
+Engine::Engine(std::shared_ptr<RawHandler> handler) :
+    m_impl(std::make_shared<EngineImpl>(std::move(handler)))
 {
 }
 

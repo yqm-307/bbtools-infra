@@ -40,8 +40,8 @@ namespace detail {
  */
 class StringSink {
 public:
-    explicit StringSink(std::string& out) noexcept
-        : m_out(out)
+    explicit StringSink(std::string& out) noexcept :
+        m_out(out)
     {
     }
     template <class ConstBufferSequence> std::size_t write_some(const ConstBufferSequence& buffers);
@@ -88,10 +88,10 @@ public:
     Http11Connection(
         std::shared_ptr<net::IConnection> connection,
         std::uint64_t max_body_bytes,
-        std::optional<std::uint64_t> max_header_bytes) noexcept
-        : m_connection(std::move(connection))
-        , m_max_body_bytes(max_body_bytes)
-        , m_max_header_bytes(max_header_bytes)
+        std::optional<std::uint64_t> max_header_bytes) noexcept :
+        m_connection(std::move(connection)),
+        m_max_body_bytes(max_body_bytes),
+        m_max_header_bytes(max_header_bytes)
     {
     }
 

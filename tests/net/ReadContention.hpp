@@ -15,8 +15,8 @@ namespace bbt::infra::net {
 class ReadContention {
 public:
     template <class Target>
-    explicit ReadContention(const Target& target)
-        : m_thread([this, target] {
+    explicit ReadContention(const Target& target) :
+        m_thread([this, target] {
             const bool acquired = ConnectionTestAccess::ExerciseReadContention(target, [this] {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_held = true;

@@ -143,8 +143,8 @@ bool ValidText(const std::string& value)
 
 class TlsContext {
 public:
-    TlsContext()
-        : ctx(SSL_CTX_new(TLS_method()), SSL_CTX_free)
+    TlsContext() :
+        ctx(SSL_CTX_new(TLS_method()), SSL_CTX_free)
     {
 
         /**
@@ -162,8 +162,8 @@ public:
         SSL_CTX_set_options(ctx.get(), SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION | SSL_OP_NO_TICKET);
     }
 
-    explicit TlsContext(TlsClientOptions options)
-        : TlsContext()
+    explicit TlsContext(TlsClientOptions options) :
+        TlsContext()
     {
         handshake_timeout = options.handshake_timeout;
         if (error)
@@ -200,8 +200,8 @@ public:
         }
     }
 
-    explicit TlsContext(const TlsServerOptions& options)
-        : TlsContext()
+    explicit TlsContext(const TlsServerOptions& options) :
+        TlsContext()
     {
         handshake_timeout = options.handshake_timeout;
         if (error) {
@@ -294,9 +294,9 @@ public:
         return result;
     }
 
-    TlsConnectionHandle(std::shared_ptr<IConnection> tcp, std::shared_ptr<Connection> state)
-        : m_tcp(std::move(tcp))
-        , m_connection(std::move(state))
+    TlsConnectionHandle(std::shared_ptr<IConnection> tcp, std::shared_ptr<Connection> state) :
+        m_tcp(std::move(tcp)),
+        m_connection(std::move(state))
     {
     }
 
@@ -454,9 +454,9 @@ public:
 
 private:
     struct Activity {
-        Activity(TlsConnectionHandle& connection, bool& flag)
-            : connection(connection)
-            , flag(flag)
+        Activity(TlsConnectionHandle& connection, bool& flag) :
+            connection(connection),
+            flag(flag)
         {
         }
 
@@ -721,9 +721,9 @@ private:
     std::size_t m_plaintext_size{0};
 };
 
-TlsSource::TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options)
-    : m_source(std::move(source))
-    , m_context(std::make_shared<TlsContext>(std::move(options)))
+TlsSource::TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options) :
+    m_source(std::move(source)),
+    m_context(std::make_shared<TlsContext>(std::move(options)))
 {
     if (!m_source)
         throw std::invalid_argument("TlsSource requires a TCP source");
@@ -798,9 +798,9 @@ PhysicalDialResult TlsSource::ConnectPhysical(
     return result;
 }
 
-TlsAcceptor::TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options)
-    : m_acceptor(std::move(acceptor))
-    , m_context(std::make_shared<TlsContext>(options))
+TlsAcceptor::TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options) :
+    m_acceptor(std::move(acceptor)),
+    m_context(std::make_shared<TlsContext>(options))
 {
     if (!m_acceptor)
         throw std::invalid_argument("TlsAcceptor requires a TCP acceptor");

@@ -9,8 +9,8 @@
 
 namespace bbt::infra::net {
 
-TcpConnectionHandle::TcpConnectionHandle(std::shared_ptr<Connection> connection) noexcept
-    : m_conn(std::move(connection))
+TcpConnectionHandle::TcpConnectionHandle(std::shared_ptr<Connection> connection) noexcept :
+    m_conn(std::move(connection))
 {
 }
 

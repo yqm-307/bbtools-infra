@@ -57,10 +57,10 @@ bool ValidBuffer(const void* data, std::size_t size) noexcept
 
 namespace bbt::infra::net {
 
-NativeSocket::NativeSocket(int fd, AddressFamily family, SocketType type) noexcept
-    : m_fd(fd)
-    , m_family(family)
-    , m_type(type)
+NativeSocket::NativeSocket(int fd, AddressFamily family, SocketType type) noexcept :
+    m_fd(fd),
+    m_family(family),
+    m_type(type)
 {
 }
 
@@ -69,10 +69,10 @@ NativeSocket::~NativeSocket()
     (void)Close();
 }
 
-NativeSocket::NativeSocket(NativeSocket&& other) noexcept
-    : m_fd(other.Release())
-    , m_family(other.m_family)
-    , m_type(other.m_type)
+NativeSocket::NativeSocket(NativeSocket&& other) noexcept :
+    m_fd(other.Release()),
+    m_family(other.m_family),
+    m_type(other.m_type)
 {
 }
 

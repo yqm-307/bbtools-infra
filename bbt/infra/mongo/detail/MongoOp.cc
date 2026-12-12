@@ -3,12 +3,12 @@
 
 namespace bbt::infra::mongo_detail {
 
-MongoOp::MongoOp(std::shared_ptr<MongoRuntime> rt, MongoTarget ns, Kind k, mongo::Document d, mongo::Document u)
-    : m_runtime(std::move(rt))
-    , m_target(std::move(ns))
-    , m_kind(k)
-    , m_doc(std::move(d))
-    , m_update(std::move(u))
+MongoOp::MongoOp(std::shared_ptr<MongoRuntime> rt, MongoTarget ns, Kind k, mongo::Document d, mongo::Document u) :
+    m_runtime(std::move(rt)),
+    m_target(std::move(ns)),
+    m_kind(k),
+    m_doc(std::move(d)),
+    m_update(std::move(u))
 {
 }
 

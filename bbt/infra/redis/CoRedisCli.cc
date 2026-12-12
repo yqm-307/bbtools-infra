@@ -402,9 +402,9 @@ struct RedisSession::Lease {
     bool immediate{false};
     bbt::coroutine::sync::CoSignal settled;
 
-    Lease(std::shared_ptr<CoRedisCli::State> client, CoRedisCli::SessionRelease release)
-        : owner(std::move(client))
-        , release_slot(std::move(release))
+    Lease(std::shared_ptr<CoRedisCli::State> client, CoRedisCli::SessionRelease release) :
+        owner(std::move(client)),
+        release_slot(std::move(release))
     {
     }
 
@@ -445,11 +445,15 @@ struct CoRedisCli::State {
     bool broken{false};
     std::weak_ptr<Lease> session;
 
-    State(std::shared_ptr<net::ISource> target, net::Address endpoint, RedisHandshake shake, std::error_code tls_error)
-        : source(std::move(target))
-        , address(std::move(endpoint))
-        , handshake(std::move(shake))
-        , tls_configuration_error(tls_error)
+    State(
+        std::shared_ptr<net::ISource> target,
+        net::Address endpoint,
+        RedisHandshake shake,
+        std::error_code tls_error) :
+        source(std::move(target)),
+        address(std::move(endpoint)),
+        handshake(std::move(shake)),
+        tls_configuration_error(tls_error)
     {
     }
 
@@ -1520,8 +1524,8 @@ struct CoRedisCli::State {
     }
 };
 
-CoRedisCli::CoRedisCli(std::shared_ptr<State> state) noexcept
-    : state_(std::move(state))
+CoRedisCli::CoRedisCli(std::shared_ptr<State> state) noexcept :
+    state_(std::move(state))
 {
 }
 
@@ -1842,8 +1846,8 @@ bbt_co_async(result<RedisSubscription>)
         });
 }
 
-RedisSubscription::RedisSubscription(std::unique_ptr<RedisSession> session) noexcept
-    : session_(std::move(session))
+RedisSubscription::RedisSubscription(std::unique_ptr<RedisSession> session) noexcept :
+    session_(std::move(session))
 {
 }
 

@@ -204,10 +204,10 @@ struct CoRedisPool::State {
     std::size_t borrowed{0};
     std::unordered_map<bbt::coroutine::detail::CoroutineId, std::uint32_t> borrowers;
 
-    State(std::shared_ptr<net::ISource> src, net::Address a, PoolOptions opt)
-        : source(std::move(src))
-        , address(std::move(a))
-        , options(opt)
+    State(std::shared_ptr<net::ISource> src, net::Address a, PoolOptions opt) :
+        source(std::move(src)),
+        address(std::move(a)),
+        options(opt)
     {
     }
 
@@ -397,11 +397,11 @@ CoRedisPool::Borrow::Borrow(
     std::shared_ptr<State> state,
     std::shared_ptr<CoRedisCli> client,
     std::size_t index,
-    std::uint64_t borrower)
-    : client(std::move(client))
-    , state_(std::move(state))
-    , index_(index)
-    , borrower_(borrower)
+    std::uint64_t borrower) :
+    client(std::move(client)),
+    state_(std::move(state)),
+    index_(index),
+    borrower_(borrower)
 {
 }
 
@@ -464,8 +464,8 @@ void CoRedisPool::Borrow::Retire()
     GiveBack(true);
 }
 
-CoRedisPool::CoRedisPool(std::shared_ptr<State> state) noexcept
-    : state_(std::move(state))
+CoRedisPool::CoRedisPool(std::shared_ptr<State> state) noexcept :
+    state_(std::move(state))
 {
 }
 

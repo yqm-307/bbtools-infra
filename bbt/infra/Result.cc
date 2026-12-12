@@ -32,8 +32,8 @@ const Error& result<void>::error() const&
     return *m_error;
 }
 
-result<void>::result(Error error)
-    : m_error(std::move(error))
+result<void>::result(Error error) :
+    m_error(std::move(error))
 {
 }
 

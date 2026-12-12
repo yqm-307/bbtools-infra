@@ -208,8 +208,8 @@ public:
 
 private:
     struct Frame {
-        explicit Frame(bool object)
-            : is_object(object)
+        explicit Frame(bool object) :
+            is_object(object)
         {
         }
 
@@ -237,16 +237,16 @@ constexpr std::uint64_t kExactDoubleLimit = 1ULL << 53;
  * 实现细节：类内嵌套（namespace 深度 ≤ 3），定义在本 TU。
  */
 struct JsonValue::Impl {
-    explicit Impl(boost::json::value v)
-        : value(std::move(v))
+    explicit Impl(boost::json::value v) :
+        value(std::move(v))
     {
     }
 
     boost::json::value value;
 };
 
-JsonValue::JsonValue(std::unique_ptr<Impl> impl) noexcept
-    : m_impl(std::move(impl))
+JsonValue::JsonValue(std::unique_ptr<Impl> impl) noexcept :
+    m_impl(std::move(impl))
 {
 }
 
@@ -258,23 +258,23 @@ JsonValue::JsonValue(JsonValue&& other) noexcept = default;
 JsonValue& JsonValue::operator=(JsonValue&& other) noexcept = default;
 JsonValue::~JsonValue() = default;
 
-JsonValue::JsonValue(bool value)
-    : m_impl(std::make_unique<Impl>(boost::json::value(value)))
+JsonValue::JsonValue(bool value) :
+    m_impl(std::make_unique<Impl>(boost::json::value(value)))
 {
 }
 
-JsonValue::JsonValue(int value)
-    : m_impl(std::make_unique<Impl>(boost::json::value(std::int64_t(value))))
+JsonValue::JsonValue(int value) :
+    m_impl(std::make_unique<Impl>(boost::json::value(std::int64_t(value))))
 {
 }
 
-JsonValue::JsonValue(std::int64_t value)
-    : m_impl(std::make_unique<Impl>(boost::json::value(value)))
+JsonValue::JsonValue(std::int64_t value) :
+    m_impl(std::make_unique<Impl>(boost::json::value(value)))
 {
 }
 
-JsonValue::JsonValue(std::uint64_t value)
-    : m_impl(std::make_unique<Impl>(boost::json::value(value)))
+JsonValue::JsonValue(std::uint64_t value) :
+    m_impl(std::make_unique<Impl>(boost::json::value(value)))
 {
 }
 
@@ -292,8 +292,8 @@ JsonValue::JsonValue(std::string_view value)
     m_impl = std::make_unique<Impl>(boost::json::value(boost::json::string(value)));
 }
 
-JsonValue::JsonValue(const char* value)
-    : JsonValue(value == nullptr ? std::string_view() : std::string_view(value))
+JsonValue::JsonValue(const char* value) :
+    JsonValue(value == nullptr ? std::string_view() : std::string_view(value))
 {
 }
 

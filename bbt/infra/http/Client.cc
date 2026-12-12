@@ -401,9 +401,9 @@ RequestOptions& RequestOptions::DisablePoolTimeout() noexcept
  * State：公开句柄复制 state 后挂起，恢复后不再访问公开对象（仓内同范式）。
  */
 struct Client::State {
-    State(std::shared_ptr<net::ISource> source, ClientOptions options_arg)
-        : options(std::move(options_arg))
-        , pool(std::move(source), options.limits, options.max_body_bytes, options.max_header_bytes)
+    State(std::shared_ptr<net::ISource> source, ClientOptions options_arg) :
+        options(std::move(options_arg)),
+        pool(std::move(source), options.limits, options.max_body_bytes, options.max_header_bytes)
     {
     }
 
@@ -466,8 +466,8 @@ result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<net::ISource> sou
         std::shared_ptr<Client>(new Client(std::make_shared<State>(std::move(source), std::move(options)))));
 }
 
-Client::Client(std::shared_ptr<State> state) noexcept
-    : m_state(std::move(state))
+Client::Client(std::shared_ptr<State> state) noexcept :
+    m_state(std::move(state))
 {
 }
 

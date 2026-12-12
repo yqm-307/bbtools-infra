@@ -191,8 +191,8 @@ public:
      *
      * @param value 原值（owned）
      */
-    explicit RequestId(std::string value)
-        : m_value(std::move(value))
+    explicit RequestId(std::string value) :
+        m_value(std::move(value))
     {
     }
 
@@ -201,8 +201,8 @@ public:
      *
      * @param value 原值
      */
-    explicit RequestId(std::int64_t value)
-        : m_value(value)
+    explicit RequestId(std::int64_t value) :
+        m_value(value)
     {
     }
 
@@ -211,8 +211,8 @@ public:
      *
      * @param value 原值
      */
-    explicit RequestId(std::uint64_t value)
-        : m_value(value)
+    explicit RequestId(std::uint64_t value) :
+        m_value(value)
     {
     }
 
@@ -332,11 +332,11 @@ public:
     const std::string& Blob() const noexcept { return m_body; }
 
 private:
-    ResourceContents(std::string uri, std::string mime_type, std::string body, bool is_text)
-        : m_uri(std::move(uri))
-        , m_mime_type(std::move(mime_type))
-        , m_body(std::move(body))
-        , m_is_text(is_text)
+    ResourceContents(std::string uri, std::string mime_type, std::string body, bool is_text) :
+        m_uri(std::move(uri)),
+        m_mime_type(std::move(mime_type)),
+        m_body(std::move(body)),
+        m_is_text(is_text)
     {
     }
 
@@ -530,8 +530,8 @@ public:
      *
      * @param flag 关闭标志（库内部持有，视图只共享只读引用）
      */
-    explicit CancellationView(std::shared_ptr<const std::atomic<bool>> flag)
-        : m_flag(std::move(flag))
+    explicit CancellationView(std::shared_ptr<const std::atomic<bool>> flag) :
+        m_flag(std::move(flag))
     {
     }
 

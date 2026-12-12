@@ -97,8 +97,8 @@ public:
 private:
     friend class detail::AdmissionAccess;
 
-    explicit ReplyCompletion(std::shared_ptr<detail::ReplyCompletionImpl> impl)
-        : m_impl(std::move(impl))
+    explicit ReplyCompletion(std::shared_ptr<detail::ReplyCompletionImpl> impl) :
+        m_impl(std::move(impl))
     {
     }
 
@@ -138,8 +138,8 @@ public:
 private:
     friend class detail::AdmissionAccess;
 
-    explicit AdmissionLease(std::shared_ptr<detail::AdmissionLeaseImpl> impl)
-        : m_impl(std::move(impl))
+    explicit AdmissionLease(std::shared_ptr<detail::AdmissionLeaseImpl> impl) :
+        m_impl(std::move(impl))
     {
     }
 
@@ -247,8 +247,8 @@ public:
 private:
     friend class detail::AdmissionAccess;
 
-    explicit AdmissionQueue(std::shared_ptr<detail::AdmissionQueueImpl> impl)
-        : m_impl(std::move(impl))
+    explicit AdmissionQueue(std::shared_ptr<detail::AdmissionQueueImpl> impl) :
+        m_impl(std::move(impl))
     {
     }
 

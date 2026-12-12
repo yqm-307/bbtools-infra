@@ -455,8 +455,8 @@ bool ConsumeRouteToken(ServerState::Route& route)
  */
 class RouteResponsibility {
 public:
-    explicit RouteResponsibility(std::shared_ptr<ServerState> server)
-        : m_server(std::move(server))
+    explicit RouteResponsibility(std::shared_ptr<ServerState> server) :
+        m_server(std::move(server))
     {
         m_id = bbt::coroutine::GetLocalCoroutineId();
         if (m_id != 0) {

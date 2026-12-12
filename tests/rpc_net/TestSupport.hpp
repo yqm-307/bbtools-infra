@@ -89,8 +89,8 @@ template <class T> void ExpectCode(const result<T>& value, ErrorCode code)
  */
 class Watchdog {
 public:
-    Watchdog()
-        : m_thread([this] {
+    Watchdog() :
+        m_thread([this] {
             std::unique_lock<std::mutex> lock(m_mutex);
             if (!m_cv.wait_for(lock, 30s, [this] { return m_done; })) {
                 std::cerr << "FAIL watchdog: bounded test did not finish\n" << std::flush;
@@ -124,8 +124,8 @@ struct Gate {
     std::atomic<bool> entered{false};
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
 
-    Gate()
-        : waiter(bbt::coroutine::sync::CoWaiter::Create())
+    Gate() :
+        waiter(bbt::coroutine::sync::CoWaiter::Create())
     {
         CHECK(waiter);
     }
@@ -228,8 +228,8 @@ private:
  */
 class RawTcpListener {
 public:
-    explicit RawTcpListener(std::string identity)
-        : m_identity(std::move(identity))
+    explicit RawTcpListener(std::string identity) :
+        m_identity(std::move(identity))
     {
         m_listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         CHECK(m_listener >= 0);

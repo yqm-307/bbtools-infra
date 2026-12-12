@@ -22,8 +22,8 @@ ConnectionPool::ConnectionPool(
     std::shared_ptr<net::ISource> source,
     PoolLimits limits,
     std::uint64_t max_body_bytes,
-    std::optional<std::uint64_t> max_header_bytes)
-    : m_state(std::make_shared<State>(std::move(source), limits, max_body_bytes, max_header_bytes))
+    std::optional<std::uint64_t> max_header_bytes) :
+    m_state(std::make_shared<State>(std::move(source), limits, max_body_bytes, max_header_bytes))
 {
 }
 
@@ -288,11 +288,11 @@ ConnectionPool::State::State(
     std::shared_ptr<net::ISource> source_arg,
     PoolLimits limits_arg,
     std::uint64_t body,
-    std::optional<std::uint64_t> header)
-    : source(std::move(source_arg))
-    , limits(limits_arg)
-    , body_limit(body)
-    , header_limit(header)
+    std::optional<std::uint64_t> header) :
+    source(std::move(source_arg)),
+    limits(limits_arg),
+    body_limit(body),
+    header_limit(header)
 {
 }
 

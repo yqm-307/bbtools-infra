@@ -381,8 +381,8 @@ result<void> ParseTarget(std::string_view target, std::string& host, std::uint16
  */
 class OwnerOperationGuard {
 public:
-    explicit OwnerOperationGuard(const std::shared_ptr<SessionOwnerState>& owner)
-        : owner(owner)
+    explicit OwnerOperationGuard(const std::shared_ptr<SessionOwnerState>& owner) :
+        owner(owner)
     {
     }
 

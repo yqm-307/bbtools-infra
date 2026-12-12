@@ -234,8 +234,8 @@ public:
     std::shared_ptr<std::atomic_bool> destroyed;
     Snapshot current;
 
-    explicit TrackedSource(std::shared_ptr<std::atomic_bool> d)
-        : destroyed(std::move(d))
+    explicit TrackedSource(std::shared_ptr<std::atomic_bool> d) :
+        destroyed(std::move(d))
     {
         current.ns = "app";
         current.key = "server";
