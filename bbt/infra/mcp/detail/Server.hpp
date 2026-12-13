@@ -85,9 +85,25 @@ struct ToolsSchemaHooks {
  * 终态落定后 owner 退化为空壳：晚到完成项（handler 返回的结果）只被消费、不产生
  * 任何 wire 消息；晚到 cancel/期限/Close 竞争失败方静默退出（「晚到 cancel 无害」）。
  */
-struct RequestOwner {
+class RequestOwner {
+public:
     enum class Terminal : int { kNone = 0, kCompleted, kCancelled, kTimedOut, kClosed };
 
+    RequestOwner(RequestId id, const McpSession& session, std::chrono::steady_clock::time_point deadline);
+    RequestOwner(const RequestOwner&) = delete;
+    RequestOwner& operator=(const RequestOwner&) = delete;
+
+    const RequestId& Id() const noexcept { return request_id; }
+
+    bool BelongsTo(const McpSession& candidate) const noexcept { return session == &candidate; }
+
+    std::chrono::steady_clock::time_point Deadline() const noexcept { return deadline; }
+
+    std::shared_ptr<const std::atomic<bool>> AbortSignal() const noexcept { return abort; }
+
+    void RequestAbort() noexcept { abort->store(true, std::memory_order_release); }
+
+private:
     /**
      * 原值（期限拒绝响应回包用）
      */
@@ -96,20 +112,19 @@ struct RequestOwner {
     /**
      * 所属会话（cancel 会话域判据）
      */
-    const McpSession* session = nullptr;
+    const McpSession* const session;
 
     /**
      * epoch = 无期限
      */
-    std::chrono::steady_clock::time_point deadline{};
+    const std::chrono::steady_clock::time_point deadline;
 
     /**
      * 协作式退出观察位：cancel/期限/Close 任一终态触发时置位。
      */
     std::shared_ptr<std::atomic<bool>> abort = std::make_shared<std::atomic<bool>>(false);
 
-    explicit RequestOwner(RequestId id);
-
+public:
     bool TryFinish(Terminal kind) noexcept;
     bool DeadlinePassed() const noexcept;
 
@@ -132,7 +147,12 @@ private:
 /**
  * @brief 核心实现（公共 McpServer 的 pimpl）。命名在公共头里只出现为 `McpServer::Impl`。
  */
-struct McpServer::Impl {
+class McpServer::Impl {
+    friend class McpServer;
+    friend class McpSession;
+    friend result<void> EnableToolsSchemaValidation(McpServer& server);
+
+public:
     struct ResourceEntry {
         ResourceDefinition definition;
         ResourceHandler handler;
@@ -149,6 +169,8 @@ struct McpServer::Impl {
     };
 
     explicit Impl(ServerOptions options);
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
 
     /**
      * 生命周期：Start 冻结快照，Close 幂等封口，IsStarted/IsClosed 只读观察。
@@ -176,7 +198,7 @@ struct McpServer::Impl {
     result<DispatchOutcome> Dispatch(
         McpSession& session,
         std::string_view raw,
-        const std::shared_ptr<struct RequestOwner>& owner);
+        const std::shared_ptr<RequestOwner>& owner);
 
     /**
      * 准入 RAII：任何返回路径（含异常）都归还名额。
@@ -226,11 +248,11 @@ struct McpServer::Impl {
     result<DispatchOutcome> DispatchModern(
         McpSession& session,
         const JsonRpcRequest& request,
-        const std::shared_ptr<struct RequestOwner>& owner);
+        const std::shared_ptr<RequestOwner>& owner);
     result<DispatchOutcome> DispatchLegacy(
         McpSession& session,
         const JsonRpcRequest& request,
-        const std::shared_ptr<struct RequestOwner>& owner) const;
+        const std::shared_ptr<RequestOwner>& owner) const;
     result<DispatchOutcome> HandleInitialize(McpSession& session, const JsonRpcRequest& request) const;
     void ApplyNotification(McpSession& session, const JsonRpcRequest& request);
 
@@ -297,6 +319,7 @@ struct McpServer::Impl {
     void RetireOwner(const RequestOwner* owner);
     result<std::size_t> PublishResourceChanged(const std::string& uri);
 
+private:
     mutable std::mutex m_subscriptions_mutex;
     std::map<std::size_t, std::unique_ptr<SubscriptionEntry>> m_subscriptions;
     std::size_t m_next_subscription_token = 0;

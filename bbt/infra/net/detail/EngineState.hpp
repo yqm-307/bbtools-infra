@@ -25,7 +25,7 @@ namespace bbt::infra::net {
 
 class Reactor;
 struct Listener;
-struct EngineImpl;
+class EngineImpl;
 class HandoffReservation;
 
 void DetailNoteHandlerError(EngineImpl* impl);
@@ -252,9 +252,11 @@ private:
     std::shared_ptr<TestHooks> m_testHooks;
 };
 
-struct EngineImpl : public std::enable_shared_from_this<EngineImpl> {
+class EngineImpl : public std::enable_shared_from_this<EngineImpl> {
 public:
     explicit EngineImpl(std::shared_ptr<RawHandler> raw_handler);
+    EngineImpl(const EngineImpl&) = delete;
+    EngineImpl& operator=(const EngineImpl&) = delete;
     std::error_code Close() noexcept;
     void Shutdown() noexcept;
     EnginePhase Phase() const noexcept;

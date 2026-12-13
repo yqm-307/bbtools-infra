@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "commit": "6420ce458333455e09a1791eed4bece0708bbbbd",
+  "base": "7da4522009e1b3d36ecf25e14fba117b18ee2c5c",
+  "result": "pass",
+  "reviewer": "reviewer（独立只读）：deleg_4fc2fa14",
+  "summary": "阶段 4 只整理内部实现。独立审查覆盖全部 71 个文件、逐条分诊预筛候选，无 P0/P1/P2；三项 P3 不阻断。代码提交与独立审查 tree 完全一致。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "审查核实 Redis 顺序执行与锁/析构、Mongo 惰性及租借/观测、协程域等价性、HTTP 等待者寿命、MCP 终态与 Schema 借用、公开 API 保持。主会话实测 Release 525/525（含 MCP Schema）、最终候选定向 7/7、clang-tidy 23.1.6 对 97 个生产 TU 七类目标诊断 30→0、nested-type-alias 3→0，格式/文档/diff 通过。预筛未复跑 clang-tidy；上述数字来自主会话单独运行。live/perf 和 framework 下游未验证。",
+      "evidence": {
+        "reviewer": "deleg_4fc2fa14 全量只读审查 PASS。",
+        "scope": "7da4522009e1b3d36ecf25e14fba117b18ee2c5c..6420ce458333455e09a1791eed4bece0708bbbbd；快照 6f9cf712b1599aa77610ecbf8d3da0d7ecb56554，tree c1604bfcaf554372ece7a279e6a7f6df3084a052。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {"rule_id":"R-205","priority":"P3","path":"bbt/infra/rpc/detail/RpcSessionState.hpp","line":295,"summary":"SessionOwnerState 仍由跨 TU 调用者按锁契约维护字段；访问收口涉及调用边界调整，留待阶段 5 评估。"},
+      {"rule_id":"R-401","priority":"P3","path":"bbt/infra/net/TcpClient.cc","line":28,"summary":"确认移除的 std::move 是 performance-move-const-arg 诊断：平凡值类型或只接受 const 引用/仅支持拷贝的接收方，原表达式并不产生移动；未引入额外拷贝。"},
+      {"rule_id":"R-204","priority":"P3","path":"bbt/infra/http/Client.cc","line":647,"summary":"部分既有上下文判断仍写 GetLocalCoroutineId()==0，与 !IsInCoroutineContext() 等价；本阶段不扩大等价拼写统一范围。"}
+    ]
+  }
+}

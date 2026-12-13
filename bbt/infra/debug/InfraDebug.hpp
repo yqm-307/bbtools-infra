@@ -47,14 +47,27 @@ struct MongoThreadEvidence {
  * 每个 MongoRuntime 一个实例：运行中 driver 调用计数与峰值 + 取证存储/锁。
  * 纯观测；不参与 drain 谓词（drain 用生产状态 m_live_workers/m_ops）。
  */
-struct MongoRuntimeObservation {
+class MongoRuntimeObservation {
+public:
+    MongoRuntimeObservation() = default;
+    MongoRuntimeObservation(const MongoRuntimeObservation&) = delete;
+    MongoRuntimeObservation& operator=(const MongoRuntimeObservation&) = delete;
+
+    void EnterDriverCall() noexcept;
+    void ExitDriverCall() noexcept;
+
+    std::size_t RunningCalls() const noexcept { return running_calls.load(); }
+
+    std::size_t PeakCalls() const noexcept { return peak_calls.load(); }
+
+    void Record(MongoThreadEvidence evidence);
+    std::optional<MongoThreadEvidence> LastEvidence() const;
+
+private:
     std::atomic<std::size_t> running_calls{0};
     std::atomic<std::size_t> peak_calls{0};
     mutable std::mutex evidence_mtx;
     std::optional<MongoThreadEvidence> last_evidence;
-
-    void Record(MongoThreadEvidence evidence);
-    std::optional<MongoThreadEvidence> LastEvidence() const;
 };
 
 // clang-format off

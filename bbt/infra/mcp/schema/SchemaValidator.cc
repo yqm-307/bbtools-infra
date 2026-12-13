@@ -603,6 +603,7 @@ struct DeferredGuard {
  * /移动需求——json_schema 拷贝被删除）。
  */
 struct Walk {
+    using Exclusions = std::pair<std::vector<std::size_t>, std::vector<std::string>>;
     const SchemaOptions* opt = nullptr;
     std::vector<IcuPattern> patterns;
     std::vector<Obligation> obligations;
@@ -615,7 +616,7 @@ struct Walk {
     /**
      * spath → (PP 排除 pattern 下标, properties 排除键)
      */
-    std::map<std::string, std::pair<std::vector<std::size_t>, std::vector<std::string>>> excl;
+    std::map<std::string, Exclusions> excl;
     std::vector<AddPropsPatch> pending_addprops;
     std::vector<DeferredGuard> deferred_guards;
 
@@ -689,7 +690,7 @@ void PrescanExclusions(const jsoncons::json& node, const std::string& spath, Wal
     }
     if (node.contains("patternProperties") && node.at("patternProperties").is_object()) {
         for (const auto& pm : node.at("patternProperties").object_range()) {
-            const std::string pk(pm.key());
+            const auto& pk = pm.key();
 
             /**
              * relocated 条目由其处理器补记
@@ -778,7 +779,7 @@ jsoncons::json TransformNode(
         PrescanExclusions(node, spath, w);
         jsoncons::json out;
         for (const auto& m : node.object_range()) {
-            const std::string key(m.key());
+            const auto& key = m.key();
             const jsoncons::json& val = m.value();
 
             if (key == "$id") {
@@ -838,7 +839,7 @@ jsoncons::json TransformNode(
                 jsoncons::json kept;
                 bool any_kept = false;
                 for (const auto& pm : val.object_range()) {
-                    const std::string pk(pm.key());
+                    const auto& pk = pm.key();
                     const jsoncons::json& sub = pm.value();
                     const char* err = nullptr;
                     const bool icu_ok = TryCompileIcu(pk, &err);
@@ -1349,7 +1350,7 @@ std::shared_ptr<const SchemaValidator::Impl> CompileDocCore(
     options.require_format_validation(false);
     const jsoncons::json& local_base = ref_base ? *ref_base : transformed;
     auto compiled_resolver = [&opt, &local_base, ids = w.ids](const jsoncons::uri& u) -> json {
-        const std::string full = u.string();
+        const auto& full = u.string();
         const std::string base = full.substr(0, full.find('#'));
 
         /**
@@ -1449,7 +1450,7 @@ ValidationResult ValidateImpl(
                     if (!n->is_object())
                         continue;
                     for (const auto& pm : n->object_range()) {
-                        const std::string k(pm.key());
+                        const auto& k = pm.key();
                         bool excl = false;
                         for (const auto& ek : st.excl_keys)
                             if (ek == k) {
@@ -1507,7 +1508,7 @@ ValidationResult ValidateImpl(
                 if (!p.first->is_object())
                     continue;
                 for (const auto& pm : p.first->object_range()) {
-                    const std::string k(pm.key());
+                    const auto& k = pm.key();
                     const char* rte = nullptr;
                     const bool hit = impl.patterns[ob.pattern].Search(k, &rte);
                     if (rte) {

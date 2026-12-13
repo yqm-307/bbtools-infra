@@ -1096,8 +1096,7 @@ std::error_code EngineImpl::Run(const EngineConfig& config)
     /**
      * 执行域 gate 先于控制门：非法域的失败不得占用本代控制权。
      */
-    if (bbt::coroutine::GetLocalCoroutineId() != 0
-        || bbt::coroutine::detail::Processer::TryGetLocalProcesser() != nullptr) {
+    if (bbt::infra::detail::CurrentCloseWaitDomain() != bbt::infra::detail::CloseWaitDomain::NativeHost) {
         return std::make_error_code(std::errc::operation_not_permitted);
     }
 
@@ -1134,8 +1133,7 @@ std::error_code EngineImpl::Run(const EngineConfig& config)
 
 std::error_code EngineImpl::FinalizeNative() noexcept
 {
-    if (bbt::coroutine::GetLocalCoroutineId() != 0
-        || bbt::coroutine::detail::Processer::TryGetLocalProcesser() != nullptr) {
+    if (bbt::infra::detail::CurrentCloseWaitDomain() != bbt::infra::detail::CloseWaitDomain::NativeHost) {
         return std::make_error_code(std::errc::operation_not_permitted);
     }
     {
@@ -1316,8 +1314,7 @@ std::error_code EngineImpl::RunImpl(const EngineConfig& config)
     /**
      * 前置域检查在 Starting/绑定/socket 任何副作用之前。
      */
-    if (bbt::coroutine::GetLocalCoroutineId() != 0
-        || bbt::coroutine::detail::Processer::TryGetLocalProcesser() != nullptr) {
+    if (bbt::infra::detail::CurrentCloseWaitDomain() != bbt::infra::detail::CloseWaitDomain::NativeHost) {
         return std::make_error_code(std::errc::operation_not_permitted);
     }
     bool early_close = false;

@@ -185,9 +185,9 @@ public:
      * 峰值由 debug/InfraDebug.hpp 的 MongoRuntimeObservation 维护，
      * 取证存储/锁也随其移出生产对象。Release 下这些访问器不存在。
      */
-    std::size_t RunningDriverCallsForTest() const noexcept { return m_obs.running_calls.load(); }
+    std::size_t RunningDriverCallsForTest() const noexcept { return m_obs.RunningCalls(); }
 
-    std::size_t PeakDriverCallsForTest() const noexcept { return m_obs.peak_calls.load(); }
+    std::size_t PeakDriverCallsForTest() const noexcept { return m_obs.PeakCalls(); }
 
     std::optional<bbt::infra::debug::MongoThreadEvidence> LastDriverThreadEvidenceForTest() const;
 #endif

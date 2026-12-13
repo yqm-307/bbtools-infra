@@ -236,12 +236,19 @@ constexpr std::uint64_t kExactDoubleLimit = 1ULL << 53;
 /**
  * 实现细节：类内嵌套（namespace 深度 ≤ 3），定义在本 TU。
  */
-struct JsonValue::Impl {
+class JsonValue::Impl {
+    friend class JsonValue;
+
+public:
     explicit Impl(boost::json::value v) :
         value(std::move(v))
     {
     }
 
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+private:
     boost::json::value value;
 };
 

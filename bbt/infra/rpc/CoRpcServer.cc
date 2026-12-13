@@ -32,7 +32,7 @@ result<std::shared_ptr<CoRpcServer>> CoRpcServer::Create(
      * CoRpcClient 的 m_owner 访问经 friend class CoRpcServer 授权。
      */
     auto owner = session_owner->m_owner;
-    auto made = detail::ServerCreate(std::move(acceptor), owner, std::move(admission_handler), std::move(options));
+    auto made = detail::ServerCreate(std::move(acceptor), owner, std::move(admission_handler), options);
     if (!made) {
         return R::err(made.error());
     }

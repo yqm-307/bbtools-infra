@@ -92,7 +92,7 @@ struct EngineConfig {
 /**
  * 定义在 Engine.cc，布局不出公共面
  */
-struct EngineImpl;
+class EngineImpl;
 
 class EngineTestAccess;
 struct CoAccess;
@@ -124,7 +124,7 @@ public:
      *        server 布局必须另有 handoff 接收者，见 `Run`。
      */
     explicit Engine(std::shared_ptr<RawHandler> handler);
-    ~Engine();
+    ~Engine() override;
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 

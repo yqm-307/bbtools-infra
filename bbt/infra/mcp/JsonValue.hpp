@@ -287,7 +287,7 @@ private:
      * 采用类内嵌套（而非 bbt::infra::mcp::detail）以保持 namespace 深度 ≤ 3；
      * 公共头只出现前置声明，不传播 Boost 类型。
      */
-    struct Impl;
+    class Impl;
 
     /**
      * @brief nullptr 即 null 值：默认构造/move 之后零分配、仍可用。

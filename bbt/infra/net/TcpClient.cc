@@ -25,7 +25,7 @@ ConnectionResult TcpClient::Connect(const Address& address, const bbt::coroutine
     auto result = m_engine->CoDial(address, options);
     if (result.error)
         return {result.error, {}};
-    *facade = std::move(result.connection);
+    *facade = result.connection;
     return {std::error_code{}, std::move(facade)};
 }
 

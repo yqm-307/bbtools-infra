@@ -102,7 +102,7 @@ public:
      * 本结构不声称完整 AppSession 监控。
      */
     ClientStats Stats() const noexcept;
-    ~CoRpcClient() noexcept;
+    ~CoRpcClient() noexcept override;
     CoRpcClient(const CoRpcClient&) = delete;
     CoRpcClient& operator=(const CoRpcClient&) = delete;
 

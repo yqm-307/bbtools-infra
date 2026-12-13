@@ -209,12 +209,12 @@ public:
     bbt_co_async(result<ServiceSnapshot>) HealthyInstances(std::string_view service, std::uint64_t index = 0);
 
     /**
-     * 立即封口并中断专属 HTTP 交换；任意线程可调用，首因固定，不等待在途操作。
+     * @brief 立即封口并中断专属 HTTP 交换；任意线程可调用，首因固定，不等待在途操作。
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
-     * 拒新并限时等待已登记操作结算；排空中被 Close 打断时返回首因。
+     * @brief 拒新并限时等待已登记操作结算；排空中被 Close 打断时返回首因。
      */
     result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 

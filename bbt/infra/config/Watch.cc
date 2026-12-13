@@ -21,7 +21,16 @@
 namespace bbt::infra::config {
 
 class Watcher::Impl {
+    friend class Watcher;
+
 public:
+    Impl() = default;
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+private:
+    static void RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal);
+
     SourcePtr source;
     WatchCallback callback;
     std::chrono::milliseconds poll_interval{100};
@@ -179,9 +188,7 @@ private:
     bool failed{false};
 };
 
-namespace {
-
-void RunWatchLoop(const std::weak_ptr<Watcher::Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal)
+void Watcher::Impl::RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal)
 {
 
     /**
@@ -230,10 +237,6 @@ void RunWatchLoop(const std::weak_ptr<Watcher::Impl>& weak, bbt::coroutine::sync
         break;
     }
 }
-
-// clang-format off
-}
-// clang-format on
 
 Watcher::Watcher(std::shared_ptr<Impl> impl) :
     m_impl(std::move(impl))
@@ -307,7 +310,7 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
     bool registered = false;
     bbtco_noexcept(&registered) [weak, close_signal]() {
         try {
-            RunWatchLoop(weak, *close_signal);
+            Impl::RunWatchLoop(weak, *close_signal);
         } catch (...) {
             if (auto self = weak.lock())
                 self->BeginClose(MakeError(ErrorCode::InternalError, "config watcher: poll loop threw"));

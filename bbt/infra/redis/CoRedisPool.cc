@@ -39,66 +39,76 @@ bbt_co_async(result<net::Address>) DiscoverSentinelMaster(
     const CallOptions& options,
     TrackControl track)
 {
-    return bbt_co_bind([source, sentinel, options, track = std::move(track)]() -> result<net::Address> {
-        Error last = MakeError(ErrorCode::RuntimeUnavailable, "redis pool: Sentinel discovery failed");
-        for (const auto& endpoint : sentinel.addresses) {
-            auto created = CoRedisCli::Create(source, endpoint, sentinel.handshake);
-            if (!created) {
-                last = std::move(created.error());
-                continue;
-            }
-            auto control = std::move(created).value();
-            if (auto tracked = track(control); !tracked) {
-                return result<net::Address>::err(std::move(tracked.error()));
-            }
-            struct CloseControl {
-                CoRedisCli& client;
-                ~CloseControl() { (void)client.Close(); }
-            } close_control{*control};
-            auto connected = bbt_co_await control->Connect(options);
-            if (!connected) {
-                last = std::move(connected.error());
-                continue;
-            }
-            auto acquired = bbt_co_await control->AcquireSession(options);
-            if (!acquired) {
-                last = std::move(acquired.error());
-                continue;
-            }
-            auto session = std::move(acquired).value();
-            auto reply =
-                bbt_co_await session.Execute({"SENTINEL", "get-master-addr-by-name", sentinel.master_name}, options);
-
-            if (!reply) {
-                last = std::move(reply.error());
-                continue;
-            }
-            auto value = std::move(reply).value();
-            if (value.GetType() != RespValue::Type::Array || value.GetElements().size() != 2
-                || value.GetElements()[0].GetType() != RespValue::Type::Bulk
-                || value.GetElements()[1].GetType() != RespValue::Type::Bulk) {
-                last = MakeError(ErrorCode::ProtocolError, "redis pool: invalid Sentinel master reply");
-                continue;
-            }
-            std::int64_t port = 0;
-            const auto port_text = value.GetElements()[1].GetText();
-            const auto parsed = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
-            if (parsed.ec != std::errc{} || parsed.ptr != port_text.data() + port_text.size() || port <= 0
-                || port > 65535) {
-                last = MakeError(ErrorCode::ProtocolError, "redis pool: invalid Sentinel master port");
-                continue;
-            }
-            std::error_code error;
-            auto address =
-                net::Address::Ip(std::string(value.GetElements()[0].GetText()), static_cast<int>(port), error);
-            if (!address.Valid() || error) {
-                last = MakeError(ErrorCode::ProtocolError, "redis pool: invalid Sentinel master address");
-                continue;
-            }
-            return result<net::Address>::ok(std::move(address));
+    Error last = MakeError(ErrorCode::RuntimeUnavailable, "redis pool: Sentinel discovery failed");
+    for (const auto& endpoint : sentinel.addresses) {
+        auto created = CoRedisCli::Create(source, endpoint, sentinel.handshake);
+        if (!created) {
+            last = std::move(created.error());
+            continue;
         }
-        return result<net::Address>::err(std::move(last));
-    });
+        auto control = std::move(created).value();
+        if (auto tracked = track(control); !tracked) {
+            bbt_co_return result<net::Address>::err(std::move(tracked.error()));
+        }
+
+        class CloseControl {
+        public:
+            explicit CloseControl(CoRedisCli& client) :
+                m_client(client)
+            {
+            }
+
+            CloseControl(const CloseControl&) = delete;
+            CloseControl& operator=(const CloseControl&) = delete;
+
+            ~CloseControl() { (void)m_client.Close(); }
+
+        private:
+            CoRedisCli& m_client;
+        } close_control{*control};
+
+        auto connected = bbt_co_await control->Connect(options);
+        if (!connected) {
+            last = std::move(connected.error());
+            continue;
+        }
+        auto acquired = bbt_co_await control->AcquireSession(options);
+        if (!acquired) {
+            last = std::move(acquired.error());
+            continue;
+        }
+        auto session = std::move(acquired).value();
+        auto reply =
+            bbt_co_await session.Execute({"SENTINEL", "get-master-addr-by-name", sentinel.master_name}, options);
+
+        if (!reply) {
+            last = std::move(reply.error());
+            continue;
+        }
+        auto value = std::move(reply).value();
+        if (value.GetType() != RespValue::Type::Array || value.GetElements().size() != 2
+            || value.GetElements()[0].GetType() != RespValue::Type::Bulk
+            || value.GetElements()[1].GetType() != RespValue::Type::Bulk) {
+            last = MakeError(ErrorCode::ProtocolError, "redis pool: invalid Sentinel master reply");
+            continue;
+        }
+        std::int64_t port = 0;
+        const auto port_text = value.GetElements()[1].GetText();
+        const auto parsed = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
+        if (parsed.ec != std::errc{} || parsed.ptr != port_text.data() + port_text.size() || port <= 0
+            || port > 65535) {
+            last = MakeError(ErrorCode::ProtocolError, "redis pool: invalid Sentinel master port");
+            continue;
+        }
+        std::error_code error;
+        auto address = net::Address::Ip(std::string(value.GetElements()[0].GetText()), static_cast<int>(port), error);
+        if (!address.Valid() || error) {
+            last = MakeError(ErrorCode::ProtocolError, "redis pool: invalid Sentinel master address");
+            continue;
+        }
+        bbt_co_return result<net::Address>::ok(address);
+    }
+    bbt_co_return result<net::Address>::err(std::move(last));
 }
 
 // clang-format off
@@ -134,7 +144,10 @@ bbt_co_async(R)
  * 锁内 handoff 连接后 Notify，无 native 条件变量等待，不阻塞 worker。
  * mutex 只保护接纳/借还/发布/封口，永不跨挂起。
  */
-struct CoRedisPool::State {
+class CoRedisPool::State {
+    friend class CoRedisPool;
+    friend struct PoolTestAccess;
+
     struct Slot {
         std::shared_ptr<CoRedisCli> client;
 
@@ -204,12 +217,16 @@ struct CoRedisPool::State {
     std::size_t borrowed{0};
     std::unordered_map<bbt::coroutine::detail::CoroutineId, std::uint32_t> borrowers;
 
+public:
     State(std::shared_ptr<net::ISource> src, net::Address a, PoolOptions opt) :
         source(std::move(src)),
-        address(std::move(a)),
-        options(opt)
+        address(a),
+        options(std::move(opt))
     {
     }
+
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
 
     ~State()
     {
@@ -294,6 +311,7 @@ struct CoRedisPool::State {
         return index < slots.size() && slots[index].alive && slots[index].client == client;
     }
 
+private:
     void NotifyGracefulReadyLocked() noexcept
     {
 
@@ -493,7 +511,7 @@ result<std::shared_ptr<CoRedisPool>> CoRedisPool::Create(
             }
         }
     }
-    auto state = std::make_shared<State>(std::move(source), std::move(address), options);
+    auto state = std::make_shared<State>(std::move(source), address, options);
     return result<std::shared_ptr<CoRedisPool>>::ok(std::shared_ptr<CoRedisPool>(new CoRedisPool(std::move(state))));
 }
 
@@ -547,9 +565,15 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
          */
         std::vector<std::shared_ptr<CoRedisCli>> established;
 
-        struct BuildCleanup {
-            std::shared_ptr<State> state;
-            std::vector<std::shared_ptr<CoRedisCli>>& established;
+        class BuildCleanup {
+        public:
+            BuildCleanup(std::shared_ptr<State> state, std::vector<std::shared_ptr<CoRedisCli>>& established) :
+                state(std::move(state)),
+                established(established)
+            {
+            }
+            BuildCleanup(const BuildCleanup&) = delete;
+            BuildCleanup& operator=(const BuildCleanup&) = delete;
 
             ~BuildCleanup()
             {
@@ -562,6 +586,10 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
                 state->connecting = false;
                 state->NotifyGracefulReadyLocked();
             }
+
+        private:
+            std::shared_ptr<State> state;
+            std::vector<std::shared_ptr<CoRedisCli>>& established;
         } cleanup{state, established};
 
         net::Address discovered = state->address;
@@ -569,10 +597,9 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
         std::vector<std::shared_ptr<CoRedisCli>> retired;
         if (state->options.sentinel) {
             auto master = bbt_co_await DiscoverSentinelMaster(
-                state->source,
-                *state->options.sentinel,
-                options,
-                [state](const auto& control) { return state->TrackDial(state->control_dial, control); });
+                state->source, *state->options.sentinel, options, [state](const auto& control) {
+                    return state->TrackDial(state->control_dial, control);
+                });
             if (!master) {
                 return result<void>::err(std::move(master.error()));
             }
@@ -648,7 +675,7 @@ bbt_co_async(result<void>) CoRedisPool::Connect(const CallOptions& options)
             }
             state->ready = true;
             if (topology_changed || state->generation == 0) {
-                state->address = std::move(discovered);
+                state->address = discovered;
                 ++state->generation;
             }
         }
@@ -854,9 +881,8 @@ bbt_co_async(result<RedisSession>) CoRedisPool::AcquireSession(const CallOptions
  */
 
 bbt_co_async(result<CoRedisPool::Borrow>)
-    CoRedisPool::Acquire(const std::shared_ptr<State>& owner, const CallOptions& call_options)
+    CoRedisPool::Acquire(std::shared_ptr<State> state, const CallOptions& call_options)
 {
-    const auto state = owner;
     const auto options = call_options;
     if (bbt::coroutine::GetLocalCoroutineId() == 0) {
         bbt_co_return result<Borrow>::err(ContextError());
@@ -895,9 +921,16 @@ bbt_co_async(result<CoRedisPool::Borrow>)
     /**
      * 所有退出路径（包括登记失败、回调异常）统一出账并归还已交接的槽。
      */
-    struct Cleanup {
-        std::shared_ptr<State> state;
-        std::shared_ptr<State::Waiter> waiter;
+    class Cleanup {
+    public:
+        Cleanup(std::shared_ptr<State> state, std::shared_ptr<State::Waiter> waiter) :
+            state(std::move(state)),
+            waiter(std::move(waiter))
+        {
+        }
+
+        Cleanup(const Cleanup&) = delete;
+        Cleanup& operator=(const Cleanup&) = delete;
 
         ~Cleanup()
         {
@@ -931,6 +964,10 @@ bbt_co_async(result<CoRedisPool::Borrow>)
                 (void)discard->Close();
             }
         }
+
+    private:
+        std::shared_ptr<State> state;
+        std::shared_ptr<State::Waiter> waiter;
     } cleanup{state, waiter};
 
     bool overloaded = false;

@@ -4,7 +4,7 @@
  * 接缝。impl 类型见 detail/RpcSessionState.hpp；会话内使用点（reader 的
  * AdmitInbound/拒绝路径）在 detail/RpcInbound.cc。
  */
-#include <bbt/coroutine/syntax/SyntaxMacro.hpp>
+#include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
@@ -329,7 +329,7 @@ bbt_co_async(result<void>) ReplyCompletion::Complete(Response response)
      * 副作用前拒绝——「无法等待」不得伪报成写成功（写责任唯一结算由
      * infra 完成，本条不产生任何写责任）。
      */
-    if (!g_bbt_tls_coroutine_co) {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
         bbt_co_return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
     }
     if (impl->terminal.exchange(true)) {
@@ -444,7 +444,7 @@ bbt_co_async(result<void>) ReplyCompletion::Fail(Error error)
     if (!impl) {
         bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
     }
-    if (!g_bbt_tls_coroutine_co) {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
         bbt_co_return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
     }
     if (impl->terminal.exchange(true)) {

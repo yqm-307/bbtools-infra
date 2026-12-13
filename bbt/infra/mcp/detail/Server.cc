@@ -2,8 +2,10 @@
 
 namespace bbt::infra::mcp {
 
-RequestOwner::RequestOwner(RequestId id) :
-    request_id(std::move(id))
+RequestOwner::RequestOwner(RequestId id, const McpSession& session, std::chrono::steady_clock::time_point deadline) :
+    request_id(std::move(id)),
+    session(&session),
+    deadline(deadline)
 {
 }
 
@@ -17,7 +19,7 @@ bool RequestOwner::TryFinish(Terminal kind) noexcept
     if (!terminal.compare_exchange_strong(
             expected, static_cast<int>(kind), std::memory_order_acq_rel, std::memory_order_acquire))
         return false;
-    abort->store(true, std::memory_order_release);
+    RequestAbort();
 
     /**
      * 仅内测计数（非公共面）：恰好一次终态的直接观测；生产开销为每请求

@@ -227,7 +227,7 @@ public:
 
 private:
     friend struct StdioTestAccess;
-    struct Impl;
+    class Impl;
     std::shared_ptr<Impl> m_impl;
     explicit McpStdioTransport(std::shared_ptr<Impl> impl) noexcept;
 };

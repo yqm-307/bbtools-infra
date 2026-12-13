@@ -527,7 +527,10 @@ std::shared_ptr<http::ResponseBody> MakeMcpEventBody(
     return body;
 }
 
-struct McpHttpTransport::Impl {
+class McpHttpTransport::Impl {
+    friend class McpHttpTransport;
+
+public:
     Impl(std::shared_ptr<McpServer> server, std::shared_ptr<net::IAcceptor> acceptor, McpHttpOptions options) :
         m_server(std::move(server)),
         m_acceptor(std::move(acceptor)),
@@ -535,6 +538,10 @@ struct McpHttpTransport::Impl {
     {
     }
 
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+private:
     std::shared_ptr<McpServer> m_server;
     std::shared_ptr<net::IAcceptor> m_acceptor;
     McpHttpOptions m_options;
@@ -736,7 +743,7 @@ struct McpHttpTransport::Impl {
             else if (code == JsonRpcErrorCode::UnsupportedProtocolVersion)
                 status = 400;
         }
-        return result<ServerReply>::ok(ServerReply{JsonBody(status, std::move(done.response))});
+        return result<ServerReply>::ok(ServerReply{JsonBody(status, done.response)});
     }
 
     /**

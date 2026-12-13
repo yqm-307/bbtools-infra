@@ -33,33 +33,7 @@ result<redis::RespValue> DecodeReply(const redisReply* reply);
 /**
  * 仅供 typed 投影，在解析器已校验深度和预算后移除元数据。
  */
-inline void StripReplyAttributes(redis::RespValue& value)
-{
-    using Type = redis::RespValue::Type;
-    while (value.GetType() == Type::Attribute) {
-        auto fields = std::move(value).GetElements();
-        value = std::move(fields.back());
-    }
-    const auto type = value.GetType();
-    if (type != Type::Array && type != Type::Map && type != Type::Set) {
-        return;
-    }
-    auto elements = std::move(value).GetElements();
-    for (auto& element : elements) {
-        StripReplyAttributes(element);
-    }
-    switch (type) {
-    case Type::Array:
-        value = redis::RespValue::Array(std::move(elements));
-        break;
-    case Type::Map:
-        value = redis::RespValue::Map(std::move(elements));
-        break;
-    default:
-        value = redis::RespValue::Set(std::move(elements));
-        break;
-    }
-}
+void StripReplyAttributes(redis::RespValue& value);
 
 /**
  * Incremental RESP3 framing. Attributes decorate one logical value at any depth.

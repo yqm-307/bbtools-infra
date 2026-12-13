@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -34,6 +35,9 @@ enum class CloseWaitDomain {
 };
 
 CloseWaitDomain CurrentCloseWaitDomain() noexcept;
+
+bool IsCurrentCoroutineCancelRequested() noexcept;
+std::uint64_t CurrentRuntimeWorkerId() noexcept;
 
 /**
  * 下一片等待的绝对时间点：`min(deadline, now + 50ms)`；无期限时固定 50ms。
