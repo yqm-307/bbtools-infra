@@ -2,8 +2,7 @@
 
 本示例用两个真实 OS 进程验证 RPC 会话：server 进程绑定动态 loopback 端口
 并把端口经 stdout 交给 client；client 进程拨号完成 Hello/HelloAck 握手后
-发起一次 `Call`（Required）与一次 `Send`（RequireRemoteAcceptance），两侧
-各由宿主用一个 Engine 装配 `TcpClient` / `TcpServer`，再将角色注入 RPC Client owner 与同 owner 的 RPC Server。服务端用 `Shutdown(deadline)` 限时排空已接纳责任；传输回收由宿主关闭 Engine 并等待 `Run()` 返回。父进程核对 `SERVER CLOSED ok` 与 `CONSUMER PASS`。
+发起一次 `Call`（Required）与一次 `Send`（RequireRemoteAcceptance）。两侧宿主各用一个 Engine 和 `TcpClient` 装配 RPC Client owner；只有监听端用 `TcpServer` 装配共享该 owner 的 RPC Server，纯客户端不创建监听。服务端用 `Shutdown(deadline)` 限时排空已接纳责任；传输回收由宿主关闭 Engine 并等待 `Run()` 返回。父进程核对 `SERVER CLOSED ok` 与 `CONSUMER PASS`。
 
 依赖 `BBT_INFRA_RPC_NET=ON`（protobuf 经既有前缀），目标缺失时跳过；不依赖
 外部服务，loopback 自给自足。

@@ -257,7 +257,7 @@ public:
      * 一切状态判定，包括已就绪的快路径；非受管协程返回 operation_not_permitted，
      * 不创建 CoObject/Processer，也不产生网络副作用。
      * 终态（sealed/Closing/Stopped → operation_canceled）先于 Idle/Starting
-     * 与 client-only；失败不交付连接或未完成操作的回收凭据。
+     * 与 client-only；失败不交付连接，未交付连接由内部 owner 收口。
      * CoDial 在 Reactor 接纳后直接等待本次拨号，CoAccept 从 handoff 队列领取。
      * @brief 取一条已接纳的连接。必须在受管协程内调用，可挂起。
      */
