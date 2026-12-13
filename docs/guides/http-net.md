@@ -10,6 +10,30 @@
 
 `bbt::infra::http` 是 HTTPX（0.28.1）AsyncClient 语义到本仓原生有栈协程 + `bbt::infra::net` 的映射：单一协程 `Client`、内建连接池，普通用户只面对 URL/params/headers/body/timeout 与 `result<Response>`，不接触 Engine 的启动与关闭。Beast 只承担 HTTP 编解码；网络只经 `bbt::infra::net` 协程成员接口（`ISource::Connect`、`IAcceptor::Accept` 与 `IConnection::CoRead`/`CoWrite`），不触碰 Asio socket/native fd/net detail。宿主用 `net::TcpClient` 和 `net::TcpServer` 把既有 Engine 接入；HTTP 不接管底座生命周期。详见 [TCP 连接角色层](../architecture/tcp-role-layer.md)。旧网络栈已退役，本模块是唯一现役 HTTP 实现；旧消费者须迁移到 `Client/Server`，关闭按本模块契约执行。
 
+## 出站请求
+
+复用一个 `http::Client`，让快捷调用和显式 `Send` 共享连接池。`Get/Post/Request/Send` 都在受管协程中等待，普通响应返回前已归还或退役连接。`ClientRequest` 与 `BuildRequest` 都可在协程外构造，不联网。
+
+```cpp
+// 业务协程内，client 已配置 base_url。快捷调用使用 Client 默认值。
+auto items = bbt_co_await client->Get("/items", {});
+
+// 手工构造：绝对 URL，只发送显式头和参数；未指定的阶段超时继承发送方。
+http::ClientRequest put{"PUT", "http://127.0.0.1:8080/items/7", {}, "updated"};
+put.options.headers.emplace_back("Content-Type", "text/plain");
+put.options.params.emplace_back("mode", "replace");
+auto updated = bbt_co_await client->Send(put);
+
+// 需要客户端默认头、参数或相对路径时，先合并再编辑。
+auto built = client->BuildRequest("PUT", "/items/7", {});
+if (built) {
+    built.value().body = "updated";
+    auto saved = bbt_co_await client->Send(built.value());
+}
+```
+
+**源码迁移**：`PreparedRequest` 改为 `ClientRequest`，头、查询参数与超时通过 `.options` 设置，正文仍为 `.body`。删除对 `address`、`target_for_wire` 和 `host_header` 的读写，改用 `.url` 和可选的显式 Host。`BuildRequest` 保留 URL 自带查询串，合并后的结构化参数在发送时编码一次；`Send` 不重复添加默认头和参数。不要把已合并敏感头的请求改发其他来源。Router 的 `http::Request` 仍是入站类型。见 [ADR 0031](../decisions/0031-http-client-request.md)。
+
 ## 构建与消费
 
 ```bash
@@ -77,8 +101,7 @@ auto client = std::move(created).value();
 http::RequestOptions options;
 options.params = {{"page", "1"}};
 options.SetReadTimeout(std::chrono::seconds(30)); // 只覆盖读取，其他阶段继承 Client
-auto response = bbt_co_await client->Get("/items", options,
-                                         bbt::infra::CallOptions{ /* 总绝对 deadline */ });
+auto response = bbt_co_await client->Get("/items", options);
 if (!response) {
     // 传输/排队/装配失败；HTTP 4xx/5xx 是有效 Response，不走这里
 } else {
@@ -173,7 +196,7 @@ auto drained = server->Shutdown(deadline);
 
 ## 契约要点
 
-- **超时**：直接在 `ClientOptions` / `RequestOptions` 上用 `SetTimeout(duration)` 设置四个阶段，或用 `SetConnectTimeout/SetReadTimeout/SetWriteTimeout/SetPoolTimeout(duration)` 只设置某一阶段；时长使用 `std::chrono::milliseconds`，须为正，分别由 `Create` / `BuildRequest` 校验。Client 默认四档均 5s；请求未设置的阶段自动继承 Client。`DisableTimeout()` 禁用全部阶段超时，`DisableConnectTimeout/DisableReadTimeout/DisableWriteTimeout/DisablePoolTimeout()` 只禁用相应阶段，但仍受总期限约束。底层字段为 `connect_timeout/read_timeout/write_timeout/pool_timeout`：Client 和 PreparedRequest 保存时长（`milliseconds::max()` 表示无阶段上限），RequestOptions 用 `optional<milliseconds>`，`reset()` 恢复继承。总绝对 deadline 单一真源是 `CallOptions.deadline`；各阶段期限 = min(总 deadline, 实际阶段开始时刻 + 阶段时长)。pool 等待不消耗后续 connect/write/read 预算；read 从每次 `conn.Read` 开始起算，总 deadline 不因读到字节重置。拨号/写入/读取及缓存快路径前预检总 deadline 和协程取消。
+- **超时**：`ClientOptions` / `RequestOptions` 用 `SetTimeout(duration)` 设置四个阶段，或用 `SetConnectTimeout/SetReadTimeout/SetWriteTimeout/SetPoolTimeout(duration)` 设置单个阶段；毫秒数须为正。Client 默认四档均 5s。`DisableTimeout()` 或对应的分阶段 `Disable*Timeout()` 禁用阶段上限，不取消总期限。`BuildRequest` 填入合并后的阶段时长，`reset()` 恢复继承发送方的配置。省略调用选项表示无总期限，显式 `CallOptions{}` 的期限已过。各阶段期限取 `CallOptions.deadline` 与阶段开始时刻加时长两者的较早值。排队不消耗后续阶段预算；每次读取重新计算阶段期限，总期限不重置。拨号、读写和缓存快路径前预检期限和协程取消。
 - **连接池**：origin（scheme/host/port）匹配；HTTP/1.1 一条连接一次一个活动请求。`PoolLimits{max_connections, max_keepalive_connections, keepalive_expiry, max_queue}` 为全局配额。完整响应且 keepalive 才回池；写失败或超时/读中断/取消/协议错一律退役；合法 EOF 定界响应正常返回但不复用，不自动重放请求。空闲 stale 检查只用公开观察（`Closed/ReadEof/ReadError/ReadableBytes>0`），keepalive 过期惰性判定（Acquire/Release/Stats 的 sweep 内执行，无后台 reaper）。
 - **逻辑预算**：Dialing、Active、Idle 共用 `entries.size()` 预算。拨号失败或连接逻辑退役即可归还名额，不要求 source 支持物理拨号凭据。`PoolStats`（active/idle/dialing/waiting/budget）是公开观测面；兼容字段 `retiring` 恒为零。
 - **租借责任**：内部 Lease 不可复制、可移动，独占一次在途归还责任；移动源和重复归还不结算。完整响应后显式确认可复用才回池，早退、异常和未确认健康的析构默认退役；析构不挂起。Lease 持有共享池状态而非池句柄引用，等待者只持有待领取连接，领取成功才生成 Lease，避免复制归还责任和形成状态引用环。
@@ -184,7 +207,7 @@ auto drained = server->Shutdown(deadline);
 
 ## 输入边界与协议覆盖
 
-- `BuildRequest` 和 `Send` 均校验输入；公开可变的 `PreparedRequest` 不是可信凭据。URL、target、数值地址与默认 Host 派生信息必须一致。
+- `BuildRequest` 和 `Send` 均校验输入；发送时按最终 URL 派生报文目标、数值地址与默认 Host，序列化前检查最终头和正文。
 - `ClientOptions.max_request_body_bytes` 限制最终 HTTP request body；`max_header_bytes` 限制响应 parser 的 header 字节数。两者默认 `nullopt`，分别保持原有无额外请求上限和 Beast 默认响应头行为；有限值必须大于零，响应头值还必须不超过 parser 可表示上限。
 - 方法和头名须为 HTTP token；头值拒绝 CR/LF/NUL 及除 HTAB 外的控制字符。每个头名最多 8 KiB、头值 32 KiB、全部头合计 64 KiB。
 - `Content-Length`/`Transfer-Encoding` 由客户端根据 raw body 生成；拒绝手工 framing，避免歧义。需恰好一个非空 Host；不支持 CONNECT 隧道。

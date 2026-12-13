@@ -104,12 +104,6 @@ reason = "纯值记录类型：字段公开可变是其职责，不属于封装�
 [[exclude]]
 rule = "T101"
 path = "bbt/infra/http/*"
-symbol = "PreparedRequest"
-reason = "纯值记录类型：字段公开可变是其职责，不属于封装破坏"
-
-[[exclude]]
-rule = "T101"
-path = "bbt/infra/http/*"
 symbol = "RequestRecord"
 reason = "纯值记录类型：字段公开可变是其职责，不属于封装破坏"
 

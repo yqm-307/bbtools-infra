@@ -87,25 +87,26 @@ std::error_code CheckCall(bbt::coroutine::Deadline deadline)
 }
 
 PhaseDeadlines ResolveDeadlines(
-    const PreparedRequest& request,
+    const RequestOptions& options,
+    const ClientOptions& defaults,
     bbt::coroutine::Deadline total,
     std::chrono::steady_clock::time_point now)
 {
     return {
-        request.connect_timeout,
-        request.read_timeout,
-        request.write_timeout,
+        options.connect_timeout.value_or(defaults.connect_timeout),
+        options.read_timeout.value_or(defaults.read_timeout),
+        options.write_timeout.value_or(defaults.write_timeout),
         total,
-        DeadlineAt(request.pool_timeout, total, now)};
+        DeadlineAt(options.pool_timeout.value_or(defaults.pool_timeout), total, now)};
 }
 
-result<std::string> SerializeRequest(const PreparedRequest& request)
+result<std::string> SerializeRequest(const ClientRequest& request, const std::string& target)
 {
     try {
         boost::beast::http::request<boost::beast::http::string_body> message{
-            boost::beast::http::verb::unknown, request.target_for_wire, 11u};
+            boost::beast::http::verb::unknown, target, 11u};
         message.method_string(request.method);
-        for (const auto& header : request.headers) {
+        for (const auto& header : request.options.headers) {
             message.insert(header.first, header.second);
         }
         message.body() = request.body;
@@ -148,7 +149,7 @@ result<void> Http11Connection::WriteRequest(const std::string& bytes, bbt::corou
 }
 
 result<Http11Connection::ExchangeResult> Http11Connection::ReadResponse(
-    const PreparedRequest& request,
+    const ClientRequest& request,
     const PhaseDeadlines& deadlines)
 {
     std::string pending;
@@ -239,7 +240,7 @@ result<Http11Connection::ExchangeResult> Http11Connection::ReadResponse(
 }
 
 bbt_co_async(result<Http11Connection::ExchangeResult>) Http11Connection::Exchange(
-    const PreparedRequest& request,
+    const ClientRequest& request,
     const std::string& serialized,
     const PhaseDeadlines& deadlines)
 {

@@ -69,14 +69,15 @@ struct PhaseDeadlines {
 bbt::coroutine::Deadline StageDeadline(std::chrono::milliseconds phase, bbt::coroutine::Deadline total);
 std::error_code CheckCall(bbt::coroutine::Deadline deadline);
 PhaseDeadlines ResolveDeadlines(
-    const PreparedRequest& request,
+    const RequestOptions& options,
+    const ClientOptions& defaults,
     bbt::coroutine::Deadline total_deadline,
     std::chrono::steady_clock::time_point now);
 
 /**
  * @brief 序列化必须在借用连接前完成：输入异常不占用池名额。
  */
-result<std::string> SerializeRequest(const PreparedRequest& request);
+result<std::string> SerializeRequest(const ClientRequest& request, const std::string& target);
 
 /**
  * @brief 一条已建立连接上的请求/响应交换。
@@ -104,13 +105,13 @@ public:
      * @brief 写请求并读回响应；失败按请求阶段映射确定失败或未知结果。
      */
     bbt_co_async(result<ExchangeResult>)
-        Exchange(const PreparedRequest& request, const std::string& serialized, const PhaseDeadlines& deadlines);
+        Exchange(const ClientRequest& request, const std::string& serialized, const PhaseDeadlines& deadlines);
 
     std::shared_ptr<net::IConnection> Net() const noexcept { return m_connection; }
 
 private:
     result<void> WriteRequest(const std::string& bytes, bbt::coroutine::Deadline write_deadline);
-    result<ExchangeResult> ReadResponse(const PreparedRequest& request, const PhaseDeadlines& deadlines);
+    result<ExchangeResult> ReadResponse(const ClientRequest& request, const PhaseDeadlines& deadlines);
 
     std::shared_ptr<net::IConnection> m_connection;
     std::uint64_t m_max_body_bytes;

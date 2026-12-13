@@ -322,7 +322,8 @@ void InputBoundary()
         defaults.connect_timeout == 5s && defaults.read_timeout == 5s && defaults.write_timeout == 5s
         && defaults.pool_timeout == 5s);
     defaults.SetConnectTimeout(2s).SetReadTimeout(3s).SetWriteTimeout(4s).SetPoolTimeout(6s);
-    Fixture f(defaults);
+    Fixture f(defaults, 1, SourcePath::Forwarded);
+    auto source = std::static_pointer_cast<ForwardingSource>(f.host.source);
 
     /**
      * 只覆盖读档不得重置其他 Client 档；禁用与继承必须可分别表达。
@@ -332,32 +333,33 @@ void InputBoundary()
     auto inherited = f.client->BuildRequest("GET", "/timeout", override);
     CHECK(inherited);
     CHECK(
-        inherited.value().connect_timeout == 2s && inherited.value().read_timeout == 30s
-        && inherited.value().write_timeout == 4s && inherited.value().pool_timeout == 6s);
+        inherited.value().options.connect_timeout == 2s && inherited.value().options.read_timeout == 30s
+        && inherited.value().options.write_timeout == 4s && inherited.value().options.pool_timeout == 6s);
     override.DisableReadTimeout();
     auto disabled = f.client->BuildRequest("GET", "/timeout", override);
-    CHECK(disabled && disabled.value().read_timeout == std::chrono::milliseconds::max());
+    CHECK(disabled && disabled.value().options.read_timeout == std::chrono::milliseconds::max());
     CHECK(
-        disabled.value().connect_timeout == 2s && disabled.value().write_timeout == 4s
-        && disabled.value().pool_timeout == 6s);
+        disabled.value().options.connect_timeout == 2s && disabled.value().options.write_timeout == 4s
+        && disabled.value().options.pool_timeout == 6s);
     override.read_timeout.reset();
     auto restored = f.client->BuildRequest("GET", "/timeout", override);
-    CHECK(restored && restored.value().read_timeout == 3s);
+    CHECK(restored && restored.value().options.read_timeout == 3s);
 
     override.SetTimeout(7s).SetConnectTimeout(8s).SetWriteTimeout(9s).SetPoolTimeout(10s);
     auto configured = f.client->BuildRequest("GET", "/timeout", override);
     CHECK(
-        configured && configured.value().connect_timeout == 8s && configured.value().read_timeout == 7s
-        && configured.value().write_timeout == 9s && configured.value().pool_timeout == 10s);
+        configured && configured.value().options.connect_timeout == 8s && configured.value().options.read_timeout == 7s
+        && configured.value().options.write_timeout == 9s && configured.value().options.pool_timeout == 10s);
     override.DisableConnectTimeout().DisableWriteTimeout().DisablePoolTimeout();
     configured = f.client->BuildRequest("GET", "/timeout", override);
     CHECK(
-        configured && configured.value().connect_timeout == std::chrono::milliseconds::max()
-        && configured.value().read_timeout == 7s && configured.value().write_timeout == std::chrono::milliseconds::max()
-        && configured.value().pool_timeout == std::chrono::milliseconds::max());
+        configured && configured.value().options.connect_timeout == std::chrono::milliseconds::max()
+        && configured.value().options.read_timeout == 7s
+        && configured.value().options.write_timeout == std::chrono::milliseconds::max()
+        && configured.value().options.pool_timeout == std::chrono::milliseconds::max());
     override.DisableTimeout();
     configured = f.client->BuildRequest("GET", "/timeout", override);
-    CHECK(configured && configured.value().read_timeout == std::chrono::milliseconds::max());
+    CHECK(configured && configured.value().options.read_timeout == std::chrono::milliseconds::max());
 
     auto all_disabled = defaults;
     all_disabled.DisableConnectTimeout().DisableReadTimeout().DisableWriteTimeout().DisablePoolTimeout();
@@ -370,7 +372,7 @@ void InputBoundary()
     auto unlimited = http::Client::Create(f.host.source, all_disabled);
     CHECK(unlimited);
     auto unlimited_request = unlimited.value()->BuildRequest("GET", f.peer.base_url(), {});
-    CHECK(unlimited_request && unlimited_request.value().read_timeout == std::chrono::milliseconds::max());
+    CHECK(unlimited_request && unlimited_request.value().options.read_timeout == std::chrono::milliseconds::max());
     CHECK(unlimited.value()->Close());
 
     for (const auto invalid : {0ms, -1ms}) {
@@ -381,7 +383,7 @@ void InputBoundary()
         override.SetReadTimeout(invalid);
         ExpectCode(f.client->BuildRequest("GET", "/invalid", override), ErrorCode::InvalidArgument);
         auto tampered = inherited.value();
-        tampered.read_timeout = invalid;
+        tampered.options.read_timeout = invalid;
         ExpectCode(
             f.host.Call([&] { return bbt_co_await f.client->Send(tampered, Until()); }), ErrorCode::InvalidArgument);
     }
@@ -391,11 +393,11 @@ void InputBoundary()
      */
     const auto now = std::chrono::steady_clock::now();
     const auto total = now + 10s;
-    http::PreparedRequest timing;
+    http::RequestOptions timing;
     timing.pool_timeout = 2s;
-    CHECK(http::detail::ResolveDeadlines(timing, total, now).pool == now + 2s);
+    CHECK(http::detail::ResolveDeadlines(timing, defaults, total, now).pool == now + 2s);
     timing.pool_timeout = std::chrono::milliseconds::max();
-    CHECK(http::detail::ResolveDeadlines(timing, total, now).pool == total);
+    CHECK(http::detail::ResolveDeadlines(timing, defaults, total, now).pool == total);
     CHECK(http::detail::StageDeadline(std::chrono::milliseconds::max(), total) == total);
     CHECK(
         http::detail::StageDeadline(std::chrono::milliseconds::max(), bbt::coroutine::Deadline::max())
@@ -417,30 +419,54 @@ void InputBoundary()
     for (const auto& headers : invalid) {
         http::RequestOptions options;
         options.headers = headers;
-        CHECK(!f.client->BuildRequest("GET", "/invalid", options));
-        auto built = f.client->BuildRequest("GET", "/valid", {});
-        CHECK(built);
-
-        /**
-         * Send 也验证，不信任可变的 BuildRequest 产物。
-         */
-        built.value().headers = headers;
-        auto rejected = f.host.Call([&] { return bbt_co_await f.client->Send(built.value(), Until()); });
-        ExpectCode(rejected, ErrorCode::InvalidArgument);
+        ExpectCode(f.client->BuildRequest("GET", "/invalid", options), ErrorCode::InvalidArgument);
+        const http::ClientRequest manual{"GET", f.peer.base_url() + "/valid", std::move(options), {}};
+        ExpectCode(
+            f.host.Call([&] { return bbt_co_await f.client->Send(manual, Until()); }), ErrorCode::InvalidArgument);
     }
+    const http::ClientRequest invalid_url{"GET", "http://127.0.0.1:80garbage/", {}, {}};
+    ExpectCode(
+        f.host.Call([&] { return bbt_co_await f.client->Send(invalid_url, Until()); }), ErrorCode::InvalidArgument);
     auto changed = f.client->BuildRequest("GET", "/valid", {});
     CHECK(changed);
-    changed.value().target_for_wire = "/bad\r\nInjected: yes";
+    changed.value().url = f.peer.base_url() + "/with space";
     ExpectCode(
         f.host.Call([&] { return bbt_co_await f.client->Send(changed.value(), Until()); }), ErrorCode::InvalidArgument);
+
+    /**
+     * 若带方括号的 IPv4 被误收，拨号也只会到测试对端的动态端口。
+     */
+    const http::ClientRequest bracketed_ipv4{
+        "GET", "http://[127.0.0.1]:" + std::to_string(f.peer.port()) + "/", {}, {}};
+    ExpectCode(
+        f.host.Call([&] { return bbt_co_await f.client->Send(bracketed_ipv4, Until()); }), ErrorCode::InvalidArgument);
+
+    /* 合法的 IPv6 只验证构造；用不会打开 socket 的来源验证修改后的请求，避免误收时访问本机 80 端口。 */
+    auto refusing = std::make_shared<RefusingSource>();
+    auto ipv6_client = http::Client::Create(refusing, defaults);
+    CHECK(ipv6_client);
+    auto ipv6 = ipv6_client.value()->BuildRequest("GET", "http://[::1]/", {});
+    CHECK(ipv6);
+    ipv6.value().url = "http://::1/";
+    ExpectCode(
+        f.host.Call([&] { return bbt_co_await ipv6_client.value()->Send(ipv6.value(), Until()); }),
+        ErrorCode::InvalidArgument);
+    CHECK(refusing->connect_calls.load() == 0);
+    CHECK(ipv6_client.value()->Stats().budget == 0);
+    CHECK(ipv6_client.value()->Close());
+
     auto bad_type =
         f.host.Call([&] { return bbt_co_await f.client->Post("/bad", {"body", "x\r\nInjected: yes"}, {}, Until()); });
     ExpectCode(bad_type, ErrorCode::InvalidArgument);
     CHECK(f.client->Stats().budget == 0 && f.peer.accept_total() == 0);
-    CHECK(f.GetPath());
-    CHECK(f.GetPath());
+    CHECK(source->plain_connect_calls.load() == 0);
+    CHECK(f.GetPath("/first-valid"));
+    CHECK(f.GetPath("/second-valid"));
+    CHECK(source->plain_connect_calls.load() == 1);
     CHECK(f.client->Stats().active == 0 && f.client->Stats().idle == 1);
     CHECK(f.peer.accept_total() == 1 && f.peer.requests_total() == 2);
+    const auto requests = f.peer.requests();
+    CHECK(requests.size() == 2 && requests[0].target == "/first-valid" && requests[1].target == "/second-valid");
     f.Finish();
 }
 
@@ -529,13 +555,14 @@ void Quotas()
 void PreexpiredCancelled()
 {
     Fixture f;
+    const http::ClientRequest forbidden{"POST", f.peer.base_url() + "/must-not-send", {}, "side-effect"};
     auto reject = [&](bool cancel) {
         return f.host.Call([&] {
             if (cancel) {
                 g_bbt_tls_coroutine_co->RequestCancel();
             }
             const auto call = cancel ? Until() : CallOptions{std::chrono::steady_clock::now() - 1s};
-            return bbt_co_await f.client->Post("/must-not-send", {"side-effect", ""}, {}, call);
+            return bbt_co_await f.client->Send(forbidden, call);
         });
     };
     ExpectCode(reject(false), ErrorCode::TimedOut);
@@ -543,8 +570,10 @@ void PreexpiredCancelled()
     CHECK(f.peer.accept_total() == 0 && f.client->Stats().budget == 0);
     CHECK(Access::ConnectTableSize(*f.host.engine) == 0);
     CHECK(f.GetPath("/warm"));
+    CHECK(f.client->Stats().idle == 1);
     ExpectCode(reject(false), ErrorCode::TimedOut);
     ExpectCode(reject(true), ErrorCode::Cancelled);
+    CHECK(f.client->Stats().idle == 1 && f.client->Stats().active == 0);
     CHECK(f.GetPath("/after-rejections"));
     CHECK(f.peer.accept_total() == 1 && f.peer.requests_total() == 2);
     for (const auto& request : f.peer.requests()) {
