@@ -33,6 +33,7 @@ foreach(_case v2s_roundtrip v2s_registered_route v2s_bidirectional v2s_send_acce
         v2s_handshake_prefix_reject v2s_close_drain v2s_close_reason
         v2s_close_reason_pending v2s_close_graceful_timeout v2s_close_self_wait
         v2s_co_start_roundtrip v2s_co_start_close_race v2s_co_start_registration_rollback
+        v2s_inbound_registration_rollback
         v2s_start_without_accept_handoff
         v2s_admission_inflight v2s_admission_reject
         v2s_admission_bytes v2s_admission_sealed
@@ -41,6 +42,7 @@ foreach(_case v2s_roundtrip v2s_registered_route v2s_bidirectional v2s_send_acce
         v2s_close_released v2s_close_handshake v2s_close_no_publish
         v2s_quota_peers v2s_simultaneous_dial v2s_epoch_reconnect
         v2s_quota_establish_dial v2s_quota_release_retry v2s_quota_same_endpoint_after_timeout
+        v2s_quota_shared_establish_success
         v2s_never_started_drain_close v2s_queue_full_drain_stats
         v2s_hook_state v2s_hook_pause_deadline
         v2s_hook_pause_cancel_close

@@ -400,9 +400,7 @@ void SessionCore::Kill(std::error_code reason)
     }
 
     /**
-     * 物理连接责任在逻辑死亡点结算：Kill 只进一次（dead.exchange 保证），
-     * 此后 reader/writer 各自退出再结算自己的那份——责任归零点即本 link
-     * 物理收口观察点。
+     * 只结算本 link 的关闭请求；reader/writer 仍各自结算退出责任。
      */
     ExitDone();
 }
@@ -412,7 +410,6 @@ bool SessionCore::ExitDone()
     if (responsibilities.fetch_sub(1) != 1) {
         return false;
     }
-    // 回收可能晚于任务退出；接纳、观察和 Close 会重查租约。
     owner->close_signal->Notify();
     if (auto server = this->server.lock()) {
         server->close_signal->Notify();

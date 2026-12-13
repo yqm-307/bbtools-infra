@@ -30,14 +30,18 @@ void FinishInbound(ServerState& server, const net::IConnection* connection)
     std::shared_ptr<net::IConnection> abandoned;
     {
         std::lock_guard<std::mutex> lock(server.mu);
-        abandoned = server.handshakes.at(connection).conn;
+        abandoned = server.handshakes.at(connection);
     }
+
+    /**
+     * 请求关闭前保留任务登记，不能让 Shutdown 提前判定收口。
+     */
     if (abandoned) {
         (void)abandoned->Close();
     }
+
     std::lock_guard<std::mutex> lock(server.mu);
-    server.handshakes.at(connection).finished = true;
-    server.ReapReleasedLocked();
+    server.handshakes.erase(connection);
     server.close_signal->Notify();
 }
 
@@ -94,7 +98,7 @@ void AcceptLoop(std::shared_ptr<ServerState> server)
                      || server->links.size() + server->handshakes.size() >= server->options.MaxConnections();
             if (!reject) {
                 try {
-                    server->handshakes.emplace(connection, ServerState::Handshake{accepted});
+                    server->handshakes.emplace(connection, accepted);
                 } catch (...) {
                     reject = true;
                 }
@@ -512,7 +516,7 @@ result<void> detail::ServerStart(const std::shared_ptr<ServerState>& state)
             state->starting = false;
 
             /**
-             * accept 任务已登记：即使同时被 Close/Seal 封口，物理收口也要
+             * accept 任务已登记：即使同时被 Close/Seal 封口，逻辑收口也要
              * 等该任务退出，不能按「从未 Start」放行。
              */
             state->started = true;
@@ -582,10 +586,10 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
             }
         }
 
-        for (const auto& [id, handshake] : state->handshakes) {
+        for (const auto& [id, conn] : state->handshakes) {
             (void)id;
-            if (handshake.conn) {
-                handshakes.push_back(handshake.conn);
+            if (conn) {
+                handshakes.push_back(conn);
             }
         }
 
