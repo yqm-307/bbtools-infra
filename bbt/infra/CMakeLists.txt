@@ -12,8 +12,7 @@ add_library(bbt_infra_config STATIC
     config/FileSource.cc
     config/Watch.cc
     config/Value.cc
-    config/Snapshot.cc
-    config/detail/CloseSupport.cc)
+    config/Snapshot.cc)
 add_library(bbt::infra_config ALIAS bbt_infra_config)
 
 target_include_directories(bbt_infra_config PRIVATE ${PROJECT_SOURCE_DIR})

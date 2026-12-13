@@ -23,18 +23,21 @@
 | 对象 | `Shutdown` / 等待责任 | 物理回收与支持域 |
 |---|---|---|
 | HTTP、RPC、Redis | 等待本对象逻辑责任结算；仅有排空职责的类型提供 `Shutdown` | 网络由宿主收口；RPC 的 `Shutdown` 需要协程消费 |
-| config::Watcher | 已获准的当前回调完成；Co/native | 不等待源读取或轮询协程退出 |
+| config::Watcher | 只等待已获准的回调完成；Co/native | `IsClosed()` 只表明封口；不等待源读取或轮询协程退出 |
 | consul::Client | 等已登记操作和专属 HTTP Client 的逻辑结算；Co/native | 不等待 socket 回收 |
 | MCP HTTP transport | 完全委托 `http::Server` | 不关闭共享 Engine |
 | MCP stdio transport | 等待已接纳请求和输出结算；Co/native | 成功也确认本 transport 的 reader/writer 收尾、sink 卸载和 fd 标志还原，不关闭调用方 fd |
 | mongo::MongoClient | 封口、通知 worker 退出并限时等待 native finalizer；Co/native | 成功确认 worker 已 join、lease 已归还；重复 `Close` 不打断此等待，等待取消不会取消回收 |
-| mongo::Cursor / Session / ChangeStream | 只提供 `Close(reason)`，异步请求所属 worker 释放句柄 | 不等待释放；`Collection::Close()` 仍仅封本句柄 |
+| mongo::Cursor / Session / ChangeStream | 只提供 `Close(reason)`，异步请求所属 worker 释放句柄 | 不等待释放 |
+| mongo::Collection | `Close()` 只封本句柄；新操作在准入检查时返回 `Closed`，不取消已提交的操作 | 不影响同集合的其他句柄或客户端，不等待 worker |
 | net::IAcceptor / TcpServer / TlsAcceptor | 无排空；`Close()` 停新接纳并唤醒等待者 | 不关闭已交付连接，也不等待 listener 回收 |
 | net::IConnection / Connection | 无排空；`Close(std::error_code reason = {})` 立即请求封口 | 状态仅观察逻辑终态；不等待 fd 回收 |
 | net::Engine | `Shutdown()` 只停监听与接纳；`Close()` 请求整代引擎封口 | `Run()` 返回后检查 `Stopped`；若仍为 `Closing`，由原生宿主按[宿主契约](native-lifecycle-seam-contract.md#4-关闭与回收)重试 |
 | net::ISource / TcpClient / TlsSource | 不拥有已交付连接；不提供 `Close` 或 `Shutdown` | 未交付拨号与交付后的网络资源最终由 net owner 收口 |
 
-连接关闭接受原生 `std::error_code` 并保留首因，协议对象接受 `Error`，两者不隐式映射。连接关闭不新增 TCP/TLS 半关闭；`NativeSocket::Shutdown(int)` 的底层 POSIX 含义不变。MCP core 与 `mongo::Collection` 的 `Close()` 只封各自入口。
+连接关闭接受原生 `std::error_code` 并保留首因，协议对象接受 `Error`，两者不隐式映射。连接关闭不新增 TCP/TLS 半关闭；`NativeSocket::Shutdown(int)` 的底层 POSIX 含义不变。MCP core 的 `Close()` 只封自身入口。
+
+RPC 拨号与握手在逻辑任务收尾时撤销登记：未移交的连接先请求关闭，已移交的连接由会话负责。握手移交不代表任务已退出，关闭也不免除已接纳的写责任。失败的出站建立任务撤销登记后，同址调用可重新尝试建立连接，不等旧 socket 回收，也不自动重放业务请求。
 
 ## 4. HTTP 请求与响应所有权
 

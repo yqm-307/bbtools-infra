@@ -1,6 +1,6 @@
 /**
  * mongo 模块内部支撑：完成回投用的共享 executor strand 封装、
- * operation waiter registry、受管对象关闭态机、WaitStatus 映射与对象身份工厂。
+ * operation waiter registry、WaitStatus 映射与对象身份工厂。
  * 与 http_detail / redis_detail 的同名机制同构但独立副本——各模块实现互不
  * 引用，本头仅供 bbt/infra/mongo/detail/ 使用，不安装、不进公开面。
  *
@@ -11,7 +11,6 @@
  */
 #pragma once
 
-#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -93,35 +92,6 @@ private:
     std::mutex m_mtx;
     bool m_sealed{false};
     std::vector<bbt::coroutine::sync::CoWaiter::SPtr> m_waiters;
-};
-
-/**
- * 每个受管对象一份的关闭态机：Open→Closing→Closed，不重开。
- * 由 owner 发起关闭，物理清理落定后才发布 Closed。
- */
-class ManagedCloseState {
-public:
-    enum Phase : int { kOpen = 0, kClosing = 1, kClosed = 2 };
-
-    ManagedCloseState() = default;
-
-    /**
-     * Open→Closing；仅首次返回 true，调用方据此执行一次性 teardown。
-     */
-    bool BeginClose() noexcept;
-
-    /**
-     * 物理清理落定：幂等。
-     * 「Closed = 后端不会再访问本组件拥有的操作资源」，而非仅收到关闭意图。
-     */
-    void MarkClosed() noexcept;
-
-    bool IsClosed() const noexcept { return m_phase.load() == kClosed; }
-
-    bool IsOpen() const noexcept { return m_phase.load() == kOpen; }
-
-private:
-    std::atomic<int> m_phase{kOpen};
 };
 
 /**

@@ -1,7 +1,7 @@
 #include <bbt/infra/config/Watch.hpp>
 
 #include <algorithm>
-
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -11,8 +11,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-
-#include "bbt/infra/config/detail/CloseSupport.hpp"
 
 #include <bbt/coroutine/coroutine.hpp>
 
@@ -38,14 +36,13 @@ private:
 
     bbt::coroutine::CoObjectInfo info;
 
-    /* 逻辑封口态 Open→Closing→Closed 不归本对象重复解释，见 config_detail::ManagedCloseState。 */
-    config_detail::ManagedCloseState close;
+    /* 封口独立于回调结算和轮询退出；轮询与 IsClosed() 无需持 gate 读取。 */
+    std::atomic<bool> closed{false};
 
     /*
      * 回调起点与封口的线性化门：Deliver 的「open 检查 + 置在途标记」与
-     * 封口和发布首因同样在 gate 内；Close 返回即不可能再有
-     * 新回调起点。门不跨回调持有——回调执行期间 Close 仍能立即返回，不会被用户回调
-     * 阻塞（回调不得阻塞仍是契约前置）。本不变量只有这一处完整说明。
+     * 封口和发布首因同样在 gate 内；Close 后不会再准许新回调。
+     * 门不跨回调持有，已获准的回调不阻碍 Close 返回。
      */
     std::mutex gate;
 
@@ -87,8 +84,8 @@ private:
     {
         if (!reason) {
             reason = std::move(close_reason);
+            closed.store(true);
         }
-        close.BeginClose();
     }
 
     void PollTick()
@@ -153,7 +150,7 @@ private:
     {
         {
             std::lock_guard<std::mutex> lk(gate);
-            if (!close.IsOpen())
+            if (closed.load())
                 return;
             callback_inflight = true;
         }
@@ -213,7 +210,7 @@ void Watcher::Impl::RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine
             /**
              * 已封口：不再读源/投递。
              */
-            if (!self->close.IsOpen())
+            if (self->closed.load())
                 break;
             self->PollTick();
             interval = self->poll_interval;
@@ -247,8 +244,7 @@ Watcher::~Watcher()
 {
 
     /**
-     * 句柄析构只请求封口、不等待；Impl 随最后一个句柄销毁，轮询协程下一拍
-     * 见 weak 失效即退出。
+     * 句柄析构只请求封口；若轮询仍在执行本拍，Impl 由该拍暂时保活。
      */
     if (m_impl)
         (void)Close();
@@ -315,8 +311,6 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
             if (auto self = weak.lock())
                 self->BeginClose(MakeError(ErrorCode::InternalError, "config watcher: poll loop threw"));
         }
-        if (auto self = weak.lock())
-            self->close.MarkClosed();
     };
     if (!registered)
         return result<SPtr>::err(
@@ -387,12 +381,7 @@ result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<
 bool Watcher::IsClosed() const noexcept
 {
     auto* impl = m_impl.get();
-
-    /**
-     * 逻辑封口投影：Closing（已 Close）与 Closed（协程已退出）都算
-     * 「不再打开」，不区分物理退出与否。
-     */
-    return impl == nullptr || !impl->close.IsOpen();
+    return impl == nullptr || impl->closed.load();
 }
 
 // clang-format off

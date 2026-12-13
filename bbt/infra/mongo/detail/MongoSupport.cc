@@ -57,17 +57,6 @@ void OperationWaiterRegistry::Seal() noexcept
     m_waiters.clear();
 }
 
-bool ManagedCloseState::BeginClose() noexcept
-{
-    int expected = kOpen;
-    return m_phase.compare_exchange_strong(expected, kClosing);
-}
-
-void ManagedCloseState::MarkClosed() noexcept
-{
-    m_phase.store(kClosed);
-}
-
 Error WaitStatusToError(bbt::coroutine::WaitStatus status)
 {
     using bbt::coroutine::WaitStatus;

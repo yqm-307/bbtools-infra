@@ -389,8 +389,7 @@ MongoCollImpl::~MongoCollImpl()
 
 void MongoCollImpl::Close() noexcept
 {
-    m_close.BeginClose();
-    m_close.MarkClosed();
+    m_closed.store(true);
 }
 
 // clang-format off

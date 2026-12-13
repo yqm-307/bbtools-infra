@@ -1559,7 +1559,7 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
     auto db = NewOwner(MakeRtCfg(1, 4, 8000));
     auto rt = RuntimeOf(db);
     auto h1 = GetCollection(db, "bbt_ut", "dp_h1");
-    auto h2 = GetCollection(db, "bbt_ut", "dp_h2");
+    auto h2 = GetCollection(db, "bbt_ut", "dp_h1");
     BOOST_REQUIRE(h1 && h2);
     auto c1 = h1.value();
     auto c2 = h2.value();
@@ -1569,18 +1569,23 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
      */
     mongo::FindOptions fo;
     fo.limit = 1;
-    std::atomic_bool h1_done{false};
+    auto inflight_result = std::make_shared<std::optional<result<std::vector<Document>>>>();
+    auto h1_done = std::make_shared<std::atomic_bool>(false);
     bool succ = false;
-    bbtco_noexcept(&succ) [&]() {
-        auto r = bbt_co_await c1->FindAll(EmptyDoc(), fo, Opt(30000));
-        (void)r;
-        h1_done.store(true);
+    bbtco_noexcept(&succ) [c1, fo, inflight_result, h1_done]() {
+        inflight_result->emplace(bbt_co_await c1->FindAll(EmptyDoc(), fo, Opt(30000)));
+        h1_done->store(true);
     };
     BOOST_REQUIRE(succ);
     BOOST_REQUIRE(WaitUntil([&] { return rt->DriverCallsInFlightForTest() == 1; }, 10000));
 
-    (void)c1->Close();
+    c1->Close();
+    c1->Close();
     BOOST_CHECK(c1->IsClosed());
+    BOOST_CHECK(!c2->IsClosed());
+    BOOST_CHECK(!db->IsClosed());
+    BOOST_CHECK(!h1_done->load());
+    BOOST_CHECK_EQUAL(rt->DriverCallsInFlightForTest(), 1);
 
     /**
      * 已关句柄的新命令（多文档入口）→ Closed，不接触 owner 队列。
@@ -1604,9 +1609,11 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
     BOOST_REQUIRE(!*sib);
     BOOST_CHECK(sib->error().code == ErrorCode::Unavailable);
 
+    BOOST_REQUIRE(WaitUntil([&] { return h1_done->load(); }, 30000));
+    BOOST_REQUIRE(inflight_result->has_value() && !inflight_result->value());
+    BOOST_CHECK(inflight_result->value().error().code == ErrorCode::Unavailable);
     (void)c2->Close();
     BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
-    BOOST_REQUIRE(WaitUntil([&] { return h1_done.load(); }, 30000));
     BOOST_REQUIRE(db->IsClosed());
     BOOST_CHECK_EQUAL(rt->LiveWorkersForTest(), 0);
 }
