@@ -1,7 +1,7 @@
 /**
  * RPC AppSession 双进程 consumer 示例（真实两 OS 进程 + 动态 loopback
  * 端口）：server 进程打印实际监听端口到 stdout；client 进程读端口并发起
- * Call/Send；两侧各一 Engine + Client(owner) + Server(同 owner)。
+ * Call/Send；两侧各有 Engine 和 RPC Client owner，仅监听端装配共享该 owner 的 RPC Server。
  * 用法：
  *   rpc_v2_session_example server        → stdout 第一行 "PORT <n>"，之后
  *                                          处理 admission 直到 stdin EOF/60s。

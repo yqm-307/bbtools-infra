@@ -126,6 +126,7 @@ cmake/                 CMake 模块
   契约测试比对一致性）及 CI 执行路径。测试覆盖正常路径、竞争/并发、超时、
   重入、状态清理与错误边界等相关情形。
 - 并发/生命周期用例先证明已进入目标阶段再制造故障或关闭，检查结果和资源收口；用同步原语（如 coroutine 的 `CountDownLatch`）建立时序，固定 `sleep`、用例名或通过数量不能替代阶段证据。fixture 只补时序控制，不能替代真实后端集成。RPC 会话的时序故障只经 `rpc::SessionHooks` 的固定动作制造：`Arm`/`Clear`/`Snapshot` 选择 `Pause` 或 `ThrowOnce`，严格路径不执行用户回调；不把 `HookSlot`、`std::function` 或 `before_*` 槽位当作公开契约。
+- **关闭测试分层**：逻辑配额与业务排空在模块单测内断言；物理零泄漏、零连接和 fd 回收只在拥有资源的顶层宿主收口后断言，例如 `Engine::Run()` 返回且 `Phase() == Stopped`、`MongoClient::Shutdown()` 成功返回。不得为测试向底层公开头透传物理回收凭据、预留句柄或中间态状态机；确需白盒观察时序或状态，仅使用 `detail/*TestAccess`。无排空语义的类型不得暴露 `Shutdown` 或关闭等待选项，由 [`Test_close_public_surface.cc`](../tests/Test_close_public_surface.cc) 的 `static_assert` 守住公开面。
 - 新增行为要有可运行验证；CI 全绿只证明实际执行范围，不能替代新路径验收。权限、环境或依赖不足时明确标为 `BLOCKED`，不以 stub、跳过断言或放宽检查伪装完成。三仓统一本地边界见 `AGENTS.md`：冒烟、本次功能与直接耦合测试，本地不跑全量。
 - 测试优先使用自有进程与动态端口；共享服务须说明复用/互斥及清理边界，不终止他人进程、不覆盖共享前缀。无法隔离时先报告阻塞。
 

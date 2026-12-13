@@ -54,6 +54,10 @@ case-dispatch 的存在理由（非历史遗留，**为进程隔离与进程退�
 7 个 RunCases 文件维持 case-dispatch（见
 `workspace/plans/hygiene/out/in-p2b2/d8-decision.md`）。
 
+## 关闭测试怎么落点
+
+按[测试约定 §6](../docs/conventions.md#6-测试)先确定断言归谁：模块用例观察关闭后的接纳结果、配额归还和已接纳业务结算；fd 或连接残留断言放到拥有资源的宿主用例，等宿主完成收口再读计数。若要固定竞态发生顺序，用内部 `detail/*TestAccess` 建好时序，不为断言扩充公开 API。入口变动先跑 `close.public_surface` 和 `net.freeze_public_surface`；设计依据见 [ADR 0030](../docs/decisions/0030-split-close-and-shutdown.md)。
+
 ## label 使用
 
 - `smoke`：构建后秒级冒烟，与 `unit` 可双标。

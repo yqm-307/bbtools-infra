@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "commit": "6bb585582b5a19e05a7ab96c09e72b5a6e3fdcc9",
+  "base": "55642af0b3d9fdd83d82733a8dd4226c050fba35",
+  "result": "pass",
+  "reviewer": "reviewer（独立只读）：deleg_af9f78dd",
+  "summary": "阶段 5.1/5.2 仅改五份文档和两处 C++ 注释。独立审查 PASS，四条 P3 不阻断。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立审查复核统计口径、八模块静态断言与负向探针、网络关闭文档及 RPC 示例角色，与实现一致；未运行构建。主会话运行格式、文档与 diff 检查，Release 编译 Test_close_public_surface 和 rpc_v2_session_example，定向 CTest 3/3 通过。",
+      "evidence": {"scope": "base 55642af0b3d9fdd83d82733a8dd4226c050fba35; tree e87115107423d725c4b2b3f6b2ad580cbfcccd46", "reviewer": "deleg_af9f78dd PASS"}
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {"priority":"P3","path":"docs/decisions/0030-split-close-and-shutdown.md","line":28,"summary":"两段历史统计的票据口径不同且已标明；四批含票据原始值为 209 文件、+3403 / −5734，排除 5 个票据文件共 145 行。"},
+      {"priority":"P3","path":"docs/decisions/0026-tls-role-layer.md","summary":"审查发现 ADR 0026 和 0012 的部分历史回收描述缺少被 ADR 0030 取代的指针；不在本次范围。"},
+      {"priority":"P3","path":"docs/architecture/gnet-network-execution.md","summary":"§8.1 的释放标志属于 owner 内部观察，不是公开接口。"},
+      {"priority":"P3","path":"tests/Test_close_public_surface.cc","summary":"现有探针匹配明确的旧接口和头，不穷举预留句柄接口的命名变体；审查确认旧符号均已移除。"}
+    ]
+  }
+}

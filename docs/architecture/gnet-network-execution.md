@@ -89,7 +89,7 @@ CoWaiter 使用现有登记、复查、投递与 Notify 仲裁，登记失败不
 
 ### Co 入口的执行域 gate 与快速拒绝
 
-全部协程成员入口（`Engine::CoAccept`/`Engine::CoDial` 与 `IConnection::CoRead`/`CoWrite` 与 `Close` 的等待选项）在任何消费、接纳、提交或创建等待责任**之前**校验当前执行域，非协程上下文（普通线程、runtime idle、raw owner 回调）统一 `operation_not_permitted`，包括带现成数据、零长度写、已就绪 accept 的快路径。gate 复用上游无创建查询 `GetLocalCoroutineId()`，不构造 `CoObject`、不创建 Processer、不产生网络副作用。
+协程 I/O 成员入口（`Engine::CoAccept`/`Engine::CoDial`、`IConnection::CoRead`/`CoWrite`）在任何消费、接纳、提交或创建等待责任**之前**校验当前执行域，非协程上下文（普通线程、runtime idle、raw owner 回调）统一 `operation_not_permitted`，包括带现成数据、零长度写、已就绪 accept 的快路径。gate 使用上游无创建的协程上下文查询，不构造 `CoObject`、不创建 Processer、不产生网络副作用。
 
 `Engine::CoAccept` 的拒绝优先级本身是契约：执行域非法 → `operation_not_permitted`；已封口/`Closing`/`Stopped` → `operation_canceled`；`Idle`/`Starting` → `operation_not_permitted`；`Running` 未开 handoff → `operation_not_permitted`；`Running` + handoff 但无 main accept owner（client-only）→ `operation_not_supported`。终态判定先于布局判定：`Stopped` 时 main owner 已解绑，但那是收口结果，不得据此误报成「这类 Engine 不支持 accept」。完整错误码矩阵与迁移清单见 [决策 0010「冻结公共面与迁移」](../decisions/0010-gnet-network-foundation.md)。
 
@@ -154,9 +154,9 @@ Buffer 不持连接状态、锁或 socket，持有已交付数据不阻碍物理
 | 提交一笔写 | `Connection` 在一份账本中接纳；owner 发送并将实际字节归给该笔。等待者与 raw 回调取同一个 `WriteResult`，回调在锁外派发。 | 不再由业务句柄经 state 通知另一个 core 来推进它的发送泵。保留的是唤醒 owner，以及对**每笔**最终结果的有界排队，不是另一套连接状态。 |
 | 请求关闭 | 首次请求固定原因并拒绝新写；正常 owner 拆 descriptor、发布终态、先交付写结果再调 `OnClose`，最后确认回收。迟到的就绪回调先检查后端是否还在。 | 不再让 `ConnCore::CloseStage` 和可留存的 `ConnectionState` 对齐关闭进度；业务引用可以保留终态与未取的字节，不保活 context。 |
 
-这些观察不能合成一个“已关闭”标志。对端半关闭后仍可能合法写入，所以 EOF 只属于读方向。一次发送出错与主动关闭都要拒绝向正在结算的旧队列追加，但只有前者在结算后可能重新接纳，所以写接纳状态 `Settling` 不等于已请求关闭。`OnClose` 执行时逻辑终态已经可见，回调尚未返回，回收凭据还不能确认为已释放。`TcpConnectionHandle::Status()` 只是分别读取这些事实，不维护另一份状态，也不是跨字段的原子快照。
+这些观察不能合成一个“已关闭”标志。对端半关闭后仍可能合法写入，所以 EOF 只属于读方向。一次发送出错与主动关闭都要拒绝向正在结算的旧队列追加，但只有前者在结算后可能重新接纳，所以写接纳状态 `Settling` 不等于已请求关闭。`OnClose` 执行时逻辑终态已经可见，但不代表回调和物理收口均完成。`TcpConnectionHandle::Status()` 只读取逻辑状态，不维护另一份状态，也不是跨字段的原子快照。
 
-**谁需要看回收：** [回显示例](../../examples/co_net_service/main.cc) 在协程中 `CoRead` 到自己的 Buffer，`CoWrite` 等本地发送完成，最后 `Close()`，不等 fd 回收。[HTTP 连接池](../../bbt/infra/http/detail/Pool.cc)则用 `Status()` 判断空闲连接能否复用，等回收凭据确认后才移除退休条目。[RPC 会话表](../../bbt/infra/rpc/detail/RpcSessionState.cc)清理建连记录也要求拨号已结束且凭据已释放；[Redis 客户端](../../bbt/infra/redis/CoRedisCli.cc)在分支处理拨号错误之前就保存凭据。故已提交的拨号即使没有交付 `Connection`，也必须返回该次拨号的凭据，不能用空连接推断“没有资源要收”。
+**谁负责回收：** [回显示例](../../examples/co_net_service/main.cc) 在协程中 `CoRead` 到自己的 Buffer，`CoWrite` 等本地发送完成，最后 `Close()`，不等 fd 回收。未交付即失败的拨号由内部 owner 收口；HTTP、RPC 和 Redis 只结算各自的逻辑责任。网络物理回收由宿主按[关闭契约](close-options-contract.md)确认。
 
 `Buffer` 同时可由使用者构造为二进制流；`<<`/`>>` 支持整数、bool、float/double 与字符串。
 整数采用类型宽度的大端编码，线上字段应使用 `uint32_t` 等固定宽度类型；
@@ -315,7 +315,7 @@ native owner（infra）
 受管 Co 域（framework / infra Co facade）
   CoApp::CoInstall/CoBind/CoStart/CoStop
   Engine::CoAccept/CoDial
-  IConnection::CoRead/CoWrite 与 Close 的等待选项
+  IConnection::CoRead/CoWrite
   rpc::CoRpcClient::Call/Send 与 Shutdown(deadline)
 ```
 
@@ -325,8 +325,8 @@ native owner（infra）
   framework 不持有 runner/thread/future/join，Engine 的状态等待见
   [Engine 主线程宿主与共享所有权契约](native-lifecycle-seam-contract.md)。
 - `Engine::Close() noexcept`、`Shutdown() noexcept`、状态快照和 `Connection::Close()` 是跨域的非挂起控制/观察入口；它们只发布请求或值快照，不执行业务 hook、不等待自身、不证明物理释放。
-- `Engine::CoAccept(const WaitOptions&) -> TcpResult`、`Engine::CoDial(const Address&, const WaitOptions&) -> TcpResult` 是低层 Co 域入口；协议通过 `TcpClient`/`TcpServer` 取得角色层 `ConnectionResult`，再调用 `IConnection::CoRead/CoWrite 与 Close 的等待选项`。执行域 gate 先于状态读取、容量消费、连接提交和 waiter 登记；非法域返回既有 `operation_not_permitted`/`InvalidContext`，快路径也不能绕过。
-- `IConnection::AsyncWrite`、`Status()`、`Connection` 的状态查询与 `ReclaimReceipt::{Valid,Released}` 是非挂起值/命令面，仍不取得 native owner 锁的长时间占用；`CoWrite`、`CoRead` 和 `Close` 等待选项 的等待只由 `CoWaiter` 等现有原语承接。
+- `Engine::CoAccept(const WaitOptions&) -> TcpResult`、`Engine::CoDial(const Address&, const WaitOptions&) -> TcpResult` 是低层 Co 域入口；协议通过 `TcpClient`/`TcpServer` 取得角色层 `ConnectionResult`，再调用 `IConnection::CoRead`/`CoWrite`。执行域 gate 先于状态读取、容量消费、连接提交和 waiter 登记；非法域返回既有 `operation_not_permitted`/`InvalidContext`，快路径也不能绕过。
+- `IConnection::AsyncWrite`、`Close(reason)`、`Status()` 和 `Connection` 的逻辑状态查询均不挂起；`CoWrite`、`CoRead` 的等待由 `CoWaiter` 等现有原语承接。连接不对外提供物理回收查询。
 - `OnAccept/OnConnect/OnRead/OnWrite/OnClose` 必须继续在 owner 的 native 非业务协程边界短、非阻塞、不可挂起地执行。回调更新稳定状态并通知 Co waiter，不能直接 `Resume`，不能要求协程回原 P，不能把 raw callback 改成业务 hook。
 
 ### 10.1.1 主入口与 native 控制接入（F17 已定型）
