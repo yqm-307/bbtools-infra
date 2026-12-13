@@ -96,6 +96,12 @@ result<void> ValidateHeaders(const Headers& headers, std::size_t implicit_host_b
     return result<void>::ok();
 }
 
+bool IsUnreserved(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+           || c == '.' || c == '~';
+}
+
 /**
  * 最小百分号编码：保留 unreserved，其余 %XX（空格同样编码，不用 +）。
  */
@@ -106,8 +112,7 @@ std::string PercentEncode(std::string_view value)
     out.reserve(value.size());
     for (const char byte : value) {
         const auto c = static_cast<unsigned char>(byte);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-            || c == '.' || c == '~') {
+        if (IsUnreserved(c)) {
             out.push_back(static_cast<char>(c));
         } else {
             out.push_back('%');
@@ -154,33 +159,21 @@ result<ParsedUrl> ParseUrl(const std::string& url)
     if (!EqualsNoCase(scheme, "http")) {
         return result<ParsedUrl>::err(Unsupported("unsupported scheme: " + scheme));
     }
-    std::string rest = url.substr(scheme_end + 3);
-    rest.erase(rest.find('#') == std::string::npos ? rest.size() : rest.find('#'));
-    std::string authority = rest;
-    std::string path = "/";
-    std::string query;
-    const auto path_start = rest.find('/');
-    const auto query_start = rest.find('?');
-    std::size_t authority_end = rest.size();
-    if (path_start != std::string::npos) {
-        authority_end = std::min(authority_end, path_start);
-    }
-    if (query_start != std::string::npos) {
-        authority_end = std::min(authority_end, query_start);
-    }
-    authority = rest.substr(0, authority_end);
-    if (path_start != std::string::npos) {
-        const auto from = path_start;
-        if (query_start != std::string::npos && query_start > path_start) {
-            path = rest.substr(from, query_start - from);
-        } else if (query_start == std::string::npos) {
-            path = rest.substr(from);
-        } else {
-            path = "/";
+    auto rest = std::string_view(url).substr(scheme_end + 3);
+    rest = rest.substr(0, rest.find('#'));
+    const auto authority = rest.substr(0, rest.find_first_of("/?"));
+    const auto target = rest.substr(authority.size());
+    for (std::size_t i = 0; i < target.size(); ++i) {
+        const unsigned char c = target[i];
+        if (c == '%') {
+            if (target.size() - i < 3 || !std::isxdigit(static_cast<unsigned char>(target[i + 1]))
+                || !std::isxdigit(static_cast<unsigned char>(target[i + 2]))) {
+                return result<ParsedUrl>::err(InvalidArgument("invalid URL escape"));
+            }
+            i += 2;
+        } else if (!IsUnreserved(c) && std::string_view("!$&'()*+,;=:@/?").find(c) == std::string_view::npos) {
+            return result<ParsedUrl>::err(InvalidArgument("invalid URL target character"));
         }
-    }
-    if (query_start != std::string::npos) {
-        query = rest.substr(query_start + 1);
     }
 
     std::string host;
@@ -201,7 +194,7 @@ result<ParsedUrl> ParseUrl(const std::string& url)
         }
         host = authority.substr(1, close - 1);
         if (close + 2 < authority.size() && authority[close + 1] == ':') {
-            if (!parse_port(std::string_view(authority).substr(close + 2))) {
+            if (!parse_port(authority.substr(close + 2))) {
                 return result<ParsedUrl>::err(InvalidArgument("invalid URL port"));
             }
         } else if (close + 1 < authority.size()) {
@@ -215,7 +208,7 @@ result<ParsedUrl> ParseUrl(const std::string& url)
          */
         if (colon != std::string::npos && colon + 1 < authority.size() && authority.find(':') == colon) {
             host = authority.substr(0, colon);
-            if (!parse_port(std::string_view(authority).substr(colon + 1))) {
+            if (!parse_port(authority.substr(colon + 1))) {
                 return result<ParsedUrl>::err(InvalidArgument("invalid URL port"));
             }
         } else {
@@ -244,8 +237,11 @@ result<ParsedUrl> ParseUrl(const std::string& url)
     ParsedUrl out;
     out.origin = std::move(origin);
     out.address = address;
-    out.path = path.empty() ? "/" : path;
-    out.query = query;
+    const auto query = target.find('?');
+    out.path = target.empty() || target.front() == '?' ? "/" : target.substr(0, query);
+    if (query != std::string_view::npos) {
+        out.query = target.substr(query + 1);
+    }
     return result<ParsedUrl>::ok(std::move(out));
 }
 

@@ -427,11 +427,19 @@ void InputBoundary()
     const http::ClientRequest invalid_url{"GET", "http://127.0.0.1:80garbage/", {}, {}};
     ExpectCode(
         f.host.Call([&] { return bbt_co_await f.client->Send(invalid_url, Until()); }), ErrorCode::InvalidArgument);
-    auto changed = f.client->BuildRequest("GET", "/valid", {});
-    CHECK(changed);
-    changed.value().url = f.peer.base_url() + "/with space";
-    ExpectCode(
-        f.host.Call([&] { return bbt_co_await f.client->Send(changed.value(), Until()); }), ErrorCode::InvalidArgument);
+    const auto valid = f.client->BuildRequest("GET", "/valid", {});
+    CHECK(valid);
+    for (const auto* target : {"/bad%Q0", "/ok?q=%2", "/bad|path", "/ok?q=bad|value", "/with space"}) {
+        const auto url = f.peer.base_url() + target;
+        ExpectCode(f.client->BuildRequest("GET", url, {}), ErrorCode::InvalidArgument);
+        const http::ClientRequest manual{"GET", url, {}, {}};
+        ExpectCode(
+            f.host.Call([&] { return bbt_co_await f.client->Send(manual, Until()); }), ErrorCode::InvalidArgument);
+        auto changed = valid.value();
+        changed.url = url;
+        ExpectCode(
+            f.host.Call([&] { return bbt_co_await f.client->Send(changed, Until()); }), ErrorCode::InvalidArgument);
+    }
 
     /**
      * 若带方括号的 IPv4 被误收，拨号也只会到测试对端的动态端口。
@@ -458,15 +466,23 @@ void InputBoundary()
     auto bad_type =
         f.host.Call([&] { return bbt_co_await f.client->Post("/bad", {"body", "x\r\nInjected: yes"}, {}, Until()); });
     ExpectCode(bad_type, ErrorCode::InvalidArgument);
-    CHECK(f.client->Stats().budget == 0 && f.peer.accept_total() == 0);
+    CHECK(f.client->Stats().budget == 0);
     CHECK(source->plain_connect_calls.load() == 0);
-    CHECK(f.GetPath("/first-valid"));
+    CHECK(f.peer.accept_total() == 0 && f.peer.requests_total() == 0);
+
+    http::RequestOptions query;
+    query.params.emplace_back("param", "/%2F");
+    auto escaped = f.client->BuildRequest("GET", "/first-valid%2F?q=%2F", query);
+    CHECK(escaped);
+    CHECK(f.host.Call([&] { return bbt_co_await f.client->Send(escaped.value(), Until()); }));
     CHECK(f.GetPath("/second-valid"));
     CHECK(source->plain_connect_calls.load() == 1);
     CHECK(f.client->Stats().active == 0 && f.client->Stats().idle == 1);
     CHECK(f.peer.accept_total() == 1 && f.peer.requests_total() == 2);
     const auto requests = f.peer.requests();
-    CHECK(requests.size() == 2 && requests[0].target == "/first-valid" && requests[1].target == "/second-valid");
+    CHECK(requests.size() == 2);
+    CHECK(requests[0].target == "/first-valid%2F?q=%2F&param=%2F%252F");
+    CHECK(requests[1].target == "/second-valid");
     f.Finish();
 }
 

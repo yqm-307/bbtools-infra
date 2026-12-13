@@ -34,6 +34,8 @@ if (built) {
 
 **源码迁移**：`PreparedRequest` 改为 `ClientRequest`，头、查询参数与超时通过 `.options` 设置，正文仍为 `.body`。删除对 `address`、`target_for_wire` 和 `host_header` 的读写，改用 `.url` 和可选的显式 Host。`BuildRequest` 保留 URL 自带查询串，合并后的结构化参数在发送时编码一次；`Send` 不重复添加默认头和参数。不要把已合并敏感头的请求改发其他来源。Router 的 `http::Request` 仍是入站类型。见 [ADR 0031](../decisions/0031-http-client-request.md)。
 
+URL 中的路径与查询串须已按 URI 规则转义。原有的 `%2F` 会原样发送；`%Q0`、`%2` 等无效转义在借连接前返回 `InvalidArgument`。若要让客户端编码参数，请把未编码的键和值放入 `options.params`。
+
 ## 构建与消费
 
 ```bash
