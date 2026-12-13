@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-14",
+  "commit": "074fd35e04f1379ab6854408729cd67895e797a1",
+  "base": "69dc4bed5628071639fc534556dbed21ac2d634b",
+  "result": "pass",
+  "reviewer": "Hermes reviewer (deleg_c0f3b798)",
+  "summary": "PR 全量独立审查发现的 R-104 非法 URL 转义问题已修复。定向复核通过，结合原审查无剩余阻断。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "确认构造、手工发送及修改后发送均在借连接前校验路径与查询串；已转义内容原样保留，结构化参数只编码一次。复核零拨号和实收报文，人工核对 R-401 视图寿命。",
+      "evidence": {
+        "reviewer": "Hermes reviewer (deleg_00ac77e1, deleg_c0f3b798)",
+        "scope": "69dc4bed5628071639fc534556dbed21ac2d634b..074fd35e04f1379ab6854408729cd67895e797a1 全部增量（客户端、回归用例与指南），树 10b9feead1ac33bf9fc323cf03c6cb682b352451。原 PR 全审范围 5f89b52..69dc4be。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
