@@ -1,6 +1,6 @@
 /**
  * 公共契约最小验证：result 表面、Error.details 校验、NetworkLimits 校验、
- * Codec<void>/Codec<std::string>、ICoObject/ICoNetwork 可派生。
+ * Codec<void>/Codec<std::string>、ICoObject 可派生。
  * 无第三方测试框架依赖，失败时输出到 stderr 并以非零退出。
  *
  * CallOptions / IncomingCallContext / WaitOptions 只携带 deadline——
@@ -15,7 +15,6 @@
 #include <vector>
 
 #include <bbt/infra/Codec.hpp>
-#include <bbt/infra/ICoNetwork.hpp>
 #include <bbt/infra/ICoObject.hpp>
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
@@ -351,21 +350,13 @@ struct FakeObject : bbt::coroutine::ICoObject {
     }
 };
 
-struct FakeNet : ICoNetwork {
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const override
-    {
-        return bbt::coroutine::CoObjectInfo{2, "net", "fakenet"};
-    }
-};
-
 void TestInterfaces()
 {
     FakeObject obj;
     CHECK(obj.GetObjectInfo().id == 1);
 
-    FakeNet net;
-    bbt::coroutine::ICoObject& base = net;
-    CHECK(base.GetObjectInfo().kind == "net");
+    bbt::coroutine::ICoObject& base = obj;
+    CHECK(base.GetObjectInfo().kind == "fake");
 
     /**
      * 已删取消令牌不留兼容字段：调用选项/等待选项的尺寸就是 deadline
@@ -391,24 +382,6 @@ void TestInterfaces()
     IncomingCallContext ctx{opts.deadline, "peer"};
     CHECK(ctx.peer_principal == "peer");
     CHECK(ctx.deadline == opts.deadline);
-
-    /**
-     * Handler 别名可用
-     */
-    HttpHandler hh = [](IncomingCallContext, HttpRequest) {
-        return result<HttpResponse>::ok(HttpResponse{200, {}, "ok"});
-    };
-    auto hr = hh(ctx, HttpRequest{});
-    CHECK(hr);
-    if (hr)
-        CHECK(hr.value().status == 200);
-
-    /**
-     * RPC 旧 handler 别名（IncomingCallContext + RpcEnvelope 形状）已随 V1
-     * wire 删除：本件只链接 bbt::infra_common，不再引用该类型。V2 唯一
-     * handler 别名 rpc::CoRpcServer::RpcHandler 由 rpc.net.v2s_registered_route
-     * 真实注册验证，旧名不可编译由 rpc.net.v1_absent 负向门禁承担。
-     */
 }
 
 // clang-format off

@@ -2,6 +2,8 @@
 
 ## 状态与权威
 
+> 本文的 `ICoNetwork` 与根命名空间 HTTP 消息、处理器仅作历史记录，已由 [ADR 0032](0032-retire-legacy-network-types.md) 取代。
+
 契约 ID：`co-network/v1`。日期：2026-09-17。本文冻结跨仓公共形态与行为，是目标而非已实现功能；本轮仅设计与 Issue，不实现代码、不 commit/push、不安装依赖或部署。源码基线：`38c3990c6a7e2b68275629522a9dbf3039cbc8d3`，只有初始 README；主工作区的初始化 AGENTS/决策尚未发布。
 
 本仓拥有网络协议、transport、client/server、第三方 adapter、依赖与构建消费契约。框架侧 Service/Actor/路由策略不下沉。上游 coroutine 的 `service-runtime/v1` 由其 `agent-docs/2026-09-17-service-runtime-contract-v1.md`/关联 Issue 拥有，本仓只按固定 SHA 消费，不另造等待状态机。
