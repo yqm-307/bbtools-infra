@@ -102,6 +102,13 @@ ctest --test-dir <private-build> -j1 -R '<affected-tests>' --output-on-failure -
 
 实际 runner、依赖准备、Redis/Mongo 临时容器及清理方式以现役 workflow/脚本和精确 run 为准，不根据旧镜像印象假定后端存在。通用 CI 方法见 [CI 说明](ci.md)；Redis/Mongo 真实后端 live 编排的边界记录在对应 PR/Issue 验收评论（运行证据不入仓），新 Redis 入口的覆盖边界见[验证边界](redis-net.md#验证边界)。监视客户端 EOF 或退出码不自动等于 job 失败，须回读 run/job 实际结论。
 
+## 稳定契约与受控发版
+
+模块稳定分级（Stable / Experimental）、公开面与排除面、弃用过渡窗口及版本号晋级规则以 [稳定契约与发布策略](../stability.md) 为唯一真源：
+
+- 修改 Stable 公开头文件后，必须通过 `DOCS_WERROR=1 bash scripts/docs/build_docs.sh` 与 `python3 -I scripts/ci/api_surface.py --check --xml-dir build-docs/xml --modules scripts/docs/modules.json --baseline docs/api-surface.json`。兼容新增须同步刷新 `docs/api-surface.json`；正式 `v0.1.0` 后严禁无声明删除或破坏性修改 Stable 符号。
+- 发版须先在 PR 中同步更新 `CMakeLists.txt`、`bbt/infra/Version.hpp` 与 `CHANGELOG.md`（经 `scripts/ci/check_version_sync.py` 校验）并合入 `main`，待 `main` 集成 `CI` 的 `result` 作业绿灯后，再手动触发 `.github/workflows/release.yml`（可先跑 `dry_run=true` 演练），经 `release-rc` 或 `release-stable` Environment 审批完成发布。
+
 ## 审查与交付
 
 关键契约、依赖及生命周期变更须由未参与实现者独立审查；不将实现者自测或自述当作审查通过。交付包含实际 build/test/consume 命令、仓库与依赖版本、选集/注册与执行结果、资源清理凭据及未覆盖项；验证强度与改动风险匹配，不重复已落盘且版本未变的证据。

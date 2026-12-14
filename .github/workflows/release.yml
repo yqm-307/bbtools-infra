@@ -1,0 +1,323 @@
+# bbtools-infra 受控发布流水线（对齐 bbtools-coroutine release.yml 范式，全免费 hosted ubuntu-24.04）。
+# 流程：
+#   gate -> 全套发布门禁（资格/版本同源/main CI 校验 + Release full + Debug + Network
+#           + Redis net + Experimental CONSUL/MCP_HTTP + Live Redis/Mongo + DOCS_WERROR=1
+#           文档/API 基线打包；预留 stress_gate 压测/疲劳槽位）
+#   publish -> 独立一次性 runner + Environment 审批（release-rc / release-stable）
+#           -> 不可移动 tag + GitHub Release（含文档/基线/SHA256SUMS 附件）+ 远端回读校验
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_kind:
+        description: "发布类型（rc=发布候选；stable=从已验证 RC 晋级正式版）"
+        required: true
+        type: choice
+        options: [rc, stable]
+      version:
+        description: "目标版本号：vX.Y.Z-rc.N（rc）或 vX.Y.Z（stable）"
+        required: true
+        type: string
+      source_sha:
+        description: "完整 40 位小写 commit SHA"
+        required: true
+        type: string
+      rc_tag:
+        description: "Stable 来源 RC tag（如 v0.1.0-rc.1）；RC 发布留空"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "仅执行全套 gate 验证与打包，跳过 publish（发版前演练用）"
+        required: false
+        type: boolean
+        default: false
+      run_stress_gate:
+        description: "预留压测/疲劳测试槽位开关（v0.1.0-rc.1 阶段默认 false，压测建成后启用）"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  RELEASE_KIND: ${{ inputs.release_kind }}
+  VERSION: ${{ inputs.version }}
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  RC_TAG: ${{ inputs.rc_tag }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  RUN_STRESS_GATE: ${{ inputs.run_stress_gate }}
+  BUILD_DIR: ${{ github.workspace }}/build
+  COROUTINE_DIR: ${{ github.workspace }}/coroutine
+  CORE_DIR: ${{ github.workspace }}/bbtools-core
+  DEPS_PREFIX: ${{ github.workspace }}/deps-prefix
+  BOOST_PREFIX: ${{ github.workspace }}/boost-prefix
+  PROTOBUF_PREFIX: ${{ github.workspace }}/protobuf-prefix
+  PROTOBUF_RECIPE_URL: https://raw.githubusercontent.com/yqm-307/bbt-framework/bd9c490541ccad10cf32e15b91bb40104aa86118/scripts/prepare_protobuf.sh
+  PROTOBUF_RECIPE_SHA256: d10f129761576cce19283f05c8bd0ef9001cb79a1a83d57f02f00955fb6666af
+  DEPS_BUNDLE_TAR: ${{ github.workspace }}/deps-bundle.tar
+  DEPS_BUNDLE_META: ${{ github.workspace }}/deps-bundle.meta
+  JOBS: 3
+  DOXYGEN_VERSION: "1.15.0"
+  DOXYGEN_SHA256: "0ec2e5b2c3cd82b7106d19cb42d8466450730b8cb7a9e85af712be38bf4523a1"
+  DOXYGEN_AWESOME_TAG: "v2.4.2"
+  DOXYGEN_AWESOME_SHA: "d52eafe3e9303399fda15661f3d7bb8fe3d7eabc"
+
+jobs:
+  gate:
+    name: "Release Gate (Full + Live + Docs)"
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      assets_artifact_name: ${{ steps.assets_meta.outputs.name }}
+    env:
+      REPO_DIR: ${{ github.workspace }}/infra
+      WORKSPACE: ${{ github.workspace }}
+      CCACHE_EPOCH: v1
+    steps:
+      - name: "固定受信任发布脚本版本（main）"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: "拉取候选源码 @ source_sha"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: infra
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: "发布脚本与 CI 契约自测"
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
+            trusted/scripts/ci/tests/test_release_gate.py \
+            trusted/scripts/ci/tests/test_version_sync.py \
+            trusted/scripts/ci/tests/test_api_surface.py
+          PYTHONDONTWRITEBYTECODE=1 python3 trusted/scripts/ci/tests/run_tests.py
+
+      - name: "校验发布资格、版本同源与精确 SHA 的 main CI"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -I trusted/scripts/ci/release_gate.py validate \
+            --kind "$RELEASE_KIND" --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" --rc-tag "$RC_TAG" \
+            --repo-root "$REPO_DIR"
+
+      - name: "文档链接与命名门禁"
+        run: python3 -I "$REPO_DIR/third-party/bbtools-pub/tools/check-docs/check-bbtools-docs.py" --root "$REPO_DIR"
+
+      - name: "安装 graphviz、固定版 Doxygen 与主题并验证零告警 + API 基线"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends graphviz ccache
+          url="https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/doxygen.tar.gz" "$url"
+          echo "${DOXYGEN_SHA256}  $RUNNER_TEMP/doxygen.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/doxygen"
+          tar -xzf "$RUNNER_TEMP/doxygen.tar.gz" -C "$RUNNER_TEMP/doxygen" --strip-components=1
+          echo "$RUNNER_TEMP/doxygen/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/doxygen/bin:$PATH"
+          git clone -q --depth 1 --branch "$DOXYGEN_AWESOME_TAG" https://github.com/jothepro/doxygen-awesome-css.git "$RUNNER_TEMP/awesome"
+          test "$(git -C "$RUNNER_TEMP/awesome" rev-parse HEAD)" = "$DOXYGEN_AWESOME_SHA"
+          DOCS_OUT="$REPO_DIR/build-release-docs" \
+            DOCS_VERSION="$VERSION" \
+            DOXYGEN_AWESOME_CSS="$RUNNER_TEMP/awesome/doxygen-awesome.css" \
+            DOCS_WERROR=1 \
+            bash "$REPO_DIR/scripts/docs/build_docs.sh"
+          python3 -I "$REPO_DIR/scripts/ci/api_surface.py" --check \
+            --xml-dir "$REPO_DIR/build-release-docs/xml" \
+            --modules "$REPO_DIR/scripts/docs/modules.json" \
+            --baseline "$REPO_DIR/docs/api-surface.json"
+
+      - name: "初始化缓存目录与依赖"
+        run: |
+          set -euo pipefail
+          {
+            echo "CCACHE_DIR=$RUNNER_TEMP/ccache"
+            echo "BOOST_SOURCE_CACHE=$RUNNER_TEMP/src-cache"
+            echo "CCACHE_NODISABLE=true"
+            echo "CCACHE_VERSION=$(ccache --version | awk 'NR==1 {print $3}')"
+            echo "GCC_ID=$(g++ -dumpversion)"
+          } >> "$GITHUB_ENV"
+
+      - name: "读取 coroutine pin（fail-closed）"
+        id: pin
+        run: bash "$REPO_DIR/scripts/ci/verify_coroutine_pin.sh" "$REPO_DIR/cmake/coroutine.sha"
+
+      - name: "拉取 bbtools-coroutine @ pin"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: yqm-307/bbtools-coroutine
+          ref: ${{ steps.pin.outputs.coroutine_pin_sha }}
+          path: coroutine
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: "拉取 bbtools-core @ master"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: yqm-307/bbtools-core
+          ref: master
+          path: bbtools-core
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: "恢复 ccache 对象缓存"
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ env.CCACHE_EPOCH }}-linux-gcc${{ env.GCC_ID }}-cc${{ env.CCACHE_VERSION }}-deps${{ hashFiles('infra/CMakeLists.txt', 'infra/cmake/**') }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ env.CCACHE_EPOCH }}-linux-gcc${{ env.GCC_ID }}-cc${{ env.CCACHE_VERSION }}-deps${{ hashFiles('infra/CMakeLists.txt', 'infra/cmake/**') }}-
+
+      - name: "恢复 Boost 源码归档缓存"
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/src-cache
+          key: boost-src-1.90.0-5e93d582aff2
+
+      - name: "固化 ccache 配置并复现锁定依赖前缀"
+        env:
+          COROUTINE_PIN_SHA: ${{ steps.pin.outputs.coroutine_pin_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
+          ccache --set-config=max_size=500M
+          ccache --set-config=compression=true
+          ccache --set-config=compiler_check=content
+          ccache --set-config=base_dir="$GITHUB_WORKSPACE"
+          ccache --zero-stats
+          bash "$REPO_DIR/scripts/ci/prepare_deps.sh" \
+            --repo-dir "$REPO_DIR" \
+            --coroutine-dir "$COROUTINE_DIR" --core-dir "$CORE_DIR" \
+            --boost-prefix "$BOOST_PREFIX" --deps-prefix "$DEPS_PREFIX" \
+            --protobuf-prefix "$PROTOBUF_PREFIX" \
+            --protobuf-recipe-url "$PROTOBUF_RECIPE_URL" \
+            --protobuf-recipe-sha256 "$PROTOBUF_RECIPE_SHA256" \
+            --coroutine-pin-sha "$COROUTINE_PIN_SHA" --jobs "$JOBS"
+
+      - name: "资源前缀拒绝路径回归（早停）"
+        run: bash "$REPO_DIR/tests/resource-prefix/run.sh"
+
+      - name: "Release Full 门禁（含 Experimental CONSUL/MCP_HTTP + 符号/ldd 校验）"
+        timeout-minutes: 35
+        env:
+          LAUNCHER: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          RELEASE_GATE_MODE: full
+        run: bash "$REPO_DIR/scripts/ci/release_gate.sh"
+
+      - name: "Debug 门禁"
+        timeout-minutes: 25
+        env:
+          BUILD_DIR: ${{ github.workspace }}/build-debug_gate
+          LAUNCHER: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: bash "$REPO_DIR/scripts/ci/debug_gate.sh"
+
+      - name: "Network 严格闭包门禁"
+        timeout-minutes: 25
+        env:
+          BUILD_DIR: ${{ github.workspace }}/build-network_gate
+          LAUNCHER: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: bash "$REPO_DIR/scripts/ci/network_gate.sh"
+
+      - name: "Redis net 独占后端门禁"
+        timeout-minutes: 25
+        env:
+          BUILD_DIR: ${{ github.workspace }}/build-redis_net_gate
+          LAUNCHER: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: bash "$REPO_DIR/scripts/ci/redis_net_gate.sh"
+
+      - name: "真实 Mongo live 门禁"
+        timeout-minutes: 16
+        run: bash "$REPO_DIR/scripts/ci/live_mongo_gate.sh"
+
+      - name: "预留压测/疲劳测试槽位（stress_gate）"
+        if: ${{ env.RUN_STRESS_GATE == 'true' }}
+        run: |
+          echo "::error::stress_gate 尚未接入压测程序；请先完成压测/疲劳测试建设后再启用 run_stress_gate=true"
+          exit 2
+
+      - name: "打包固定版本发布资产与 SHA256SUMS"
+        id: assets_meta
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/release-assets"
+          rm -rf "$out" && mkdir -p "$out"
+          tar -C "$REPO_DIR/build-release-docs" -czf "$out/bbtools-infra-${VERSION}-docs-html.tar.gz" site
+          tar -C "$REPO_DIR/build-release-docs" -czf "$out/bbtools-infra-${VERSION}-docs-ai.tar.gz" ai
+          cp "$REPO_DIR/docs/api-surface.json" "$out/bbtools-infra-${VERSION}-api-surface.json"
+          (cd "$out" && sha256sum bbtools-infra-* > SHA256SUMS.txt)
+          echo "name=release-assets-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          ls -la "$out"
+          cat "$out/SHA256SUMS.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "上传发布资产供 publish 作业消费"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ steps.assets_meta.outputs.name }}
+          path: ${{ github.workspace }}/release-assets
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: "Publish GitHub Release"
+    needs: [gate]
+    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: ${{ inputs.release_kind == 'stable' && 'release-stable' || 'release-rc' }}
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: "拉取受信任发布脚本（main）"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: "拉取候选源码 @ source_sha"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: infra
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: "下载 gate 产出的发布资产"
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.gate.outputs.assets_artifact_name }}
+          path: ${{ github.workspace }}/release-assets
+
+      - name: "审批后二次校验、创建不可移动 tag 与 GitHub Release 并回读"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG_SSH_KEY: ${{ secrets.RELEASE_TAG_SSH_KEY }}
+        run: |
+          python3 -I trusted/scripts/ci/release_gate.py publish \
+            --kind "$RELEASE_KIND" --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" --rc-tag "$RC_TAG" \
+            --repo-root "$GITHUB_WORKSPACE/infra" \
+            --assets-dir "$GITHUB_WORKSPACE/release-assets"

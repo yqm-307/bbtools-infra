@@ -87,6 +87,89 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {fetch-depth: 1, persist-credentials: false, submodules: recursive}
       - run: python3 -I third-party/bbtools-pub/tools/check-docs/check-bbtools-docs.py --root .
+  # api-contract：与 build-and-gates 完全并行（约 1-2 分钟）；恒跑并纳入 result required。
+  # 验证版本同源、Doxygen 1.15.0 零告警（DOCS_WERROR=1）、HTML Experimental 警示与双基线 API 守门：
+  #   1) 候选导出 vs 候选 docs/api-surface.json（防忘记刷新）；
+  #   2) 候选导出 vs 可信 base（PR 取 origin/<base_ref>，push 取 before）的 docs/api-surface.json
+  #      （防 PR 删除 Stable 符号并顺手改基线绕过破坏性拦截）。
+  api-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {contents: read}
+    env:
+      DOXYGEN_VERSION: "1.15.0"
+      DOXYGEN_SHA256: "0ec2e5b2c3cd82b7106d19cb42d8466450730b8cb7a9e85af712be38bf4523a1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: "版本真源同源校验（CMake / Version.hpp / CHANGELOG）"
+        run: python3 -I scripts/ci/check_version_sync.py --root .
+      - name: "安装 graphviz 与固定版本 Doxygen（校验 sha256）"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends graphviz
+          url="https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/doxygen.tar.gz" "$url"
+          echo "${DOXYGEN_SHA256}  $RUNNER_TEMP/doxygen.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/doxygen"
+          tar -xzf "$RUNNER_TEMP/doxygen.tar.gz" -C "$RUNNER_TEMP/doxygen" --strip-components=1
+          echo "$RUNNER_TEMP/doxygen/bin" >> "$GITHUB_PATH"
+      - name: "Doxygen 零告警导出、HTML 产物核验与双基线公开 API 守门"
+        env:
+          DOCS_OUT: ${{ github.workspace }}/build-docs
+          DOCS_WERROR: "1"
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'true' || 'false' }}
+          BREAKING_WAIVER: ${{ vars.BBT_CI_API_BREAKING_WAIVER || '' }}
+        run: |
+          set -euo pipefail
+          bash scripts/docs/build_docs.sh
+          # 产物级核验：HTML 不输出 *_source.html 原文，且 Experimental 页面包含不稳定警示
+          if find "$DOCS_OUT/html" -name '*_source.html' | grep -q .; then
+            echo "FAIL: HTML 产物不应包含 *_source.html 内部源码页" >&2
+            exit 1
+          fi
+          for page in classbbt_1_1infra_1_1mcp_1_1McpServer.html classbbt_1_1infra_1_1consul_1_1Client.html; do
+            grep -q "Experimental" "$DOCS_OUT/html/$page" \
+              || { echo "FAIL: HTML 页面 $page 缺少 Experimental 警示" >&2; exit 1; }
+          done
+          # 断言 1：候选提交的 docs/api-surface.json 与候选代码实际导出一致
+          python3 -I scripts/ci/api_surface.py --check \
+            --xml-dir "$DOCS_OUT/xml" \
+            --modules scripts/docs/modules.json \
+            --baseline docs/api-surface.json
+          # 断言 2：与可信 base 的 docs/api-surface.json 对比，阻断无声明 Stable 破坏性变更
+          base_rev=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            base_rev="origin/$BASE_REF"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            base_rev="$BEFORE_SHA"
+          fi
+          if [ -n "$base_rev" ] && git cat-file -e "${base_rev}:docs/api-surface.json" 2>/dev/null; then
+            git show "${base_rev}:docs/api-surface.json" > "$RUNNER_TEMP/base-api-surface.json"
+            extra_flag=""
+            if [ "$EVENT_NAME" = "pull_request" ] && [ "$IS_FORK_PR" = "false" ] && [ -n "$BREAKING_WAIVER" ]; then
+              expected_prefix="${PR_NUMBER} ${PR_BASE_SHA} ${PR_HEAD_SHA} "
+              case "$BREAKING_WAIVER" in
+                "${expected_prefix}"?*)
+                  echo "::warning::命中维护者显式破坏性豁免 BBT_CI_API_BREAKING_WAIVER: ${BREAKING_WAIVER}"
+                  extra_flag="--allow-breaking"
+                  ;;
+              esac
+            fi
+            python3 -I scripts/ci/api_surface.py --check --allow-compatible-additions $extra_flag \
+              --xml-dir "$DOCS_OUT/xml" \
+              --modules scripts/docs/modules.json \
+              --baseline "$RUNNER_TEMP/base-api-surface.json"
+          else
+            echo "api-surface: INFO: base (${base_rev:-none}) 尚无 docs/api-surface.json，按首版基线初始化放行"
+          fi
   # deps 前缀 + Release 构建 + 按 TEST_DEPTH 分层的测试门禁；深度矩阵见 ci.md §5。
   build-and-gates:
     needs: [changes]
@@ -125,7 +208,12 @@ jobs:
       # cache/formal 门禁回归：新增的缓存契约、fork/bypass、Boost SHA 用例必须是
       # hosted 门禁的一部分，否则 workflow 漂移能绕过它们。只跑本仓静态/行为测试。
       - name: "CI 契约与缓存回归测试（scripts/ci/tests/run_tests.py）"
-        run: PYTHONDONTWRITEBYTECODE=1 python3 infra/scripts/ci/tests/run_tests.py
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 infra/scripts/ci/tests/run_tests.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
+            infra/scripts/ci/tests/test_version_sync.py \
+            infra/scripts/ci/tests/test_api_surface.py \
+            infra/scripts/ci/tests/test_release_gate.py
       - name: "读取 coroutine pin（cmake/coroutine.sha，fail-closed）"
         id: pin
         run: bash infra/scripts/ci/verify_coroutine_pin.sh infra/cmake/coroutine.sha
@@ -204,12 +292,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/src-cache
           key: boost-src-1.90.0-5e93d582aff2
-      - name: "打包 prepared deps（tar，保留 symlink）"
+      - name: "打包 prepared deps（仅需运行 live 深度时执行；日常 PR 跳过）"
         id: pack
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test-depth == 'full' || inputs.test-depth == 'live') }}
         run: |
           bash infra/scripts/ci/deps_bundle.sh pack \
             --root "$GITHUB_WORKSPACE" --out "$DEPS_BUNDLE_TAR" --meta "$DEPS_BUNDLE_META"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test-depth == 'full' || inputs.test-depth == 'live') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: deps-bundle
           path: |
@@ -367,13 +457,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   result:  # 唯一 required check：always 汇聚 needs.*.result → result.py
-    needs: [changes, docs-check, build-and-gates, live]
+    needs: [changes, docs-check, api-contract, build-and-gates, live]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {contents: read}
     env:
-      RESULTS_JSON: ${{ format('{{"changes":"{0}","docs-check":"{1}","build-and-gates":"{2}","live":"{3}"}}', needs.changes.result, needs.docs-check.result, needs.build-and-gates.result, needs.live.result) }}
+      RESULTS_JSON: ${{ format('{{"changes":"{0}","docs-check":"{1}","api-contract":"{2}","build-and-gates":"{3}","live":"{4}"}}', needs.changes.result, needs.docs-check.result, needs.api-contract.result, needs.build-and-gates.result, needs.live.result) }}
       # changes 失败时 outputs 为空，回退 unknown → 按「执行全部」判。
       CLASSIFICATION: ${{ needs.changes.outputs.classification || 'unknown' }}
       # 计划内跳过：非 dispatch 与 smoke/extended 深度不跑 live（job 级 env
@@ -385,5 +475,5 @@ jobs:
       - name: "汇聚 needs.*.result → verdict（fail-closed，非零即红）"
         run: |
           set -euo pipefail
-          printf '{"results":%s,"required":["changes","docs-check"],"optional":["build-and-gates","live"],"expected_skips":%s,"classification":"%s"}' \
+          printf '{"results":%s,"required":["changes","docs-check","api-contract"],"optional":["build-and-gates","live"],"expected_skips":%s,"classification":"%s"}' \
             "$RESULTS_JSON" "$EXPECTED_SKIPS_JSON" "$CLASSIFICATION" | python3 scripts/ci/result.py --file -
