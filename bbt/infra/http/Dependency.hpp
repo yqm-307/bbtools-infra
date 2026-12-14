@@ -98,7 +98,14 @@ template <class... Nodes> class Dependencies;
  */
 template <class T> class Dependency {
 public:
+    /**
+     * @brief 本依赖节点产出的值类型。
+     */
     using Value = T;
+
+    /**
+     * @brief 本依赖节点解析时的结果类型。
+     */
     using Result = result<T>;
 
     /**
@@ -108,6 +115,13 @@ public:
      */
     template <class Provider> static Dependency Create(Provider provider);
 
+    // clang-format off
+
+    /**
+     * @cond INTERNAL
+     */
+    // clang-format on
+
     /**
      * @brief 在给定 Scope 内解析本节点；已构造过则直接复用缓存对象。
      *
@@ -115,6 +129,13 @@ public:
      * @param request 当前请求，provider 可读的消息与路径参数
      */
     result<std::shared_ptr<const T>> Resolve(detail::DependencyScope& scope, Request& request) const;
+
+    // clang-format off
+
+    /**
+     * @endcond
+     */
+    // clang-format on
 
 private:
     using Stored = std::shared_ptr<const T>;
@@ -140,6 +161,11 @@ private:
  */
 template <class... Nodes> class Dependencies {
 public:
+    /**
+     * @brief 从已有前置依赖声明元组构造依赖图装配器。
+     *
+     * @param declarations 已声明的前置节点元组，默认为空
+     */
     Dependencies(std::tuple<Nodes...> declarations = {});
 
     /**

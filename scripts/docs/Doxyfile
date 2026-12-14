@@ -12,8 +12,10 @@ STRIP_FROM_PATH        = .
 FILE_PATTERNS          = *.hpp *.h
 RECURSIVE              = YES
 # Udp.hpp 是显式 #include 即 #error 的编译期拒绝入口，不声明任何 API，不能被文档当作接口。
-# impl/ 是实现头（模板/内联实现），只由父头末尾包含，不是公共入口，不进文档。
-EXCLUDE_PATTERNS       = */detail/* */debug/* */impl/* */net/Udp.hpp
+# impl/ 与 __T*.hpp 是实现头（模板/内联实现），只由父头末尾包含，不是公共入口，不进文档。
+EXCLUDE_PATTERNS       = */detail/* */debug/* */impl/* */net/Udp.hpp */__T*.hpp
+# 排除公开头中内嵌的 detail / *_detail 命名空间与测试接缝，防止内部实现进入公开 API 文档与基线。
+EXCLUDE_SYMBOLS        = *::detail *::detail::* *::*_detail *::*_detail::* *TestAccess
 
 EXTRACT_ALL            = NO
 # 函数体内的说明块不进文档：模板/热路径实现集中在 __TXxx.hpp，体内注释若被
@@ -23,16 +25,17 @@ EXTRACT_PRIVATE        = NO
 EXTRACT_STATIC         = NO
 ENABLE_PREPROCESSING   = YES
 # 协程语法宏来自上游 bbtools-coroutine，不在本仓输入面内，Doxygen 无法自行解析；
-# 按真实定义预定义（bbt/coroutine/syntax/Async.hpp）：只展开这两个宏，其余保持原文。
-# bbt_co_async 必须展开成真实返回类型包装，不能简化成 x，否则成员签名/参数解析失真。
+# 用公开语法包装保留精确返回类型参数，不冻结上游私有 detail 实现类型名。
 MACRO_EXPANSION        = YES
 EXPAND_ONLY_PREDEF     = YES
-PREDEFINED             = "bbt_co_async(...)=::bbt::coroutine::detail::AsyncOperation<__VA_ARGS__>" \
+PREDEFINED             = "bbt_co_async(...)=bbt_co_async<__VA_ARGS__>" \
                          "bbt_co_await="
 
 GENERATE_XML           = YES
 GENERATE_HTML          = YES
 GENERATE_LATEX         = NO
+# 不把头文件原文（含私有/TestAccess 声明）直接渲染进公开 HTML 页面。
+VERBATIM_HEADERS       = NO
 
 HAVE_DOT               = YES
 UML_LOOK               = YES

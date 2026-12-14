@@ -75,8 +75,20 @@ template <class T> struct ValueCodec<T, redis::RespValue> {
         redis_value_codec_detail::is_supported_v<T>,
         "bbt::infra::ValueCodec<T, redis::RespValue>: unsupported T; provide an explicit specialization");
 
+    /**
+     * @brief 将受支持的 C++ 值编码为对应形态的 RespValue。
+     *
+     * @param value 待编码的源值；无符号整数超出 int64 上限时返回 InvalidArgument。
+     * @return 成功返回编码后的 RespValue；失败返回对应错误。
+     */
     static result<redis::RespValue> Encode(const T& value);
 
+    /**
+     * @brief 将 RespValue 解码为目标类型 T。
+     *
+     * @param source 待解码的 RESP 回复值；类型不匹配返回 TypeMismatch，整数越界返回 InvalidArgument。
+     * @return 成功返回解码后的目标值；失败返回对应错误。
+     */
     static result<T> Decode(const redis::RespValue& source);
 };
 
@@ -84,6 +96,10 @@ template <class T> struct ValueCodec<T, redis::RespValue> {
 }
 // clang-format on
 
+/**
+ * @typedef bbt::infra::redis::RedisValueCodec
+ * @brief 面向 RespValue 的 ValueCodec 便捷别名。
+ */
 namespace bbt::infra::redis {
 
 template <class T> using RedisValueCodec = bbt::infra::ValueCodec<T, RespValue>;

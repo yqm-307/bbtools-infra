@@ -18,22 +18,49 @@ namespace bbt::infra::redis {
 
 class RedisSession;
 
+/**
+ * @brief 独占单个物理 RedisSession 的事务流程句柄（仅可移动），按序推进 WATCH/MULTI/入队与 EXEC/DISCARD。
+ */
 class RedisTransaction final {
 public:
     RedisTransaction(const RedisTransaction&) = delete;
     RedisTransaction& operator=(const RedisTransaction&) = delete;
+
+    /**
+     * @brief 移动构造，转移事务状态所有权。
+     */
     RedisTransaction(RedisTransaction&&) noexcept = default;
+
+    /**
+     * @brief 移动赋值，先关闭当前事务状态再接管目标所有权。
+     */
     RedisTransaction& operator=(RedisTransaction&& other) noexcept;
+
     ~RedisTransaction() noexcept;
 
+    /**
+     * @brief 发送 WATCH 监视指定键以启用乐观锁。
+     */
     bbt_co_async(result<void>) Watch(std::vector<std::string> keys, const CallOptions& options);
+
+    /**
+     * @brief 发送 MULTI 开启服务端事务块。
+     */
     bbt_co_async(result<void>) Multi(const CallOptions& options);
+
+    /**
+     * @brief 在事务块内按序入队一条二进制安全命令。
+     */
     bbt_co_async(result<void>) Queue(std::vector<std::string> args, const CallOptions& options);
 
     /**
      * Array replies own every item, including Redis Errors. Nil is a WATCH abort.
      */
     bbt_co_async(result<RespValue>) Exec(const CallOptions& options);
+
+    /**
+     * @brief 发送 DISCARD 放弃已入队命令并结束事务，释放底层 Session。
+     */
     bbt_co_async(result<void>) Discard(const CallOptions& options);
 
     /**

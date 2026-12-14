@@ -9,6 +9,9 @@ namespace bbt::infra::net {
 
 class TlsContext;
 
+/**
+ * @brief TLS 服务端配置：证书链、私钥、可选客户端 CA 信任集与握手超时。
+ */
 struct TlsServerOptions {
     std::string certificate_chain_file;
     std::string private_key_file;
@@ -30,6 +33,12 @@ struct TlsServerOptions {
  */
 class TlsAcceptor final : public IAcceptor {
 public:
+    /**
+     * @brief 在已有 TCP 接纳角色之上构造 TLS 接纳器。
+     *
+     * @param acceptor 下层 TCP 接纳角色，不得为空（为空时抛 std::invalid_argument），由本对象共享持有
+     * @param options 服务端证书链、私钥、客户端 CA 与握手超时配置
+     */
     TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options);
     ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
 

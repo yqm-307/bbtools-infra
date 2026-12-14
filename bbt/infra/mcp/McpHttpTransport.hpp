@@ -49,6 +49,8 @@
  * 2024-11-05 HTTP+SSE、Mcp-Param-* 头映射（仅路由头三件套校验）、2025-06-18
  * 兼容面（规范对照未核对，故不接受）。非 loopback 监听默认被拒；确需对外暴露时
  * 由部署方显式 opt-in（McpHttpOptions::allow_non_loopback）并自带外层认证/反代。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 #include <chrono>
 #include <cstddef>

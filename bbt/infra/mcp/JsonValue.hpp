@@ -15,6 +15,8 @@
  *     （如 1e-999 → 0）保留 IEEE 语义、不属拒绝面；本包不宣称任意十进制浮点无损。
  *   - 值语义：copy 深复制（互不影响），move 后源对象为 null 且仍可用。
  *   - 错误文本固定，不回显输入；机器可读区分见 Error::domain_code（"mcp.json.*"）。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 #include <cstddef>
 #include <cstdint>
@@ -187,9 +189,15 @@ public:
 
     /**
      * @brief 是否为 object。
-     * @}
      */
     bool IsObject() const noexcept;
+
+    // clang-format off
+
+    /**
+     * @}
+     */
+    // clang-format on
 
     /**
      * @brief object/array 元素数；标量返回 0。
@@ -272,9 +280,15 @@ public:
 
     /**
      * @brief 取字符串值；类型不符 → TypeMismatch。
-     * @}
      */
     result<std::string> AsString() const;
+
+    // clang-format off
+
+    /**
+     * @}
+     */
+    // clang-format on
 
     /**
      * @brief 紧凑序列化（UTF-8）。null 值序列化为 "null"。

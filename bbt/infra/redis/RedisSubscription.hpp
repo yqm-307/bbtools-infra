@@ -18,12 +18,24 @@ namespace bbt::infra::redis {
 
 class RedisSession;
 
+/**
+ * @brief 独占单个物理 RedisSession 的 RESP3 频道订阅句柄（仅可移动）。
+ */
 class RedisSubscription final {
 public:
     RedisSubscription(const RedisSubscription&) = delete;
     RedisSubscription& operator=(const RedisSubscription&) = delete;
+
+    /**
+     * @brief 移动构造，转移订阅及其底层 Session 所有权。
+     */
     RedisSubscription(RedisSubscription&&) noexcept;
+
+    /**
+     * @brief 移动赋值，转移订阅及其底层 Session 所有权。
+     */
     RedisSubscription& operator=(RedisSubscription&&) noexcept;
+
     ~RedisSubscription() noexcept;
 
     /**
@@ -45,6 +57,10 @@ public:
      * Close without sending UNSUBSCRIBE. An unsettled subscription retires; Close clears queued Push.
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * @brief 在协程域内于有限截止时间前排空并关闭订阅会话，成功后清空已排队的 Push。
+     */
     result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 private:

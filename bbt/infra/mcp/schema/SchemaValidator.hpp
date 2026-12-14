@@ -34,6 +34,8 @@
  *
  * 未覆盖（不在本包宣称）：tools/handler 输入输出接线、注册表聚合、
  * 格式关键字（format）Unicode 语义、完整 JSON Schema Test Suite。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 #include <cstddef>
 #include <map>

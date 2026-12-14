@@ -24,6 +24,12 @@ class TestHooks;
 struct ConnectionSocket;
 struct WriteResult;
 
+/**
+ * @brief 已建立的 TCP 连接实体；调用方共享实体引用，底层 socket 回收归 owner。
+ *
+ * 写方向由 AsyncWrite 立即接纳或拒绝，读方向通过 TryRead 复制并消费已发布字节；
+ * 逻辑封口由 Close 发起，底层资源释放由 owner 或同步解绑后的控制域完成。
+ */
 class Connection final : public std::enable_shared_from_this<Connection> {
 public:
     ~Connection();

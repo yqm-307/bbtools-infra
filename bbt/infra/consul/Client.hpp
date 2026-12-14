@@ -4,6 +4,8 @@
  *
  * 职责：把「注册本实例」「注销本实例」「按服务名取 passing 实例快照」映射到
  * Consul agent HTTP API，并给出有限超时、稳定错误码与同步关闭收口。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 #pragma once
 
@@ -151,6 +153,8 @@ struct ServiceSnapshot {
  *     注册/响应 payload。
  *   - 所有操作只在协程上下文调用（bbt_co_await）；协程外调用返回 InvalidContext，
  *     不抛异常、不静默降级。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 class Client {
 public:

@@ -46,10 +46,12 @@ enum class WireType : std::uint8_t {
     Bytes = 6,
 };
 
-/*
- * 去引用/去 cv 后的存储类型。
+/**
+ * @brief 去引用与去 cv 限定后的存储类型别名。
  */
+// clang-format off
 template <class T> using Decay = std::decay_t<T>;
+// clang-format on
 
 /*
  * 位置参数 schema 标识。上层应引用本常量而不是复制字面量，避免出现

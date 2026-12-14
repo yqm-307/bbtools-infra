@@ -105,6 +105,10 @@ public:
      * @brief 封口并请求固定 worker 释放 server session lease，不等待资源释放；reason 保留接口一致性，不改变已接纳操作的结果。
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
+
+    /**
+     * @brief 只读查询本 Session 是否已封口。
+     */
     bool IsClosed() const noexcept;
 
 private:
