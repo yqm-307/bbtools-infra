@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-14",
+  "commit": "da93423480c1d2dd1b6a0f23ac4f90d211bc130a",
+  "base": "2b4e4461b8fdae80da316639eca409b688e7fb94",
+  "result": "pass",
+  "reviewer": "acpx:reviewer",
+  "summary": "四轮独立审查全部闭合（安装宿主机 redis-server/redis-tools 覆盖 release/extended/full/live 且不进入日常 PR smoke；_select_short_tmpdir 以 LC_ALL=C 按字节确保 AF_UNIX 路径 <=107 字节；systemctl show ActiveState 显式校验停服；拆分 command -v 与 --version；run_tests.py 按 job 作用域与独立相对路径反例验证），终审 PASS 无阻断项。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "acpx reviewer 独立复审 origin/main..da93423480c1 全部 4 个文件并实跑目标用例（49B 与 158B TMPDIR），结论 PASS，0 Findings。",
+      "evidence": {
+        "reviewer": "acpx:reviewer",
+        "scope": "origin/main..da93423480c1d2dd1b6a0f23ac4f90d211bc130a (.github/workflows/ci.yml, .github/workflows/release.yml, tests/redis-live/run.sh, scripts/ci/tests/run_tests.py)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      "本地通过 PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/tests/run_tests.py (62 tests, 含 68B 长 TMPDIR + LC_ALL=C.UTF-8)、test_release_gate/test_version_sync/test_api_surface (23 tests) 与 actionlint；远端 hosted runner 实跑验证待 PR 合入后触发 release.yml 确认。"
+    ]
+  }
+}
