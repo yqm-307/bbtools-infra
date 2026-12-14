@@ -338,6 +338,26 @@ jobs:
           HEAD_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || '' }}
           REPO: ${{ github.repository }}
         run: bash infra/scripts/ci/resolve_ccache.sh
+      - name: "安装宿主机 redis-server/redis-cli（仅 extended|full；sentinel/tls_live 夹具需要）"
+        if: ${{ env.TEST_DEPTH == 'extended' || env.TEST_DEPTH == 'full' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends redis-server redis-tools
+          redis_state="$(systemctl show -p ActiveState --value redis-server)"
+          if [ "$redis_state" = "active" ] || [ "$redis_state" = "activating" ] || [ "$redis_state" = "reloading" ]; then
+            sudo systemctl stop redis-server
+            redis_state="$(systemctl show -p ActiveState --value redis-server)"
+          fi
+          if [ "$redis_state" != "inactive" ] && [ "$redis_state" != "failed" ]; then
+            echo "FAIL: redis-server systemd 状态异常: ActiveState=$redis_state" >&2
+            systemctl status --no-pager redis-server || true
+            exit 1
+          fi
+          command -v redis-server >/dev/null
+          command -v redis-cli >/dev/null
+          redis-server --version
+          redis-cli --version
       - name: "Release 构建 + smoke profile 选集实跑（注册集=实跑集零跳过）"
         timeout-minutes: 25
         env:
@@ -463,6 +483,25 @@ jobs:
             -DBBT_MONGOCXX_PREFIX="$DEPS_PREFIX/mongocxx" -DBBT_MONGOC_PREFIX="$DEPS_PREFIX/mongoc"
           cmake --build "$BUILD_DIR" --parallel "$JOBS" --target \
             Test_redis_net_contract Test_redis_resp2 Test_redis_net_tls redis_net_example Test_mongo_live
+      - name: "安装宿主机 redis-server/redis-cli（sentinel/tls_live 夹具需要）"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends redis-server redis-tools
+          redis_state="$(systemctl show -p ActiveState --value redis-server)"
+          if [ "$redis_state" = "active" ] || [ "$redis_state" = "activating" ] || [ "$redis_state" = "reloading" ]; then
+            sudo systemctl stop redis-server
+            redis_state="$(systemctl show -p ActiveState --value redis-server)"
+          fi
+          if [ "$redis_state" != "inactive" ] && [ "$redis_state" != "failed" ]; then
+            echo "FAIL: redis-server systemd 状态异常: ActiveState=$redis_state" >&2
+            systemctl status --no-pager redis-server || true
+            exit 1
+          fi
+          command -v redis-server >/dev/null
+          command -v redis-cli >/dev/null
+          redis-server --version
+          redis-cli --version
       - name: "真实 Redis live 门禁（有界 fail-closed）"
         timeout-minutes: 19
         run: bash infra/scripts/ci/live_redis_gate.sh

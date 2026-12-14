@@ -887,10 +887,93 @@ class WorkflowOrchestrationTests(unittest.TestCase):
         self.assertIn("release-stable", rel_wf)
         self.assertIn("release-rc", rel_wf)
         self.assertIn("LD_LIBRARY_PATH=%s", rel_wf)
+        gate_start = rel_wf.index("\n  gate:")
+        publish_start = rel_wf.index("\n  publish:")
+        gate_job = rel_wf[gate_start:publish_start]
+        self.assertEqual(gate_job.count("redis-server redis-tools"), 1)
+        self.assertLess(
+            gate_job.index("redis-server redis-tools"),
+            gate_job.index("release_gate.sh"),
+            "release.yml gate job 须在 release_gate.sh 之前安装 redis-server/redis-tools",
+        )
+        self.assertLess(
+            gate_job.index("redis-server redis-tools"),
+            gate_job.index("redis_net_gate.sh"),
+            "release.yml gate job 须在 redis_net_gate.sh 之前安装 redis-server/redis-tools",
+        )
 
         rel_sh = raw(os.path.join(CI_DIR, "release_gate.sh"))
         self.assertIn('export CMAKE_PREFIX_PATH="$BOOST_PREFIX"', rel_sh)
         self.assertIn('export BOOST_ROOT="$BOOST_PREFIX"', rel_sh)
+
+        # Redis live（sentinel/tls_live 夹具）需宿主机 redis-server/redis-cli：
+        # 按 job 分块验证归属、门控条件与执行顺序，确保日常 PR smoke 无安装步骤。
+        ci_wf = raw(self.WORKFLOW)
+        build_start = ci_wf.index("\n  build-and-gates:")
+        live_start = ci_wf.index("\n  live:")
+        result_start = ci_wf.index("\n  result:")
+        build_job = ci_wf[build_start:live_start]
+        live_job = ci_wf[live_start:result_start]
+
+        all_redis_steps = [b for b in self._step_blocks() if "redis-server redis-tools" in b]
+        self.assertEqual(len(all_redis_steps), 2, "ci.yml 仅允许在 extended|full 与 live 两处安装 redis-server/redis-tools")
+        self.assertEqual(build_job.count("redis-server redis-tools"), 1)
+        self.assertEqual(live_job.count("redis-server redis-tools"), 1)
+        self.assertIn("env.TEST_DEPTH == 'extended' || env.TEST_DEPTH == 'full'", all_redis_steps[0])
+        self.assertIn(all_redis_steps[0], build_job)
+        self.assertIn(all_redis_steps[1], live_job)
+        self.assertLess(
+            build_job.index("redis-server redis-tools"),
+            build_job.index("release_gate.sh"),
+            "build-and-gates 须在 release_gate.sh 之前安装 redis-server/redis-tools",
+        )
+        self.assertLess(
+            build_job.index("redis-server redis-tools"),
+            build_job.index("redis_net_gate.sh"),
+            "build-and-gates 须在 redis_net_gate.sh 之前安装 redis-server/redis-tools",
+        )
+        self.assertLess(
+            live_job.index("redis-server redis-tools"),
+            live_job.index("live_redis_gate.sh"),
+            "live job 须在 live_redis_gate.sh 之前安装 redis-server/redis-tools",
+        )
+
+        # tests/redis-live/run.sh 前置检查与短 TMPDIR（防止 AF_UNIX socket 路径超 107 字节）
+        redis_live_sh = raw(REDIS_LIVE)
+        self.assertIn("command -v redis-server", redis_live_sh)
+        self.assertIn("command -v redis-cli", redis_live_sh)
+        self.assertIn("_select_short_tmpdir", redis_live_sh)
+        self.assertIn("export TMPDIR", redis_live_sh)
+
+        # 验证 _select_short_tmpdir 在未设置 TMPDIR / 长 ASCII / 多字节 UTF-8 路径下
+        # 均按字节数返回 <=60 字节目录（留足 40 字节给 /bbt-sentinel.XXXXXX/sentinel/redis.sock）；
+        # 用工作目录内相对路径构造反例，避免受宿主机 TMPDIR 前缀长度影响。
+        func_match = re.search(r"(?ms)^_select_short_tmpdir\(\) \{.*?^\}", redis_live_sh)
+        self.assertIsNotNone(func_match)
+        func_def = func_match.group(0)
+        with tempfile.TemporaryDirectory() as td:
+            long_ascii_rel = "x" * 65
+            utf8_long_rel = "中" * 22
+            os.makedirs(os.path.join(td, long_ascii_rel))
+            os.makedirs(os.path.join(td, utf8_long_rel))
+            self.assertLessEqual(len(utf8_long_rel), 60, "UTF-8 反例字符数应 <=60")
+            self.assertGreater(len(os.fsencode(utf8_long_rel)), 60, "UTF-8 反例字节数应 >60")
+            for extra_env in (
+                {"TMPDIR": "", "RUNNER_TEMP": "", "LC_ALL": "C.UTF-8"},
+                {"TMPDIR": long_ascii_rel, "RUNNER_TEMP": "", "LC_ALL": "C.UTF-8"},
+                {"TMPDIR": utf8_long_rel, "RUNNER_TEMP": "", "LC_ALL": "C.UTF-8"},
+                {"TMPDIR": "", "RUNNER_TEMP": "/tmp", "LC_ALL": "C.UTF-8"},
+            ):
+                env = dict(ENV, **extra_env)
+                proc = run(["bash", "-c", f"{func_def}\n_select_short_tmpdir"], env=env, cwd=td)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                chosen = proc.stdout.strip()
+                self.assertLessEqual(len(os.fsencode(chosen)), 60, f"chosen={chosen!r}")
+                self.assertLessEqual(
+                    len(os.fsencode(f"{chosen}/bbt-sentinel.XXXXXX/sentinel/redis.sock")),
+                    107,
+                    f"AF_UNIX socket 路径仍超限: {chosen!r}",
+                )
 
 
 # --------------------------------------------------------------------------- #
