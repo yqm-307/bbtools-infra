@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-14",
+  "commit": "9168fa604fc7de064fb3160ad07e4cc44f90dcc8",
+  "base": "1b88e2ff1e5af67abe3fe69c6f9c980774057f61",
+  "result": "pass",
+  "reviewer": "Hermes reviewer (deleg_b9cba1b2)",
+  "summary": "独立审查全部清理增量，确认 Mongo 关闭判断等价，保留基线门禁和关键单测，未发现阻断项。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "人工核对宏、协程捕获寿命、等待与关闭、HTTP 混合复用和 URL 拒绝路径。确认网络与 RPC 测试恢复主干基线，一次性验收不再作为常驻测试。核读 focused、Mongo 和 smoke 证据，未运行差异 clang-tidy。",
+      "evidence": {
+        "reviewer": "Hermes reviewer (deleg_b9cba1b2)",
+        "scope": "1b88e2ff1e5af67abe3fe69c6f9c980774057f61..9168fa604fc7de064fb3160ad07e4cc44f90dcc8 全部 26 个文件，候选 c227c5a18a73ef444b0b4e7a1db2a7f8f773f1ae 与提交的树均为 a57021fdace5e66f2752808e995c72b8f3c0b71b。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

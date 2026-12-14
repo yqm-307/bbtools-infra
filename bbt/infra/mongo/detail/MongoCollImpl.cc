@@ -27,7 +27,7 @@ result<MongoOpOutcome> CollSubmit(
     const CallOptions& options,
     std::vector<mongo::Document> docs = {})
 {
-    if (!self->Accepting())
+    if (self->IsClosed())
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
     return self->Runtime()->Submit(self->Target(), kind, std::move(doc), std::move(update), options, std::move(docs));
 }
@@ -307,7 +307,7 @@ result<std::shared_ptr<mongo::Cursor>> MongoCollImpl::OpenCursor(
     std::shared_ptr<MongoCursorState> state,
     const CallOptions& call)
 {
-    if (!Accepting())
+    if (IsClosed())
         return result<std::shared_ptr<mongo::Cursor>>::err(
             MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
     state->target = Target();
@@ -325,7 +325,7 @@ bbt_co_async(result<std::shared_ptr<mongo::ChangeStream>>)
     MongoCollImpl::Watch(const mongo::ChangeStreamOptions& options, const CallOptions& call)
 {
     return bbt_co_bind([self = shared_from_this(), options, call]() -> result<std::shared_ptr<mongo::ChangeStream>> {
-        if (!self->Accepting())
+        if (self->IsClosed())
             return result<std::shared_ptr<mongo::ChangeStream>>::err(
                 MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
         auto runtime = self->Runtime();
@@ -389,8 +389,7 @@ MongoCollImpl::~MongoCollImpl()
 
 void MongoCollImpl::Close() noexcept
 {
-    m_close.BeginClose();
-    m_close.MarkClosed();
+    m_closed.store(true);
 }
 
 // clang-format off

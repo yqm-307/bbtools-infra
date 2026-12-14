@@ -9,7 +9,7 @@ add_executable(Test_http_net_contract Test_http_net_contract.cc)
 target_link_libraries(Test_http_net_contract PRIVATE bbt::infra_http_net)
 target_compile_options(Test_http_net_contract PRIVATE -Wall -Wextra -Wpedantic)
 foreach(_case get_post_reuse pool_queue_timeout close_cancel_race bad_stream_retire
-        keepalive_expiry omitted_call_options client_close_reason client_shutdown_drain
+        keepalive_expiry omitted_call_options omitted_send_read_timeout client_close_reason client_shutdown_drain
         client_shutdown_interrupted_by_close close_options_co lease_ownership immediate_during_dial
         duplicate_request_headers)
     add_test(NAME http.net.${_case} COMMAND Test_http_net_contract ${_case})

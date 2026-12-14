@@ -182,15 +182,14 @@ public:
     bool Submit(std::size_t stack, std::function<void()> fn);
 
     /**
-     * 唯一「失败在途」入口：幂等（dead.exchange），丢弃出站队列、关闭物理
+     * 唯一「失败在途」入口：幂等（dead.exchange），丢弃出站队列、请求关闭
      * 连接、结算全部未终结 pending。关闭原因不在此附加——统一由 Call/Send
      * 调用方可见的返回点读取 owner 原因后附加。
      */
     void Kill(std::error_code reason);
 
     /**
-     * 一份退出责任结算（reader/writer/物理连接）。返回到达 0：唯一归零
-     * 点负责唤醒 server/owner 收口观察。
+     * 结算一份逻辑责任。唯一归零点唤醒 server/owner 的收口等待者。
      */
     bool ExitDone();
 
@@ -244,8 +243,8 @@ public:
 
     /*
      * 发布 link 前登记连接和任务安装责任；reader/writer 各持一份退出责任。
-     * Kill 结算连接责任，任务安装和退出分别结算。责任归零且 conn Released
-     * 后才归还额度；session.dead 只是逻辑死亡。
+     * Kill 发出连接关闭请求并结算连接责任；任务安装和退出分别结算。
+     * 责任归零即归还逻辑额度，不等待宿主回收连接。
      */
     std::atomic<int> responsibilities{0};
 
@@ -301,15 +300,12 @@ public:
             bbt::coroutine::sync::CoSignal ready;
         };
 
-        /* 只有拨号方和已加入的等待方持有结果；回收台账不能经赢家反向持有 owner。 */
+        /* 只有拨号方和已加入的等待方持有结果；登记不能经赢家反向持有 owner。 */
         std::weak_ptr<Completion> completion;
-        bool done{false};
 
         /* 安装时把逻辑名额交给会话；失败则在建立任务退出时归还。 */
         bool reserved{true};
         std::shared_ptr<net::IConnection> conn;
-
-        bool Released() const { return done; }
     };
 
     ~SessionOwnerState();
@@ -319,7 +315,7 @@ public:
     result<std::string> NextAttemptId();
 
     /**
-     * 逻辑排空谓词（Graceful）：无在途调用且无未完结的拨号/握手。
+     * 逻辑排空谓词（Graceful）：所有已接纳的调用和发送已结算。
      * 持 owner->mu 调用；实现见 detail/RpcSessionState.cc。
      */
     bool DrainedLocked() const;
@@ -362,7 +358,7 @@ public:
 
     /*
      * 已接纳 Call/Send 责任计数：与 closed/draining 同门（mu）接纳/归还，
-     * Graceful Close 等它归零，不依赖连接物理 Released。
+     * Shutdown 等它归零，不依赖连接物理回收。
      */
     std::uint64_t active_ops{0};
 
@@ -399,25 +395,18 @@ public:
         RpcClock::time_point last_refill{RpcClock::now()};
     };
 
-    struct Handshake {
-        std::shared_ptr<net::IConnection> conn;
-        bool finished{false};
-    };
-
     void ReapReleasedLocked();
 
     /**
-     * 物理收口谓词在 server->mu 下评估；queue 计数经 AdmissionQueue 观察面
+     * 逻辑排空谓词在 server->mu 下评估；queue 计数经 AdmissionQueue 观察面
      * （自身 impl->mu）同步——锁序统一为 server->mu → impl->mu 单向。
      * 实现见 detail/RpcSessionState.cc。
      */
     bool DrainedLocked() const;
 
     /**
-     * 物理收口谓词：逻辑 dead 不是完成凭据——reader/writer 协程责任全部
-     * 退出（ExitDone）且 conn 真实 Released（fd 关 + owner 责任清）才计；
-     * 建立中握手 conn 同样要 Released。accept 循环未退出前不算收口——
-     * 从未 Start 时 accept_loop_exited 语义为「无责任」按已退出计。
+     * 逻辑收口要求 link 和握手责任已归还、接纳循环已退出、业务与写责任已结算。
+     * 从未 Start 时没有接纳任务要等；连接物理回收由宿主确认。
      * 实现见 detail/RpcSessionState.cc。
      */
     bool StoppedLocked() const;
@@ -443,12 +432,7 @@ public:
      */
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
 
-    /**
-     * starting：Start 已认领启动权、accept 任务尚未登记（队列创建与协程
-     * 任务注册都可能因栈池未命中在 Co 域挂起）。该窗口内 Close/WaitStopped
-     * 照常可进；收口谓词必须把它当未落账责任，不能按「无 started 任务」
-     * 提前判定已物理收口。
-     */
+    /* Start 已认领启动权但登记接纳任务可能挂起，此时仍有待结算的启动责任。 */
     bool starting{false};
     bool started{false};
     bool stopping{false};
@@ -487,8 +471,8 @@ public:
     std::uint64_t dropped[kLaneCount] = {0, 0, 0};
     std::vector<LinkLease> links;
 
-    /* conn 为空表示 links 已接管；未安装时由握手任务负责关闭连接。 */
-    std::unordered_map<const net::IConnection*, Handshake> handshakes;
+    /* 空值表示连接已移交 link；握手责任仍登记到任务退账。 */
+    std::unordered_map<const net::IConnection*, std::shared_ptr<net::IConnection>> handshakes;
 
     /**
      * AcceptLoop 协程退出标记：accept 循环本身也是一份退出责任——它可能

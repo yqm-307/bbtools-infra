@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include <atomic>
+
 #include <bbt/infra/mongo/MongoClient.hpp>
 
 #include <bbt/infra/mongo/detail/MongoRuntime.hpp>
@@ -74,9 +76,7 @@ public:
      */
     void Close() noexcept override;
 
-    bool IsClosed() const noexcept override { return m_close.IsClosed(); }
-
-    bool Accepting() const noexcept { return m_close.IsOpen(); }
+    bool IsClosed() const noexcept override { return m_closed.load(); }
 
     const MongoTarget& Target() const { return m_target; }
 
@@ -88,7 +88,7 @@ private:
     result<std::shared_ptr<mongo::Cursor>> OpenCursor(std::shared_ptr<MongoCursorState> state, const CallOptions& call);
     const std::shared_ptr<mongo::MongoClient> m_client;
     const MongoTarget m_target;
-    ManagedCloseState m_close;
+    std::atomic<bool> m_closed{false};
 };
 
 // clang-format off

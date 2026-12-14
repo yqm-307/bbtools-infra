@@ -871,14 +871,17 @@ BOOST_AUTO_TEST_CASE(watch_shutdown_interrupted_by_close)
     const bool draining = WaitUntil([&] { return watcher->IsClosed(); }, 2000);
     const auto closed = watcher->Close(bbt::infra::MakeError(ErrorCode::Closed, "later close"));
     const bool interrupted = WaitUntil([&] { return done.load(std::memory_order_acquire); }, 1500);
-    const bool callback_still_inflight = cb->left_at.load() == 0;
+    const auto retry = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
+    const bool sealed_with_callback = watcher->IsClosed() && cb->left_at.load() == 0;
     cb->Release();
     drain.join();
 
     BOOST_CHECK(draining);
     BOOST_CHECK(closed);
     BOOST_CHECK(interrupted);
-    BOOST_CHECK(callback_still_inflight);
+    BOOST_REQUIRE(!retry);
+    BOOST_CHECK(retry.error().code == ErrorCode::TimedOut);
+    BOOST_CHECK(sealed_with_callback);
     BOOST_REQUIRE(stopped && !*stopped);
     BOOST_CHECK(stopped->error().code == first.code);
     BOOST_CHECK_EQUAL(stopped->error().message, first.message);
@@ -961,6 +964,24 @@ BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
     BOOST_CHECK(watcher->IsClosed());
     auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     BOOST_REQUIRE(stopped);
+}
+
+BOOST_AUTO_TEST_CASE(watch_poll_exception_publishes_reason)
+{
+    using namespace std::chrono_literals;
+    BOOST_REQUIRE(EnsureRuntime());
+    auto source = std::make_shared<MemorySource>("app", "server");
+    source->Set(Map({{"a", "1"}}));
+    auto created = Watcher::Create(
+        source,
+        [](const WatchEvent&) { throw std::runtime_error("test poll callback failure"); },
+        WatchOptions{1h, true});
+    BOOST_REQUIRE(created);
+    auto watcher = std::move(created).value();
+    BOOST_REQUIRE(WaitUntil([&] { return watcher->IsClosed(); }, 3000));
+    const auto reason = watcher->CloseReason();
+    BOOST_REQUIRE(reason);
+    BOOST_CHECK(reason->code == ErrorCode::InternalError);
 }
 
 BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
@@ -1052,8 +1073,7 @@ BOOST_AUTO_TEST_CASE(watch_close_options_self_wait_rejected)
 }
 
 /**
- * 值校验与执行域：Shutdown 无期限 → InvalidArgument；Processer 线程上不在协程内
- * （本测试线程即 native 宿主，覆盖不到；用 helper 直接验证无效期限即可）。
+ * 值校验：Shutdown 无期限 → InvalidArgument，随后合法的协程调用仍能封口。
  */
 BOOST_AUTO_TEST_CASE(watch_close_options_rejects_unbounded_graceful)
 {

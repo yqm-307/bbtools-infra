@@ -57,7 +57,7 @@ bbt_co_async(result<http::Response>) Client::State::Send(
     }
     if (!body.empty()) {
         prepared.value().body = std::move(body);
-        prepared.value().headers.emplace_back("Content-Type", "application/json");
+        prepared.value().options.headers.emplace_back("Content-Type", "application/json");
     }
     CallOptions call;
     call.deadline = std::chrono::steady_clock::now() + options.request_timeout;

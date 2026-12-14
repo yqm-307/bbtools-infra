@@ -12,8 +12,8 @@ C++17 基础接入层：TCP 网络执行域、HTTP、Redis、RPC、Mongo 与基�
 | Redis | `bbt::infra_redis_net` | 单连接与有界池，RESP2、KV/Hash、AUTH/SELECT（PR #95 已合入）；物理 Session、Pipeline/Transaction、RESP3 与 Pub/Sub、可选 TLS 与 Sentinel 发现在 feat-redis 工作区，未合入；见 [Redis 指南](docs/guides/redis-net.md) |
 | RPC | `bbt::infra_rpc_net` | RPC 会话（`SessionFrame` + u32be + Hello/HelloAck），锁定 protobuf 3.21.12；不依赖 HTTP 开关；见 [RPC 指南](docs/guides/rpc-net.md) |
 | Consul 注册发现 adapter | `bbt::infra_consul` | agent HTTP API 注册、注销与健康发现；专属 HTTP Client；见 [Consul 指南](docs/guides/consul-registry.md) |
-| Mongo | `bbt::infra_mongo` | bounded native worker bridge、BSON、MongoClient owner 与 Collection 句柄；关闭等待由同一 Close 输入控制 |
-| 动态配置 | `bbt::infra_config` | 内存源、文件源与 watch；Close 控制 callback 排空和轮询退出；见 [config 指南](docs/guides/config-watch.md) |
+| Mongo | `bbt::infra_mongo` | bounded native worker bridge、BSON；`Collection::Close()` 只封本句柄，`MongoClient::Shutdown()` 限时等待自有 worker 收口 |
+| 动态配置 | `bbt::infra_config` | 内存源、文件源与 watch；`Close` 立即封口，`Shutdown` 只限时等待已获准的回调；见 [config 指南](docs/guides/config-watch.md) |
 | RPC over TCP / MCP | 按模块开关导出 | 可选模块，不属于默认构建；接口和依赖以各模块 CMake 为准 |
 | 高层 UDP | 无 | 显式 include 拒绝；NativeSocket datagram 原语与测试保留 |
 

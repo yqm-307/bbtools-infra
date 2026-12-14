@@ -10,6 +10,7 @@
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/Processer.hpp>
 #include <bbt/infra/detail/CloseWait.hpp>
+#include <bbt/infra/net/Address.hpp>
 
 #include <bbt/infra/http/detail/Http11.hpp>
 #include <bbt/infra/http/detail/Pool.hpp>
@@ -57,7 +58,13 @@ bool Token(std::string_view value)
     return true;
 }
 
-result<void> ValidateHeaders(const Headers& headers)
+bool HasHeader(const Headers& headers, std::string_view name)
+{
+    return std::any_of(
+        headers.begin(), headers.end(), [&](const auto& header) { return EqualsNoCase(header.first, name); });
+}
+
+result<void> ValidateHeaders(const Headers& headers, std::size_t implicit_host_bytes = 0)
 {
     std::size_t bytes = 0;
     unsigned hosts = 0;
@@ -77,11 +84,22 @@ result<void> ValidateHeaders(const Headers& headers)
         if (EqualsNoCase(header.first, "Content-Length") || EqualsNoCase(header.first, "Transfer-Encoding")) {
             return result<void>::err(InvalidArgument("request framing is managed by Client"));
         }
-        if (EqualsNoCase(header.first, "Host") && ++hosts > 1) {
-            return result<void>::err(InvalidArgument("duplicate Host header"));
+        if (EqualsNoCase(header.first, "Host")) {
+            if (++hosts > 1 || header.second.find_first_not_of(" \t") == std::string::npos) {
+                return result<void>::err(InvalidArgument("duplicate or empty Host header"));
+            }
         }
     }
+    if (hosts == 0 && bytes + implicit_host_bytes > 65536) {
+        return result<void>::err(InvalidArgument("request headers exceed limit"));
+    }
     return result<void>::ok();
+}
+
+bool IsUnreserved(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+           || c == '.' || c == '~';
 }
 
 /**
@@ -94,8 +112,7 @@ std::string PercentEncode(std::string_view value)
     out.reserve(value.size());
     for (const char byte : value) {
         const auto c = static_cast<unsigned char>(byte);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-            || c == '.' || c == '~') {
+        if (IsUnreserved(c)) {
             out.push_back(static_cast<char>(c));
         } else {
             out.push_back('%');
@@ -142,33 +159,21 @@ result<ParsedUrl> ParseUrl(const std::string& url)
     if (!EqualsNoCase(scheme, "http")) {
         return result<ParsedUrl>::err(Unsupported("unsupported scheme: " + scheme));
     }
-    std::string rest = url.substr(scheme_end + 3);
-    rest.erase(rest.find('#') == std::string::npos ? rest.size() : rest.find('#'));
-    std::string authority = rest;
-    std::string path = "/";
-    std::string query;
-    const auto path_start = rest.find('/');
-    const auto query_start = rest.find('?');
-    std::size_t authority_end = rest.size();
-    if (path_start != std::string::npos) {
-        authority_end = std::min(authority_end, path_start);
-    }
-    if (query_start != std::string::npos) {
-        authority_end = std::min(authority_end, query_start);
-    }
-    authority = rest.substr(0, authority_end);
-    if (path_start != std::string::npos) {
-        const auto from = path_start;
-        if (query_start != std::string::npos && query_start > path_start) {
-            path = rest.substr(from, query_start - from);
-        } else if (query_start == std::string::npos) {
-            path = rest.substr(from);
-        } else {
-            path = "/";
+    auto rest = std::string_view(url).substr(scheme_end + 3);
+    rest = rest.substr(0, rest.find('#'));
+    const auto authority = rest.substr(0, rest.find_first_of("/?"));
+    const auto target = rest.substr(authority.size());
+    for (std::size_t i = 0; i < target.size(); ++i) {
+        const unsigned char c = target[i];
+        if (c == '%') {
+            if (target.size() - i < 3 || !std::isxdigit(static_cast<unsigned char>(target[i + 1]))
+                || !std::isxdigit(static_cast<unsigned char>(target[i + 2]))) {
+                return result<ParsedUrl>::err(InvalidArgument("invalid URL escape"));
+            }
+            i += 2;
+        } else if (!IsUnreserved(c) && std::string_view("!$&'()*+,;=:@/?").find(c) == std::string_view::npos) {
+            return result<ParsedUrl>::err(InvalidArgument("invalid URL target character"));
         }
-    }
-    if (query_start != std::string::npos) {
-        query = rest.substr(query_start + 1);
     }
 
     std::string host;
@@ -177,7 +182,8 @@ result<ParsedUrl> ParseUrl(const std::string& url)
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), port);
         return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
     };
-    if (!authority.empty() && authority.front() == '[') {
+    const bool bracketed = !authority.empty() && authority.front() == '[';
+    if (bracketed) {
 
         /**
          * IPv6 字面量：[::1]:8080
@@ -188,7 +194,7 @@ result<ParsedUrl> ParseUrl(const std::string& url)
         }
         host = authority.substr(1, close - 1);
         if (close + 2 < authority.size() && authority[close + 1] == ':') {
-            if (!parse_port(std::string_view(authority).substr(close + 2))) {
+            if (!parse_port(authority.substr(close + 2))) {
                 return result<ParsedUrl>::err(InvalidArgument("invalid URL port"));
             }
         } else if (close + 1 < authority.size()) {
@@ -202,7 +208,7 @@ result<ParsedUrl> ParseUrl(const std::string& url)
          */
         if (colon != std::string::npos && colon + 1 < authority.size() && authority.find(':') == colon) {
             host = authority.substr(0, colon);
-            if (!parse_port(std::string_view(authority).substr(colon + 1))) {
+            if (!parse_port(authority.substr(colon + 1))) {
                 return result<ParsedUrl>::err(InvalidArgument("invalid URL port"));
             }
         } else {
@@ -225,11 +231,17 @@ result<ParsedUrl> ParseUrl(const std::string& url)
          */
         return result<ParsedUrl>::err(InvalidArgument("host must be numeric IP (DNS 未交付): " + host));
     }
+    if (bracketed != (address.Family() == net::AddressFamily::IPv6)) {
+        return result<ParsedUrl>::err(InvalidArgument("URL brackets are required for IPv6 only"));
+    }
     ParsedUrl out;
     out.origin = std::move(origin);
     out.address = address;
-    out.path = path.empty() ? "/" : path;
-    out.query = query;
+    const auto query = target.find('?');
+    out.path = target.empty() || target.front() == '?' ? "/" : target.substr(0, query);
+    if (query != std::string_view::npos) {
+        out.query = target.substr(query + 1);
+    }
     return result<ParsedUrl>::ok(std::move(out));
 }
 
@@ -245,7 +257,22 @@ std::string HostHeader(const ParsedUrl& parsed)
     return host;
 }
 
-result<ParsedUrl> ValidatePrepared(const PreparedRequest& request)
+std::string RequestTarget(const ParsedUrl& url, const QueryParams& params)
+{
+    std::string target = url.path;
+    if (!url.query.empty()) {
+        target += "?" + url.query;
+    }
+    char separator = url.query.empty() ? '?' : '&';
+    for (const auto& param : params) {
+        target += separator;
+        target += PercentEncode(param.first) + "=" + PercentEncode(param.second);
+        separator = '&';
+    }
+    return target;
+}
+
+result<ParsedUrl> ValidateRequest(const ClientRequest& request)
 {
     if (!Token(request.method)) {
         return result<ParsedUrl>::err(InvalidArgument("invalid method"));
@@ -253,21 +280,10 @@ result<ParsedUrl> ValidatePrepared(const PreparedRequest& request)
     if (request.method == "CONNECT") {
         return result<ParsedUrl>::err(Unsupported("CONNECT tunnel unsupported"));
     }
-    if (auto headers = ValidateHeaders(request.headers); !headers) {
-        return result<ParsedUrl>::err(std::move(headers.error()));
-    }
-    unsigned hosts = 0;
-    for (const auto& header : request.headers) {
-        if (EqualsNoCase(header.first, "Host") && !header.second.empty()) {
-            ++hosts;
-        }
-    }
-    if (hosts != 1) {
-        return result<ParsedUrl>::err(InvalidArgument("exactly one Host required"));
-    }
+    const auto& options = request.options;
     for (const auto phase :
-         {request.connect_timeout, request.read_timeout, request.write_timeout, request.pool_timeout}) {
-        if (phase <= std::chrono::milliseconds{0}) {
+         {options.connect_timeout, options.read_timeout, options.write_timeout, options.pool_timeout}) {
+        if (phase && *phase <= std::chrono::milliseconds{0}) {
             return result<ParsedUrl>::err(InvalidArgument("timeout must be positive or disabled"));
         }
     }
@@ -275,11 +291,9 @@ result<ParsedUrl> ValidatePrepared(const PreparedRequest& request)
     if (!parsed) {
         return parsed;
     }
-    const auto& url = parsed.value();
-    const auto target = url.path + (url.query.empty() ? "" : "?" + url.query);
-    if (request.target_for_wire != target || request.target_for_wire.find('#') != std::string::npos
-        || request.address.ToString() != url.address.ToString() || request.host_header != HostHeader(url)) {
-        return result<ParsedUrl>::err(InvalidArgument("inconsistent prepared URL/address/target"));
+    const auto host_bytes = std::string_view("Host: \r\n").size() + HostHeader(parsed.value()).size();
+    if (auto headers = ValidateHeaders(options.headers, host_bytes); !headers) {
+        return result<ParsedUrl>::err(std::move(headers.error()));
     }
     return parsed;
 }
@@ -411,12 +425,7 @@ public:
     {
     }
 
-    static result<PreparedRequest> BuildRequest(
-        const State& state,
-        std::string_view method,
-        std::string_view url,
-        const RequestOptions& options);
-    static bbt_co_async(result<Response>) Send(std::shared_ptr<State> state, PreparedRequest request, CallOptions call);
+    static bbt_co_async(result<Response>) Send(std::shared_ptr<State> state, ClientRequest request, CallOptions call);
 
     State(const State&) = delete;
     State& operator=(const State&) = delete;
@@ -484,116 +493,53 @@ Client::~Client() noexcept
     _BeginClose();
 }
 
-result<PreparedRequest> Client::BuildRequest(
+result<ClientRequest> Client::BuildRequest(
     std::string_view method,
     std::string_view url,
     const RequestOptions& options) const
 {
-    return State::BuildRequest(*m_state, method, url, options);
-}
-
-result<PreparedRequest> Client::State::BuildRequest(
-    const State& state,
-    std::string_view method,
-    std::string_view url,
-    const RequestOptions& options)
-{
-    if (!Token(method)) {
-        return result<PreparedRequest>::err(InvalidArgument("method must not be empty"));
-    }
-    std::string absolute(url);
+    const auto& defaults = m_state->options;
+    ClientRequest request;
+    request.method.assign(method);
+    auto& absolute = request.url;
+    absolute.assign(url);
     if (absolute.find("://") == std::string::npos) {
-        if (state.options.base_url.empty()) {
-            return result<PreparedRequest>::err(InvalidArgument("relative url requires client base_url"));
+        if (defaults.base_url.empty()) {
+            return result<ClientRequest>::err(InvalidArgument("relative url requires client base_url"));
         }
         if (!absolute.empty() && absolute.front() != '/') {
             absolute.insert(absolute.begin(), '/');
         }
-        auto base = state.options.base_url;
-        if (!base.empty() && base.back() == '/' && !absolute.empty() && absolute.front() == '/') {
+        auto base = defaults.base_url;
+        if (base.back() == '/' && !absolute.empty()) {
             base.pop_back();
         }
         absolute = base + absolute;
     }
-    auto parsed = ParseUrl(absolute);
-    if (!parsed) {
-        return result<PreparedRequest>::err(std::move(parsed.error()));
-    }
 
-    /* headers merge：client 打底，同名（不区分大小写）请求级覆盖；保留同一请求内的重复键。 */
-    Headers headers;
-    headers.reserve(state.options.headers.size() + options.headers.size());
-    for (const auto& base_header : state.options.headers) {
-        bool overridden = false;
-        for (const auto& req_header : options.headers) {
-            if (EqualsNoCase(base_header.first, req_header.first)) {
-                overridden = true;
-                break;
-            }
-        }
-        if (!overridden) {
-            headers.emplace_back(base_header);
+    auto& merged = request.options;
+    merged.headers.reserve(defaults.headers.size() + options.headers.size());
+    for (const auto& header : defaults.headers) {
+        if (!HasHeader(options.headers, header.first)) {
+            merged.headers.push_back(header);
         }
     }
-    for (const auto& req_header : options.headers) {
-        headers.emplace_back(req_header);
+    merged.headers.insert(merged.headers.end(), options.headers.begin(), options.headers.end());
+    merged.params = defaults.params;
+    merged.params.insert(merged.params.end(), options.params.begin(), options.params.end());
+    merged.connect_timeout = options.connect_timeout.value_or(defaults.connect_timeout);
+    merged.read_timeout = options.read_timeout.value_or(defaults.read_timeout);
+    merged.write_timeout = options.write_timeout.value_or(defaults.write_timeout);
+    merged.pool_timeout = options.pool_timeout.value_or(defaults.pool_timeout);
+    if (auto valid = ValidateRequest(request); !valid) {
+        return result<ClientRequest>::err(std::move(valid.error()));
     }
-    bool has_host = false;
-    for (const auto& header : headers) {
-        if (EqualsNoCase(header.first, "Host")) {
-            has_host = true;
-            break;
-        }
-    }
-    std::string host_header = HostHeader(parsed.value());
-    if (!has_host) {
-        headers.emplace_back("Host", host_header);
-    }
-
-    /**
-     * params merge：client 在前，请求级追加在后；URL 自带 query 透传保留。
-     */
-    QueryParams params = state.options.params;
-    for (const auto& param : options.params) {
-        params.push_back(param);
-    }
-    std::string target = parsed.value().path;
-    std::string query = parsed.value().query;
-    for (const auto& param : params) {
-        if (!query.empty()) {
-            query.push_back('&');
-        }
-        query += PercentEncode(param.first) + "=" + PercentEncode(param.second);
-    }
-    if (!query.empty()) {
-        target += "?" + query;
-    }
-
-    PreparedRequest request;
-    request.method.assign(method);
-    request.url = "http://" + host_header + target;
-    request.target_for_wire = std::move(target);
-    request.address = parsed.value().address;
-    request.host_header = std::move(host_header);
-    request.headers = std::move(headers);
-    request.connect_timeout = options.connect_timeout.value_or(state.options.connect_timeout);
-    request.read_timeout = options.read_timeout.value_or(state.options.read_timeout);
-    request.write_timeout = options.write_timeout.value_or(state.options.write_timeout);
-    request.pool_timeout = options.pool_timeout.value_or(state.options.pool_timeout);
-    auto valid = ValidatePrepared(request);
-    if (!valid) {
-        return result<PreparedRequest>::err(std::move(valid.error()));
-    }
-    return result<PreparedRequest>::ok(std::move(request));
+    return result<ClientRequest>::ok(std::move(request));
 }
 
 bbt_co_async(result<Response>) Client::Get(std::string_view url, const RequestOptions& options, const CallOptions& call)
 {
-    auto request = BuildRequest("GET", url, options);
-    if (!request) {
-        bbt_co_return result<Response>::err(std::move(request.error()));
-    }
-    bbt_co_return bbt_co_await State::Send(m_state, std::move(request).value(), call);
+    bbt_co_return bbt_co_await Request("GET", url, options, call);
 }
 
 bbt_co_async(result<Response>)
@@ -604,20 +550,9 @@ bbt_co_async(result<Response>)
         bbt_co_return result<Response>::err(std::move(request.error()));
     }
 
-    /**
-     * body 与 Content-Type：请求级 headers 已含同名头时不覆盖。
-     */
-    if (!body.content_type.empty()) {
-        bool has_type = false;
-        for (const auto& header : request.value().headers) {
-            if (EqualsNoCase(header.first, "Content-Type")) {
-                has_type = true;
-                break;
-            }
-        }
-        if (!has_type) {
-            request.value().headers.emplace_back("Content-Type", body.content_type);
-        }
+    auto& headers = request.value().options.headers;
+    if (!body.content_type.empty() && !HasHeader(headers, "Content-Type")) {
+        headers.emplace_back("Content-Type", std::move(body.content_type));
     }
     request.value().body = std::move(body.content);
     bbt_co_return bbt_co_await State::Send(m_state, std::move(request).value(), call);
@@ -636,13 +571,13 @@ bbt_co_async(result<Response>) Client::Request(
     bbt_co_return bbt_co_await State::Send(m_state, std::move(request).value(), call);
 }
 
-bbt_co_async(result<Response>) Client::Send(const PreparedRequest& request, const CallOptions& call)
+bbt_co_async(result<Response>) Client::Send(const ClientRequest& request, const CallOptions& call)
 {
     bbt_co_return bbt_co_await State::Send(m_state, request, call);
 }
 
 bbt_co_async(
-    result<Response>) Client::State::Send(std::shared_ptr<State> state, PreparedRequest request, CallOptions call)
+    result<Response>) Client::State::Send(std::shared_ptr<State> state, ClientRequest request, CallOptions call)
 {
     if (bbt::coroutine::GetLocalCoroutineId() == 0) {
         bbt_co_return result<Response>::err(
@@ -671,7 +606,7 @@ bbt_co_async(
         return result<Response>::err(*reason);
     };
     try {
-        auto valid = ValidatePrepared(request);
+        auto valid = ValidateRequest(request);
         if (!valid) {
             bbt_co_return result<Response>::err(std::move(valid.error()));
         }
@@ -683,12 +618,17 @@ bbt_co_async(
         if (state->options.max_request_body_bytes && request.body.size() > *state->options.max_request_body_bytes) {
             bbt_co_return result<Response>::err(InvalidArgument("request body exceeds max_request_body_bytes"));
         }
-        auto serialized = detail::SerializeRequest(request);
+        const auto& url = valid.value();
+        if (!HasHeader(request.options.headers, "Host")) {
+            request.options.headers.emplace_back("Host", HostHeader(url));
+        }
+        auto serialized = detail::SerializeRequest(request, RequestTarget(url, request.options.params));
         if (!serialized) {
             bbt_co_return result<Response>::err(std::move(serialized.error()));
         }
-        const auto deadlines = detail::ResolveDeadlines(request, call.deadline, std::chrono::steady_clock::now());
-        auto leased = bbt_co_await state->pool.Acquire(valid.value().origin, request.address, deadlines);
+        const auto deadlines =
+            detail::ResolveDeadlines(request.options, state->options, call.deadline, std::chrono::steady_clock::now());
+        auto leased = bbt_co_await state->pool.Acquire(url.origin, url.address, deadlines);
         if (!leased) {
             bbt_co_return fail(std::move(leased.error()));
         }

@@ -33,7 +33,6 @@
 
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
-#include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/ISource.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
@@ -185,7 +184,7 @@ struct RequestOptions {
      *
      * 共享语义：SetTimeout 覆盖全部阶段；SetXxxTimeout 只改对应阶段；
      * DisableXxxTimeout 显式禁用该阶段（不等于继承）。时长须为正，由
-     * BuildRequest 校验；对字段 reset() 即恢复继承。
+     * BuildRequest 和 Send 校验；对字段 reset() 即恢复继承。
      * @{
      */
 
@@ -261,27 +260,16 @@ struct Response {
 };
 
 /**
- * @brief BuildRequest 产物：已合并 base_url/headers/params、已解析超时
- *        （无待继承项）、已解析 origin/数值地址的待发请求。
+ * @brief 可独立构造与编辑的出站请求，拥有全部数据，不持有连接。
  *
- * Send 消费；纯值不联网。命名说明：方法名 Client::Request 与值类型不能同名，
- * 值类型用 PreparedRequest。
- *
- * target_for_wire 是 origin-form（path[?query]），即 HTTP/1.1 wire 目标；
- * address 是 ISource::Connect 用的数值地址；host_header 是无用户覆盖时的默认 Host。
+ * url 必须是绝对 URL；options.params 以未编码的键值追加到已有查询串。
+ * 需要相对路径、默认头或默认参数时改用 Client::BuildRequest。
  */
-struct PreparedRequest {
+struct ClientRequest {
     std::string method;
     std::string url;
-    std::string target_for_wire;
-    net::Address address;
-    std::string host_header;
-    Headers headers;
+    RequestOptions options;
     std::string body;
-    std::chrono::milliseconds connect_timeout{5000};
-    std::chrono::milliseconds read_timeout{5000};
-    std::chrono::milliseconds write_timeout{5000};
-    std::chrono::milliseconds pool_timeout{5000};
 };
 
 /**
@@ -323,13 +311,13 @@ public:
     /**
      * @brief BuildRequest 纯构造，不挂起（可在协程外调用）。
      *
-     * URL/base_url 合并、参数编码、headers/超时解析都在此完成。
+     * 合并基础 URL、头、参数及阶段超时；结构化参数到发送时才编码。
      * @param method 请求方法
      * @param url 绝对 URL 或相对 base_url 的路径
      * @param options 请求级覆盖项
      * @return 已解析的待发请求；解析失败（非法 URL、非正值超时等）为错误
      */
-    result<PreparedRequest> BuildRequest(
+    result<ClientRequest> BuildRequest(
         std::string_view method,
         std::string_view url,
         const RequestOptions& options) const;
@@ -392,14 +380,14 @@ public:
         const CallOptions& call = {bbt::coroutine::Deadline::max()});
 
     /**
-     * @brief 发送已构建的请求（BuildRequest 产物），不再做 URL/超时解析。
+     * @brief 在协程中发送请求。按最终 URL 和请求头校验，不追加客户端默认头和参数。
      *
-     * @param request 已解析的待发请求
+     * @param request 手工构造或 BuildRequest 生成的值，未设置的阶段超时继承本客户端
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
     bbt_co_async(result<Response>)
-        Send(const PreparedRequest& request, const CallOptions& call = {bbt::coroutine::Deadline::max()});
+        Send(const ClientRequest& request, const CallOptions& call = {bbt::coroutine::Deadline::max()});
 
     // clang-format off
 

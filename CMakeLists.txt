@@ -171,7 +171,6 @@ set(BBT_INFRA_PUBLIC_HEADERS
     Result.hpp
     NetError.hpp
     ICoObject.hpp
-    ICoNetwork.hpp
     NetworkTypes.hpp
     Codec.hpp
     mongo/Bson.hpp

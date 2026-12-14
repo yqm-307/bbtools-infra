@@ -141,13 +141,6 @@ void SessionOwnerState::ReapReleasedLocked()
             ++it;
         }
     }
-    for (auto it = establishing.begin(); it != establishing.end();) {
-        if (it->second->Released()) {
-            it = establishing.erase(it);
-        } else {
-            ++it;
-        }
-    }
 }
 
 std::size_t SessionOwnerState::OccupiedLocked() const
@@ -161,13 +154,6 @@ void ServerState::ReapReleasedLocked()
 {
     links.erase(
         std::remove_if(links.begin(), links.end(), [](const auto& lease) { return lease.Released(); }), links.end());
-    for (auto it = handshakes.begin(); it != handshakes.end();) {
-        if (it->second.finished) {
-            it = handshakes.erase(it);
-        } else {
-            ++it;
-        }
-    }
 }
 
 bool ServerState::DrainedLocked() const

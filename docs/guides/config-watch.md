@@ -3,9 +3,9 @@
 范围：`bbtools-infra#35` 首切片（`bbt/infra/config/` 公共头与实现、`bbt::infra_config`）。
 状态：**已并入 main**——`029dc2a4fe113499cfa43feab69e25d2d55d7345`（`feat(config): 实现版本化快照与本地配置源 watch (#35)`），
 随后 `02567ed8017fd2afef21ffc32d18d9f85c2d0b93`（`refactor(infra): migrate close stop lifecycle semantics`）
-按进程寿命运行时迁移为同步 `Close()`。**验收基线** `e0478cb541e55350da5259bcc18f0029852add11`。
+迁移到进程寿命运行时。**历史验收基线** `e0478cb541e55350da5259bcc18f0029852add11`，现行关闭语义见下文。
 已交付：版本化不可变快照、内存源、真实本地文件源、watch 去重/失败恢复/关闭、
-正常 drain 与 owner 同步 `Close()` 的资源边界、最小消费示例与独立 consumer。
+回调排空与轮询任务的所有权边界、最小消费示例与独立 consumer。
 未交付：远程配置中心/provider 与真实重连、业务 schema 校验、客户端资源热切换（framework 归属）。
 
 ## 模块与公共面
@@ -67,29 +67,25 @@ Boost 1.90 的 `boost/property_tree/ini_parser.hpp`（`read_ini`）是成熟能�
 
 - 事件：`Initial`（首拍）/`Updated`（版本变化）/`Failed`（携带 `Error`）/`Recovered`。
 - `Close(reason)` 任意线程可调，非阻塞、幂等：立即封口、固定首因并唤醒睡眠中的轮询协程，不等待回调或轮询退出。
-- `Shutdown(deadline, reason)` 支持 native 宿主和受管协程。有限期限、执行域和回调自等待均在副作用前校验；封口后只等待已获准回调交还责任。到期返回 `TimedOut`，不撤回封口。排空中并发 `Close` 返回首因；在 `Close` 之后新发起的 `Shutdown` 仍可限时等待当前回调。
+- `Shutdown(deadline, reason)` 支持 native 宿主和受管协程。有限期限、执行域和回调自等待均在副作用前校验；封口后只等待已获准回调交还责任。到期返回 `TimedOut`，不撤回封口。在排空中被 `Close` 打断的 `Shutdown` 返回首因；在 `Close` 之后新发起的 `Shutdown` 仍可限时等待当前回调。
 - 封口与准许回调共用一把锁，锁不跨回调持有。`IsClosed()` 只证明封口；`Shutdown` 也不等待在途 `Read()` 或轮询协程退出。析构仅调用 `Close()`。
-- 关闭落在「本次拍 `Read()` 已完成、事件尚未投递」之间时，**该事件被丢弃**；关闭后不再调用消费者。
-  关闭与「刚通过检查、尚未进入回调」的单个事件允许并发（不在回调内持锁，回调不得阻塞）。
+- 若封口先于回调准入，**本拍事件被丢弃**，包括 `Read()` 在封口后才返回的结果。已获准的单个回调可以和 `Close` 并发，即使它尚未开始执行。
+- 轮询因异常、取消或等待失败退出时也会封口并发布原因，不覆盖已有首因。
 
-## 所有权与资源边界（#35 已证实缺陷的修复点；修订见「修订记录」）
+## 所有权与资源边界
 
-coroutine 运行时按进程寿命存在、不再有 `Scheduler::Stop()`；infra **不得**依赖协程栈展开回收资源，
-物理收口由资源 owner 主动同步 `Close()` 完成。因此**任何跨挂起点的强引用都会钉住其所有权图**。
-本模块的所有权规则：
+coroutine 运行时按进程寿命存在，不靠停止运行时来收口 Watcher。`Close()` 唤醒轮询但不等待退出，
+源与回调的寿命取决于 `Impl` 的持有者：
 
-- `Watcher` 是唯一外部强持有者（`m_impl`）；关闭态由 `Impl`（栈外持有者）拥有；请求等待用 `CoWaiter`
-  （`WaitWithCallback` 登记 → 一次投递 → 挂起，adapter 路径 `Notify` 唤醒），不把 `shared_ptr<Impl>`
-  复制到协程栈上，恢复后也不回访 `Impl` 以外的所有者。
-- 轮询循环只捕获 `weak_ptr<Impl>`，并在 `bbtco_sleep` 挂起前释放每拍的 `shared_ptr<Impl>`：
-  挂起期间只剩一个控制块 weak 计数，源随外部句柄释放而析构。
+- `Watcher` 持有 `Impl`；进行中的 `Shutdown` 保活 `Impl`，只等待回调结算。
+- 轮询任务只弱持有 `Impl`，在读源和投递这一拍临时取得强引用，等待下一拍前释放。释放外部句柄时若仍在执行本拍，源与回调至少保活至本拍结束；轮询休眠本身不延长它们的寿命。
+
 前置条件（违反即超出本契约，见 `Watch.hpp` 注释）：`ISource::Read()` 与消费者回调在协程域内联执行，
-必须同步返回、不得挂起（不得调用任何协程等待原语）——循环在本次拍内持有源与回调强引用，
-若在用户代码的挂起点被 `Close()` 收口，栈上强引用不会释放，配置源可能在外部句柄释放后仍被保留；回调不得阻塞。
+必须同步返回、不得挂起（不得调用协程等待原语）。`Close()` 不会中止用户代码；回调不得阻塞。
 
 ## 有界命令与实测结果
 
-> **本轮复验（2026-10-08，新契约：owner 主动同步 `Close()` + 进程寿命运行时）**：以下命令与结果均在
+> **历史复验（2026-10-08）**：以下命令与结果不作现行关闭契约的验收证据，均在
 > 验收基线 `e0478cb541e55350da5259bcc18f0029852add11`（worktree `test/infra35-acceptance-3cb0847e2024`）
 > 上、对固定依赖 `bbtools-coroutine = 7bcda3b078f975ff2978424be7f6ba38e04fb7f6`（main HEAD；
 > `git -C <coroutine> status --porcelain` 为空）实测；构建并发 `max(2, nproc/4)=3`、`ctest -j1`、
@@ -126,7 +122,7 @@ TMPDIR=<run-dir> <build>/config-consumer/config_consumer
 # 结果：16 项检查全 ok，输出 consumer: ALL OK，退出码 0
 ```
 
-`config.watch` 的回归覆盖（**已按新契约（owner 主动同步 `Close()`、进程寿命 runtime）迁移**；
+`config.watch` 的回归覆盖（按当前关闭契约；
 部分交错由握手建立状态；既有去重、关闭后静默与资源边界用例仍使用 `SleepRawMs` 观察窗口，
 这些窗口不能单独证明轮询协程已到达挂起点）：
 
@@ -156,7 +152,7 @@ TMPDIR=<run-dir> <build>/config-consumer/config_consumer
 | 业务 schema 校验、生效/拒绝、回滚、资源热切换 | 未实现（framework 归属） | `examples/config_consume.cc` 的校验规则仅为演示 |
 | 运行时代际相关的 logic_error 映射 | 已随语义删除，不再是覆盖项 | 上游已删 `Scheduler::Stop`/运行时代际；入口检查改以「运行时未初始化 → `RuntimeUnavailable`」回归覆盖 |
 | 等待者被恢复前调用方释放 Watcher | 契约要求调用方保活，未验证 | 该路径属契约外误用；本轮不做承诺 |
-| 回调/`Read()` 内挂起的后果 | 前置条件违反，不承诺 | 在用户代码的挂起点被 `Close()` 收口时可导致外部句柄释放后源仍不析构；已写入公开前置条件 |
+| 回调/`Read()` 内挂起的后果 | 前置条件违反，不承诺 | `Close()` 不会中止在途 `Read()` 或回调，也不保证源随外部句柄释放而立即析构 |
 | 文件读取期间被替换/权限变化（TOCTOU） | 未覆盖 | 单次读取语义，不保证原子替换 |
 | 非 Linux 平台 | 未验证 | 以本仓 PR 的 CI 为准 |
 | HTTP/RPC 等无关模块的关闭路径 | 不在本切片范围 | 未改动、未回归 |

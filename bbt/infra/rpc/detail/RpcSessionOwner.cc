@@ -121,7 +121,7 @@ result<std::shared_ptr<SessionCore>> InstallSession(
         owner->link_leases.push_back(lease);
         if (inbound) {
             inbound->links.push_back(lease);
-            inbound->handshakes.at(session->connection.get()).conn = {};
+            inbound->handshakes.at(session->connection.get()).reset();
         } else {
             establishing->reserved = false;
             establishing->conn = {};
@@ -247,12 +247,9 @@ result<std::shared_ptr<SessionCore>> GetSession(
         }
         owner->ReapReleasedLocked();
         if (auto it = owner->establishing.find(endpoint_key); it != owner->establishing.end()) {
-            if (it->second->done) {
-                return R::err(Err(ErrorCode::Overloaded, "previous connection release pending"));
-            }
 
             /**
-             * done 发布前，拨号方必定仍持有结果槽。登记和发布共用 owner->mu。
+             * 登记仍在时，拨号方必定持有结果槽。
              */
             completion = it->second->completion.lock();
         } else {
@@ -282,13 +279,7 @@ result<std::shared_ptr<SessionCore>> GetSession(
         return *completion->outcome;
     }
 
-    /**
-     * 本协程执行拨号。
-     * 异常全路径归还：EstablishOutbound 内部已把检查点注入与失败转成可见
-     * 错误，这里再兜一层——任何逃出的异常都不能跳过下面的收尾块，否则
-     * establishing 记录、reserved 额度与 done 位会永久留下。异常转成
-     * InternalError 返回，收尾块照常执行。
-     */
+    /* 拨号或握手异常也必须归还登记和名额，并向同址等待方发布结果。 */
     result<std::shared_ptr<SessionCore>> made = R::err(Err(ErrorCode::InternalError, "establish did not run"));
     try {
         made = EstablishOutbound(owner, target, endpoint_key, mine, deadline);
@@ -303,10 +294,9 @@ result<std::shared_ptr<SessionCore>> GetSession(
     {
         std::lock_guard<std::mutex> lock(owner->mu);
         completion->outcome.emplace(std::move(made));
-        mine->completion.reset();
-        mine->done = true;
-        if (mine->Released()) {
-            owner->establishing.erase(endpoint_key);
+        if (const auto it = owner->establishing.find(endpoint_key);
+            it != owner->establishing.end() && it->second == mine) {
+            owner->establishing.erase(it);
         }
         owner->close_signal->Notify();
     }

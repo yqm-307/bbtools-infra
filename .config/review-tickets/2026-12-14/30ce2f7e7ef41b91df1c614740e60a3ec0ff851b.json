@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-14",
+  "commit": "30ce2f7e7ef41b91df1c614740e60a3ec0ff851b",
+  "base": "5f89b52378d42d888dbe7d2c5b650e091522bcf4",
+  "result": "pass",
+  "reviewer": "Hermes reviewer (deleg_0760d6de, deleg_4fa6e7e4)",
+  "summary": "四单元合并差异已独立审查，HTTP 地址族与方括号校验缺口已修复并定向复核。最终代码树与放行候选完全一致，无剩余阻断。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "核对 RPC 登记、配额与移交，Watcher 首因与排空，Mongo 句柄隔离，HTTP 协程接口、池化和校验，旧网络名退役及下游对照。R-104 新增反例修复前失败，修复后相关 85 项通过。5 条预筛候选和 6 项覆盖缺口已人工分诊。",
+      "evidence": {
+        "reviewer": "Hermes reviewer (deleg_0760d6de, deleg_4fa6e7e4)",
+        "scope": "5f89b52378d42d888dbe7d2c5b650e091522bcf4..30ce2f7e7ef41b91df1c614740e60a3ec0ff851b，57 文件完整差异（首次合审及两文件定向复核），放行树 d440d28dc97d289f642919a8cb74dfd3994757e7。未覆盖真实 IPv6 联网、未知外部消费者和 framework 既有缺头之后的编译路径。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

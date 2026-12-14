@@ -66,10 +66,10 @@ struct Origin {
 };
 
 /**
- * @brief 有界连接池：租借、排队、退役与物理收口都收敛在这一个对象上。
+ * @brief 有界连接池：负责租借、排队和退役。
  *
  * 全部可变状态在共享的 State 里，ConnectionPool 句柄只持有它，所以 Lease 可以
- * 安全活过池句柄析构；物理回收由 net 的真实 Released 出账证明。
+ * 安全活过池句柄析构。
  */
 class ConnectionPool {
     class State;
@@ -208,14 +208,9 @@ private:
         const std::optional<std::uint64_t> header_limit;
         mutable std::mutex mutex;
 
-        /**
-         * 关闭/物理等待（native 宿主）；与 close_signal 成对唤醒。
-         */
+        /* 宿主与协程分别等待同一在途计数归零，成对唤醒。 */
         std::condition_variable cv;
 
-        /**
-         * Co 分片等待；native 宿主用 cv 等到真实回收。
-         */
         std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
         Phase phase{Phase::Open};
 
@@ -280,12 +275,12 @@ private:
         void AdmitHandedLocked(const std::shared_ptr<Waiter>& waiter);
 
         /**
-         * 异 origin 空闲不能永久占据满池：先请求回收，真正释放后才重拨。
+         * 满池时退役异源空闲连接，立即让出逻辑名额。
          */
         void RetireOtherIdleLocked(const Origin& origin);
 
         /**
-         * 惰性维护：退役出账（观察到 Released）、空闲 stale/过期退役、keepalive
+         * 惰性维护：空闲 stale/过期退役、keepalive
          * 名额控制（保留到期时间最晚者）。只做公开观察，无副作用探测。
          */
         void SweepLocked();
@@ -302,7 +297,7 @@ private:
         const PhaseDeadlines& deadlines);
 
     /**
-     * 完成预留的 Dialing entry：锁外 ISource::Connect，锁内交回连接/receipt 或确认未提交。
+     * 锁外拨号，锁内交接连接或释放预留名额。
      */
     static result<Lease> DialReserved(
         const std::shared_ptr<State>& state,

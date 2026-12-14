@@ -71,7 +71,7 @@ std::vector<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForHandshakes(co
     if (server) {
         std::lock_guard<std::mutex> lock(server->mu);
         for (const auto& entry : server->handshakes) {
-            const auto& conn = entry.second.conn;
+            const auto& conn = entry.second;
             if (conn) {
                 probes.push_back(LinkReleaseProbe(conn));
             }
