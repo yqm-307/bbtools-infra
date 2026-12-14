@@ -4,18 +4,18 @@ C++17 基础接入层：TCP 网络执行域、HTTP、Redis、RPC、Mongo 与基�
 
 ## 模块状态
 
-| 模块 | 公开 target | 当前边界 |
-|---|---|---|
-| TCP 网络底座 | `bbt::infra_net` | Processer driver 推进；Engine + IConnection 的建连、收发、关闭与回收 |
-| TLS 角色层 | `bbt::infra_net` | `TlsSource` / `TlsAcceptor`，TLS 1.2、可选 mTLS、原始回收凭据与协议错误语义；见 [TLS 指南](docs/guides/tls-net.md) |
-| HTTP Client / Server | `bbt::infra_http_net` | 唯一现役 HTTP 实现；连接池、HTTP/1.1、请求级派发（每连接 reader/parser + 请求任务 + 单顺序 writer）与流式响应；见 [HTTP 指南](docs/guides/http-net.md) |
-| Redis | `bbt::infra_redis_net` | 单连接与有界池，RESP2、KV/Hash、AUTH/SELECT（PR #95 已合入）；物理 Session、Pipeline/Transaction、RESP3 与 Pub/Sub、可选 TLS 与 Sentinel 发现在 feat-redis 工作区，未合入；见 [Redis 指南](docs/guides/redis-net.md) |
-| RPC | `bbt::infra_rpc_net` | RPC 会话（`SessionFrame` + u32be + Hello/HelloAck），锁定 protobuf 3.21.12；不依赖 HTTP 开关；见 [RPC 指南](docs/guides/rpc-net.md) |
-| Consul 注册发现 adapter | `bbt::infra_consul` | agent HTTP API 注册、注销与健康发现；专属 HTTP Client；见 [Consul 指南](docs/guides/consul-registry.md) |
-| Mongo | `bbt::infra_mongo` | bounded native worker bridge、BSON；`Collection::Close()` 只封本句柄，`MongoClient::Shutdown()` 限时等待自有 worker 收口 |
-| 动态配置 | `bbt::infra_config` | 内存源、文件源与 watch；`Close` 立即封口，`Shutdown` 只限时等待已获准的回调；见 [config 指南](docs/guides/config-watch.md) |
-| RPC over TCP / MCP | 按模块开关导出 | 可选模块，不属于默认构建；接口和依赖以各模块 CMake 为准 |
-| 高层 UDP | 无 | 显式 include 拒绝；NativeSocket datagram 原语与测试保留 |
+| 模块 | 公开 target | 稳定分级 | 当前边界 |
+|---|---|---|---|
+| TCP 网络底座 | `bbt::infra_net` | Stable | Processer driver 推进；Engine + IConnection 的建连、收发、关闭与回收 |
+| TLS 角色层 | `bbt::infra_net` | Stable | `TlsSource` / `TlsAcceptor`，TLS 1.2、可选 mTLS、原始回收凭据与协议错误语义；见 [TLS 指南](docs/guides/tls-net.md) |
+| HTTP Client / Server | `bbt::infra_http_net` | Stable | 唯一现役 HTTP 实现；连接池、HTTP/1.1、请求级派发（每连接 reader/parser + 请求任务 + 单顺序 writer）与流式响应；见 [HTTP 指南](docs/guides/http-net.md) |
+| Redis | `bbt::infra_redis_net` | Stable | 单连接与有界池，RESP2/RESP3、物理 Session、Pipeline/Transaction、Pub/Sub、可选 TLS 与 Sentinel 发现；见 [Redis 指南](docs/guides/redis-net.md) |
+| RPC | `bbt::infra_rpc_net` | Stable | RPC 会话（`SessionFrame` + u32be + Hello/HelloAck），锁定 protobuf 3.21.12；不依赖 HTTP 开关；见 [RPC 指南](docs/guides/rpc-net.md) |
+| Mongo | `bbt::infra_mongo` | Stable | bounded native worker bridge、BSON；`Collection::Close()` 只封本句柄，`MongoClient::Shutdown()` 限时等待自有 worker 收口 |
+| 动态配置 | `bbt::infra_config` | Stable | 内存源、文件源与 watch；`Close` 立即封口，`Shutdown` 只限时等待已获准的回调；见 [config 指南](docs/guides/config-watch.md) |
+| Consul 注册发现 adapter | `bbt::infra_consul` | **Experimental** | 不稳定，生产使用须慎重；agent HTTP API 注册、注销与健康发现，专属 HTTP Client；见 [Consul 指南](docs/guides/consul-registry.md) |
+| MCP | `bbt::infra_mcp_*` | **Experimental** | 不稳定，生产使用须慎重；可选模块（stdio / Streamable HTTP / JSON Schema 校验），不属于默认构建 |
+| 高层 UDP | 无 | — | 显式 include 拒绝；NativeSocket datagram 原语与测试保留 |
 
 旧 HTTP/TCP/UDP/transport/Redis 实现与旧扁平网络入口已移除，不保留转发兼容副本。`Close` 立即封口；有排空职责的上层类型另提供有限期限 `Shutdown`，Engine 的 `Shutdown()` 只停接纳，见 [关闭契约](docs/architecture/close-options-contract.md)。Mongo 公共入口为 `mongo/MongoClient.hpp`、`mongo/Database.hpp`、`mongo/Collection.hpp` 和 `mongo/MongoTypes.hpp`。
 
@@ -37,12 +37,13 @@ ctest --test-dir <build> -j1 -R '^example_http_net_consumer$' --output-on-failur
 
 ## 验证与文档
 
+- [稳定契约与发布策略](docs/stability.md)与 [变更日志](CHANGELOG.md)：模块 Stable/Experimental 分级、公开面边界、弃用窗口与 RC/Stable 发版规则。
 - [示例](examples/README.md)：公开 target 的独立消费。
 - [测试策略](docs/guides/testing.md)与 [CI](docs/guides/ci.md)：PR smoke + 直接耦合 focused；真实 Redis/Mongo 由独占 live 环境执行，不以 skip 冒充通过。
 - [开发规范](docs/guides/development.md)、[代码约定](docs/conventions.md)、[Agent 规范](AGENTS.md)。
 - [本地设计检查](docs/guides/design-lint.md)：`lint --design` 的配置、命令与报告说明。
 - [bbtools-pub README](https://github.com/yqm-307/bbtools-pub/blob/main/README.md)：跨仓设计、编码、Review 与用例设计规范入口（`third-party/bbtools-pub` 固定 submodule，clone 后 `git submodule update --init --recursive`）。
-- API 文档本地导出：`scripts/docs/build_docs.sh`（需 `doxygen`、`dot`；约定 Doxygen 1.15.0，版本不一致只告警；输出目录默认 `build-docs/`，也可用 `DOCS_OUT` 指定 `build/` 或 `build-*/` 下的路径，均在忽略范围；产物含 `site/` HTML 与 `ai/` 分层 Markdown）。CI 导出尚未接入。
+- API 文档导出：`scripts/docs/build_docs.sh`（需 `doxygen` 1.15.0、`dot`；默认输出 `build-docs/`，产物含 `site/` HTML 与 `ai/` 分层 Markdown）；CI 零告警检查接入 `ci.yml`，`main` CI 成功后经 `docs.yml` 自动部署 GitHub Pages。
 - [网络执行域契约](docs/architecture/gnet-network-execution.md)与 [历史决策](docs/decisions/)；ADR 正文保留原决策，不代表旧 API 仍可消费。
 - [Consul 指南](docs/guides/consul-registry.md)：agent HTTP adapter 的契约、错误映射、关闭语义与真后端验证。
 

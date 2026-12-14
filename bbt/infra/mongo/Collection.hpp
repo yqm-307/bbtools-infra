@@ -13,10 +13,16 @@
 
 namespace bbt::infra::mongo {
 
+/**
+ * @brief Distinct 查询的可选配置（如排序规则 collation）。
+ */
 struct DistinctOptions {
     Document collation;
 };
 
+/**
+ * @brief Distinct 查询结果：独立拥有的去重值列表与完整命令回执。
+ */
 struct DistinctResult {
     std::vector<Bson> values;
     Document raw_reply;
@@ -26,6 +32,10 @@ struct DistinctResult {
  * @brief 批量写入项。插入仅使用 document；删除仅使用 filter；更新/替换同时使用两者。
  */
 struct WriteModel {
+
+    /**
+     * @brief 批量写入项的操作种类。
+     */
     enum class Kind { InsertOne, UpdateOne, UpdateMany, ReplaceOne, DeleteOne, DeleteMany };
     Kind kind;
     Document filter{};
@@ -33,6 +43,9 @@ struct WriteModel {
     bool upsert = false;
 };
 
+/**
+ * @brief BulkWrite 批量写入的执行选项（有序性与文档校验开关）。
+ */
 struct BulkWriteOptions {
     bool ordered = true;
     std::optional<bool> bypass_document_validation{};

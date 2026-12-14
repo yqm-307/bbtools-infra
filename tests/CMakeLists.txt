@@ -19,6 +19,12 @@ target_compile_options(Test_contract_basics PRIVATE -Wall -Wextra)
 add_test(NAME contract.basics COMMAND Test_contract_basics)
 set_tests_properties(contract.basics PROPERTIES TIMEOUT 60 LABELS "smoke;unit")
 
+add_executable(Test_version Test_version.cc)
+target_link_libraries(Test_version PRIVATE bbt::infra_common)
+target_compile_options(Test_version PRIVATE -Wall -Wextra)
+add_test(NAME contract.version COMMAND Test_version)
+set_tests_properties(contract.version PROPERTIES TIMEOUT 60 LABELS "smoke;unit")
+
 # --- waypoint 3-3 前置：infra 通用位置参数 payload codec。----------------------
 # 只链接 bbt::infra_common（模板实现随头提供，非模板实现由库目标提供）。
 # HTTP-only 闭包不注册 RPC 测试。

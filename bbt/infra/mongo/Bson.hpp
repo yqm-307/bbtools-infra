@@ -89,11 +89,21 @@ class Document {
 public:
     Document() = default;
 
+    /**
+     * @brief 以已有 BSON 字节序列构造文档；结构合法性在提交或读取时校验。
+     *
+     * @param bytes 完整 BSON 文档字节，按值接管
+     */
     explicit Document(std::vector<std::uint8_t> bytes) :
         m_bytes(std::move(bytes))
     {
     }
 
+    /**
+     * @brief 以字节初始化列表构造文档；结构合法性在提交或读取时校验。
+     *
+     * @param bytes 完整 BSON 文档字节列表
+     */
     Document(std::initializer_list<std::uint8_t> bytes) :
         m_bytes(bytes)
     {
@@ -172,12 +182,36 @@ private:
     std::vector<std::uint8_t> m_bytes;
 };
 
+/**
+ * @brief 读取顶层字符串字段（仅接受 BSON UTF-8 字符串）。
+ *
+ * @param field 顶层字面字段名
+ * @return 字段字符串值；缺失返回 NotFound，类型不符返回 TypeMismatch，文档字节非法返回 InvalidArgument
+ */
 template <> result<std::string> Document::Get<std::string>(std::string_view field) const;
 
+/**
+ * @brief 读取顶层整数字段（接受 BSON int32 与 int64）。
+ *
+ * @param field 顶层字面字段名
+ * @return 字段整数值；缺失返回 NotFound，类型不符返回 TypeMismatch，文档字节非法返回 InvalidArgument
+ */
 template <> result<std::int64_t> Document::Get<std::int64_t>(std::string_view field) const;
 
+/**
+ * @brief 读取顶层浮点字段（仅接受 BSON double）。
+ *
+ * @param field 顶层字面字段名
+ * @return 字段浮点值；缺失返回 NotFound，类型不符返回 TypeMismatch，文档字节非法返回 InvalidArgument
+ */
 template <> result<double> Document::Get<double>(std::string_view field) const;
 
+/**
+ * @brief 读取顶层布尔字段（仅接受 BSON bool）。
+ *
+ * @param field 顶层字面字段名
+ * @return 字段布尔值；缺失返回 NotFound，类型不符返回 TypeMismatch，文档字节非法返回 InvalidArgument
+ */
 template <> result<bool> Document::Get<bool>(std::string_view field) const;
 
 /**

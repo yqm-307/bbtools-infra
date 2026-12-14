@@ -28,6 +28,8 @@
  * 经 EnableToolsSchemaValidation 显式接通（实现在私有 adapter 目标
  * bbt_infra_mcp_schema）：未接通时 AddTool 一律 fail-closed 拒绝，不注册未校验
  * 工具；core 闭包不链接 Schema/ICU。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 #include <chrono>
 #include <functional>
@@ -130,6 +132,8 @@ result<void> EnableToolsSchemaValidation(McpServer& server);
  *
  * 生命周期：Create 后注册（AddResource/AddPrompt/AddTool）→ Start 一次冻结快照
  * 并开协议接纳 → Close 幂等封口、不重开。Start 后注册被拒（快照不可变）。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 class McpServer {
 public:
@@ -184,9 +188,15 @@ public:
      * @param definition 工具定义
      * @param handler 工具回调
      * @return 成功或上述注册错误
-     * @}
      */
     result<void> AddTool(ToolDefinition definition, ToolHandler handler);
+
+    // clang-format off
+
+    /**
+     * @}
+     */
+    // clang-format on
 
     /**
      * @brief 冻结注册快照并开始协议接纳（一次性，无 socket）。

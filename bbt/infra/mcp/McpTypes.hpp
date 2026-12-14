@@ -18,6 +18,8 @@
  *
  * 未覆盖（未实现，故不在此宣告）：transport、Schema adapter 的第三方类型、
  * 资源模板注册、Content 的 image/audio/embedded-resource/resource-link kind。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 #include <atomic>
 #include <chrono>

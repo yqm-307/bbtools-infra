@@ -263,7 +263,7 @@ result<SessionFrame> ToSessionFrame(
 /**
  * @brief CALL/SEND → Request（入站方向）。
  *
- * deadline/peer_identity/peer_principal 经 detail::RequestContextAccess 填充；
+ * deadline/peer_identity/peer_principal 由 infra 内部接缝填充；
  * 剩余预算换算归 session 层（本函数只搬字段，不做 clamp）。
  * @param frame 入站数据帧
  * @param context 入站期限与对端身份

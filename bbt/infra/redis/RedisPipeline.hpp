@@ -19,7 +19,14 @@
 
 namespace bbt::infra::redis {
 
+/**
+ * @brief 流水线中单条命令的执行结果与阶段状态。
+ */
 struct RedisPipelineItem {
+
+    /**
+     * @brief 单条流水线命令的终态或中断状态。
+     */
     enum class State { Reply, Error, Writing, Unknown, NotStarted };
 
     State state = State::NotStarted;
@@ -29,6 +36,9 @@ struct RedisPipelineItem {
     std::uint64_t transferred_bytes = 0;
 };
 
+/**
+ * @brief 流水线批量执行的整体结果，按提交顺序包含各命令项及可选终结错误。
+ */
 struct RedisPipelineResult {
     std::vector<RedisPipelineItem> items;
     std::optional<Error> terminal_error;
@@ -38,14 +48,32 @@ namespace detail {
 class RedisPipelineState;
 }
 
+/**
+ * @brief 绑定到单个物理 RedisSession 的有序命令流水线（仅可移动，只可执行一次）。
+ */
 class RedisPipeline final {
 public:
     RedisPipeline(const RedisPipeline&) = delete;
     RedisPipeline& operator=(const RedisPipeline&) = delete;
+
+    /**
+     * @brief 移动构造，转移未执行的流水线状态所有权。
+     */
     RedisPipeline(RedisPipeline&&) noexcept = default;
+
+    /**
+     * @brief 移动赋值，转移未执行的流水线状态所有权。
+     */
     RedisPipeline& operator=(RedisPipeline&&) noexcept = default;
+
     ~RedisPipeline() noexcept;
 
+    /**
+     * @brief 向尚未封口的流水线追加一条二进制安全命令。
+     *
+     * @param args 命令名及参数列表，不得为空且首项不得为空串。
+     * @return 流水线已封口返回 Closed；命令为空返回 InvalidArgument。
+     */
     result<void> Append(std::vector<std::string> args);
 
     /**

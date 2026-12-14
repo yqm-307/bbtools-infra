@@ -30,12 +30,23 @@ namespace bbt::infra::mongo {
  */
 class MongoClient final : public std::enable_shared_from_this<MongoClient> {
 public:
+    /**
+     * @brief 校验配置并装配客户端实例；不启动 worker、不发起网络连接。
+     *
+     * @param options 连接 URI、池限额与超时配置
+     * @return 成功返回客户端实例；配置非法或对象信息初始化失败时返回错误
+     */
     static result<std::shared_ptr<MongoClient>> Create(MongoClientOptions options);
     ~MongoClient();
 
     MongoClient(const MongoClient&) = delete;
     MongoClient& operator=(const MongoClient&) = delete;
 
+    /**
+     * @brief 启动客户端内部执行域与 worker；成功后才接受数据库与集合句柄。
+     *
+     * @return 已启动、已关闭或启动失败时返回错误
+     */
     result<void> Start();
 
     /**
@@ -69,7 +80,14 @@ public:
      */
     result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
+    /**
+     * @brief 只读查询客户端是否已逻辑封口。
+     */
     bool IsClosed() const noexcept;
+
+    /**
+     * @brief 返回首个发布的关闭原因；尚未关闭时为空。
+     */
     std::optional<Error> CloseReason() const noexcept;
 
 private:

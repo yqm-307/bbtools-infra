@@ -72,6 +72,9 @@ class RecipeGuardTests(unittest.TestCase):
     def test_python_scripts_compile(self):
         for path in (CHANGED, RESULT,
                      os.path.join(CI_DIR, "check_network_tests.py"),
+                     os.path.join(CI_DIR, "check_version_sync.py"),
+                     os.path.join(CI_DIR, "api_surface.py"),
+                     os.path.join(CI_DIR, "release_gate.py"),
                      os.path.abspath(__file__)):
             with self.subTest(path=os.path.basename(path)):
                 compile(raw(path), path, "exec")
@@ -855,6 +858,34 @@ class WorkflowOrchestrationTests(unittest.TestCase):
                         line.split("=", 1)
                         for line in handle.read().splitlines() if "=" in line)
                 self.assertEqual(values["enabled"], expected, extra)
+
+    def test_api_contract_parallel_and_pr_skips_deps_bundle_pack(self):
+        text = raw(self.WORKFLOW)
+        self.assertIn("\n  api-contract:\n", text)
+        self.assertIn('DOCS_WERROR: "1"', text)
+        self.assertIn("check_version_sync.py", text)
+        self.assertIn("api_surface.py --check", text)
+        self.assertIn('needs: [changes, docs-check, api-contract, build-and-gates, live]', text)
+        self.assertIn('"required":["changes","docs-check","api-contract"]', text)
+        pack_blocks = [b for b in self._step_blocks() if "打包 prepared deps" in b]
+        self.assertEqual(len(pack_blocks), 1)
+        self.assertIn("inputs.test-depth == 'full' || inputs.test-depth == 'live'", pack_blocks[0])
+
+    def test_docs_and_release_workflows_exist_with_guards(self):
+        docs_wf = raw(os.path.join(WORKTREE, ".github", "workflows", "docs.yml"))
+        self.assertIn("workflow_run:", docs_wf)
+        self.assertIn('DOCS_WERROR: "1"', docs_wf)
+        self.assertIn("actions/deploy-pages@", docs_wf)
+
+        rel_wf = raw(os.path.join(WORKTREE, ".github", "workflows", "release.yml"))
+        self.assertIn("workflow_dispatch:", rel_wf)
+        self.assertIn("release_gate.py validate", rel_wf)
+        self.assertIn("release_gate.py publish", rel_wf)
+        self.assertIn("RELEASE_GATE_MODE: full", rel_wf)
+        self.assertIn("live_mongo_gate.sh", rel_wf)
+        self.assertIn("run_stress_gate", rel_wf)
+        self.assertIn("release-stable", rel_wf)
+        self.assertIn("release-rc", rel_wf)
 
 
 # --------------------------------------------------------------------------- #

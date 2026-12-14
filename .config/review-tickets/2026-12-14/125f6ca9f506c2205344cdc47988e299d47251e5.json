@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-14",
+  "commit": "125f6ca9f506c2205344cdc47988e299d47251e5",
+  "base": "616527c82c0a17bf7ee620891c17937b5f7244e5",
+  "result": "pass",
+  "reviewer": "Hermes acpx reviewer (4-round independent audit)",
+  "summary": "经 4 轮独立只读审查（首审检出 5 项 Important，经逐项修复与三轮定点复审确认 I-01 至 I-05 全部关闭，0 项 Critical/Important 残留），全部公开头零 C++ 行为变更，HTML/AI/基线三端零 detail 泄漏，130 项 Python CI 契约测试、全模块头文件自给编译与 actionlint 全绿。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "4 轮独立只读审查覆盖稳定分级与版本同源、Doxygen 非变量零告警与 user-defined 分组、双基线破坏拦截、HTML/AI detail 隔离及草稿发布完整性：I-01/I-02 于第 2 轮（2e2ed75）关闭，I-03/I-04 于第 3 轮（84ef72e）关闭，I-05 于第 4 轮（125f6ca）关闭，未发现新增阻断项。",
+      "evidence": {
+        "reviewer": "Hermes acpx reviewer (rounds: full audit -> 2e2ed75 -> 84ef72e -> 125f6ca)",
+        "scope": "616527c82c0a17bf7ee620891c17937b5f7244e5..125f6ca9f506c2205344cdc47988e299d47251e5 全量 63 个文件（docs/stability.md、CHANGELOG.md、bbt/infra/Version.hpp、docs/api-surface.json、31 个公开头纯注释、scripts/docs/*、scripts/ci/*、.github/workflows/{ci,docs,release}.yml 与单测）"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-501",
+        "priority": "P2",
+        "path": ".github/workflows/release.yml",
+        "line": 172,
+        "summary": "bbtools-core 仍沿用现役 ci.yml 的 master 检出（coroutine 已自闭环不再产出 libbbt_core.so，仅历史过渡兼容，后续可随 core 彻底摘除一并清理）。"
+      },
+      {
+        "rule_id": "R-604",
+        "priority": "P2",
+        "path": "scripts/ci/release_gate.py",
+        "line": 331,
+        "summary": "deploy key 推送 tag 的 SSH 选项使用 StrictHostKeyChecking=accept-new，且发版工作流在远端 GitHub Environment（release-rc / release-stable）与 Pages Source 配置完成后再行首次 dry_run 实测。"
+      }
+    ]
+  }
+}

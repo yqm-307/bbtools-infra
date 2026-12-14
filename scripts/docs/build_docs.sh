@@ -70,9 +70,13 @@ cp -r "$DOCS_OUT/html/." "$DOCS_OUT/site/"
 cp -r "$DOCS_OUT/ai" "$DOCS_OUT/site/ai"
 touch "$DOCS_OUT/site/.nojekyll"
 
-warn=$(grep -c . "$DOCS_OUT/warnings.log" 2>/dev/null || true)
-echo "doxygen 告警: ${warn:-0} 条（$DOCS_OUT/warnings.log）"
-if [ "${DOCS_WERROR:-0}" = 1 ] && [ "${warn:-0}" -gt 0 ]; then
-    echo "DOCS_WERROR=1：存在 Doxygen 告警，失败" >&2
+warn_all=$(grep -c . "$DOCS_OUT/warnings.log" 2>/dev/null || true)
+# 按 third-party/bbtools-pub/docs/cpp/comments.md §3：变量/常量/成员变量有意使用普通 /* */，
+# 不进 Doxygen；DOCS_WERROR=1 严禁一切接口（类/结构体/函数/枚举/typedef）缺注释与文档语法错误。
+warn_gate=$(grep -v '(variable) of ' "$DOCS_OUT/warnings.log" 2>/dev/null | grep -c . || true)
+echo "doxygen 告警: 门禁 ${warn_gate:-0} 条 / 总计 ${warn_all:-0} 条（$DOCS_OUT/warnings.log）"
+if [ "${DOCS_WERROR:-0}" = 1 ] && [ "${warn_gate:-0}" -gt 0 ]; then
+    echo "DOCS_WERROR=1：存在 ${warn_gate} 条非变量 Doxygen 告警，失败" >&2
+    grep -v '(variable) of ' "$DOCS_OUT/warnings.log" >&2 || true
     exit 1
 fi

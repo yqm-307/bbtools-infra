@@ -1,19 +1,30 @@
 {
   "project": "bbtools-infra",
+  "stability": {
+    "infra": "stable",
+    "net": "stable",
+    "http": "stable",
+    "redis": "stable",
+    "rpc": "stable",
+    "mongo": "stable",
+    "config": "stable",
+    "mcp": "experimental",
+    "consul": "experimental"
+  },
   "modules": {
-    "infra": "根部公共头：公共值契约（Result、NetworkTypes、NetError、Codec）、基础接口（ICoObject），以及 MongoClient、Database、Collection 公共入口",
-    "net": "TCP 网络执行域：Engine、IConnection、Connection、Options、Buffer 与协程读写接口",
-    "http": "HTTP Client / Server（唯一现役 HTTP 实现）",
-    "redis": "Redis 协程客户端 CoRedisCli 与有界连接池 CoRedisPool",
-    "rpc": "RPC core：Client / Server、Transport seam（HTTP、TCP）、Options、Codec、Hooks",
-    "mcp": "MCP：McpServer、McpTypes、JsonValue、stdio / HTTP 传输与 schema 校验",
-    "mongo": "MongoDB 协程客户端 Client 与 BSON 类型",
-    "config": "动态配置：Source、Value、Snapshot、Watch、内存与文件源",
-    "consul": "Consul agent HTTP API 的注册、注销与健康发现 adapter"
+    "infra": "根部公共头：版本与弃用宏（Version）、公共值契约（Result、NetworkTypes、NetError、Codec、ValueCodec）与基础接口（ICoObject）",
+    "net": "TCP/TLS 网络执行域：Engine、IConnection、TcpClient/TcpServer、TlsSource/TlsAcceptor、Options、Buffer 与协程读写接口",
+    "http": "HTTP Client / Server（唯一现役 HTTP 实现）：连接池、HTTP/1.1、Router、流式响应与关闭控制面",
+    "redis": "Redis 协程客户端与有界连接池：CoRedisCli、CoRedisPool、RedisSession、Pipeline/Transaction、Pub/Sub、TLS 与 Sentinel",
+    "rpc": "RPC 双向 TCP 会话：CoRpcClient、CoRpcServer、SessionFrame、Admission、Hooks、Options 与统计",
+    "mongo": "MongoDB 协程客户端：MongoClient、Database、Collection、Cursor、Session、ChangeStream 与 BSON",
+    "config": "动态配置：Source、Value、Snapshot、Watch、内存源与文件源",
+    "mcp": "Experimental（不稳定，使用须慎重）：McpServer、McpTypes、JsonValue、stdio / Streamable HTTP 传输与可选 schema 校验",
+    "consul": "Experimental（不稳定，使用须慎重）：Consul agent HTTP API 注册、注销与健康发现 adapter"
   },
   "start_here": [
-    ["net", "TCP 网络执行域入口：Engine 与 IConnection"],
-    ["http", "HTTP Client / Server 的连接池、流式响应与服务端停止语义"],
-    ["rpc", "RPC core 与 transport seam"]
+    ["net", "TCP/TLS 网络执行域入口：Engine、IConnection 与角色层"],
+    ["http", "HTTP Client / Server 的连接池、路由、流式响应与停止语义"],
+    ["rpc", "RPC 双向 TCP 会话的客户端、服务端与流控"]
   ]
 }

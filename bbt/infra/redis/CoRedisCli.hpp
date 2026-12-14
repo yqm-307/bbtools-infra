@@ -217,6 +217,9 @@ public:
      */
     bool IsClosed() const noexcept override;
 
+    /**
+     * @brief 返回最近一次关闭记录的错误原因；未关闭或未提供原因时为空。
+     */
     std::optional<Error> CloseReason() const noexcept;
 
 private:

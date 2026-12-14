@@ -23,6 +23,9 @@ namespace bbt::infra::redis {
  */
 class RespValue {
 public:
+    /**
+     * @brief RESP2/RESP3 回复值的载荷类型标签。
+     */
     enum class Type {
         Nil,
         Status,
@@ -40,50 +43,102 @@ public:
         Push,
         BlobError
     };
+
+    /**
+     * @brief 聚合回复内部持有的子元素序列类型。
+     */
     using Elements = std::vector<RespValue>;
 
     RespValue() = default;
 
+    /**
+     * @brief 构造简单状态字符串（Status）回复。
+     */
     static RespValue Status(std::string text) { return MakeText<StatusTag>(std::move(text)); }
 
+    /**
+     * @brief 构造服务端错误（Error）回复。
+     */
     static RespValue Error(std::string text) { return MakeText<ErrorTag>(std::move(text)); }
 
+    /**
+     * @brief 构造 64 位有符号整数（Integer）回复。
+     */
     static RespValue Integer(std::int64_t value) { return RespValue{IntegerValue{value}}; }
 
+    /**
+     * @brief 构造二进制安全的 Bulk 字符串回复。
+     */
     static RespValue Bulk(std::string text) { return MakeText<BulkTag>(std::move(text)); }
 
+    /**
+     * @brief 构造按序持有子元素的数组（Array）回复。
+     */
     static RespValue Array(Elements elements) { return MakeAggregate<ArrayTag>(std::move(elements)); }
 
+    /**
+     * @brief 构造键值扁平排列的映射（Map）回复。
+     */
     static RespValue Map(Elements elements) { return MakeAggregate<MapTag>(std::move(elements)); }
 
+    /**
+     * @brief 构造集合（Set）回复。
+     */
     static RespValue Set(Elements elements) { return MakeAggregate<SetTag>(std::move(elements)); }
 
+    /**
+     * @brief 构造 RESP3 服务端推送（Push）回复。
+     */
     static RespValue Push(Elements elements) { return MakeAggregate<PushTag>(std::move(elements)); }
 
+    /**
+     * @brief 构造 RESP3 属性包装回复，元数据后紧跟实际载荷值。
+     */
     static RespValue Attribute(Elements metadata, RespValue value)
     {
         metadata.push_back(std::move(value));
         return MakeAggregate<AttributeTag>(std::move(metadata));
     }
 
+    /**
+     * @brief 构造 RESP3 双精度浮点（Double）回复，同时保留解析数值与原始文本。
+     */
     static RespValue Double(double value, std::string text) { return RespValue{DecimalValue{value, std::move(text)}}; }
 
+    /**
+     * @brief 构造 RESP3 布尔（Boolean）回复。
+     */
     static RespValue Boolean(bool value) { return RespValue{BooleanValue{value}}; }
 
+    /**
+     * @brief 构造 RESP3 大整数文本（BigNumber）回复。
+     */
     static RespValue BigNumber(std::string text) { return MakeText<BigNumberTag>(std::move(text)); }
 
+    /**
+     * @brief 构造 RESP3 二进制错误（BlobError）回复。
+     */
     static RespValue BlobError(std::string text) { return MakeText<BlobErrorTag>(std::move(text)); }
 
+    /**
+     * @brief 构造带格式标签的 RESP3 原样字符串（VerbatimString）回复。
+     */
     static RespValue VerbatimString(std::string format, std::string text)
     {
         return RespValue{VerbatimValue{std::move(format), std::move(text)}};
     }
 
+    /**
+     * @brief 返回当前回复值的 RESP 类型标签。
+     */
     Type GetType() const noexcept
     {
         return std::visit([](const auto& value) { return std::decay_t<decltype(value)>::type; }, m_payload);
     }
 
+    /**
+     * @brief 读取文本类回复（Status/Error/Bulk/BigNumber/BlobError）的只读引用；类型不匹配抛出 std::bad_variant_access。
+     */
     const std::string& GetText() const&
     {
         return std::visit(
@@ -98,6 +153,9 @@ public:
             m_payload);
     }
 
+    /**
+     * @brief 移出文本类回复的底层字符串；类型不匹配抛出 std::bad_variant_access。
+     */
     std::string GetText() &&
     {
         return std::visit(
@@ -112,18 +170,39 @@ public:
             std::move(m_payload));
     }
 
+    /**
+     * @brief 读取 Integer 回复的 64 位整数；类型不匹配抛出 std::bad_variant_access。
+     */
     std::int64_t GetInteger() const { return std::get<IntegerValue>(m_payload).value; }
 
+    /**
+     * @brief 读取 Double 回复的双精度数值；类型不匹配抛出 std::bad_variant_access。
+     */
     double GetDouble() const { return std::get<DecimalValue>(m_payload).value; }
 
+    /**
+     * @brief 读取 Double 回复保留的原始文本表示；类型不匹配抛出 std::bad_variant_access。
+     */
     const std::string& GetDoubleText() const& { return std::get<DecimalValue>(m_payload).text; }
 
+    /**
+     * @brief 读取 Boolean 回复的布尔值；类型不匹配抛出 std::bad_variant_access。
+     */
     bool GetBoolean() const { return std::get<BooleanValue>(m_payload).value; }
 
+    /**
+     * @brief 读取 VerbatimString 回复的格式标签；类型不匹配抛出 std::bad_variant_access。
+     */
     const std::string& GetVerbatimFormat() const& { return std::get<VerbatimValue>(m_payload).format; }
 
+    /**
+     * @brief 读取 VerbatimString 回复的正文文本；类型不匹配抛出 std::bad_variant_access。
+     */
     const std::string& GetVerbatimText() const& { return std::get<VerbatimValue>(m_payload).text; }
 
+    /**
+     * @brief 读取聚合类回复（Array/Map/Set/Attribute/Push）的子元素只读引用；类型不匹配抛出 std::bad_variant_access。
+     */
     const Elements& GetElements() const&
     {
         return std::visit(
@@ -138,6 +217,9 @@ public:
             m_payload);
     }
 
+    /**
+     * @brief 移出聚合类回复的子元素序列；类型不匹配抛出 std::bad_variant_access。
+     */
     Elements GetElements() &&
     {
         return std::visit(
@@ -152,6 +234,9 @@ public:
             std::move(m_payload));
     }
 
+    /**
+     * @brief 读取 Attribute 回复附带的实际载荷值；类型不匹配抛出 std::bad_variant_access。
+     */
     const RespValue& GetAttributedValue() const&
     {
         return std::get<AggregateValue<AttributeTag>>(m_payload).values.back();
@@ -284,6 +369,9 @@ private:
     Payload m_payload;
 };
 
+/**
+ * @brief 客户端与服务端握手协商使用的 RESP 协议版本。
+ */
 enum class RedisProtocol { Resp2, Resp3 };
 
 /**
@@ -400,6 +488,9 @@ using HashEntries = std::vector<std::pair<std::string, std::string>>;
  */
 using ListPop = std::pair<std::string, std::string>;
 
+/**
+ * @brief 有序集合中的成员及其双精度分值。
+ */
 struct ScoredMember {
     std::string member;
     double score;
@@ -413,6 +504,9 @@ struct StreamEntry {
     std::optional<HashEntries> fields;
 };
 
+/**
+ * @brief Stream 读取命令（XREAD / XREADGROUP）的可选数量上限与阻塞等待配置。
+ */
 struct StreamReadOptions {
     std::optional<std::int64_t> count;
 
@@ -420,11 +514,17 @@ struct StreamReadOptions {
     std::optional<std::chrono::milliseconds> block;
 };
 
+/**
+ * @brief SCAN 族命令的可选模式匹配（MATCH）与单页数量提示（COUNT）。
+ */
 struct ScanOptions {
     std::optional<std::string> match;
     std::optional<std::int64_t> count;
 };
 
+/**
+ * @brief SCAN 族命令单次迭代返回的下一页游标与结果项序列。
+ */
 template <class Item> struct ScanPage {
     std::uint64_t cursor;
     std::vector<Item> items;

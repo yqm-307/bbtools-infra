@@ -1,0 +1,143 @@
+# bbtools-infra API 文档自动导出与 GitHub Pages 发布（复用 bbtools-coroutine 范式）。
+#   人看：Doxygen HTML（Doxygen Awesome 主题 + 类图），发布到 GitHub Pages 根；
+#   AI 看：分层 Markdown（L0 index.md -> L1 modules -> L2 symbols），随 Pages 发布在 /ai/，
+#          同时作为 artifact `ai-docs` 可下载。
+# 触发：
+#   - main 上 CI 成功完成后（workflow_run）：构建并部署 GitHub Pages；
+#   - 相关 PR 与 workflow_dispatch：只构建并上传 artifact，不部署 Pages。
+# 前置（仓库设置）：Settings -> Pages -> Source 选 "GitHub Actions"。
+name: Docs
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "bbt/**"
+      - "scripts/docs/**"
+      - ".github/workflows/docs.yml"
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: docs-${{ github.event_name == 'pull_request' && github.ref || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOXYGEN_VERSION: "1.15.0"
+  DOXYGEN_SHA256: "0ec2e5b2c3cd82b7106d19cb42d8466450730b8cb7a9e85af712be38bf4523a1"
+  DOXYGEN_AWESOME_TAG: "v2.4.2"
+  DOXYGEN_AWESOME_SHA: "d52eafe3e9303399fda15661f3d7bb8fe3d7eabc"
+
+jobs:
+  build:
+    name: "导出文档"
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      should_deploy: ${{ steps.freshness.outputs.should_deploy }}
+    steps:
+      - name: "拉取代码库"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "核验 workflow_run 提交仍为最新 main HEAD（防止旧 CI 完成回写新文档）"
+        id: freshness
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || '' }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "workflow_run" ]; then
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          main_head="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          if [ "$TARGET_SHA" = "$main_head" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::跳过过期的 Pages 部署：target=${TARGET_SHA} != main=${main_head}"
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: "安装 graphviz（类图）"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends graphviz
+      - name: "安装固定版本 Doxygen（校验 sha256）"
+        run: |
+          set -euo pipefail
+          url="https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/doxygen.tar.gz" "$url"
+          echo "${DOXYGEN_SHA256}  $RUNNER_TEMP/doxygen.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/doxygen"
+          tar -xzf "$RUNNER_TEMP/doxygen.tar.gz" -C "$RUNNER_TEMP/doxygen" --strip-components=1
+          echo "$RUNNER_TEMP/doxygen/bin" >> "$GITHUB_PATH"
+      - name: "获取固定版本 Doxygen Awesome 主题（校验 commit）"
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch "$DOXYGEN_AWESOME_TAG" https://github.com/jothepro/doxygen-awesome-css.git "$RUNNER_TEMP/awesome"
+          test "$(git -C "$RUNNER_TEMP/awesome" rev-parse HEAD)" = "$DOXYGEN_AWESOME_SHA"
+      - name: "导出人类版 HTML + AI 版 Markdown（零告警门禁）"
+        env:
+          DOCS_OUT: ${{ github.workspace }}/build-docs
+          DOXYGEN_AWESOME_CSS: ${{ runner.temp }}/awesome/doxygen-awesome.css
+          DOCS_WERROR: "1"
+        run: bash scripts/docs/build_docs.sh
+      - name: "写入覆盖率与分级摘要"
+        env:
+          DOCS_OUT: ${{ github.workspace }}/build-docs
+        run: |
+          set -euo pipefail
+          python3 -I - >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, os, pathlib
+          out = pathlib.Path(os.environ["DOCS_OUT"])
+          manifest = json.loads((out / "ai/manifest.json").read_text(encoding="utf-8"))
+          cov = manifest["coverage"]
+          all_warn = [line for line in (out / "warnings.log").open(encoding="utf-8") if line.strip()]
+          gate_warn = [line for line in all_warn if "(variable) of " not in line]
+          print("### API 文档导出")
+          print(f"- 说明覆盖：{cov['documented']} / {cov['total']}（{100 * cov['documented'] // max(cov['total'], 1)}%）")
+          print(f"- Doxygen 告警：门禁（非变量接口）{len(gate_warn)} 条 / 原始总计 {len(all_warn)} 条（DOCS_WERROR=1 强制非变量接口零告警）")
+          print("- AI 版入口：`ai/index.md`（随 Pages 发布在 `/ai/`，也可下载 artifact `ai-docs`）")
+          EOF
+      - name: "上传 AI 版与告警日志"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ai-docs
+          path: |
+            ${{ github.workspace }}/build-docs/ai
+            ${{ github.workspace }}/build-docs/warnings.log
+          retention-days: 30
+          if-no-files-found: error
+      - name: "上传 Pages 站点"
+        if: ${{ steps.freshness.outputs.should_deploy == 'true' }}
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        with:
+          path: ${{ github.workspace }}/build-docs/site
+
+  deploy:
+    name: "发布 Pages"
+    needs: build
+    if: ${{ needs.build.outputs.should_deploy == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: "部署到 GitHub Pages"
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346

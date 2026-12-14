@@ -25,6 +25,7 @@ namespace bbt::infra::net {
  * @brief 连接状态投影：诊断与资源观察值。
  *
  * 每个字段来自既有真源，读、写两个方向分别采样，不承诺原子的总快照。需要一致结论的调用方应等待
+ * 实际读写操作（CoRead/CoWrite）或所属传输层/服务完成关闭收口，不能靠一次 Status 证明下一次操作必然成功。
  */
 struct ConnectionStatus {
 
@@ -152,6 +153,9 @@ public:
     bool IsClosed() const { return Status().closed; }
 };
 
+/**
+ * @brief 连接建连或接纳的结果元组：包含错误码与成功时的连接接口句柄。
+ */
 using ConnectionResult = std::tuple<std::error_code, std::shared_ptr<IConnection>>;
 
 // clang-format off

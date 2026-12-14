@@ -10,6 +10,9 @@ namespace bbt::infra::net {
 
 class TlsContext;
 
+/**
+ * @brief TLS 客户端配置：对端校验名、CA 信任集、可选客户端证书、握手超时与 TLS 1.3 开关。
+ */
 struct TlsClientOptions {
     std::string server_name;
     std::string ca_file;
@@ -35,6 +38,12 @@ struct TlsClientOptions {
  */
 class TlsSource final : public ISource {
 public:
+    /**
+     * @brief 在已有 TCP 连接源之上构造 TLS 连接源。
+     *
+     * @param source 下层 TCP 连接源，不得为空（为空时抛 std::invalid_argument），由本对象共享持有
+     * @param options 对端证书校验、可选双向认证与握手超时配置
+     */
     TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options);
     ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
 

@@ -9,6 +9,9 @@
 
 namespace bbt::infra::mongo {
 
+/**
+ * @brief Mongo 聚合管线的执行选项与阶段序列。
+ */
 struct AggregateOptions {
     std::vector<Document> pipeline;
 

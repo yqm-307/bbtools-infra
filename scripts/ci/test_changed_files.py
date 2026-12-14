@@ -79,6 +79,11 @@ class ClassifyPathTests(unittest.TestCase):
             changed_files.classify_changes(["scripts/ci/required_smoke.txt"]),
             "code")
 
+    def test_scripts_docs_are_code_not_doc(self):
+        for path in ("scripts/docs/Doxyfile", "scripts/docs/modules.json", "scripts/docs/build_docs.sh"):
+            with self.subTest(path=path):
+                self.assertEqual(changed_files.classify_path(path), "code")
+
 
 class ClassifyChangesTests(unittest.TestCase):
     """变更集分类：docs-only | code | unknown。"""

@@ -21,6 +21,8 @@
  * 阻塞。
  *
  * 当前不提供：每请求 deadline/取消栈外状态、HTTP/SSE、官方 SDK 互通。
+ *
+ * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
 #include <chrono>
 #include <cstddef>

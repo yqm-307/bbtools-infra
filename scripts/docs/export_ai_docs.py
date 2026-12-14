@@ -18,8 +18,13 @@ import sys
 import xml.etree.ElementTree as ET
 
 SECTION_LABEL = {"note": "注意", "warning": "警告", "pre": "前置条件", "post": "后置条件",
-                 "see": "参见", "remark": "备注"}
+                 "see": "参见", "remark": "备注", "deprecated": "已弃用"}
 KIND_LABEL = {"class": "类", "struct": "结构体", "file": "头文件（宏 / 自由函数 / 类型）"}
+STABILITY_LABEL = {"stable": "Stable", "experimental": "Experimental（不稳定，使用须慎重）"}
+EXPERIMENTAL_BANNER = (
+    "> **Experimental（实验性模块）**：当前接口不稳定，生产使用须慎重；"
+    "不承诺不发生破坏性变更，详见 `docs/stability.md`。"
+)
 
 
 def text_of(node):
@@ -151,13 +156,21 @@ def collect_symbols(xml_dir):
                 # 模板特化是实现细节，主模板页已覆盖
                 if cd.get("prot") != "public" or "<" in name:
                     continue
-                members = [m for sd in cd.findall("sectiondef") if sd.get("kind", "").startswith("public")
-                           for m in sd.findall("memberdef")]
+                # 同时收录 public-* 与 user-defined（@name / @{ @} 分组）中的公开成员，按 memberdef prot 过滤
+                members = [
+                    m for sd in cd.findall("sectiondef")
+                    if sd.get("kind", "").startswith("public") or sd.get("kind") == "user-defined"
+                    for m in sd.findall("memberdef")
+                    if m.get("prot", "public") == "public"
+                ]
                 sid = safe(name)
             elif kind == "file":
-                members = [m for sd in cd.findall("sectiondef")
-                           if sd.get("kind") in ("define", "func", "enum", "typedef", "var")
-                           for m in sd.findall("memberdef")]
+                members = [
+                    m for sd in cd.findall("sectiondef")
+                    if sd.get("kind") in ("define", "func", "enum", "typedef", "var", "user-defined")
+                    for m in sd.findall("memberdef")
+                    if m.get("prot", "public") == "public"
+                ]
                 if not members and not brief_of(cd):
                     continue
                 sid = "file_" + safe(name)
@@ -181,9 +194,13 @@ def visible(m):
     return bool(n) and not n.startswith("~") and not n.startswith("__")
 
 
-def write_symbol(s, out_dir):
+def write_symbol(s, stability, out_dir):
+    tier = stability.get(s["module"], "stable")
     L = [f"# {s['title']}", "",
-         f"- 种类：{KIND_LABEL[s['kind']]}  ·  模块：[{s['module']}](../modules/{s['module']}.md)  ·  源码：`{s['loc']}`", ""]
+         f"- 种类：{KIND_LABEL[s['kind']]}  ·  模块：[{s['module']}](../modules/{s['module']}.md)"
+         f"  ·  分级：{STABILITY_LABEL.get(tier, tier)}  ·  源码：`{s['loc']}`", ""]
+    if tier == "experimental":
+        L += [EXPERIMENTAL_BANNER, ""]
     tpl = s["el"].find("templateparamlist")
     if tpl is not None:
         ps = [" ".join(p.itertext()).strip() for p in tpl.findall("param")]
@@ -216,10 +233,14 @@ def write_symbol(s, out_dir):
     (out_dir / "symbols" / f"{s['id']}.md").write_text("\n".join(L).rstrip() + "\n", encoding="utf-8")
 
 
-def write_module(mod, syms, desc, out_dir):
-    L = [f"# 模块 {mod}", "", desc.get(mod, ""), "",
-         "按需点进符号页；未标注“缺说明”的条目可以只读这里的一句话。", "",
-         "| 符号 | 一句话 | 详情 |", "|---|---|---|"]
+def write_module(mod, syms, desc, stability, out_dir):
+    tier = stability.get(mod, "stable")
+    L = [f"# 模块 {mod}", "", f"稳定分级：**{STABILITY_LABEL.get(tier, tier)}**", ""]
+    if tier == "experimental":
+        L += [EXPERIMENTAL_BANNER, ""]
+    L += [desc.get(mod, ""), "",
+          "按需点进符号页；未标注“缺说明”的条目可以只读这里的一句话。", "",
+          "| 符号 | 一句话 | 详情 |", "|---|---|---|"]
     for s in sorted(syms, key=lambda x: x["title"]):
         L.append(f"| `{s['title']}` | {(s['brief'] or '（缺说明）').replace('|', chr(92) + '|')} | [L2](../symbols/{s['id']}.md) |")
         if s["kind"] == "file":  # 头文件页里的宏逐个列出，AI 不必打开 L2 就能知道有哪些
@@ -242,16 +263,17 @@ def coverage(syms):
     return doc, total
 
 
-def write_index(project, by_mod, desc, start_here, out_dir):
+def write_index(project, by_mod, desc, stability, start_here, out_dir):
     rows, doc_all, total_all = [], 0, 0
     for mod, syms in sorted(by_mod.items()):
         d, t = coverage(syms)
         doc_all, total_all = doc_all + d, total_all + t
-        rows.append(f"| [{mod}](modules/{mod}.md) | {desc.get(mod, '')} | {len(syms)} | {d} / {t} |")
+        tier = STABILITY_LABEL.get(stability.get(mod, "stable"), stability.get(mod, "stable"))
+        rows.append(f"| [{mod}](modules/{mod}.md) | {tier} | {desc.get(mod, '')} | {len(syms)} | {d} / {t} |")
     L = [f"# {project} · AI 文档入口（L0）", "",
          "读法：先读本页选模块 → 读 `modules/<模块>.md` 看符号清单与一句话 → 需要细节再读 "
          "`symbols/<符号>.md`。每个符号页末尾给出 `文件:行号`，要看实现再去读源码，不要一上来读源码。", "",
-         "## 模块", "", "| 模块 | 说明 | 符号页数 | 有说明的条目 / 总条目 |", "|---|---|---|---|", *rows, "",
+         "## 模块", "", "| 模块 | 稳定分级 | 说明 | 符号页数 | 有说明的条目 / 总条目 |", "|---|---|---|---|---|", *rows, "",
          f"整体说明覆盖：{doc_all} / {total_all}（{100 * doc_all // max(total_all, 1)}%）。"
          "标有“缺说明”的条目不要当作契约使用，先补头文件注释。", ""]
     if start_here:
@@ -260,12 +282,15 @@ def write_index(project, by_mod, desc, start_here, out_dir):
     return doc_all, total_all
 
 
-def self_check(out_dir):
-    """断链、绝对路径、空输出都判失败：AI 读到坏链接比没有文档更糟。"""
+def self_check(out_dir, symbols):
+    """断链、绝对路径、内部 detail 泄漏与空输出都判失败。"""
     errors = []
     mds = sorted(out_dir.rglob("*.md"))
     if not (out_dir / "index.md").is_file() or len(mds) < 3:
         errors.append("index.md 缺失或符号页过少")
+    for s in symbols:
+        if re.search(r"(?:^|::)(?:[a-z0-9_]+_detail|detail)(?:::|$)", s["title"]):
+            errors.append(f"公开文档泄漏内部 detail 符号: {s['title']}")
     for p in mds:
         t = p.read_text(encoding="utf-8")
         # 只校验本脚本生成的 .md 链接；代码示例里的 `[=](int fd)` 之类 lambda 不是链接
@@ -274,6 +299,9 @@ def self_check(out_dir):
                 errors.append(f"{p.relative_to(out_dir)}: 断链 {target}")
         if re.search(r"/(home|Users|tmp|workspace)/", t):
             errors.append(f"{p.relative_to(out_dir)}: 出现绝对路径")
+        # 校验全文（标题、说明正文与代码块签名）不泄漏内部 detail:: / *_detail:: 命名空间符号
+        if re.search(r"(?:^|[^A-Za-z0-9_])(?:[a-z0-9_]+_detail|detail)::", t):
+            errors.append(f"{p.relative_to(out_dir)}: 公开文档泄漏 detail 命名空间")
     return errors
 
 
@@ -292,18 +320,21 @@ def main():
         sys.exit(f"符号页 id 重复: {dup}")
 
     by_mod = {}
+    stability = cfg.get("stability", {})
     for s in symbols:
-        write_symbol(s, out_dir)
+        write_symbol(s, stability, out_dir)
         by_mod.setdefault(s["module"], []).append(s)
     desc = cfg.get("modules", {})
     for mod, syms in sorted(by_mod.items()):
-        write_module(mod, syms, desc, out_dir)
-    doc, total = write_index(cfg["project"], by_mod, desc, cfg.get("start_here", []), out_dir)
+        write_module(mod, syms, desc, stability, out_dir)
+    doc, total = write_index(cfg["project"], by_mod, desc, stability, cfg.get("start_here", []), out_dir)
     (out_dir / "manifest.json").write_text(json.dumps(
-        {"project": cfg["project"], "modules": {m: [s["id"] for s in v] for m, v in sorted(by_mod.items())},
+        {"project": cfg["project"],
+         "stability": {m: stability.get(m, "stable") for m in sorted(by_mod)},
+         "modules": {m: [s["id"] for s in v] for m, v in sorted(by_mod.items())},
          "coverage": {"documented": doc, "total": total}}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
-    errors = self_check(out_dir)
+    errors = self_check(out_dir, symbols)
     print(f"symbols={len(symbols)} modules={len(by_mod)} coverage={doc}/{total}")
     if errors:
         print("\n".join(errors[:20]), file=sys.stderr)

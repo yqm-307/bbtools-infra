@@ -107,6 +107,18 @@ public:
      * admission handler。
      */
     result<void> RegisterRpc(std::string rpc_name, RpcHandler handler);
+
+    /**
+     * @brief 注册一条带单路由限流配置的 service/method 路由。
+     *
+     * 与两参数重载语义一致，并按 options 启用该路由的令牌桶限流；options 校验失败
+     * 或路由重复时返回 InvalidArgument。
+     *
+     * @param rpc_name 路由名，使用 `service/method` 形式
+     * @param handler 路由处理器回调
+     * @param options 单路由令牌桶配置；两字段均为零表示不限流
+     * @return 成功或参数/状态错误
+     */
     result<void> RegisterRpc(std::string rpc_name, RpcHandler handler, RouteOptions options);
 
     /**
@@ -168,11 +180,13 @@ public:
 
 private:
     /**
-     * 内部接缝读 m_state：台账快照与 owner 访问都在 detail 下，公共 API 面
-     * 不含它们。
+     * @cond INTERNAL
      */
     friend detail::ServerLedger detail::ServerLedgerForTest(const CoRpcServer&) noexcept;
 
+    /**
+     * @endcond
+     */
     explicit CoRpcServer(std::shared_ptr<ServerState> state) noexcept;
     std::shared_ptr<ServerState> m_state;
 };

@@ -15,6 +15,9 @@
 namespace bbt::infra::mongo {
 class MongoClient;
 
+/**
+ * @brief ListCollectionNames 的返回结果：集合与视图名称列表及完整命令回执。
+ */
 struct ListCollectionNamesResult {
     std::vector<std::string> names;
 

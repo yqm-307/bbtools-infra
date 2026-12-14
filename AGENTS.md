@@ -20,6 +20,7 @@
 
 | 任务 | 本仓真源 |
 |---|---|
+| 稳定契约、版本与发布 | `docs/stability.md`、`CHANGELOG.md`、`bbt/infra/Version.hpp`、`docs/api-surface.json` |
 | 架构契约与决策 | `docs/architecture/`（执行域、关闭、生命周期接缝、RPC 分层等）、`docs/decisions/`；跨仓架构基调见 `bbt-framework` 仓 `docs/architecture/distributed-framework-baseline.md` |
 | 编码约定与格式 | `docs/conventions.md`、`.clang-format`、`.editorconfig` |
 | 模块状态与示例 | `README.md` 模块表（交付状态真源，链到各模块 `docs/guides/*.md`）、`examples/` |

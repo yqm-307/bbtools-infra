@@ -48,6 +48,10 @@ using ServerHandler = std::function<result<Response>(IncomingCallContext, Incomi
  * 真正拉取时才有意义，因此两种形态不能合成一个字段。
  */
 struct StreamStart {
+
+    /**
+     * @brief 首帧发送模式：Buffered 为一次性完整响应体，Chunked 为分块流式发送。
+     */
     enum class Mode { Buffered, Chunked } mode;
     int status_code;
     Headers headers;

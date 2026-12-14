@@ -59,9 +59,9 @@ DOC_BASENAMES = {"LICENSE", "NOTICE", "COPYING", "CODEOWNERS", "AUTHORS"}
 # 被打成 docs-only 放行）。
 CODE_BASENAMES = {"CMakeLists.txt"}
 CODE_SUFFIXES = (".cmake", ".py")
-# scripts/ci/ 整目录判 code：required_*.txt 是 smoke/focused 门禁输入清单，
-# 改动必须触发构建与测试，不得被 .txt 后缀判成 doc（F-02）。
-CODE_PREFIXES = (".github/workflows/", "scripts/ci/")
+# scripts/ci/ 与 scripts/docs/ 整目录判 code：required_*.txt 与 Doxyfile/modules.json
+# 属于门禁/公开契约输入，绝不能被后缀带成 docs-only。
+CODE_PREFIXES = (".github/workflows/", "scripts/ci/", "scripts/docs/")
 
 
 def classify_path(path: str) -> str:
