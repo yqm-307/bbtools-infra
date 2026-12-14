@@ -91,6 +91,11 @@ if [ "$RELEASE_GATE_MODE" = "smoke" ]; then
     exit 0
 fi
 
+# 子 consumer 集成测试（net.consumer_* / net.pin_reuse_*）由 CTest 另起 cmake configure，
+# 不继承父 CMake cache；与 network_gate.sh 同口径导出锁定 Boost 1.90 前缀。
+export CMAKE_PREFIX_PATH="$BOOST_PREFIX"
+export BOOST_ROOT="$BOOST_PREFIX"
+
 # --timeout 只作用于无 TIMEOUT 属性的测试；http.loopback/http.lifecycle 的
 # TIMEOUT 60/120 测试属性优先级更高。保持 180：contract.basics 无实测耗时证据
 # 就收紧会造成门禁 flake。
