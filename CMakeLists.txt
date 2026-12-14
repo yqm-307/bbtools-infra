@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(bbtools-infra LANGUAGES CXX)
+project(bbtools-infra VERSION 0.1.0 LANGUAGES CXX)
 
 # Boost>=1.70 自带 BoostConfig.cmake；明确跳过已废弃的 FindBoost 模块，
 # 消除 CMP0167 dev 警告（新版 CMake 上 find_package(Boost) 否则告警）。
@@ -168,6 +168,7 @@ add_subdirectory(examples)
 
 # 每个公共头单独编译 TU，验证头文件自给
 set(BBT_INFRA_PUBLIC_HEADERS
+    Version.hpp
     Result.hpp
     NetError.hpp
     ICoObject.hpp
