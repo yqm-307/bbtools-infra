@@ -163,6 +163,59 @@ class ReleaseGateTests(unittest.TestCase):
                     self.assertEqual(m_api.call_args_list[3].kwargs["method"], "PATCH")
                     self.assertFalse(m_api.call_args_list[3].kwargs["payload"]["draft"])
 
+    def test_publish_aborts_before_patch_when_upload_or_digest_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            adir = pathlib.Path(raw)
+            sizes = build_valid_assets(adir, self.rc_ver)
+            # 1) 远端回读 digest 不匹配时必须失败且绝不调用 PATCH 公开 Release
+            bad_digest_assets = [
+                {"name": n, "state": "uploaded", "size": sz, "digest": "sha256:" + "0" * 64}
+                for n, sz in sizes.items()
+            ]
+            with mock.patch.dict(os.environ, {
+                "GITHUB_REPOSITORY": "yqm-307/bbtools-infra",
+                "GITHUB_TOKEN": "tok",
+                "GITHUB_RUN_ID": "999",
+            }, clear=False):
+                os.environ.pop("RELEASE_TAG_SSH_KEY", None)
+                with mock.patch.object(release_gate, "validate_candidate"), \
+                     mock.patch.object(release_gate, "api") as m_api, \
+                     mock.patch.object(release_gate, "upload_asset"):
+                    m_api.side_effect = [
+                        {"ref": f"refs/tags/{self.rc_ver}"},
+                        {"id": 42, "upload_url": "https://uploads.github.com/repos/x/y/releases/42/assets{?name}"},
+                        {"id": 42, "draft": True, "assets": bad_digest_assets},
+                    ]
+                    with self.assertRaises(SystemExit):
+                        release_gate.publish(
+                            "rc", self.rc_ver, self.SHA, None,
+                            repo_root=str(REPO_ROOT), assets_dir=str(adir),
+                        )
+                    methods = [c.kwargs.get("method", "GET") for c in m_api.call_args_list]
+                    self.assertNotIn("PATCH", methods)
+
+            # 2) 上传中途失败时绝不调用 PATCH 公开 Release
+            with mock.patch.dict(os.environ, {
+                "GITHUB_REPOSITORY": "yqm-307/bbtools-infra",
+                "GITHUB_TOKEN": "tok",
+                "GITHUB_RUN_ID": "999",
+            }, clear=False):
+                os.environ.pop("RELEASE_TAG_SSH_KEY", None)
+                with mock.patch.object(release_gate, "validate_candidate"), \
+                     mock.patch.object(release_gate, "api") as m_api, \
+                     mock.patch.object(release_gate, "upload_asset", side_effect=SystemExit(2)):
+                    m_api.side_effect = [
+                        {"ref": f"refs/tags/{self.rc_ver}"},
+                        {"id": 43, "upload_url": "https://uploads.github.com/repos/x/y/releases/43/assets{?name}"},
+                    ]
+                    with self.assertRaises(SystemExit):
+                        release_gate.publish(
+                            "rc", self.rc_ver, self.SHA, None,
+                            repo_root=str(REPO_ROOT), assets_dir=str(adir),
+                        )
+                    methods = [c.kwargs.get("method", "GET") for c in m_api.call_args_list]
+                    self.assertNotIn("PATCH", methods)
+
 
 if __name__ == "__main__":
     unittest.main()

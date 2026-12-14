@@ -103,10 +103,11 @@ jobs:
           out = pathlib.Path(os.environ["DOCS_OUT"])
           manifest = json.loads((out / "ai/manifest.json").read_text(encoding="utf-8"))
           cov = manifest["coverage"]
-          warn = sum(1 for line in (out / "warnings.log").open(encoding="utf-8") if line.strip())
+          all_warn = [line for line in (out / "warnings.log").open(encoding="utf-8") if line.strip()]
+          gate_warn = [line for line in all_warn if "(variable) of " not in line]
           print("### API 文档导出")
           print(f"- 说明覆盖：{cov['documented']} / {cov['total']}（{100 * cov['documented'] // max(cov['total'], 1)}%）")
-          print(f"- Doxygen 告警：{warn} 条（DOCS_WERROR=1 强制零告警）")
+          print(f"- Doxygen 告警：门禁（非变量接口）{len(gate_warn)} 条 / 原始总计 {len(all_warn)} 条（DOCS_WERROR=1 强制非变量接口零告警）")
           print("- AI 版入口：`ai/index.md`（随 Pages 发布在 `/ai/`，也可下载 artifact `ai-docs`）")
           EOF
       - name: "上传 AI 版与告警日志"

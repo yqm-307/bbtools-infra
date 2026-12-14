@@ -41,10 +41,10 @@
 ## 4. 自动化守门
 
 - **版本同源校验**：`scripts/ci/check_version_sync.py` 核对 `CMakeLists.txt`、`bbt/infra/Version.hpp` 与 `CHANGELOG.md` 顶部发布章节的三段版本号（`X.Y.Z`）完全一致（并限制 `MINOR`/`PATCH < 100` 以避免数值宏碰撞）；预发布与正式发布身份由不可移动 Git tag（`vX.Y.Z-rc.N` / `vX.Y.Z`）承载，确保 RC 与 Stable 可在严格同一 commit SHA 晋级。
-- **文档零告警门禁**：公开头必须通过 `DOCS_WERROR=1 scripts/docs/build_docs.sh`（固定 Doxygen 1.15.0），禁止缺注释、断链、源码页泄漏或 `*detail*` 符号/签名泄漏进公开文档，且 HTML 与 AI 文档两端均显式标注 Experimental 模块警示。
+- **文档非变量接口零告警门禁**：公开头必须通过 `DOCS_WERROR=1 scripts/docs/build_docs.sh`（固定 Doxygen 1.15.0），按 `bbtools-pub/docs/cpp/comments.md §3` 豁免使用普通 `/* */` 的变量/成员字段提示，对所有类/结构体/函数/枚举/typedef 缺注释、文档语法错误、源码页泄漏以及 HTML/AI/基线中的 `*detail*` 符号或签名泄漏实行零容忍，且 HTML 与 AI 文档两端均显式标注 Experimental 模块警示。
 - **公开 API 双基线守门**：`docs/api-surface.json` 由 Doxygen XML 确定性生成并锁定 Stable 模块公开符号（含 `user-defined` 分组与公开虚析构契约）；日常 CI 并行执行两条独立校验：
   1. 候选导出与候选提交内 `docs/api-surface.json` 一致（防遗漏刷新）；
-  2. 候选导出与可信 base（PR 取 `origin/<base>`、push 取 `before`）的 `docs/api-surface.json` 比对，放行兼容新增但直接阻断任何无声明 Stable 删改（仅在同仓非 fork PR 且维护者显式设置精确绑定 PR/base/head SHA 的仓库变量 `BBT_CI_API_BREAKING_WAIVER` 时允许受控放行）；Experimental 模块仅报告摘要变化，不阻断。
+  2. 候选导出与可信 base（PR 取精确 `base.sha`、push 取 `before`，且 base 必须可解析）的 `docs/api-surface.json` 比对，放行兼容新增但直接阻断任何无声明 Stable 删改（仅在维护者显式设置精确绑定 SHA 的仓库变量 `BBT_CI_API_BREAKING_WAIVER` 时允许受控放行：同仓非 fork PR 为 `<PR_NUMBER> <BASE_SHA> <HEAD_SHA> <REASON>`，对应合入后的 `main` push 为 `main <BEFORE_SHA> <HEAD_SHA> <REASON>`）；Experimental 模块仅报告摘要变化，不阻断。
 
 ## 5. 版本格式与发布晋级规则
 

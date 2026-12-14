@@ -23,6 +23,7 @@ EXTRACT_ALL            = NO
 HIDE_IN_BODY_DOCS      = YES
 EXTRACT_PRIVATE        = NO
 EXTRACT_STATIC         = NO
+HIDE_FRIEND_COMPOUNDS  = YES
 ENABLE_PREPROCESSING   = YES
 # 协程语法宏来自上游 bbtools-coroutine，不在本仓输入面内，Doxygen 无法自行解析；
 # 用公开语法包装保留精确返回类型参数，不冻结上游私有 detail 实现类型名。

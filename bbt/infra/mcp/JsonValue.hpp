@@ -83,7 +83,7 @@ public:
     /**
      * @brief 字符串值；非法 UTF-8 抛 std::invalid_argument。
      *
-     * 严格校验复用 bbt::infra::detail::IsValidUtf8，不把坏字节静默写进值。
+     * 严格校验复用内部 UTF-8 校验实现，不把坏字节静默写进值。
      */
     JsonValue(std::string_view value);
 

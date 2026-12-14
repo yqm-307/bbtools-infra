@@ -299,10 +299,9 @@ def self_check(out_dir, symbols):
                 errors.append(f"{p.relative_to(out_dir)}: 断链 {target}")
         if re.search(r"/(home|Users|tmp|workspace)/", t):
             errors.append(f"{p.relative_to(out_dir)}: 出现绝对路径")
-        # 校验代码块签名与正文不泄漏内部 detail:: / *_detail:: 命名空间类型
-        for m in re.finditer(r"```cpp\n(.*?)```", t, flags=re.S):
-            if re.search(r"(?:^|[^A-Za-z0-9_])(?:[a-z0-9_]+_detail|detail)::", m.group(1)):
-                errors.append(f"{p.relative_to(out_dir)}: 公开签名泄漏 detail 命名空间")
+        # 校验全文（标题、说明正文与代码块签名）不泄漏内部 detail:: / *_detail:: 命名空间符号
+        if re.search(r"(?:^|[^A-Za-z0-9_])(?:[a-z0-9_]+_detail|detail)::", t):
+            errors.append(f"{p.relative_to(out_dir)}: 公开文档泄漏 detail 命名空间")
     return errors
 
 

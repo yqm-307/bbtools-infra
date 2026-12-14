@@ -122,6 +122,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
@@ -130,9 +131,13 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/docs/build_docs.sh
-          # 产物级核验：HTML 不输出 *_source.html 原文，且 Experimental 页面包含不稳定警示
+          # 产物级核验：HTML 不输出 *_source.html 原文、零 detail:: 泄漏，且 Experimental 页面包含不稳定警示
           if find "$DOCS_OUT/html" -name '*_source.html' | grep -q .; then
             echo "FAIL: HTML 产物不应包含 *_source.html 内部源码页" >&2
+            exit 1
+          fi
+          if grep -rnE '(^|[^A-Za-z0-9_])([a-z0-9_]+_detail|detail)::' "$DOCS_OUT/html"/*.html; then
+            echo "FAIL: HTML 公开文档泄漏内部 detail 命名空间符号" >&2
             exit 1
           fi
           for page in classbbt_1_1infra_1_1mcp_1_1McpServer.html classbbt_1_1infra_1_1consul_1_1Client.html; do
@@ -144,31 +149,48 @@ jobs:
             --xml-dir "$DOCS_OUT/xml" \
             --modules scripts/docs/modules.json \
             --baseline docs/api-surface.json
-          # 断言 2：与可信 base 的 docs/api-surface.json 对比，阻断无声明 Stable 破坏性变更
+          # 断言 2：与可信 base 的 docs/api-surface.json 对比，阻断无声明 Stable 破坏性变更。
+          # 先校验 base commit 本身可解析（不可解析一律 fail-closed，绝不误当作首版初始化放行）。
           base_rev=""
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            base_rev="origin/$BASE_REF"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_rev="${PR_BASE_SHA:-origin/$BASE_REF}"
+            git cat-file -e "${base_rev}^{commit}" 2>/dev/null \
+              || { echo "FAIL: 无法解析 PR base commit (${base_rev})" >&2; exit 1; }
           elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             base_rev="$BEFORE_SHA"
+            git cat-file -e "${base_rev}^{commit}" 2>/dev/null \
+              || { echo "FAIL: 无法解析 push before commit (${base_rev})" >&2; exit 1; }
           fi
-          if [ -n "$base_rev" ] && git cat-file -e "${base_rev}:docs/api-surface.json" 2>/dev/null; then
-            git show "${base_rev}:docs/api-surface.json" > "$RUNNER_TEMP/base-api-surface.json"
-            extra_flag=""
-            if [ "$EVENT_NAME" = "pull_request" ] && [ "$IS_FORK_PR" = "false" ] && [ -n "$BREAKING_WAIVER" ]; then
-              expected_prefix="${PR_NUMBER} ${PR_BASE_SHA} ${PR_HEAD_SHA} "
-              case "$BREAKING_WAIVER" in
-                "${expected_prefix}"?*)
-                  echo "::warning::命中维护者显式破坏性豁免 BBT_CI_API_BREAKING_WAIVER: ${BREAKING_WAIVER}"
-                  extra_flag="--allow-breaking"
-                  ;;
-              esac
+          if [ -n "$base_rev" ]; then
+            if git cat-file -e "${base_rev}:docs/api-surface.json" 2>/dev/null; then
+              git show "${base_rev}:docs/api-surface.json" > "$RUNNER_TEMP/base-api-surface.json"
+              extra_flag=""
+              if [ -n "$BREAKING_WAIVER" ]; then
+                if [ "$EVENT_NAME" = "pull_request" ] && [ "$IS_FORK_PR" = "false" ]; then
+                  expected_prefix="${PR_NUMBER} ${PR_BASE_SHA} ${PR_HEAD_SHA} "
+                  case "$BREAKING_WAIVER" in
+                    "${expected_prefix}"?*)
+                      echo "::warning::命中 PR 维护者显式破坏性豁免 BBT_CI_API_BREAKING_WAIVER: ${BREAKING_WAIVER}"
+                      extra_flag="--allow-breaking"
+                      ;;
+                  esac
+                elif [ "$EVENT_NAME" = "push" ]; then
+                  expected_prefix="main ${BEFORE_SHA} ${HEAD_SHA} "
+                  case "$BREAKING_WAIVER" in
+                    "${expected_prefix}"?*)
+                      echo "::warning::命中 main push 维护者显式破坏性豁免 BBT_CI_API_BREAKING_WAIVER: ${BREAKING_WAIVER}"
+                      extra_flag="--allow-breaking"
+                      ;;
+                  esac
+                fi
+              fi
+              python3 -I scripts/ci/api_surface.py --check --allow-compatible-additions $extra_flag \
+                --xml-dir "$DOCS_OUT/xml" \
+                --modules scripts/docs/modules.json \
+                --baseline "$RUNNER_TEMP/base-api-surface.json"
+            else
+              echo "api-surface: INFO: 可信 base (${base_rev}) 确无 docs/api-surface.json，按首版基线初始化放行"
             fi
-            python3 -I scripts/ci/api_surface.py --check --allow-compatible-additions $extra_flag \
-              --xml-dir "$DOCS_OUT/xml" \
-              --modules scripts/docs/modules.json \
-              --baseline "$RUNNER_TEMP/base-api-surface.json"
-          else
-            echo "api-surface: INFO: base (${base_rev:-none}) 尚无 docs/api-surface.json，按首版基线初始化放行"
           fi
   # deps 前缀 + Release 构建 + 按 TEST_DEPTH 分层的测试门禁；深度矩阵见 ci.md §5。
   build-and-gates:

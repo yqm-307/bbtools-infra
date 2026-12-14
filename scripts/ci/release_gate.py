@@ -357,15 +357,22 @@ def create_version_tag(version: str, source_sha: str, repo_root: str) -> None:
 
 def verify_uploaded_assets(release_obj: dict, asset_files: list[pathlib.Path]) -> None:
     remote_assets = {a.get("name"): a for a in release_obj.get("assets", []) if isinstance(a, dict)}
-    expected_sizes = {p.name: p.stat().st_size for p in asset_files}
-    if set(remote_assets) != set(expected_sizes):
-        fail(f"uploaded assets mismatch: expected={sorted(expected_sizes)} got={sorted(remote_assets)}")
-    for name, expected_size in expected_sizes.items():
+    expected_info = {
+        p.name: (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+        for p in asset_files
+    }
+    if set(remote_assets) != set(expected_info):
+        fail(f"uploaded assets mismatch: expected={sorted(expected_info)} got={sorted(remote_assets)}")
+    for name, (expected_size, expected_sha) in expected_info.items():
         info = remote_assets[name]
         if info.get("state") != "uploaded":
             fail(f"asset {name} state is not 'uploaded': {info.get('state')!r}")
         if info.get("size") != expected_size:
             fail(f"asset {name} size mismatch: expected={expected_size} got={info.get('size')}")
+        remote_digest = info.get("digest")
+        if remote_digest is not None:
+            if remote_digest != f"sha256:{expected_sha}":
+                fail(f"asset {name} remote digest mismatch: expected=sha256:{expected_sha} got={remote_digest!r}")
 
 
 def publish(kind: str, version: str, source_sha: str, rc_tag: str | None,

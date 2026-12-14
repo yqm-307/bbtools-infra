@@ -62,8 +62,8 @@ using Metadata = std::vector<std::pair<std::string, std::string>>;
  *
  * handler 读取入站期限、远端 opaque identity 与已认证主体的唯一入口。
  * peer_identity 不是认证凭据（trusted-network 自报）；peer_principal 来自可信
- * transport/adapter，trusted-network 模式恒为空。无公开 setter——只能经
- * detail::RequestContextAccess 由 infra 填充。
+ * transport/adapter，trusted-network 模式恒为空。无公开 setter——只能由
+ * infra 内部接缝填充。
  */
 struct RequestContext {
 
@@ -283,11 +283,13 @@ public:
 
 private:
     /**
-     * infra 填充入站 Context 的唯一接缝（session/adapter detail 使用）；
-     * 公共面不提供 setter，业务不能伪造 peer_identity/peer_principal。
+     * @cond INTERNAL
      */
     friend struct detail::RequestContextAccess;
 
+    /**
+     * @endcond
+     */
     void SetContext(RequestContext value) { m_context = std::move(value); }
 
     std::string m_service;

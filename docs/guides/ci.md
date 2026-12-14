@@ -4,7 +4,7 @@
 
 ## 触发与结果
 
-`changes` 判定变更分类；`docs-check`（链接/命名/README）与 `api-contract`（版本同源、`DOCS_WERROR=1` Doxygen 零告警与 Stable 公开 API 基线比对）恒执行且与构建并行；`build-and-gates` 与 `live` 按分类与 `test-depth` 执行或按计划跳过；`result` 汇总判定，是唯一 required check。触发矩阵见 [测试策略](testing.md) §4。docs-only 才能跳过构建；未知分类保守执行。`result.py` 只容许显式声明的计划跳过，结果键缺失、失败、取消或意外跳过一律失败。
+`changes` 判定变更分类；`docs-check`（链接/命名/README）与 `api-contract`（三段版本同源、`DOCS_WERROR=1` 非变量公开接口零告警、HTML/AI 零 `detail::` 泄漏与双基线 Stable 公开 API 守门）恒执行且与构建并行；`build-and-gates` 与 `live` 按分类与 `test-depth` 执行或按计划跳过；`result` 汇总判定，是唯一 required check。触发矩阵见 [测试策略](testing.md) §4。docs-only 才能跳过构建；未知分类保守执行。`result.py` 只容许显式声明的计划跳过，结果键缺失、失败、取消或意外跳过一律失败。
 
 日常 PR / `main` push 的 `smoke` 路径下，`build-and-gates` 跳过仅供 `live` 使用的 `deps-bundle` 打包与 artifact 上传，保持平时开发快速反馈；仅在 `workflow_dispatch` 且 `test-depth=full|live` 时才打包上传供 `live` 作业解包复用。
 
@@ -53,7 +53,7 @@ live workflow 显式开启新 Redis，只构建 `Test_redis_net_contract`、`red
 ## 文档自动发布与受控发版 CI
 
 - **文档站（`.github/workflows/docs.yml`）**：固定 Doxygen 1.15.0（SHA256 校验）与 Doxygen Awesome v2.4.2，启用 `DOCS_WERROR=1`。相关 PR 与手动触发（独立并发组）仅构建并上传 `ai-docs` artifact；`main` 上 `CI` 成功完成后先核验目标 SHA 仍为最新 `origin/main` HEAD（防旧 CI 回写新文档），再将 HTML 站点与 `/ai/` 分层 Markdown 部署至 GitHub Pages。仓库前置设置：`Settings -> Pages -> Source` 选择 `GitHub Actions`。
-- **受控发版（`.github/workflows/release.yml` + `scripts/ci/release_gate.py`）**：全 hosted `ubuntu-24.04`，`workflow_dispatch` 输入 `release_kind (rc|stable)`、`version`、`source_sha`、`rc_tag`、`dry_run` 与预留压测开关 `run_stress_gate`。`gate` 阶段执行三段版本同源/资格/main CI 校验、全套功能与真实 Redis/Mongo live 门禁、`DOCS_WERROR=1` 文档与 `api-surface.json` 校验及资产打包（通过 `gate` outputs 传递产物名支持失败重试）；`publish` 阶段运行在独立 runner 并受 GitHub Environment（`release-rc` / `release-stable`）人工审批保护，经 4 项资产与 `SHA256SUMS.txt` 完整准入校验后，先建不可移动 tag 与草稿 Release、上传全部资产并核验状态/大小后再正式公开并回读。仓库前置设置：创建 `release-rc` 与 `release-stable` Environment 并配置审核人；若开启 `v*` tag ruleset，配置专用 deploy key secret `RELEASE_TAG_SSH_KEY`（未配置时回落至受 Environment 保护的 `GITHUB_TOKEN`）。
+- **受控发版（`.github/workflows/release.yml` + `scripts/ci/release_gate.py`）**：全 hosted `ubuntu-24.04`，`workflow_dispatch` 输入 `release_kind (rc|stable)`、`version`、`source_sha`、`rc_tag`、`dry_run` 与预留压测开关 `run_stress_gate`。`gate` 阶段执行三段版本同源/资格/main CI 校验、全套功能与真实 Redis/Mongo live 门禁、`DOCS_WERROR=1`（非变量公开接口零告警）文档与 `api-surface.json` 校验及资产打包（通过 `gate` outputs 传递产物名支持失败重试）；`publish` 阶段运行在独立 runner 并受 GitHub Environment（`release-rc` / `release-stable`）人工审批保护，经 4 项资产与 `SHA256SUMS.txt` 完整准入校验后，先建不可移动 tag 与草稿 Release、上传全部资产并核验状态/大小/digest 后再正式公开并回读。若资产上传中途失败，对外不暴露残缺 Release（仅留草稿）；因不可移动 tag 已存在，不得覆盖或移动既有 tag，维护者应先在 GitHub Releases 人工核查/删除未公开草稿，确认失败根因后改为推进下一个版本号（如 `-rc.<N+1>`）重新触发发版。仓库前置设置：创建 `release-rc` 与 `release-stable` Environment 并配置审核人；若开启 `v*` tag ruleset，配置专用 deploy key secret `RELEASE_TAG_SSH_KEY`（未配置时回落至受 Environment 保护的 `GITHUB_TOKEN`）。
 
 ## 维护检查
 

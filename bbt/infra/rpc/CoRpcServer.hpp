@@ -180,11 +180,13 @@ public:
 
 private:
     /**
-     * 内部接缝读 m_state：台账快照与 owner 访问都在 detail 下，公共 API 面
-     * 不含它们。
+     * @cond INTERNAL
      */
     friend detail::ServerLedger detail::ServerLedgerForTest(const CoRpcServer&) noexcept;
 
+    /**
+     * @endcond
+     */
     explicit CoRpcServer(std::shared_ptr<ServerState> state) noexcept;
     std::shared_ptr<ServerState> m_state;
 };
