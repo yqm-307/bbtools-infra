@@ -370,9 +370,8 @@ def verify_uploaded_assets(release_obj: dict, asset_files: list[pathlib.Path]) -
         if info.get("size") != expected_size:
             fail(f"asset {name} size mismatch: expected={expected_size} got={info.get('size')}")
         remote_digest = info.get("digest")
-        if remote_digest is not None:
-            if remote_digest != f"sha256:{expected_sha}":
-                fail(f"asset {name} remote digest mismatch: expected=sha256:{expected_sha} got={remote_digest!r}")
+        if remote_digest != f"sha256:{expected_sha}":
+            fail(f"asset {name} remote digest missing or mismatch: expected=sha256:{expected_sha} got={remote_digest!r}")
 
 
 def publish(kind: str, version: str, source_sha: str, rc_tag: str | None,

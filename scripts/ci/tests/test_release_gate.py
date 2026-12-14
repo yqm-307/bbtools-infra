@@ -20,20 +20,21 @@ import check_version_sync  # noqa: E402
 import release_gate  # noqa: E402
 
 
-def build_valid_assets(adir: pathlib.Path, version: str) -> dict[str, int]:
+def build_valid_assets(adir: pathlib.Path, version: str) -> dict[str, tuple[int, str]]:
     payloads, sums_name = release_gate.expected_asset_names(version)
-    sizes: dict[str, int] = {}
+    info: dict[str, tuple[int, str]] = {}
     lines: list[str] = []
     for name in payloads:
         content = f"payload-for-{name}\n".encode("utf-8")
         p = adir / name
         p.write_bytes(content)
-        sizes[name] = len(content)
-        lines.append(f"{hashlib.sha256(content).hexdigest()}  {name}")
+        sha = hashlib.sha256(content).hexdigest()
+        info[name] = (len(content), sha)
+        lines.append(f"{sha}  {name}")
     sums_bytes = ("\n".join(lines) + "\n").encode("utf-8")
     (adir / sums_name).write_bytes(sums_bytes)
-    sizes[sums_name] = len(sums_bytes)
-    return sizes
+    info[sums_name] = (len(sums_bytes), hashlib.sha256(sums_bytes).hexdigest())
+    return info
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -131,8 +132,11 @@ class ReleaseGateTests(unittest.TestCase):
     def test_publish_uses_draft_then_uploads_then_publishes_and_verifies_sizes(self):
         with tempfile.TemporaryDirectory() as raw:
             adir = pathlib.Path(raw)
-            sizes = build_valid_assets(adir, self.rc_ver)
-            remote_assets = [{"name": n, "state": "uploaded", "size": sz} for n, sz in sizes.items()]
+            asset_info = build_valid_assets(adir, self.rc_ver)
+            remote_assets = [
+                {"name": n, "state": "uploaded", "size": sz, "digest": f"sha256:{sha}"}
+                for n, (sz, sha) in asset_info.items()
+            ]
             with mock.patch.dict(os.environ, {
                 "GITHUB_REPOSITORY": "yqm-307/bbtools-infra",
                 "GITHUB_TOKEN": "tok",
@@ -166,33 +170,34 @@ class ReleaseGateTests(unittest.TestCase):
     def test_publish_aborts_before_patch_when_upload_or_digest_fails(self):
         with tempfile.TemporaryDirectory() as raw:
             adir = pathlib.Path(raw)
-            sizes = build_valid_assets(adir, self.rc_ver)
-            # 1) 远端回读 digest 不匹配时必须失败且绝不调用 PATCH 公开 Release
-            bad_digest_assets = [
-                {"name": n, "state": "uploaded", "size": sz, "digest": "sha256:" + "0" * 64}
-                for n, sz in sizes.items()
-            ]
-            with mock.patch.dict(os.environ, {
-                "GITHUB_REPOSITORY": "yqm-307/bbtools-infra",
-                "GITHUB_TOKEN": "tok",
-                "GITHUB_RUN_ID": "999",
-            }, clear=False):
-                os.environ.pop("RELEASE_TAG_SSH_KEY", None)
-                with mock.patch.object(release_gate, "validate_candidate"), \
-                     mock.patch.object(release_gate, "api") as m_api, \
-                     mock.patch.object(release_gate, "upload_asset"):
-                    m_api.side_effect = [
-                        {"ref": f"refs/tags/{self.rc_ver}"},
-                        {"id": 42, "upload_url": "https://uploads.github.com/repos/x/y/releases/42/assets{?name}"},
-                        {"id": 42, "draft": True, "assets": bad_digest_assets},
-                    ]
-                    with self.assertRaises(SystemExit):
-                        release_gate.publish(
-                            "rc", self.rc_ver, self.SHA, None,
-                            repo_root=str(REPO_ROOT), assets_dir=str(adir),
-                        )
-                    methods = [c.kwargs.get("method", "GET") for c in m_api.call_args_list]
-                    self.assertNotIn("PATCH", methods)
+            asset_info = build_valid_assets(adir, self.rc_ver)
+            # 1) 远端回读 digest 不匹配或缺失（None）时必须失败且绝不调用 PATCH 公开 Release
+            for bad_digest in ("sha256:" + "0" * 64, None):
+                bad_digest_assets = [
+                    {"name": n, "state": "uploaded", "size": sz, "digest": bad_digest}
+                    for n, (sz, _) in asset_info.items()
+                ]
+                with mock.patch.dict(os.environ, {
+                    "GITHUB_REPOSITORY": "yqm-307/bbtools-infra",
+                    "GITHUB_TOKEN": "tok",
+                    "GITHUB_RUN_ID": "999",
+                }, clear=False):
+                    os.environ.pop("RELEASE_TAG_SSH_KEY", None)
+                    with mock.patch.object(release_gate, "validate_candidate"), \
+                         mock.patch.object(release_gate, "api") as m_api, \
+                         mock.patch.object(release_gate, "upload_asset"):
+                        m_api.side_effect = [
+                            {"ref": f"refs/tags/{self.rc_ver}"},
+                            {"id": 42, "upload_url": "https://uploads.github.com/repos/x/y/releases/42/assets{?name}"},
+                            {"id": 42, "draft": True, "assets": bad_digest_assets},
+                        ]
+                        with self.assertRaises(SystemExit):
+                            release_gate.publish(
+                                "rc", self.rc_ver, self.SHA, None,
+                                repo_root=str(REPO_ROOT), assets_dir=str(adir),
+                            )
+                        methods = [c.kwargs.get("method", "GET") for c in m_api.call_args_list]
+                        self.assertNotIn("PATCH", methods)
 
             # 2) 上传中途失败时绝不调用 PATCH 公开 Release
             with mock.patch.dict(os.environ, {
