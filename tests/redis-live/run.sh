@@ -6,6 +6,29 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="$DIR/compose.yml"
 command -v docker >/dev/null 2>&1 || { echo 'FAIL: docker 不可用' >&2; exit 1; }
 docker compose version >/dev/null 2>&1 || { echo 'FAIL: compose 不可用' >&2; exit 1; }
+command -v redis-server >/dev/null 2>&1 || { echo 'FAIL: 宿主机 redis-server 不可用（sentinel/tls_live 夹具需要）' >&2; exit 1; }
+command -v redis-cli >/dev/null 2>&1 || { echo 'FAIL: 宿主机 redis-cli 不可用（sentinel/tls_live 夹具需要）' >&2; exit 1; }
+
+# Sentinel/TLS 夹具在 ${TMPDIR:-$CMAKE_CURRENT_BINARY_DIR} 下创建私有 Unix socket
+# （最长后缀 /bbt-sentinel.XXXXXX/sentinel/redis.sock 为 40 字节）；Linux AF_UNIX
+# 路径上限为 107 字节，长 BUILD_DIR 回退会导致 path too long。优先沿用足够短且可写
+# 的 TMPDIR / RUNNER_TEMP，否则回退 /tmp，保持夹具各自 mktemp 独占与 trap 清理。
+_select_short_tmpdir() {
+    local LC_ALL=C
+    local cand
+    for cand in "${TMPDIR:-}" "${RUNNER_TEMP:-}" "/tmp"; do
+        [ -n "$cand" ] || continue
+        cand="${cand%/}"
+        [ -n "$cand" ] && [ -d "$cand" ] && [ -w "$cand" ] || continue
+        if [ "${#cand}" -le 60 ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+TMPDIR="$(_select_short_tmpdir)" || { echo 'FAIL: 无可用的短 TMPDIR（<=60 字节，AF_UNIX socket 需要）' >&2; exit 1; }
+export TMPDIR
 PROJECT="bbt-redis-net-$$-$(date +%s)"
 export PROJECT
 cleanup() {

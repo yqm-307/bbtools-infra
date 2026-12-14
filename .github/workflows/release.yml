@@ -121,11 +121,25 @@ jobs:
       - name: "文档链接与命名门禁"
         run: python3 -I "$REPO_DIR/third-party/bbtools-pub/tools/check-docs/check-bbtools-docs.py" --root "$REPO_DIR"
 
-      - name: "安装 graphviz、固定版 Doxygen 与主题并验证零告警 + API 基线"
+      - name: "安装构建/文档/Redis live 工具、固定版 Doxygen 并验证零告警 + API 基线"
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends graphviz ccache
+          sudo apt-get install -y --no-install-recommends graphviz ccache redis-server redis-tools
+          redis_state="$(systemctl show -p ActiveState --value redis-server)"
+          if [ "$redis_state" = "active" ] || [ "$redis_state" = "activating" ] || [ "$redis_state" = "reloading" ]; then
+            sudo systemctl stop redis-server
+            redis_state="$(systemctl show -p ActiveState --value redis-server)"
+          fi
+          if [ "$redis_state" != "inactive" ] && [ "$redis_state" != "failed" ]; then
+            echo "FAIL: redis-server systemd 状态异常: ActiveState=$redis_state" >&2
+            systemctl status --no-pager redis-server || true
+            exit 1
+          fi
+          command -v redis-server >/dev/null
+          command -v redis-cli >/dev/null
+          redis-server --version
+          redis-cli --version
           url="https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/doxygen.tar.gz" "$url"
           echo "${DOXYGEN_SHA256}  $RUNNER_TEMP/doxygen.tar.gz" | sha256sum -c -
