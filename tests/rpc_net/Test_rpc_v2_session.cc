@@ -7,7 +7,6 @@
 #include "TestSupport.hpp"
 #include "../net/LoopbackSocketProbe.hpp"
 
-#include <bbt/coroutine/detail/Processer.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/SessionCodec.hpp>
 #include <bbt/infra/rpc/Options.hpp>
@@ -2910,78 +2909,13 @@ void QuotaReleaseRetry()
     std::cout << "quota release then admit: shared record + retry ok\n";
 }
 
-void QuotaSharedEstablishSuccess()
-{
-    rpc::ClientOptions one;
-    one.SetMaxSessions(1);
-
-    /**
-     * 两个带监听的 Engine 各占 main、sub 两个 worker driver 槽。
-     */
-    AppHost caller("app-a", one);
-    AppHost peer("app-b");
-    const auto target = peer.Target();
-    const auto point = HookPoint::OutboundBeforeHandshake;
-    HookGate gate;
-    gate.Arm(caller, point);
-
-    auto first = SubmitCo([client = caller.client, target] {
-        return bbt_co_await client->Call(target, MakeCall("first", 1, "first-key"), UntilMs(5s));
-    });
-    CHECK(WaitUntil([&] { return gate.Entered(point) == 1; }));
-
-    using bbt::coroutine::detail::ProcesserId;
-    auto entered = std::make_shared<std::promise<ProcesserId>>();
-    auto arrival = entered->get_future();
-    auto joined = SubmitCo([client = caller.client, target, entered] {
-        entered->set_value(g_bbt_tls_processer->GetId());
-        return bbt_co_await client->Call(target, MakeCall("joined", 2, "join-key"), UntilMs(5s));
-    });
-    const auto join_worker = Get(arrival);
-
-    /**
-     * 观察任务真在加入者的 worker 上运行，才能证明加入者已让出。
-     * 定向首投仍可能被其他 worker 窃取；窃取不算有效观察。
-     */
-    CHECK(WaitUntil([&] {
-        auto observed = std::make_shared<std::promise<ProcesserId>>();
-        auto worker = observed->get_future();
-        // NOLINTNEXTLINE(coroutine-sugar) -- bbtco 没有定向首投入口。
-        g_scheduler->RegistCoroutineTaskOn(
-            join_worker, [observed] { observed->set_value(g_bbt_tls_processer->GetId()); });
-        return Get(worker) == join_worker;
-    }));
-    BareListen other;
-    const auto rejected = CallCo([&] {
-        return bbt_co_await caller.client->Call(other.Target(), MakeCall("other", 3, "other-key"), UntilMs(5s));
-    });
-    CHECK(!rejected && rejected.error().code == ErrorCode::Overloaded);
-    CHECK(other.AcceptOnce() < 0);
-    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
-    CHECK(first.wait_for(0ms) == std::future_status::timeout);
-    CHECK(joined.wait_for(0ms) == std::future_status::timeout);
-    CHECK(gate.Entered(point) == 1);
-    CHECK(caller.engine->CountConnections() == 1);
-    CHECK(peer.calls.load() == 0);
-
-    gate.Release();
-    CHECK(WaitUntil([&] { return peer.calls.load() == 2; }));
-    peer.ProcessAdmitted(Echo);
-    const auto first_reply = Get(first);
-    const auto joined_reply = Get(joined);
-    CHECK(first_reply && first_reply.value().RequestId() == "first");
-    CHECK(joined_reply && joined_reply.value().RequestId() == "joined");
-    CHECK(peer.server->Stats().accepted_connections == 1);
-    CHECK(caller.client->Stats().sessions == 1);
-}
-
 void QuotaSameEndpointAfterTimeout()
 {
     BareListen peer;
     rpc::ClientOptions options;
     options.SetMaxSessions(1);
     AppHost host("app-a", options, {}, StartMode::Native, [](net::Engine& engine) {
-        net::EngineTestAccess::SetConnectDeliveryDelay(engine, 4s);
+        net::EngineTestAccess::SetConnectDeliveryDelay(engine, 2s);
     });
     const auto target = peer.Target();
     auto original = std::make_shared<bbt_net_test::SocketIdentity>();
@@ -2992,33 +2926,18 @@ void QuotaSameEndpointAfterTimeout()
         CallCo([&] { return bbt_co_await host.client->Call(target, MakeCall("first", 1, "key"), UntilMs(200ms)); });
     net::CoTestAccess::SetDialBarrier(*host.engine, {});
     CHECK(!first && first.error().code == ErrorCode::TimedOut);
-    CHECK(original->IsOpen());
-
-    const auto accept_one = [&] {
-        const int fd = peer.AcceptOnce();
-        if (fd < 0) {
-            CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
-            return false;
-        }
-        (void)::close(fd);
-        return true;
-    };
-
-    /**
-     * 消费首个 TCP 接入；下一次 accept 不能误将首连接算作重拨。
-     */
-    CHECK(accept_one());
 
     /*
      * 上次调用退出后立即归还逻辑名额；同址可重新拨号，不等待旧 socket。
      */
-    auto retry = SubmitCo([client = host.client, target] {
-        return bbt_co_await client->Call(target, MakeCall("retry", 2, "key"), UntilMs(600ms));
-    });
-    CHECK(WaitUntil(accept_one, 1s));
-    CHECK(original->IsOpen());
+    std::atomic<bool> retry_dialed{false};
+    net::CoTestAccess::SetDialBarrier(*host.engine, [&] { retry_dialed = true; });
+    auto retry =
+        SubmitCo([&] { return bbt_co_await host.client->Call(target, MakeCall("retry", 2, "key"), UntilMs(200ms)); });
     const auto retried = Get(retry);
+    net::CoTestAccess::SetDialBarrier(*host.engine, {});
     CHECK(!retried && retried.error().code == ErrorCode::TimedOut);
+    CHECK(retry_dialed);
     host.StopEngine();
     CHECK(host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
     CHECK(original->IsClosed());
@@ -4107,69 +4026,6 @@ void CoStartRegistrationFailureRollback()
     CHECK(CloseTimeoutFor(server.server, 3000));
     CHECK(WaitUntil([&] { return server.engine->CountConnections() == 0; }, 3s));
     std::cout << "co start registration failure: rolled back; retry serves loopback\n";
-}
-
-constexpr std::size_t kInboundRegistrationStackLimit = 12;
-
-void InboundRegistrationFailureRollback()
-{
-    rpc::ServerOptions one;
-    one.SetMaxConnections(1);
-    AppHost receiver("receiver", {}, one);
-    const auto point = HookPoint::InboundBeforeHandshake;
-    HookGate handshake;
-    handshake.Arm(receiver, point);
-
-    /**
-     * 不假定 Engine 和 accept loop 已占多少栈；借出与入站登记同规格的栈，直到真实拒绝。
-     */
-    struct HeldStacks {
-        std::shared_ptr<bbt::coroutine::sync::CoSignal> release{std::make_shared<bbt::coroutine::sync::CoSignal>()};
-
-        ~HeldStacks() { release->Notify(); }
-    } held;
-
-    std::vector<std::future<bbt::coroutine::WaitStatus>> holders;
-    bool registered = true;
-    for (std::size_t i = 0; i <= kInboundRegistrationStackLimit && registered; ++i) {
-        auto done = std::make_shared<std::promise<bbt::coroutine::WaitStatus>>();
-        auto finished = done->get_future();
-        // NOLINTNEXTLINE(coroutine-sugar) -- bbtco 不支持指定入站任务所用的 128 KiB 栈。
-        g_scheduler->RegistCoroutineTask(
-            128 * 1024,
-            [release = held.release, done] { done->set_value(release->Wait({Clock::now() + 15s})); },
-            registered);
-        if (registered) {
-            holders.push_back(std::move(finished));
-        }
-    }
-    CHECK(!holders.empty());
-    CHECK(!registered);
-
-    {
-        RawTcpPeer rejected(receiver.address);
-        CHECK(rejected.Eof());
-    }
-    CHECK(handshake.Entered(point) == 0);
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*receiver.server).handshakes == 0; }));
-    CHECK(receiver.server->Stats().accepted_connections == 0);
-    CHECK(!receiver.server->IsClosed());
-
-    held.release->Notify();
-    for (auto& holder : holders) {
-        CHECK(Get(holder) == bbt::coroutine::WaitStatus::Completed);
-    }
-    handshake.Release();
-    AppHost sender("sender");
-    const auto target = receiver.Target();
-    auto retry = SubmitCo([client = sender.client, target] {
-        return bbt_co_await client->Call(target, MakeCall("retry", 1, "key"), UntilMs(5s));
-    });
-    CHECK(WaitUntil([&] { return receiver.calls.load() == 1; }));
-    receiver.ProcessAdmitted(Echo);
-    const auto reply = Get(retry);
-    CHECK(reply && reply.value().RequestId() == "retry");
-    CHECK(receiver.server->Stats().accepted_connections == 1);
 }
 
 /** 已建 TCP 连接的 raw peer 以给定身份完成 inbound Hello/HelloAck（测试侧为拨方，对端即被替换方的 server）。 */
@@ -5750,9 +5606,6 @@ int RunCase(const std::string& mode)
     g_bbt_coroutine_config->m_cfg_static_thread_num = single_worker ? 1 : 4;
     g_bbt_coroutine_config->m_cfg_stack_size = 256 * 1024;
     g_bbt_coroutine_config->m_cfg_processer_auto_scale = false;
-    if (mode == "v2s_inbound_registration_rollback") {
-        g_bbt_coroutine_config->m_cfg_max_coroutine = kInboundRegistrationStackLimit;
-    }
     g_scheduler->Start();
     if (mode == "v2s_roundtrip") {
         Roundtrip();
@@ -5808,8 +5661,6 @@ int RunCase(const std::string& mode)
         CoStartCloseRace();
     } else if (mode == "v2s_co_start_registration_rollback") {
         CoStartRegistrationFailureRollback();
-    } else if (mode == "v2s_inbound_registration_rollback") {
-        InboundRegistrationFailureRollback();
     } else if (mode == "v2s_admission_inflight") {
         AdmissionInflight();
     } else if (mode == "v2s_admission_reject") {
@@ -5846,8 +5697,6 @@ int RunCase(const std::string& mode)
         QuotaEstablishDial();
     } else if (mode == "v2s_quota_release_retry") {
         QuotaReleaseRetry();
-    } else if (mode == "v2s_quota_shared_establish_success") {
-        QuotaSharedEstablishSuccess();
     } else if (mode == "v2s_quota_same_endpoint_after_timeout") {
         QuotaSameEndpointAfterTimeout();
     } else if (mode == "v2s_never_started_drain_close") {

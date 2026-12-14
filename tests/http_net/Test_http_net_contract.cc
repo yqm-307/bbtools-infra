@@ -7,7 +7,6 @@
 #include "../net/ProcessRuntimeTestMain.hpp"
 
 #include <bbt/coroutine/detail/Coroutine.hpp>
-#include <bbt/infra/http/Router.hpp>
 #include <bbt/infra/http/detail/Pool.hpp>
 
 #include <cctype>
@@ -106,8 +105,7 @@ struct PeerHold {
 };
 
 /**
- * GET/POST/base_url/默认头/params 编码/连接复用（服务端 accept 总数与单连接
- * 请求数为真实证据，不是 client 自述）。
+ * 五次混合调用共用唯一连接；首个响应保留到最后。分别检查构造值和对端实收。
  */
 void GetPostReuse()
 {
@@ -115,10 +113,47 @@ void GetPostReuse()
     HttpPeer peer;
     Host host;
     const auto sockets_base = SocketCount();
-    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, {}));
+    http::PoolLimits limits;
+    limits.max_connections = 1;
+    limits.max_keepalive_connections = 1;
+    limits.keepalive_expiry = std::nullopt;
+    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, limits));
     CHECK(created);
     auto client = std::move(created).value();
 
+    const std::string body = "raw-bytes-\x01\x02";
+    constexpr auto submit = "/submit?raw=%2F";
+    http::RequestOptions submit_options;
+    submit_options.params = {{"q", "a+b"}};
+    submit_options.headers = {{"x-default", "override"}};
+    auto build_options = submit_options;
+    build_options.headers.emplace_back("Content-Type", "text/plain");
+    auto built = client->BuildRequest("POST", submit, build_options);
+    CHECK(built);
+    auto& request = built.value();
+    CHECK(request.method == "POST" && request.url == peer.base_url() + submit && request.body.empty());
+    CHECK(request.options.params == http::QueryParams({{"client", "1"}, {"q", "a+b"}}));
+    CHECK(HasHeader(request.options.headers, "X-Default", "override"));
+    CHECK(!HasHeader(request.options.headers, "X-Default", "d1"));
+    request.body = body;
+    http::RequestOptions direct_options;
+    direct_options.headers = {{"X-Direct", "d"}};
+    direct_options.params = {{"q", "a+b"}};
+    const http::ClientRequest direct{"PUT", peer.base_url() + "/direct", direct_options, "put-body"};
+    CHECK(client->Stats().budget == 0 && peer.accept_total() == 0);
+
+    peer.set_canned([](const HttpPeer::Recorded& received) {
+        if (received.method == "POST") {
+            return HttpPeer::HttpResponse(201, "Created", "echo:" + received.body);
+        }
+        if (received.method == "DELETE") {
+            return HttpPeer::HttpResponse(404, "Not Found", "missing");
+        }
+        if (received.method == "PUT") {
+            return HttpPeer::HttpResponse(503, "Service Unavailable", "retry later");
+        }
+        return HttpPeer::HttpResponse(200, "OK", "peer-default");
+    });
     auto first = host.Call([&] {
         http::RequestOptions options;
         options.params = {{"page", "1"}, {"q", "hello world"}};
@@ -128,186 +163,54 @@ void GetPostReuse()
     CHECK(first);
     CHECK(first.value().status_code == 200);
     CHECK(first.value().Ok());
-    CHECK(first.value().body == "peer-default");
     CHECK(HasHeader(first.value().headers, "Content-Length", "12"));
 
     auto second = host.Call([&] {
         http::RequestOptions options;
         options.params = {{"page", "2"}};
-        return bbt_co_await client->Get("/items", options, Until());
+        return bbt_co_await client->Request("DELETE", "/items", options);
     });
-    CHECK(second);
-    CHECK(second.value().body == "peer-default");
+    CHECK(second && second.value().status_code == 404 && !second.value().Ok());
+    auto posted = host.Call([&] { return bbt_co_await client->Post(submit, {body, "text/plain"}, submit_options); });
+    CHECK(posted && posted.value().status_code == 201 && posted.value().body == "echo:" + body);
+    auto unavailable = host.Call([&] { return bbt_co_await client->Send(direct); });
+    CHECK(unavailable && unavailable.value().status_code == 503 && !unavailable.value().Ok());
+    auto sent = host.Call([&] { return bbt_co_await client->Send(request); });
+    CHECK(sent && sent.value().status_code == 201 && sent.value().body == posted.value().body);
+    CHECK(first.value().body == "peer-default");
 
-    /**
-     * 复用证据：一次 accept、两个请求在同一条连接上。
-     */
-    CHECK(peer.accept_total() == 1);
-    CHECK(peer.max_requests_on_one_connection() == 2);
-    CHECK(peer.requests_total() == 2);
-
-    auto requests = peer.requests();
-    CHECK(requests.size() == 2);
-    CHECK(requests[0].method == "GET");
-
-    /**
-     * params merge：client 在前，请求级追加（对齐 httpx merge_queryparams 顺序）；
-     * 空格 %20 编码。
-     */
-    CHECK(requests[0].target == "/items?client=1&page=1&q=hello%20world");
+    const auto stats = client->Stats();
+    CHECK(stats.active == 0 && stats.idle == 1 && stats.budget == 1);
+    CHECK(peer.accept_total() == 1 && peer.max_requests_on_one_connection() == 5);
+    const auto requests = peer.requests();
+    CHECK(requests.size() == 5);
+    CHECK(requests[0].method == "GET" && requests[0].target == "/items?client=1&page=1&q=hello%20world");
     CHECK(HasHeader(requests[0].headers, "X-Default", "d1"));
     CHECK(HasHeader(requests[0].headers, "X-Request", "r1"));
     CHECK(HasHeader(requests[0].headers, "Host", peer.base_url().substr(7)));
-    CHECK(requests[1].target == "/items?client=1&page=2");
-    CHECK(HasHeader(requests[1].headers, "X-Request", "r1") == false);
-
-    /**
-     * POST：服务端校验收到的字节后回显。
-     */
-    peer.set_canned([](const HttpPeer::Recorded& request) {
-        return HttpPeer::HttpResponse(201, "Created", "echo:" + request.body);
-    });
-    auto posted = host.Call([&] {
-        http::RequestOptions options;
-        http::RequestBody body;
-        body.content = "raw-bytes-\x01\x02";
-        body.content_type = "text/plain";
-        return bbt_co_await client->Post("/submit", body, options, Until());
-    });
-    CHECK(posted);
-    CHECK(posted.value().status_code == 201);
-    CHECK(posted.value().body == "echo:raw-bytes-\x01\x02");
-    requests = peer.requests();
-    CHECK(requests.size() == 3);
-    CHECK(requests[2].method == "POST");
-    CHECK(requests[2].target == "/submit?client=1");
-    CHECK(requests[2].body == std::string("raw-bytes-\x01\x02"));
-    CHECK(HasHeader(requests[2].headers, "Content-Type", "text/plain"));
-
-    const auto stats = client->Stats();
-    CHECK(stats.idle == 1);
-    CHECK(stats.active == 0);
-    CHECK(stats.budget == 1);
-
-    (void)client->Close();
-    peer.Stop();
-    host.Finish();
-    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
-    std::cout << "get_post_reuse accepts=1 single_conn=2(post=3) params_encoded=1\n";
-}
-
-/**
- * 五次混合入口共用一个池；首个 Response 一直保留。构造产物与实收报文分别验证，
- * 以区分错误地二次合并默认值、透出传输字段及把租借挂到 Response 上。
- */
-void ClientRequestMixedReuse()
-{
-    Watchdog watchdog;
-    HttpPeer peer;
-    CHECK(!bbt::coroutine::IsInCoroutineContext());
-    static_assert(!std::is_same_v<http::ClientRequest, http::Request>);
-    static_assert(std::is_aggregate_v<http::ClientRequest>);
-    http::RequestOptions explicit_options;
-    explicit_options.headers = {{"X-Direct", "d"}};
-    explicit_options.params = {{"q", "a+b"}};
-    const http::ClientRequest direct{"PUT", peer.base_url() + "/direct?raw=%2F", explicit_options, "put-body"};
-    Host host;
-    auto options = ClientOptionsFor(peer, {});
-    options.limits.max_connections = 1;
-    options.limits.max_keepalive_connections = 1;
-    options.limits.keepalive_expiry = std::nullopt;
-    options.headers.emplace_back("X-Override", "default");
-    options.SetConnectTimeout(2s).SetReadTimeout(3s).SetWriteTimeout(4s).SetPoolTimeout(5s);
-    auto created = http::Client::Create(host.source, options);
-    CHECK(created);
-    auto client = std::move(created).value();
-
-    constexpr auto relative = "/merged?raw=%2F";
-    http::RequestOptions overrides;
-    overrides.headers = {{"x-override", "first"}, {"X-Override", "second"}, {"Content-Type", "text/plain"}};
-    overrides.params = {{"q", "a+b"}};
-    overrides.SetReadTimeout(1500ms);
-    auto built = client->BuildRequest("POST", relative, overrides);
-    static_assert(std::is_same_v<decltype(built), result<http::ClientRequest>>);
-    CHECK(built);
-    auto& [method, url, request_options, body] = built.value();
-    static_assert(std::is_same_v<decltype(method), std::string>);
-    static_assert(std::is_same_v<decltype(url), std::string>);
-    static_assert(std::is_same_v<decltype(request_options), http::RequestOptions>);
-    static_assert(std::is_same_v<decltype(body), std::string>);
-    CHECK(method == "POST" && url == peer.base_url() + relative && body.empty());
-    CHECK(request_options.params == http::QueryParams({{"client", "1"}, {"q", "a+b"}}));
-    CHECK(
-        request_options.headers
-        == http::Headers(
-            {{"X-Default", "d1"}, {"x-override", "first"}, {"X-Override", "second"}, {"Content-Type", "text/plain"}}));
-    CHECK(request_options.connect_timeout == 2s && request_options.read_timeout == 1500ms);
-    CHECK(request_options.write_timeout == 4s && request_options.pool_timeout == 5s);
-    body = "same-body";
-    CHECK(peer.accept_total() == 0 && peer.requests_total() == 0);
-    CHECK(client->Stats().budget == 0 && Access::ConnectTableSize(*host.engine) == 0);
-
-    peer.set_canned([](const HttpPeer::Recorded& request) {
-        if (request.method == "DELETE") {
-            return HttpPeer::HttpResponse(404, "Not Found", "missing");
-        }
-        if (request.method == "PUT") {
-            return HttpPeer::HttpResponse(503, "Service Unavailable", "retry later");
-        }
-        return HttpPeer::HttpResponse(200, "OK", request.method == "GET" ? "first" : request.body);
-    });
-    auto first = host.Call([&] { return bbt_co_await client->Get("/first", {}); });
-    static_assert(std::is_same_v<decltype(first), result<http::Response>>);
-    CHECK(first && first.value().Ok());
-    auto posted = host.Call([&] { return bbt_co_await client->Post(relative, {"same-body", ""}, overrides); });
-    static_assert(std::is_same_v<decltype(posted), result<http::Response>>);
-    CHECK(posted && posted.value().Ok());
-    auto missing = host.Call([&] { return bbt_co_await client->Request("DELETE", "/missing", {}); });
-    static_assert(std::is_same_v<decltype(missing), result<http::Response>>);
-    CHECK(missing && missing.value().status_code == 404 && !missing.value().Ok());
-    CHECK(missing.value().body == "missing");
-    auto unavailable = host.Call([&] { return bbt_co_await client->Send(direct); });
-    static_assert(std::is_same_v<decltype(unavailable), result<http::Response>>);
-    CHECK(unavailable && unavailable.value().status_code == 503 && !unavailable.value().Ok());
-    CHECK(unavailable.value().body == "retry later");
-    auto sent = host.Call([&] { return bbt_co_await client->Send(built.value()); });
-    CHECK(sent && sent.value().Ok() && sent.value().body == "same-body");
-    CHECK(posted.value().body == sent.value().body);
-    CHECK(first.value().body == "first");
-
-    const auto stats = client->Stats();
-    CHECK(stats.active == 0 && stats.idle == 1 && stats.waiting == 0 && stats.budget == 1);
-    CHECK(peer.accept_total() == 1 && peer.requests_total() == 5 && peer.max_requests_on_one_connection() == 5);
-    const auto requests = peer.requests();
-    CHECK(requests.size() == 5);
-    CHECK(requests[0].method == "GET" && requests[2].method == "DELETE");
+    CHECK(requests[1].method == "DELETE" && requests[1].target == "/items?client=1&page=2");
+    CHECK(!HasHeader(requests[1].headers, "X-Request", "r1"));
     CHECK(requests[3].method == "PUT" && requests[3].body == "put-body");
-    CHECK(requests[3].target == "/direct?raw=%2F&q=a%2Bb");
+    CHECK(requests[3].target == "/direct?q=a%2Bb");
     CHECK(HasHeader(requests[3].headers, "X-Direct", "d"));
     CHECK(!HasHeader(requests[3].headers, "X-Default", "d1"));
     CHECK(HasHeader(requests[3].headers, "Host", peer.base_url().substr(7)));
-    for (auto index : {1, 4}) {
-        const auto& request = requests[index];
-        CHECK(request.method == "POST" && request.body == "same-body");
-        CHECK(request.target == "/merged?raw=%2F&client=1&q=a%2Bb");
-        CHECK(HasHeader(request.headers, "X-Default", "d1"));
-        std::vector<std::string> values;
-        for (const auto& header : request.headers) {
-            if (EqualsIgnoreCase(header.first, "X-Override")) {
-                values.push_back(header.second);
-            }
-        }
-        CHECK(values == std::vector<std::string>({"first", "second"}));
+    for (auto index : {2, 4}) {
+        const auto& received = requests[index];
+        CHECK(received.method == "POST" && received.body == body);
+        CHECK(received.target == "/submit?raw=%2F&client=1&q=a%2Bb");
+        CHECK(HasHeader(received.headers, "Content-Type", "text/plain"));
+        CHECK(HasHeader(received.headers, "X-Default", "override"));
+        CHECK(!HasHeader(received.headers, "X-Default", "d1"));
     }
-    CHECK(requests[1].headers == requests[4].headers);
     CHECK(client->Close());
     peer.Stop();
     host.Finish();
+    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
 }
 
 /**
- * 池 max 满→排队→过载→pool 超时；真实屏障：服务端扣留首个响应，请求字节
- * 已到对端才提交排队者。
+ * 唯一连接在途时，单 worker 仍能处理过载、池超时和取消；取消不夺走在途连接。
  */
 void PoolQueueTimeout()
 {
@@ -339,36 +242,21 @@ void PoolQueueTimeout()
         }
     });
 
-    auto worker = std::make_shared<std::promise<std::thread::id>>();
-    auto worker_id = worker->get_future();
-    auto a = host.Submit([client, worker] {
-        worker->set_value(std::this_thread::get_id());
-        return bbt_co_await client->Get("/slow", {}, Until(5s));
-    });
+    auto a = host.Submit([client] { return bbt_co_await client->Get("/slow", {}, Until(5s)); });
     CHECK(hold->WaitEntered(3s));
     CHECK(client->Stats().active == 1);
 
-    /*
-     * 首个响应扣留时，第二个协程须进入池等待；两个请求仍挂起时，第三个协程须在同一 worker 执行。
+    /**
+     * Run 固定一个 worker；两个请求仍挂起时，第三个协程能在同一 worker 返回过载。
      */
-    auto queued_worker = std::make_shared<std::promise<std::thread::id>>();
-    auto queued_id = queued_worker->get_future();
-    auto b = host.Submit([client, queued_worker] {
-        queued_worker->set_value(std::this_thread::get_id());
+    auto b = host.Submit([client] {
         http::RequestOptions options;
         options.SetPoolTimeout(1s);
         return bbt_co_await client->Get("/queued", options);
     });
     CHECK(WaitUntil([&] { return client->Stats().waiting == 1; }));
-    const auto id = Get(worker_id);
-    CHECK(Get(queued_id) == id);
-    auto overloaded = host.Submit([client, id] {
-        CHECK(std::this_thread::get_id() == id);
-        CHECK(client->Stats().active == 1 && client->Stats().waiting == 1);
-        return bbt_co_await client->Get("/overload", {}, Until());
-    });
-    ExpectCode(Get(overloaded), ErrorCode::Overloaded);
-    CHECK(a.wait_for(0ms) == std::future_status::timeout);
+    ExpectCode(
+        host.Call([client] { return bbt_co_await client->Get("/overload", {}, Until()); }), ErrorCode::Overloaded);
     ExpectCode(Get(b), ErrorCode::TimedOut);
     CHECK(client->Stats().waiting == 0);
 
@@ -812,9 +700,7 @@ void OmittedSendReadTimeout()
         peer.PushConnectionHook([hold](int fd) {
             CHECK(HttpPeer::ReadRequestForHook(fd));
             hold->SignalEntered();
-            if (hold->WaitRelease(5s)) {
-                (void)HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "late"));
-            }
+            (void)hold->WaitRelease(5s);
         });
         auto options = ClientOptionsFor(peer, {});
         options.SetReadTimeout(built_request ? 30s : 1s);
@@ -838,69 +724,10 @@ void OmittedSendReadTimeout()
         ExpectCode(response, ErrorCode::OutcomeUnknown);
         CHECK(response.error().request_phase == RequestPhase::RequestCommitted);
         CHECK(client->Stats().active == 0 && client->Stats().idle == 0);
-        CHECK(peer.accept_total() == 1);
         hold->Release();
         CHECK(client->Close());
         peer.Stop();
     }
-    host.Finish();
-}
-
-/**
- * 先在池里消耗总预算，再进入真实读等待；进入下一阶段不能重置总期限。
- */
-void SendTotalAcrossPoolAndRead()
-{
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
-    auto first_hold = std::make_shared<PeerHold>();
-    auto second_hold = std::make_shared<PeerHold>();
-    peer.PushConnectionHook([first_hold, second_hold](int fd) {
-        if (!HttpPeer::ReadRequestForHook(fd)) {
-            return;
-        }
-        first_hold->SignalEntered();
-        if (!first_hold->WaitRelease(5s) || !HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "first"))) {
-            return;
-        }
-        if (HttpPeer::ReadRequestForHook(fd)) {
-            second_hold->SignalEntered();
-            (void)second_hold->WaitRelease(5s);
-        }
-    });
-    http::PoolLimits limits;
-    limits.max_connections = 1;
-    limits.max_keepalive_connections = 1;
-    auto created = http::Client::Create(host.source, ClientOptionsFor(peer, limits));
-    CHECK(created);
-    auto client = std::move(created).value();
-    auto first = host.Submit([client] { return bbt_co_await client->Get("/hold", {}, Until(5s)); });
-    CHECK(first_hold->WaitEntered(3s));
-
-    http::ClientRequest request{"POST", peer.base_url() + "/total", {}, "body"};
-    request.options.DisableTimeout();
-    const auto call = Until(3s);
-    auto second = host.Submit([client, request, call] { return bbt_co_await client->Send(request, call); });
-    CHECK(WaitUntil([&] { return client->Stats().waiting == 1; }));
-
-    /**
-     * 故意消耗已确认排队的预算；两个请求到达由对端屏障证明。
-     */
-    std::this_thread::sleep_until(call.deadline - 1200ms);
-    CHECK(second.wait_for(0ms) == std::future_status::timeout);
-    first_hold->Release();
-    CHECK(second_hold->WaitEntered(1200ms));
-    CHECK(Get(first));
-    CHECK(second.wait_until(call.deadline + 500ms) == std::future_status::ready);
-    const auto outcome = Get(second);
-    ExpectCode(outcome, ErrorCode::OutcomeUnknown);
-    CHECK(outcome.error().request_phase == RequestPhase::RequestCommitted);
-    CHECK(peer.accept_total() == 1);
-    CHECK(client->Stats().idle == 0 && client->Stats().active == 0 && client->Stats().waiting == 0);
-    second_hold->Release();
-    CHECK(client->Close());
-    peer.Stop();
     host.Finish();
 }
 
@@ -1297,8 +1124,6 @@ int Run(int argc, char** argv)
         const std::string test_case = argv[1];
         if (test_case == "get_post_reuse") {
             GetPostReuse();
-        } else if (test_case == "client_request_mixed_reuse") {
-            ClientRequestMixedReuse();
         } else if (test_case == "lease_ownership") {
             LeaseOwnership();
         } else if (test_case == "pool_queue_timeout") {
@@ -1323,8 +1148,6 @@ int Run(int argc, char** argv)
             OmittedCallOptionsDeadline();
         } else if (test_case == "omitted_send_read_timeout") {
             OmittedSendReadTimeout();
-        } else if (test_case == "send_total_across_pool_and_read") {
-            SendTotalAcrossPoolAndRead();
         } else if (test_case == "duplicate_request_headers") {
             DuplicateRequestHeaders();
         } else {

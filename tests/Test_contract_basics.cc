@@ -355,9 +355,6 @@ void TestInterfaces()
     FakeObject obj;
     CHECK(obj.GetObjectInfo().id == 1);
 
-    bbt::coroutine::ICoObject& base = obj;
-    CHECK(base.GetObjectInfo().kind == "fake");
-
     /**
      * 已删取消令牌不留兼容字段：调用选项/等待选项的尺寸就是 deadline
      * 的尺寸（多一个 token 成员即失败）。

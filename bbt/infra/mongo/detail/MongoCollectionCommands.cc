@@ -79,7 +79,7 @@ result<MongoOpOutcome> MongoCollImpl::SubmitCommand(
 {
     if (command.Bytes().size() > mongo::kMongoLimitsMaxInputDocBytes)
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::InvalidArgument, "mongo: command BSON exceeds limit"));
-    if (!Accepting())
+    if (IsClosed())
         return result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
     return Runtime()->Submit(Target(), kind, std::move(command), {}, call);
 }
@@ -131,7 +131,7 @@ bbt_co_async(result<mongo::WriteResult>) MongoCollImpl::BulkWrite(
             auto valid = ValidateBulk(models);
             if (!valid)
                 return result<mongo::WriteResult>::err(std::move(valid).error());
-            if (!self->Accepting())
+            if (self->IsClosed())
                 return result<mongo::WriteResult>::err(
                     MakeError(ErrorCode::Closed, "mongo collection handle is closed"));
             auto reply = self->Runtime()->SubmitBulkWrite(self->Target(), std::move(models), options, call);

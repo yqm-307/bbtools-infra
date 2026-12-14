@@ -51,6 +51,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1552,10 +1553,7 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
 {
     BOOST_REQUIRE(g_prepared.load());
 
-    /**
-     * 句柄 Close 只封该句柄：兄弟句柄与 owner 仍接纳新命令（沿用
-     * t_handle_close_scoped 的不变量），新入口同样服从。
-     */
+    /* 同一集合的两个句柄独立封口，在途命令仍由 driver 结算。 */
     auto db = NewOwner(MakeRtCfg(1, 4, 8000));
     auto rt = RuntimeOf(db);
     auto h1 = GetCollection(db, "bbt_ut", "dp_h1");
@@ -1569,12 +1567,11 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
      */
     mongo::FindOptions fo;
     fo.limit = 1;
-    auto inflight_result = std::make_shared<std::optional<result<std::vector<Document>>>>();
-    auto h1_done = std::make_shared<std::atomic_bool>(false);
+    auto completion = std::make_shared<std::promise<result<std::vector<Document>>>>();
+    auto inflight = completion->get_future();
     bool succ = false;
-    bbtco_noexcept(&succ) [c1, fo, inflight_result, h1_done]() {
-        inflight_result->emplace(bbt_co_await c1->FindAll(EmptyDoc(), fo, Opt(30000)));
-        h1_done->store(true);
+    bbtco_noexcept(&succ) [c1, fo, completion]() {
+        completion->set_value(bbt_co_await c1->FindAll(EmptyDoc(), fo, Opt(30000)));
     };
     BOOST_REQUIRE(succ);
     BOOST_REQUIRE(WaitUntil([&] { return rt->DriverCallsInFlightForTest() == 1; }, 10000));
@@ -1584,8 +1581,7 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
     BOOST_CHECK(c1->IsClosed());
     BOOST_CHECK(!c2->IsClosed());
     BOOST_CHECK(!db->IsClosed());
-    BOOST_CHECK(!h1_done->load());
-    BOOST_CHECK_EQUAL(rt->DriverCallsInFlightForTest(), 1);
+    BOOST_CHECK(inflight.wait_for(std::chrono::milliseconds{0}) == std::future_status::timeout);
 
     /**
      * 已关句柄的新命令（多文档入口）→ Closed，不接触 owner 队列。
@@ -1609,9 +1605,10 @@ BOOST_AUTO_TEST_CASE(t_dp_handle_close_scoped)
     BOOST_REQUIRE(!*sib);
     BOOST_CHECK(sib->error().code == ErrorCode::Unavailable);
 
-    BOOST_REQUIRE(WaitUntil([&] { return h1_done->load(); }, 30000));
-    BOOST_REQUIRE(inflight_result->has_value() && !inflight_result->value());
-    BOOST_CHECK(inflight_result->value().error().code == ErrorCode::Unavailable);
+    BOOST_REQUIRE(inflight.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+    const auto settled = inflight.get();
+    BOOST_REQUIRE(!settled);
+    BOOST_CHECK(settled.error().code == ErrorCode::Unavailable);
     (void)c2->Close();
     BOOST_REQUIRE(db->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_REQUIRE(db->IsClosed());

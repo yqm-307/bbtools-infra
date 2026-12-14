@@ -78,8 +78,6 @@ public:
 
     bool IsClosed() const noexcept override { return m_closed.load(); }
 
-    bool Accepting() const noexcept { return !IsClosed(); }
-
     const MongoTarget& Target() const { return m_target; }
 
     std::shared_ptr<MongoRuntime> Runtime() const { return m_client->m_runtime; }

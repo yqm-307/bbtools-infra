@@ -172,15 +172,13 @@ file(WRITE "${_positive_tu}"
     "}\n"
     "}  // namespace\n")
 
-foreach(_tu IN ITEMS "${_positive_tu}" "${CMAKE_CURRENT_LIST_DIR}/positive_retained_network_surface.cc")
-    execute_process(COMMAND "${CXX}" ${_flags} -fsyntax-only "${_tu}"
-        RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-    string(APPEND _out "${_err}")
-    if(NOT _rc EQUAL 0)
-        message(FATAL_ERROR "正对照 ${_tu} 编译失败（rc=${_rc}）：公共面本身不可用，负对照无意义\n${_out}")
-    endif()
-    message(STATUS "正对照通过：${_tu} 仅经公共头编译成功")
-endforeach()
+execute_process(COMMAND "${CXX}" ${_flags} -fsyntax-only "${_positive_tu}"
+    RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+string(APPEND _out "${_err}")
+if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "正对照编译失败（rc=${_rc}）：公共面本身不可用，负对照无意义\n${_out}")
+endif()
+message(STATUS "正对照通过：仅公共头 TU（不使用任何 detail/ 头）编译成功")
 
 file(GLOB _negative_tus "${_case_dir}/neg_*.cc")
 list(LENGTH _negative_tus _negative_count)

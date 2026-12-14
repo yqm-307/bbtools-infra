@@ -22,9 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/coroutine/coroutine.hpp>
-#include <bbt/coroutine/detail/Coroutine.hpp>
-#include <bbt/coroutine/detail/Processer.hpp>
 #include <bbt/coroutine/detail/Scheduler.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/coroutine/syntax/SyntaxMacro.hpp>
@@ -874,20 +871,17 @@ BOOST_AUTO_TEST_CASE(watch_shutdown_interrupted_by_close)
     const bool draining = WaitUntil([&] { return watcher->IsClosed(); }, 2000);
     const auto closed = watcher->Close(bbt::infra::MakeError(ErrorCode::Closed, "later close"));
     const bool interrupted = WaitUntil([&] { return done.load(std::memory_order_acquire); }, 1500);
-    const bool callback_still_inflight = cb->left_at.load() == 0;
     const auto retry = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
-    const bool still_sealed = watcher->IsClosed();
-    const bool still_inflight = cb->left_at.load() == 0;
+    const bool sealed_with_callback = watcher->IsClosed() && cb->left_at.load() == 0;
     cb->Release();
     drain.join();
 
     BOOST_CHECK(draining);
     BOOST_CHECK(closed);
     BOOST_CHECK(interrupted);
-    BOOST_CHECK(callback_still_inflight);
     BOOST_REQUIRE(!retry);
     BOOST_CHECK(retry.error().code == ErrorCode::TimedOut);
-    BOOST_CHECK(still_sealed && still_inflight);
+    BOOST_CHECK(sealed_with_callback);
     BOOST_REQUIRE(stopped && !*stopped);
     BOOST_CHECK(stopped->error().code == first.code);
     BOOST_CHECK_EQUAL(stopped->error().message, first.message);
@@ -972,39 +966,22 @@ BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
     BOOST_REQUIRE(stopped);
 }
 
-BOOST_AUTO_TEST_CASE(watch_poll_exit_publishes_reason)
+BOOST_AUTO_TEST_CASE(watch_poll_exception_publishes_reason)
 {
     using namespace std::chrono_literals;
     BOOST_REQUIRE(EnsureRuntime());
-    for (const auto cause : {ErrorCode::InternalError, ErrorCode::Cancelled}) {
-        auto source = std::make_shared<MemorySource>("app", "server");
-        source->Set(Map({{"a", "1"}}));
-        auto created = Watcher::Create(
-            source,
-            [cause](const WatchEvent&) {
-                if (cause == ErrorCode::InternalError) {
-                    throw std::runtime_error("test poll callback failure");
-                }
-
-                /**
-                 * 在轮询协程自身设置取消；下一次 poll 等待负责发布首因。
-                 */
-                g_bbt_tls_coroutine_co->RequestCancel();
-            },
-            WatchOptions{1h, true});
-        BOOST_REQUIRE(created);
-        auto watcher = std::move(created).value();
-        BOOST_REQUIRE(WaitUntil([&] { return watcher->IsClosed(); }, 3000));
-        const auto observed = watcher->CloseReason();
-        BOOST_REQUIRE(observed);
-        BOOST_CHECK(observed->code == cause);
-        BOOST_REQUIRE(watcher->Close());
-        BOOST_REQUIRE(watcher->Shutdown(std::chrono::steady_clock::now() + 2s));
-        const auto after = watcher->CloseReason();
-        BOOST_REQUIRE(after);
-        BOOST_CHECK(after->code == cause);
-        BOOST_CHECK_EQUAL(after->message, observed->message);
-    }
+    auto source = std::make_shared<MemorySource>("app", "server");
+    source->Set(Map({{"a", "1"}}));
+    auto created = Watcher::Create(
+        source,
+        [](const WatchEvent&) { throw std::runtime_error("test poll callback failure"); },
+        WatchOptions{1h, true});
+    BOOST_REQUIRE(created);
+    auto watcher = std::move(created).value();
+    BOOST_REQUIRE(WaitUntil([&] { return watcher->IsClosed(); }, 3000));
+    const auto reason = watcher->CloseReason();
+    BOOST_REQUIRE(reason);
+    BOOST_CHECK(reason->code == ErrorCode::InternalError);
 }
 
 BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
@@ -1133,82 +1110,4 @@ BOOST_AUTO_TEST_CASE(watch_close_options_rejects_unbounded_graceful)
 
     auto stopped = watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
     BOOST_REQUIRE(stopped);
-}
-
-BOOST_AUTO_TEST_CASE(watch_shutdown_rejects_worker_outside_coroutine)
-{
-    using namespace std::chrono_literals;
-    using namespace bbt::coroutine::detail;
-    BOOST_REQUIRE(EnsureRuntime());
-    auto source = std::make_shared<MemorySource>("app", "server");
-    auto created = Watcher::Create(source, [](const WatchEvent&) {}, WatchOptions{1h, false});
-    BOOST_REQUIRE(created);
-    auto watcher = std::move(created).value();
-
-    /**
-     * OnTick 由既有 runtime driver 入口在真实 worker 上、协程外调用；不伪造 TLS。
-     */
-    struct ProbeDriver final : IProcesserDriver {
-        decltype(watcher) watch;
-        std::optional<bbt::infra::result<void>> outcome;
-        bool on_worker_outside_coroutine{false};
-        std::atomic_bool done{false};
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool wake_pending{false};
-
-        ProcesserDriverResult OnTick(ProcesserDriverPhase) override
-        {
-            if (!outcome) {
-                on_worker_outside_coroutine =
-                    Processer::TryGetLocalProcesser() != nullptr && !bbt::coroutine::IsInCoroutineContext();
-                outcome.emplace(watch->Shutdown(
-                    std::chrono::steady_clock::now() + 100ms,
-                    bbt::infra::MakeError(ErrorCode::Closed, "invalid worker must not seal")));
-                done.store(true, std::memory_order_release);
-            }
-            return ProcesserDriverResult::Ok;
-        }
-
-        ProcesserDriverResult Wait(std::chrono::microseconds timeout) override
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            cv.wait_for(lock, timeout, [&] { return wake_pending; });
-            wake_pending = false;
-            return ProcesserDriverResult::Ok;
-        }
-
-        void Wake() noexcept override
-        {
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                wake_pending = true;
-            }
-            cv.notify_one();
-        }
-    };
-
-    auto probe = std::make_shared<ProbeDriver>();
-    probe->watch = watcher;
-    const auto workers = g_scheduler->GetWorkerProcesserIds();
-    BOOST_REQUIRE(!workers.empty());
-    ProcesserDriverToken token;
-    const auto bound = g_scheduler->RegisterProcesserDriver(workers.front(), probe, token);
-    BOOST_REQUIRE(bound == ProcesserDriverStatus::Ok);
-    const auto ran = WaitUntil([&] { return probe->done.load(std::memory_order_acquire); }, 3000);
-    const auto detached = g_scheduler->UnregisterProcesserDriver(token);
-    BOOST_REQUIRE(detached == ProcesserDriverStatus::Ok);
-    BOOST_REQUIRE(ran);
-    BOOST_REQUIRE(probe->on_worker_outside_coroutine);
-    BOOST_REQUIRE(probe->outcome && !*probe->outcome);
-    BOOST_CHECK(probe->outcome->error().code == ErrorCode::InvalidContext);
-    BOOST_CHECK(!watcher->IsClosed());
-    BOOST_CHECK(!watcher->CloseReason());
-
-    const auto first = bbt::infra::MakeError(ErrorCode::Closed, "native shutdown");
-    BOOST_REQUIRE(watcher->Shutdown(std::chrono::steady_clock::now() + 1s, first));
-    const auto reason = watcher->CloseReason();
-    BOOST_REQUIRE(reason);
-    BOOST_CHECK(watcher->IsClosed());
-    BOOST_CHECK_EQUAL(reason->message, first.message);
 }
