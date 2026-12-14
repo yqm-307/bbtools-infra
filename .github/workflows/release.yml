@@ -213,6 +213,10 @@ jobs:
             --protobuf-recipe-url "$PROTOBUF_RECIPE_URL" \
             --protobuf-recipe-sha256 "$PROTOBUF_RECIPE_SHA256" \
             --coroutine-pin-sha "$COROUTINE_PIN_SHA" --jobs "$JOBS"
+          # 与 deps_bundle.sh unpack 同口径导出依赖动态库加载路径，确保后续 live 门禁一致可用
+          loader="${BOOST_PREFIX}/lib:${DEPS_PREFIX}/hiredis/lib:${DEPS_PREFIX}/mongoc/lib:${DEPS_PREFIX}/mongocxx/lib:${PROTOBUF_PREFIX}/usr/lib/x86_64-linux-gnu"
+          loader="${loader}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          printf 'LD_LIBRARY_PATH=%s\n' "$loader" >> "$GITHUB_ENV"
 
       - name: "资源前缀拒绝路径回归（早停）"
         run: bash "$REPO_DIR/tests/resource-prefix/run.sh"

@@ -886,6 +886,11 @@ class WorkflowOrchestrationTests(unittest.TestCase):
         self.assertIn("run_stress_gate", rel_wf)
         self.assertIn("release-stable", rel_wf)
         self.assertIn("release-rc", rel_wf)
+        self.assertIn("LD_LIBRARY_PATH=%s", rel_wf)
+
+        rel_sh = raw(os.path.join(CI_DIR, "release_gate.sh"))
+        self.assertIn('export CMAKE_PREFIX_PATH="$BOOST_PREFIX"', rel_sh)
+        self.assertIn('export BOOST_ROOT="$BOOST_PREFIX"', rel_sh)
 
 
 # --------------------------------------------------------------------------- #
