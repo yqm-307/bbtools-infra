@@ -379,7 +379,7 @@ worker server 布局已支持。
 | `ConnectionResult` | adapt | `Engine::TcpResult` 保留低层 TCP 值句柄；角色层 `ConnectionResult` 使用 `std::shared_ptr<IConnection>` 与 `{error, connection}` | 不返回物理回收凭据 | 未交付与握手失败由 owner 内部收口 |
 | raw callback 与 native `AsyncConnect` | reuse | 保留 `RawHandler`、`AsyncConnect`；不加 `Co` 前缀 | native owner 短回调；通过状态/通知桥接 Co，不能直接 Resume 或调业务 hook | callback 抛错隔离、投递失败、fd 物理回收；`net.tcp_*`、driver failure |
 | `CoAccept`/`CoDial` 与 `IConnection` Co 方法 | adapt | 保留现有成员名；统一调用 coroutine context gate 和 `WaitOptions.deadline` | Co 域等待，native owner 持有连接和物理责任 | `InvalidContext`/`TimedOut`/`Closed`/`Overloaded`；快路径负例与真实 loopback |
-| RPC `Call`/`Send` | reuse | `bbt_co_async(result<Response>) Call(...)`、`bbt_co_async(result<void>) Send(...)` | 业务 Co handler 与 admission lease 分层；infra session owner 继续推进 callback/写终态 | `Deadline` 取 min；`OutcomeUnknown` 保留；按 `tests/rpc_net/CMakeLists.txt` 的真实 `rpc.net.v2s_*`、`rpc.net.*` 名称映射，不使用未注册的 `rpc.app_session.*` |
+| RPC `Call`/`Send` | reuse | `bbt_co_async result<Response> Call(...)`、`bbt_co_async result<void> Send(...)` | 业务 Co handler 与 admission lease 分层；infra session owner 继续推进 callback/写终态 | `Deadline` 取 min；`OutcomeUnknown` 保留；按 `tests/rpc_net/CMakeLists.txt` 的真实 `rpc.net.v2s_*`、`rpc.net.*` 名称映射，不使用未注册的 `rpc.app_session.*` |
 | RPC 关闭控制面 | adapt | 目标签名与状态语义唯一见 [关闭控制面契约](close-options-contract.md) §1–3；Start 仍由 native 宿主调用，不能据此认定生成式入口的宿主接缝已完成 | Close() 不等待；逻辑关闭、callback、写终态、物理 Released 分别断言；不恢复 RPC StopAccepting/Drain 入口 |
 | `detail/Session.cc` 物理回收 ledger | reuse/adapt | 保留 handshake/lease 的逻辑结算，不维护物理退役台账 | 会话 owner 持有已接纳责任，网络最终回收归宿主 | F6/F9/F10 原有上限不重置；`Test_rpc_v2_session` 定向物理窗口 |
 

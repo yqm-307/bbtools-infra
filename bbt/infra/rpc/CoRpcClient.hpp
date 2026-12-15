@@ -61,7 +61,7 @@ public:
     static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
 
     /**
-     * @brief 会话出站 RPC 调用（仅受管协程内调用，bbt_co_await 消费）。
+     * @brief 会话出站 RPC 调用（仅在受管协程内调用，调用处标记 `bbt_co_await`）。
      *
      * target 为 "tcp://host:port"（numeric-ip:port，无 DNS）。首次使用经
      * Hello/HelloAck 握手与 epoch 协商建立 provisional session，同 PeerKey
@@ -72,8 +72,9 @@ public:
      *
      * @return 失败错误面：InvalidArgument/InvalidContext/TimedOut/Closed/
      *         Overloaded/UnsupportedRoute/OutcomeUnknown（committed 后无可信终态）。
+     * @throws std::logic_error 在受管协程外调用，不接纳工作。
      */
-    bbt_co_async(result<Response>) Call(std::string_view target, Request request, const CallOptions& options);
+    bbt_co_async result<Response> Call(std::string_view target, Request request, const CallOptions& options);
 
     /**
      * @brief 会话出站单向发送（仅受管协程内调用）。
@@ -83,8 +84,9 @@ public:
      * 内其他 Send 的实际关联值不同。RequireRemoteAcceptance
      * 编码为 acceptance_requested presence；true 时等到远端 admission
      * 成功（或拒绝）的 SendAccepted 才返回。false 在本地 lane 接纳后返回。
+     * @throws std::logic_error 在受管协程外调用，不接纳工作。
      */
-    bbt_co_async(result<void>) Send(std::string_view target, Request message, const SendOptions& options);
+    bbt_co_async result<void> Send(std::string_view target, Request message, const SendOptions& options);
 
     /**
      * @brief 本 owner 实例的受控检查点控制器。
@@ -114,7 +116,7 @@ public:
     /**
      * 拒新后在受管协程内限时等待已接纳调用结算；超时不升级为立即关闭。
      */
-    bbt_co_async(result<void>) Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询当前是否已逻辑封口。

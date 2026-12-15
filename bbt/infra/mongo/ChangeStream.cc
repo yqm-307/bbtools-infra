@@ -23,12 +23,13 @@ ChangeStream::~ChangeStream()
     m_runtime->RequestStreamClose(*m_state);
 }
 
-bbt_co_async(result<ChangeEvent>) ChangeStream::Next(const CallOptions& call)
+bbt_co_async result<ChangeEvent> ChangeStream::Next(const CallOptions& call)
 {
+    bbt::coroutine::RequireCoroutineContext();
     const auto client = m_client;
     const auto runtime = m_runtime;
     const auto state = m_state;
-    auto outcome = runtime->SubmitStream(state, mongo_detail::MongoOp::Kind::StreamNext, call);
+    auto outcome = bbt_co_await runtime->SubmitStream(state, mongo_detail::MongoOp::Kind::StreamNext, call);
     if (!outcome) {
         if (outcome.error().code == ErrorCode::TimedOut || outcome.error().code == ErrorCode::Cancelled) {
 
@@ -37,7 +38,7 @@ bbt_co_async(result<ChangeEvent>) ChangeStream::Next(const CallOptions& call)
              */
             runtime->RequestStreamClose(*state);
         }
-        bbt_co_return result<ChangeEvent>::err(std::move(outcome).error());
+        return result<ChangeEvent>::err(std::move(outcome).error());
     }
     auto& value = outcome.value();
     ChangeEvent event;
@@ -45,7 +46,7 @@ bbt_co_async(result<ChangeEvent>) ChangeStream::Next(const CallOptions& call)
         event.event = std::move(*value.doc);
     if (value.resume_token)
         event.resume_token = std::move(*value.resume_token);
-    bbt_co_return result<ChangeEvent>::ok(std::move(event));
+    return result<ChangeEvent>::ok(std::move(event));
 }
 
 result<void> ChangeStream::Close(std::optional<Error>)

@@ -69,10 +69,8 @@ template <class T> void ExpectCode(const result<T>& value, ErrorCode code)
 BOOST_FIXTURE_TEST_SUITE(co_lifecycle, Runtime)
 
 /**
- * 非协程线程调用 Call/Send：bbt_co_await 前置协程上下文检查先于被测 API
- * 执行（既定协议），被测产品方法根本不执行、不产生 pending 工作；封口后
- * 同一入口仍只给出 await 前置异常。合并自旧 non_co_legacy_call_* 与
- * non_co_session_* 两条断言（旧 transport 已被删除，无 seam 可断言）。
+ * 非协程线程进入 Call/Send 时，由入口自身的协程域检查拒绝，不产生 pending
+ * 工作；封口后仍优先报告域错误。bbt_co_await 只是调用标记。
  */
 BOOST_AUTO_TEST_CASE(non_co_session_call_send_do_not_create_pending_work)
 {
@@ -85,9 +83,8 @@ BOOST_AUTO_TEST_CASE(non_co_session_call_send_do_not_create_pending_work)
     for (int closed = 0; closed != 2; ++closed) {
 
         /**
-         * 非协程线程：bbt_co_await 前置检查先于产品方法抛
-         * std::logic_error；被测 API 不执行，不能断言 InvalidContext result。
-         * 这里只验证 await 前置异常协议与「不产生副作用」。
+         * Call/Send 在进入会话处理前抛 std::logic_error，而不是返回
+         * InvalidContext；下方同时检查没有产生 pending 工作。
          */
         BOOST_CHECK_THROW((void)(bbt_co_await client->Call("invalid", rpc::Request{}, {})), std::logic_error);
         BOOST_CHECK_THROW(

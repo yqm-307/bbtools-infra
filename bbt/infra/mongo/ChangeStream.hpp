@@ -78,7 +78,7 @@ public:
     /**
      * @brief 读取下一个事件；等待内暂无事件时 event 为空。
      */
-    bbt_co_async(result<ChangeEvent>) Next(const CallOptions& call);
+    bbt_co_async result<ChangeEvent> Next(const CallOptions& call);
 
     /**
      * @brief 封口并请求固定 worker 释放 driver stream，不等待资源释放；reason 保留接口一致性，不改变已接纳操作的结果。

@@ -7,11 +7,10 @@
 ## 固定上游 commit（本 pin）
 
 - 仓库：<https://github.com/yqm-307/bbtools-coroutine>
-- 固定 commit（消费标识）：`d11679b3f034060e7428f3c1b5c86cb902d358e6`
-  （支持无括号的 `bbt_co_return expr;`，保留 `bbt_co_bind` 的惰性执行语义）
+- 固定 commit 由 `cmake/coroutine.sha` 指定，落点是上游 [PR #480](https://github.com/yqm-307/bbtools-coroutine/pull/480) 合入 `main` 的 merge commit。
+- 该版本用 `bbt_co_async` 标记可能挂起的声明，用空宏 `bbt_co_await` 标记调用，顺序函数直接返回原生 C++ 类型。真正延迟执行仍可用 `bbt_co_bind`，在受管协程内调用 `Run()` 或通过 `bbt_co_fire` 独立提交。
 - 语义：显式选择此 pin 时消费不可变 commit，不随 `main` 更新；本地最新模式不声明命中此 pin。
-- 该 commit 是上游 [PR #450](https://github.com/yqm-307/bbtools-coroutine/pull/450) 合入 `main` 的 merge commit。
-  消费落点必须是该 commit 的干净 Git 检出才可称为精确版本消费；上游合入不代表本仓集成验证已完成。
+- 消费落点使用该 commit 的干净 Git 检出。
 
 ## 单一 pin 真源
 

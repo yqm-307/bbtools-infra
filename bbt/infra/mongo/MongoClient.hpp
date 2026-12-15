@@ -55,19 +55,20 @@ public:
     result<std::shared_ptr<Database>> GetDatabase(std::string name);
 
     /**
-     * @brief 创建 client 级 Session（必须经 bbt_co_await 消费）。
+     * @brief 创建 client 级 Session（调用前标记 bbt_co_await）。
      *
      * 创建在某个 worker 上完成并固定 session 亲和；concern 校验失败为
      * InvalidArgument，owner 未启动/关闭按句柄接纳拒绝；后端不可达时
      * session 池申请按 server selection 超时上界返回 Unavailable。
      */
-    bbt_co_async(result<std::shared_ptr<Session>>) StartSession(const SessionOptions& options, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<Session>> StartSession(const SessionOptions& options, const CallOptions& call);
 
     /**
-     * @brief 创建 client 级 change stream，事件覆盖所有数据库（必须经 bbt_co_await 消费）。
+     * @brief 创建 client 级 change stream，事件覆盖所有数据库（调用前标记 bbt_co_await）。
      */
-    bbt_co_async(result<std::shared_ptr<ChangeStream>>)
-        Watch(const ChangeStreamOptions& options, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<ChangeStream>> Watch(
+        const ChangeStreamOptions& options,
+        const CallOptions& call);
 
     /**
      * 立即封口并通知自有 worker 收尾，不等待 worker 或驱动调用退出。

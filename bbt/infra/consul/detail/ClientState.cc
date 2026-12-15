@@ -38,7 +38,7 @@ bool Client::State::BeginHttpCloseLocked()
     return true;
 }
 
-bbt_co_async(result<http::Response>) Client::State::Send(
+bbt_co_async result<http::Response> Client::State::Send(
     std::string_view method,
     const std::string& target,
     std::string body,
@@ -53,7 +53,7 @@ bbt_co_async(result<http::Response>) Client::State::Send(
 
     auto prepared = http->BuildRequest(method, base + target, request);
     if (!prepared) {
-        bbt_co_return result<http::Response>::err(std::move(prepared.error()));
+        return result<http::Response>::err(std::move(prepared.error()));
     }
     if (!body.empty()) {
         prepared.value().body = std::move(body);
@@ -62,7 +62,7 @@ bbt_co_async(result<http::Response>) Client::State::Send(
     CallOptions call;
     call.deadline = std::chrono::steady_clock::now() + options.request_timeout;
     auto response = bbt_co_await http->Send(prepared.value(), call);
-    bbt_co_return std::move(response);
+    return response;
 }
 
 std::shared_ptr<HealthDeliveryPause> Client::State::TakeHealthDeliveryPause()

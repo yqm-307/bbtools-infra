@@ -41,17 +41,17 @@ public:
     /**
      * Read an owning Push (including attributes). Wait timeout is retryable; cancellation retires the stream.
      */
-    bbt_co_async(result<RespValue>) NextPush(const CallOptions& options);
+    bbt_co_async result<RespValue> NextPush(const CallOptions& options);
 
     /**
      * Run an ordinary command on the subscribed connection; interleaved Push is queued for NextPush.
      */
-    bbt_co_async(result<RespValue>) Execute(std::vector<std::string> args, const CallOptions& options);
+    bbt_co_async result<RespValue> Execute(std::vector<std::string> args, const CallOptions& options);
 
     /**
      * Release the Session only after all unsubscribe acks. Previously queued Push remains readable.
      */
-    bbt_co_async(result<void>) Unsubscribe(const CallOptions& options);
+    bbt_co_async result<void> Unsubscribe(const CallOptions& options);
 
     /**
      * Close without sending UNSUBSCRIBE. An unsettled subscription retires; Close clears queued Push.

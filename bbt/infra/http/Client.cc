@@ -425,7 +425,7 @@ public:
     {
     }
 
-    static bbt_co_async(result<Response>) Send(std::shared_ptr<State> state, ClientRequest request, CallOptions call);
+    bbt_co_async static result<Response> Send(std::shared_ptr<State> state, ClientRequest request, CallOptions call);
 
     State(const State&) = delete;
     State& operator=(const State&) = delete;
@@ -537,17 +537,20 @@ result<ClientRequest> Client::BuildRequest(
     return result<ClientRequest>::ok(std::move(request));
 }
 
-bbt_co_async(result<Response>) Client::Get(std::string_view url, const RequestOptions& options, const CallOptions& call)
+bbt_co_async result<Response> Client::Get(std::string_view url, const RequestOptions& options, const CallOptions& call)
 {
-    bbt_co_return bbt_co_await Request("GET", url, options, call);
+    return bbt_co_await Request("GET", url, options, call);
 }
 
-bbt_co_async(result<Response>)
-    Client::Post(std::string_view url, RequestBody body, const RequestOptions& options, const CallOptions& call)
+bbt_co_async result<Response> Client::Post(
+    std::string_view url,
+    RequestBody body,
+    const RequestOptions& options,
+    const CallOptions& call)
 {
     auto request = BuildRequest("POST", url, options);
     if (!request) {
-        bbt_co_return result<Response>::err(std::move(request.error()));
+        return result<Response>::err(std::move(request.error()));
     }
 
     auto& headers = request.value().options.headers;
@@ -555,10 +558,10 @@ bbt_co_async(result<Response>)
         headers.emplace_back("Content-Type", std::move(body.content_type));
     }
     request.value().body = std::move(body.content);
-    bbt_co_return bbt_co_await State::Send(m_state, std::move(request).value(), call);
+    return bbt_co_await State::Send(m_state, std::move(request).value(), call);
 }
 
-bbt_co_async(result<Response>) Client::Request(
+bbt_co_async result<Response> Client::Request(
     std::string_view method,
     std::string_view url,
     const RequestOptions& options,
@@ -566,28 +569,26 @@ bbt_co_async(result<Response>) Client::Request(
 {
     auto request = BuildRequest(method, url, options);
     if (!request) {
-        bbt_co_return result<Response>::err(std::move(request.error()));
+        return result<Response>::err(std::move(request.error()));
     }
-    bbt_co_return bbt_co_await State::Send(m_state, std::move(request).value(), call);
+    return bbt_co_await State::Send(m_state, std::move(request).value(), call);
 }
 
-bbt_co_async(result<Response>) Client::Send(const ClientRequest& request, const CallOptions& call)
+bbt_co_async result<Response> Client::Send(const ClientRequest& request, const CallOptions& call)
 {
-    bbt_co_return bbt_co_await State::Send(m_state, request, call);
+    return bbt_co_await State::Send(m_state, request, call);
 }
 
-bbt_co_async(
-    result<Response>) Client::State::Send(std::shared_ptr<State> state, ClientRequest request, CallOptions call)
+bbt_co_async result<Response> Client::State::Send(std::shared_ptr<State> state, ClientRequest request, CallOptions call)
 {
     if (bbt::coroutine::GetLocalCoroutineId() == 0) {
-        bbt_co_return result<Response>::err(
-            MakeError(ErrorCode::InvalidContext, "http client: coroutine context required"));
+        return result<Response>::err(MakeError(ErrorCode::InvalidContext, "http client: coroutine context required"));
     }
     if (state->pool.IsClosed()) {
         if (const auto reason = state->pool.CloseReason()) {
-            bbt_co_return result<Response>::err(*reason);
+            return result<Response>::err(*reason);
         }
-        bbt_co_return result<Response>::err(MakeError(ErrorCode::Closed, "http client: closed"));
+        return result<Response>::err(MakeError(ErrorCode::Closed, "http client: closed"));
     }
 
     /**
@@ -608,15 +609,15 @@ bbt_co_async(
     try {
         auto valid = ValidateRequest(request);
         if (!valid) {
-            bbt_co_return result<Response>::err(std::move(valid.error()));
+            return result<Response>::err(std::move(valid.error()));
         }
         if (const auto gate = detail::CheckCall(call.deadline)) {
-            bbt_co_return result<Response>::err(MakeError(
+            return result<Response>::err(MakeError(
                 gate == std::errc::operation_canceled ? ErrorCode::Cancelled : ErrorCode::TimedOut,
                 "http client: call ended before submission"));
         }
         if (state->options.max_request_body_bytes && request.body.size() > *state->options.max_request_body_bytes) {
-            bbt_co_return result<Response>::err(InvalidArgument("request body exceeds max_request_body_bytes"));
+            return result<Response>::err(InvalidArgument("request body exceeds max_request_body_bytes"));
         }
         const auto& url = valid.value();
         if (!HasHeader(request.options.headers, "Host")) {
@@ -624,23 +625,22 @@ bbt_co_async(
         }
         auto serialized = detail::SerializeRequest(request, RequestTarget(url, request.options.params));
         if (!serialized) {
-            bbt_co_return result<Response>::err(std::move(serialized.error()));
+            return result<Response>::err(std::move(serialized.error()));
         }
         const auto deadlines =
             detail::ResolveDeadlines(request.options, state->options, call.deadline, std::chrono::steady_clock::now());
         auto leased = bbt_co_await state->pool.Acquire(url.origin, url.address, deadlines);
         if (!leased) {
-            bbt_co_return fail(std::move(leased.error()));
+            return fail(std::move(leased.error()));
         }
         auto exchanged = bbt_co_await leased.value().connection->Exchange(request, serialized.value(), deadlines);
         if (!exchanged) {
-            bbt_co_return fail(std::move(exchanged.error()));
+            return fail(std::move(exchanged.error()));
         }
         leased.value().Release(exchanged.value().keep_alive);
-        bbt_co_return result<Response>::ok(std::move(exchanged.value().response));
+        return result<Response>::ok(std::move(exchanged.value().response));
     } catch (const std::exception& error) {
-        bbt_co_return result<Response>::err(
-            MakeError(ErrorCode::InternalError, "http client: " + std::string(error.what())));
+        return result<Response>::err(MakeError(ErrorCode::InternalError, "http client: " + std::string(error.what())));
     }
 }
 

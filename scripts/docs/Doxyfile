@@ -25,11 +25,10 @@ EXTRACT_PRIVATE        = NO
 EXTRACT_STATIC         = NO
 HIDE_FRIEND_COMPOUNDS  = YES
 ENABLE_PREPROCESSING   = YES
-# 协程语法宏来自上游 bbtools-coroutine，不在本仓输入面内，Doxygen 无法自行解析；
-# 用公开语法包装保留精确返回类型参数，不冻结上游私有 detail 实现类型名。
+# 挂起标记不改变 C++ 返回类型。导出 API 时只解析原生签名。
 MACRO_EXPANSION        = YES
 EXPAND_ONLY_PREDEF     = YES
-PREDEFINED             = "bbt_co_async(...)=bbt_co_async<__VA_ARGS__>" \
+PREDEFINED             = "bbt_co_async=" \
                          "bbt_co_await="
 
 GENERATE_XML           = YES

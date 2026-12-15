@@ -87,44 +87,49 @@ result<std::shared_ptr<Collection>> Database::GetCollection(std::string name)
         std::make_shared<mongo_detail::MongoCollImpl>(m_client, mongo_detail::MongoTarget{m_name, std::move(name)}));
 }
 
-bbt_co_async(result<std::shared_ptr<Session>>)
-    MongoClient::StartSession(const SessionOptions& options, const CallOptions& call)
+bbt_co_async result<std::shared_ptr<Session>> MongoClient::StartSession(
+    const SessionOptions& options,
+    const CallOptions& call)
 {
+    bbt::coroutine::RequireCoroutineContext();
     auto client = shared_from_this();
     auto valid = ValidateConcernOptions(options.default_transaction);
     if (!valid)
-        bbt_co_return result<std::shared_ptr<Session>>::err(std::move(valid).error());
+        return result<std::shared_ptr<Session>>::err(std::move(valid).error());
     auto ready = client->m_runtime->CheckHandleAdmission();
     if (!ready)
-        bbt_co_return result<std::shared_ptr<Session>>::err(std::move(ready).error());
+        return result<std::shared_ptr<Session>>::err(std::move(ready).error());
     auto state = std::make_shared<mongo_detail::MongoSessionState>();
     state->options = options;
-    auto outcome = client->m_runtime->SubmitSession(state, mongo_detail::MongoOp::Kind::SessionCreate, {}, call);
+    auto outcome =
+        bbt_co_await client->m_runtime->SubmitSession(state, mongo_detail::MongoOp::Kind::SessionCreate, {}, call);
     if (!outcome) {
 
         /**
          * 创建失败时 worker 已封口并释放该状态；错误原样上抛。
          */
-        bbt_co_return result<std::shared_ptr<Session>>::err(std::move(outcome).error());
+        return result<std::shared_ptr<Session>>::err(std::move(outcome).error());
     }
-    bbt_co_return result<std::shared_ptr<Session>>::ok(
+    return result<std::shared_ptr<Session>>::ok(
         std::shared_ptr<Session>(new Session(client, client->m_runtime, std::move(state))));
 }
 
-bbt_co_async(result<std::shared_ptr<ChangeStream>>)
-    MongoClient::Watch(const ChangeStreamOptions& options, const CallOptions& call)
+bbt_co_async result<std::shared_ptr<ChangeStream>> MongoClient::Watch(
+    const ChangeStreamOptions& options,
+    const CallOptions& call)
 {
+    bbt::coroutine::RequireCoroutineContext();
     auto client = shared_from_this();
     auto ready = client->m_runtime->CheckHandleAdmission();
     if (!ready)
-        bbt_co_return result<std::shared_ptr<ChangeStream>>::err(std::move(ready).error());
+        return result<std::shared_ptr<ChangeStream>>::err(std::move(ready).error());
     auto state = std::make_shared<mongo_detail::MongoChangeStreamState>();
     state->target = mongo_detail::MongoTarget{};
     state->options = options;
-    auto outcome = client->m_runtime->SubmitStream(state, mongo_detail::MongoOp::Kind::StreamCreate, call);
+    auto outcome = bbt_co_await client->m_runtime->SubmitStream(state, mongo_detail::MongoOp::Kind::StreamCreate, call);
     if (!outcome)
-        bbt_co_return result<std::shared_ptr<ChangeStream>>::err(std::move(outcome).error());
-    bbt_co_return result<std::shared_ptr<ChangeStream>>::ok(
+        return result<std::shared_ptr<ChangeStream>>::err(std::move(outcome).error());
+    return result<std::shared_ptr<ChangeStream>>::ok(
         std::shared_ptr<ChangeStream>(new ChangeStream(client, client->m_runtime, std::move(state))));
 }
 

@@ -77,12 +77,12 @@ public:
      *
      * 必须在给定 WaitOptions 的 deadline 内产出；err 即未提交头、走普通错误响应。
      */
-    virtual bbt_co_async(result<StreamStart>) Start(const bbt::coroutine::WaitOptions&) = 0;
+    bbt_co_async virtual result<StreamStart> Start(const bbt::coroutine::WaitOptions&) = 0;
 
     /**
      * @brief Chunked 模式下逐块拉取；nullopt 为正常 EOF（写 0-chunk 收尾）。
      */
-    virtual bbt_co_async(result<std::optional<std::string>>) Next(const bbt::coroutine::WaitOptions&) = 0;
+    bbt_co_async virtual result<std::optional<std::string>> Next(const bbt::coroutine::WaitOptions&) = 0;
 
     /**
      * @brief 停止拉取；幂等，可在任意域调用，实现不得再交付后续结果。

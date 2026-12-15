@@ -38,28 +38,29 @@ public:
     /**
      * @brief 执行原始命令，返回完整、独立拥有的服务端回复。
      */
-    bbt_co_async(result<Document>) RunCommand(const Document& command, const CallOptions& call);
+    bbt_co_async result<Document> RunCommand(const Document& command, const CallOptions& call);
 
     /**
      * @brief 跨批次收集集合与视图名称，保留完整命令回复。
      */
-    bbt_co_async(result<ListCollectionNamesResult>) ListCollectionNames(const CallOptions& call);
+    bbt_co_async result<ListCollectionNamesResult> ListCollectionNames(const CallOptions& call);
 
     /**
      * @brief 在当前数据库显式创建集合，返回完整命令回复。
      */
-    bbt_co_async(result<Document>) CreateCollection(std::string name, const CallOptions& call);
+    bbt_co_async result<Document> CreateCollection(std::string name, const CallOptions& call);
 
     /**
      * @brief 删除当前数据库中的命名集合，返回完整命令回复。
      */
-    bbt_co_async(result<Document>) DropCollection(std::string name, const CallOptions& call);
+    bbt_co_async result<Document> DropCollection(std::string name, const CallOptions& call);
 
     /**
      * @brief 创建 database 级 change stream，事件覆盖本数据库的全部集合。
      */
-    bbt_co_async(result<std::shared_ptr<ChangeStream>>)
-        Watch(const ChangeStreamOptions& options, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<ChangeStream>> Watch(
+        const ChangeStreamOptions& options,
+        const CallOptions& call);
 
 private:
     friend class MongoClient;

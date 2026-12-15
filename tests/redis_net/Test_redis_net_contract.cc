@@ -14,9 +14,9 @@ using namespace redis_net_test;
 
 namespace bbt::infra::redis {
 struct SessionTestAccess {
-    static bbt_co_async(result<RespValue>) Ping(RedisSession& session, const CallOptions& options)
+    static bbt_co_async result<RespValue> Ping(RedisSession& session, const CallOptions& options)
     {
-        return session.Execute({"PING"}, options);
+        return bbt_co_await session.Execute({"PING"}, options);
     }
 };
 
@@ -387,20 +387,10 @@ void CloseInvalidates()
     auto cli = host.Make();
 
     /**
-     * await helper 的协程域前置检查先于函数体：非协程直调抛 std::logic_error，
-     * 不再经返回值报 InvalidContext（上游 async/await 实际语义）。
+     * 直接调用在接纳前拒绝普通线程，bbt_co_await 只是标记。
      */
-    auto expect_logic_error = [](auto&& call) {
-        bool thrown = false;
-        try {
-            call();
-        } catch (const std::logic_error&) {
-            thrown = true;
-        }
-        CHECK(thrown);
-    };
-    expect_logic_error([&] { bbt_co_await cli->Connect(Until()); });
-    expect_logic_error([&] { bbt_co_await cli->Ping(Until()); });
+    ExpectLogicError([&] { (void)bbt_co_await cli->Connect(Until()); });
+    ExpectLogicError([&] { (void)bbt_co_await cli->Ping(Until()); });
     CHECK(Access::ConnectTableSize(*host.engine) == 0);
     host.Connect(cli);
     host.Call([&] { cli->Close(); });
@@ -410,7 +400,7 @@ void CloseInvalidates()
     ExpectCode(host.Call([&] { return bbt_co_await cli->Connect(Until()); }), ErrorCode::Closed);
     ExpectCode(host.Call([&] { return bbt_co_await cli->Get("x", Until()); }), ErrorCode::Closed);
     ExpectCode(host.Call([&] { return bbt_co_await cli->Get({}, Until()); }), ErrorCode::Closed);
-    expect_logic_error([&] { bbt_co_await cli->Ping(Until()); });
+    ExpectLogicError([&] { (void)bbt_co_await cli->Ping(Until()); });
     CHECK(host.Call([] { return bbt::coroutine::GetLocalCoroutineId() != 0; }));
     cli.reset();
     host.Finish();
@@ -1403,8 +1393,8 @@ int Run(int argc, char** argv)
             HgetallProtocolFaults();
         } else if (name == "close_during_handshake") {
             CloseDuringHandshake();
-        } else if (name == "lazy_command_argument_ownership") {
-            LazyCommandArgumentOwnership();
+        } else if (name == "sequential_command_arguments") {
+            SequentialCommandArguments();
         } else if (name == "sentinel_topology") {
             SentinelTopology();
         } else if (name == "sentinel_discovery_failure") {

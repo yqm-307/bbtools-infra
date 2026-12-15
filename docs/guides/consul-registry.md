@@ -71,8 +71,8 @@ incarnation（不能用可复用地址充当），崩溃进程的登记由 `Dere
 | 总期限到期 | `TimedOut`（不解释成「未执行」） |
 | 缺失/非数字 `X-Consul-Index`、非法 JSON、非数组响应、空 ID、非法地址、0/越界端口 | `ProtocolError` |
 | 参数非法（agent 地址、注册字段、空服务名/ID、非正期限） | `InvalidArgument` |
-| `Close()` 之后的任何操作 | `Closed` |
-| 协程外调用 | `InvalidContext`（http 层拒绝，不抛异常） |
+| 受管协程中，封口后调用 `Register`、`Deregister` 或 `HealthyInstances` | `Closed` |
+| 从受管协程外调用上述三个入口 | `InvalidContext`（先于封口和参数校验，不登记在途操作） |
 
 查询附加 `passing=true`，并额外核对每条 `Checks[].Status`：agent 忽略该参数时也不会
 把 critical 实例当成可用目标。地址取值优先 `Service.Address`，为空才回落

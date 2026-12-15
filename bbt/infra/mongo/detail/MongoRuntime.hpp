@@ -103,7 +103,7 @@ public:
      * 返回结果载荷或提前失败错误（未接触 worker/driver 也可产生的失败）。
      * target 是句柄准入后复制的命名空间；数据库级操作不需要集合名。
      */
-    result<MongoOpOutcome> Submit(
+    bbt_co_async result<MongoOpOutcome> Submit(
         MongoTarget target,
         MongoOp::Kind kind,
         mongo::Document doc,
@@ -111,13 +111,13 @@ public:
         const CallOptions& options,
         std::vector<mongo::Document> docs = {});
 
-    result<MongoOpOutcome> SubmitBulkWrite(
+    bbt_co_async result<MongoOpOutcome> SubmitBulkWrite(
         MongoTarget target,
         std::vector<mongo::WriteModel> models,
         mongo::BulkWriteOptions options,
         const CallOptions& call);
 
-    result<mongo::CursorBatch> SubmitCursor(
+    bbt_co_async result<mongo::CursorBatch> SubmitCursor(
         const std::shared_ptr<MongoCursorState>& cursor,
         MongoOp::Kind kind,
         std::size_t batch_size,
@@ -131,14 +131,14 @@ public:
      * 创建失败、封口或 owner 关闭释放；stream op 失败即视为 driver 侧不可恢复
      * 并释放。
      */
-    result<MongoOpOutcome> SubmitSession(
+    bbt_co_async result<MongoOpOutcome> SubmitSession(
         const std::shared_ptr<MongoSessionState>& session,
         MongoOp::Kind kind,
         mongo::TransactionOptions options,
         const CallOptions& call,
         MongoTarget target = {},
         mongo::Document doc = {});
-    result<MongoOpOutcome> SubmitStream(
+    bbt_co_async result<MongoOpOutcome> SubmitStream(
         const std::shared_ptr<MongoChangeStreamState>& stream,
         MongoOp::Kind kind,
         const CallOptions& call);
@@ -296,7 +296,7 @@ private:
      * 全部 driver/bson 异常分类为契约 Error，不向 worker 抛出。
      */
     using WorkerCursors = std::forward_list<std::shared_ptr<MongoCursorState>>;
-    result<MongoOpOutcome> Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options);
+    bbt_co_async result<MongoOpOutcome> Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options);
     result<MongoOpOutcome> RunDriverCall(
         MongoOp& op,
         WorkerCursors& cursors,

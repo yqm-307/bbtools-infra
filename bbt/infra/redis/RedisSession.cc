@@ -20,10 +20,9 @@ namespace {
 using Args = std::vector<std::string>;
 using Type = RespValue::Type;
 
-template <class T> bbt_co_async(result<T>) Invalid()
+template <class T> result<T> Invalid()
 {
-    return bbt_co_bind(
-        [] { return result<T>::err(MakeError(ErrorCode::InvalidArgument, "redis: invalid command arguments")); });
+    return result<T>::err(MakeError(ErrorCode::InvalidArgument, "redis: invalid command arguments"));
 }
 
 Args Append(Args args, Args tail)
@@ -322,194 +321,247 @@ std::optional<RespValue> TakeReply(RespValue& reply)
 // clang-format on
 
 template <class T, class Projection>
-bbt_co_async(result<T>) RedisSession::Project(Args args, const CallOptions& options, Projection projection)
+bbt_co_async result<T> RedisSession::Project(Args args, const CallOptions& input_options, Projection projection)
 {
-    return bbt_co_bind(
-        [lease = lease_, args = std::move(args), options, projection = std::move(projection)]() mutable -> result<T> {
-            using Projected = std::invoke_result_t<Projection, RespValue&>;
-            Projected value;
-            auto reply =
-                bbt_co_await ExecuteChecked(std::move(lease), std::move(args), options, [&](RespValue& decoded) {
-                    if constexpr (!std::is_same_v<T, RespValue>) {
-                        redis_detail::StripReplyAttributes(decoded);
-                    }
-                    value = projection(decoded);
-                    return value.has_value();
-                });
-            if (!reply) {
-                return result<T>::err(std::move(reply.error()));
-            }
-            if constexpr (std::is_void_v<T>) {
-                return result<void>::ok();
-            } else {
-                return result<T>::ok(std::move(*value));
-            }
-        });
+    const auto options = input_options;
+    using Projected = std::invoke_result_t<Projection, RespValue&>;
+    Projected value;
+    auto reply = bbt_co_await ExecuteChecked(lease_, std::move(args), options, [&](RespValue& decoded) {
+        if constexpr (!std::is_same_v<T, RespValue>) {
+            redis_detail::StripReplyAttributes(decoded);
+        }
+        value = projection(decoded);
+        return value.has_value();
+    });
+    if (!reply) {
+        return result<T>::err(std::move(reply.error()));
+    }
+    if constexpr (std::is_void_v<T>) {
+        return result<void>::ok();
+    } else {
+        return result<T>::ok(std::move(*value));
+    }
 }
 
-bbt_co_async(result<std::int64_t>)
-    RedisSession::LPush(std::string key, std::vector<std::string> values, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::LPush(
+    std::string key,
+    std::vector<std::string> values,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(Append({"LPUSH", std::move(key)}, std::move(values)), options, Count);
+    return bbt_co_await Project<std::int64_t>(Append({"LPUSH", std::move(key)}, std::move(values)), options, Count);
 }
 
-bbt_co_async(result<std::int64_t>)
-    RedisSession::RPush(std::string key, std::vector<std::string> values, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::RPush(
+    std::string key,
+    std::vector<std::string> values,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(Append({"RPUSH", std::move(key)}, std::move(values)), options, Count);
+    return bbt_co_await Project<std::int64_t>(Append({"RPUSH", std::move(key)}, std::move(values)), options, Count);
 }
 
-bbt_co_async(result<std::int64_t>)
-    RedisSession::SAdd(std::string key, std::vector<std::string> values, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::SAdd(
+    std::string key,
+    std::vector<std::string> values,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(Append({"SADD", std::move(key)}, std::move(values)), options, Count);
+    return bbt_co_await Project<std::int64_t>(Append({"SADD", std::move(key)}, std::move(values)), options, Count);
 }
 
-bbt_co_async(result<std::int64_t>)
-    RedisSession::SRem(std::string key, std::vector<std::string> values, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::SRem(
+    std::string key,
+    std::vector<std::string> values,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(Append({"SREM", std::move(key)}, std::move(values)), options, Count);
+    return bbt_co_await Project<std::int64_t>(Append({"SREM", std::move(key)}, std::move(values)), options, Count);
 }
 
-bbt_co_async(result<std::int64_t>)
-    RedisSession::ZRem(std::string key, std::vector<std::string> values, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::ZRem(
+    std::string key,
+    std::vector<std::string> values,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(Append({"ZREM", std::move(key)}, std::move(values)), options, Count);
+    return bbt_co_await Project<std::int64_t>(Append({"ZREM", std::move(key)}, std::move(values)), options, Count);
 }
 
-bbt_co_async(result<std::int64_t>)
-    RedisSession::PfAdd(std::string key, std::vector<std::string> values, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::PfAdd(
+    std::string key,
+    std::vector<std::string> values,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(Append({"PFADD", std::move(key)}, std::move(values)), options, Count);
+    return bbt_co_await Project<std::int64_t>(Append({"PFADD", std::move(key)}, std::move(values)), options, Count);
 }
 
-bbt_co_async(result<std::optional<std::string>>) RedisSession::LPop(std::string key, const CallOptions& options)
+bbt_co_async result<std::optional<std::string>> RedisSession::LPop(std::string key, const CallOptions& options)
 {
-    return Project<std::optional<std::string>>(
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<std::optional<std::string>>(
         {"LPOP", std::move(key)}, options, DecodeReply<std::optional<std::string>>);
 }
 
-bbt_co_async(result<std::optional<std::string>>) RedisSession::RPop(std::string key, const CallOptions& options)
+bbt_co_async result<std::optional<std::string>> RedisSession::RPop(std::string key, const CallOptions& options)
 {
-    return Project<std::optional<std::string>>(
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<std::optional<std::string>>(
         {"RPOP", std::move(key)}, options, DecodeReply<std::optional<std::string>>);
 }
 
-bbt_co_async(result<std::vector<std::string>>)
-    RedisSession::LRange(std::string key, std::int64_t start, std::int64_t stop, const CallOptions& options)
+bbt_co_async result<std::vector<std::string>> RedisSession::LRange(
+    std::string key,
+    std::int64_t start,
+    std::int64_t stop,
+    const CallOptions& options)
 {
-    return Project<std::vector<std::string>>(
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<std::vector<std::string>>(
         {"LRANGE", std::move(key), std::to_string(start), std::to_string(stop)}, options, DecodeReply<Args>);
 }
 
-bbt_co_async(result<std::optional<ListPop>>)
-    RedisSession::BLPop(std::vector<std::string> keys, std::chrono::milliseconds timeout, const CallOptions& options)
+bbt_co_async result<std::optional<ListPop>> RedisSession::BLPop(
+    std::vector<std::string> keys,
+    std::chrono::milliseconds timeout,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (keys.empty() || timeout.count() < 0) {
         return Invalid<std::optional<ListPop>>();
     }
     auto args = Append({"BLPOP"}, std::move(keys));
     args.push_back(Seconds(timeout));
-    return Project<std::optional<ListPop>>(std::move(args), options, BlockingPop);
+    return bbt_co_await Project<std::optional<ListPop>>(std::move(args), options, BlockingPop);
 }
 
-bbt_co_async(result<std::optional<ListPop>>)
-    RedisSession::BRPop(std::vector<std::string> keys, std::chrono::milliseconds timeout, const CallOptions& options)
+bbt_co_async result<std::optional<ListPop>> RedisSession::BRPop(
+    std::vector<std::string> keys,
+    std::chrono::milliseconds timeout,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (keys.empty() || timeout.count() < 0) {
         return Invalid<std::optional<ListPop>>();
     }
     auto args = Append({"BRPOP"}, std::move(keys));
     args.push_back(Seconds(timeout));
-    return Project<std::optional<ListPop>>(std::move(args), options, BlockingPop);
+    return bbt_co_await Project<std::optional<ListPop>>(std::move(args), options, BlockingPop);
 }
 
-bbt_co_async(result<std::vector<std::string>>) RedisSession::SMembers(std::string key, const CallOptions& options)
+bbt_co_async result<std::vector<std::string>> RedisSession::SMembers(std::string key, const CallOptions& options)
 {
-    return Project<std::vector<std::string>>({"SMEMBERS", std::move(key)}, options, Members);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<std::vector<std::string>>({"SMEMBERS", std::move(key)}, options, Members);
 }
 
-bbt_co_async(result<bool>) RedisSession::SIsMember(std::string key, std::string member, const CallOptions& options)
+bbt_co_async result<bool> RedisSession::SIsMember(std::string key, std::string member, const CallOptions& options)
 {
-    return Project<bool>({"SISMEMBER", std::move(key), std::move(member)}, options, Bit);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<bool>({"SISMEMBER", std::move(key), std::move(member)}, options, Bit);
 }
 
-bbt_co_async(result<std::int64_t>) RedisSession::ZAdd(std::string key, ScoredMember entry, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::ZAdd(std::string key, ScoredMember entry, const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (std::isnan(entry.score)) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(
+    return bbt_co_await Project<std::int64_t>(
         {"ZADD", std::move(key), ScoreText(entry.score), std::move(entry.member)}, options, Count);
 }
 
-bbt_co_async(result<std::optional<double>>)
-    RedisSession::ZScore(std::string key, std::string member, const CallOptions& options)
+bbt_co_async result<std::optional<double>> RedisSession::ZScore(
+    std::string key,
+    std::string member,
+    const CallOptions& options)
 {
-    return Project<std::optional<double>>({"ZSCORE", std::move(key), std::move(member)}, options, OptionalScore);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<std::optional<double>>(
+        {"ZSCORE", std::move(key), std::move(member)}, options, OptionalScore);
 }
 
-bbt_co_async(result<std::vector<ScoredMember>>)
-    RedisSession::ZRange(std::string key, std::int64_t start, std::int64_t stop, const CallOptions& options)
+bbt_co_async result<std::vector<ScoredMember>> RedisSession::ZRange(
+    std::string key,
+    std::int64_t start,
+    std::int64_t stop,
+    const CallOptions& options)
 {
-    return Project<std::vector<ScoredMember>>(
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<std::vector<ScoredMember>>(
         {"ZRANGE", std::move(key), std::to_string(start), std::to_string(stop), "WITHSCORES"}, options, RangeScores);
 }
 
-bbt_co_async(result<bool>) RedisSession::GetBit(std::string key, std::uint32_t offset, const CallOptions& options)
+bbt_co_async result<bool> RedisSession::GetBit(std::string key, std::uint32_t offset, const CallOptions& options)
 {
-    return Project<bool>({"GETBIT", std::move(key), std::to_string(offset)}, options, Bit);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<bool>({"GETBIT", std::move(key), std::to_string(offset)}, options, Bit);
 }
 
-bbt_co_async(result<bool>)
-    RedisSession::SetBit(std::string key, std::uint32_t offset, bool value, const CallOptions& options)
+bbt_co_async result<bool> RedisSession::SetBit(
+    std::string key,
+    std::uint32_t offset,
+    bool value,
+    const CallOptions& options)
 {
-    return Project<bool>({"SETBIT", std::move(key), std::to_string(offset), value ? "1" : "0"}, options, Bit);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<bool>(
+        {"SETBIT", std::move(key), std::to_string(offset), value ? "1" : "0"}, options, Bit);
 }
 
-bbt_co_async(result<std::int64_t>) RedisSession::BitCount(std::string key, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::BitCount(std::string key, const CallOptions& options)
 {
-    return Project<std::int64_t>({"BITCOUNT", std::move(key)}, options, Count);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<std::int64_t>({"BITCOUNT", std::move(key)}, options, Count);
 }
 
-bbt_co_async(result<std::int64_t>) RedisSession::PfCount(std::vector<std::string> keys, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::PfCount(std::vector<std::string> keys, const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (keys.empty()) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(Append({"PFCOUNT"}, std::move(keys)), options, Count);
+    return bbt_co_await Project<std::int64_t>(Append({"PFCOUNT"}, std::move(keys)), options, Count);
 }
 
-bbt_co_async(result<void>)
-    RedisSession::PfMerge(std::string destination, std::vector<std::string> keys, const CallOptions& options)
+bbt_co_async result<void> RedisSession::PfMerge(
+    std::string destination,
+    std::vector<std::string> keys,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (keys.empty()) {
         return Invalid<void>();
     }
-    return Project<void>(Append({"PFMERGE", std::move(destination)}, std::move(keys)), options, Ok);
+    return bbt_co_await Project<void>(Append({"PFMERGE", std::move(destination)}, std::move(keys)), options, Ok);
 }
 
-bbt_co_async(result<std::string>)
-    RedisSession::XAdd(std::string key, std::string id, HashEntries fields, const CallOptions& options)
+bbt_co_async result<std::string> RedisSession::XAdd(
+    std::string key,
+    std::string id,
+    HashEntries fields,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (id.empty() || fields.empty()) {
         return Invalid<std::string>();
     }
@@ -518,26 +570,31 @@ bbt_co_async(result<std::string>)
         args.push_back(std::move(field));
         args.push_back(std::move(value));
     }
-    return Project<std::string>(std::move(args), options, DecodeReply<std::string>);
+    return bbt_co_await Project<std::string>(std::move(args), options, DecodeReply<std::string>);
 }
 
-bbt_co_async(result<std::vector<StreamEntry>>)
-    RedisSession::XRange(std::string key, std::string start, std::string end, const CallOptions& options)
+bbt_co_async result<std::vector<StreamEntry>> RedisSession::XRange(
+    std::string key,
+    std::string start,
+    std::string end,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (start.empty() || end.empty()) {
         return Invalid<std::vector<StreamEntry>>();
     }
-    return Project<std::vector<StreamEntry>>(
+    return bbt_co_await Project<std::vector<StreamEntry>>(
         {"XRANGE", std::move(key), std::move(start), std::move(end)}, options, LiveEntries);
 }
 
-bbt_co_async(result<void>) RedisSession::XGroupCreate(
+bbt_co_async result<void> RedisSession::XGroupCreate(
     std::string key,
     std::string group,
     std::string id,
     bool make_stream,
     const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (id.empty()) {
         return Invalid<void>();
     }
@@ -545,23 +602,27 @@ bbt_co_async(result<void>) RedisSession::XGroupCreate(
     if (make_stream) {
         args.emplace_back("MKSTREAM");
     }
-    return Project<void>(std::move(args), options, Ok);
+    return bbt_co_await Project<void>(std::move(args), options, Ok);
 }
 
-bbt_co_async(result<std::vector<StreamEntry>>)
-    RedisSession::XRead(std::string key, std::string id, StreamReadOptions read, const CallOptions& options)
+bbt_co_async result<std::vector<StreamEntry>> RedisSession::XRead(
+    std::string key,
+    std::string id,
+    StreamReadOptions read,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (id.empty() || (read.count && *read.count <= 0) || (read.block && read.block->count() < 0)) {
         return Invalid<std::vector<StreamEntry>>();
     }
     Args args = {"XREAD"};
     AppendReadOptions(args, read);
     args.insert(args.end(), {"STREAMS", key, std::move(id)});
-    return Project<std::vector<StreamEntry>>(
+    return bbt_co_await Project<std::vector<StreamEntry>>(
         std::move(args), options, [key = std::move(key)](RespValue& reply) { return ReadEntries(reply, key, false); });
 }
 
-bbt_co_async(result<std::vector<StreamEntry>>) RedisSession::XReadGroup(
+bbt_co_async result<std::vector<StreamEntry>> RedisSession::XReadGroup(
     std::string key,
     std::string group,
     std::string consumer,
@@ -569,118 +630,147 @@ bbt_co_async(result<std::vector<StreamEntry>>) RedisSession::XReadGroup(
     StreamReadOptions read,
     const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (id.empty() || (read.count && *read.count <= 0) || (read.block && read.block->count() < 0)) {
         return Invalid<std::vector<StreamEntry>>();
     }
     Args args = {"XREADGROUP", "GROUP", std::move(group), std::move(consumer)};
     AppendReadOptions(args, read);
     args.insert(args.end(), {"STREAMS", key, std::move(id)});
-    return Project<std::vector<StreamEntry>>(
+    return bbt_co_await Project<std::vector<StreamEntry>>(
         std::move(args), options, [key = std::move(key)](RespValue& reply) { return ReadEntries(reply, key, true); });
 }
 
-bbt_co_async(result<std::int64_t>)
-    RedisSession::XAck(std::string key, std::string group, std::vector<std::string> ids, const CallOptions& options)
+bbt_co_async result<std::int64_t> RedisSession::XAck(
+    std::string key,
+    std::string group,
+    std::vector<std::string> ids,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (ids.empty() || std::any_of(ids.begin(), ids.end(), [](const auto& id) { return id.empty(); })) {
         return Invalid<std::int64_t>();
     }
-    return Project<std::int64_t>(Append({"XACK", std::move(key), std::move(group)}, std::move(ids)), options, Count);
+    return bbt_co_await Project<std::int64_t>(
+        Append({"XACK", std::move(key), std::move(group)}, std::move(ids)), options, Count);
 }
 
-bbt_co_async(result<ScanPage<std::string>>)
-    RedisSession::Scan(std::uint64_t cursor, ScanOptions scan, const CallOptions& options)
+bbt_co_async result<ScanPage<std::string>> RedisSession::Scan(
+    std::uint64_t cursor,
+    ScanOptions scan,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (scan.count && *scan.count <= 0) {
         return Invalid<ScanPage<std::string>>();
     }
     Args args{"SCAN", std::to_string(cursor)};
     AppendScanOptions(args, std::move(scan));
-    return Project<ScanPage<std::string>>(std::move(args), options, Page<std::string, DecodeReply<Args>>);
+    return bbt_co_await Project<ScanPage<std::string>>(std::move(args), options, Page<std::string, DecodeReply<Args>>);
 }
 
-bbt_co_async(result<ScanPage<HashEntries::value_type>>)
-    RedisSession::HScan(std::string key, std::uint64_t cursor, ScanOptions scan, const CallOptions& options)
+bbt_co_async result<ScanPage<HashEntries::value_type>> RedisSession::HScan(
+    std::string key,
+    std::uint64_t cursor,
+    ScanOptions scan,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (scan.count && *scan.count <= 0) {
         return Invalid<ScanPage<HashEntries::value_type>>();
     }
     Args args{"HSCAN", std::move(key), std::to_string(cursor)};
     AppendScanOptions(args, std::move(scan));
-    return Project<ScanPage<HashEntries::value_type>>(std::move(args), options, Page<HashEntries::value_type, Pairs>);
+    return bbt_co_await Project<ScanPage<HashEntries::value_type>>(
+        std::move(args), options, Page<HashEntries::value_type, Pairs>);
 }
 
-bbt_co_async(result<ScanPage<std::string>>)
-    RedisSession::SScan(std::string key, std::uint64_t cursor, ScanOptions scan, const CallOptions& options)
+bbt_co_async result<ScanPage<std::string>> RedisSession::SScan(
+    std::string key,
+    std::uint64_t cursor,
+    ScanOptions scan,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (scan.count && *scan.count <= 0) {
         return Invalid<ScanPage<std::string>>();
     }
     Args args{"SSCAN", std::move(key), std::to_string(cursor)};
     AppendScanOptions(args, std::move(scan));
-    return Project<ScanPage<std::string>>(std::move(args), options, Page<std::string, DecodeReply<Args>>);
+    return bbt_co_await Project<ScanPage<std::string>>(std::move(args), options, Page<std::string, DecodeReply<Args>>);
 }
 
-bbt_co_async(result<ScanPage<ScoredMember>>)
-    RedisSession::ZScan(std::string key, std::uint64_t cursor, ScanOptions scan, const CallOptions& options)
+bbt_co_async result<ScanPage<ScoredMember>> RedisSession::ZScan(
+    std::string key,
+    std::uint64_t cursor,
+    ScanOptions scan,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (scan.count && *scan.count <= 0) {
         return Invalid<ScanPage<ScoredMember>>();
     }
     Args args{"ZSCAN", std::move(key), std::to_string(cursor)};
     AppendScanOptions(args, std::move(scan));
-    return Project<ScanPage<ScoredMember>>(std::move(args), options, Page<ScoredMember, FlatScores>);
+    return bbt_co_await Project<ScanPage<ScoredMember>>(std::move(args), options, Page<ScoredMember, FlatScores>);
 }
 
-bbt_co_async(result<std::string>) RedisSession::ScriptLoad(std::string script, const CallOptions& options)
+bbt_co_async result<std::string> RedisSession::ScriptLoad(std::string script, const CallOptions& options)
 {
-    return Project<std::string>({"SCRIPT", "LOAD", std::move(script)}, options, DecodeReply<std::string>);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<std::string>({"SCRIPT", "LOAD", std::move(script)}, options, DecodeReply<std::string>);
 }
 
-bbt_co_async(result<std::string>)
-    RedisSession::FunctionLoad(std::string library, bool replace, const CallOptions& options)
+bbt_co_async result<std::string> RedisSession::FunctionLoad(
+    std::string library,
+    bool replace,
+    const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     Args args{"FUNCTION", "LOAD"};
     if (replace) {
         args.emplace_back("REPLACE");
     }
     args.push_back(std::move(library));
-    return Project<std::string>(std::move(args), options, DecodeReply<std::string>);
+    return bbt_co_await Project<std::string>(std::move(args), options, DecodeReply<std::string>);
 }
 
-bbt_co_async(result<RespValue>) RedisSession::Eval(
+bbt_co_async result<RespValue> RedisSession::Eval(
     std::string script,
     std::vector<std::string> keys,
     std::vector<std::string> args,
     const CallOptions& options)
 {
-    return Project<RespValue>(
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Project<RespValue>(
         Invocation("EVAL", std::move(script), std::move(keys), std::move(args)), options, TakeReply);
 }
 
-bbt_co_async(result<RespValue>) RedisSession::EvalSha(
+bbt_co_async result<RespValue> RedisSession::EvalSha(
     std::string sha,
     std::vector<std::string> keys,
     std::vector<std::string> args,
     const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (sha.empty()) {
         return Invalid<RespValue>();
     }
-    return Project<RespValue>(
+    return bbt_co_await Project<RespValue>(
         Invocation("EVALSHA", std::move(sha), std::move(keys), std::move(args)), options, TakeReply);
 }
 
-bbt_co_async(result<RespValue>) RedisSession::FCall(
+bbt_co_async result<RespValue> RedisSession::FCall(
     std::string function,
     std::vector<std::string> keys,
     std::vector<std::string> args,
     const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     if (function.empty()) {
         return Invalid<RespValue>();
     }
-    return Project<RespValue>(
+    return bbt_co_await Project<RespValue>(
         Invocation("FCALL", std::move(function), std::move(keys), std::move(args)), options, TakeReply);
 }
 
@@ -738,25 +828,25 @@ result<void> RedisPipeline::Append(std::vector<std::string> args)
     return result<void>::ok();
 }
 
-bbt_co_async(result<RedisPipelineResult>) RedisPipeline::Execute(const CallOptions& options)
+bbt_co_async result<RedisPipelineResult> RedisPipeline::Execute(const CallOptions& input_options)
 {
-    return bbt_co_bind([state = state_, options]() mutable -> result<RedisPipelineResult> {
-        if (!state) {
+    bbt::coroutine::RequireCoroutineContext();
+    const auto state = state_;
+    const auto options = input_options;
+    if (!state) {
+        return result<RedisPipelineResult>::err(MakeError(ErrorCode::Closed, "redis pipeline: already finished"));
+    }
+    std::vector<Args> commands;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->sealed) {
             return result<RedisPipelineResult>::err(MakeError(ErrorCode::Closed, "redis pipeline: already finished"));
         }
-        std::vector<Args> commands;
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->sealed) {
-                return result<RedisPipelineResult>::err(
-                    MakeError(ErrorCode::Closed, "redis pipeline: already finished"));
-            }
-            state->sealed = true;
-            commands.swap(state->commands);
-        }
-        return bbt_co_await RedisSession::ExecutePipeline(
-            std::static_pointer_cast<RedisSession::Lease>(state->lease), std::move(commands), options);
-    });
+        state->sealed = true;
+        commands.swap(state->commands);
+    }
+    return bbt_co_await RedisSession::ExecutePipeline(
+        std::static_pointer_cast<RedisSession::Lease>(state->lease), std::move(commands), options);
 }
 
 result<void> RedisPipeline::Close(std::optional<Error>)

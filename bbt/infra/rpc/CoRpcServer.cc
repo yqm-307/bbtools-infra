@@ -87,10 +87,10 @@ result<void> CoRpcServer::Start()
     return detail::ServerStart(m_state);
 }
 
-bbt_co_async(result<void>) CoRpcServer::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> CoRpcServer::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     const auto state = m_state;
-    bbt_co_return detail::ServerShutdown(state, deadline, reason);
+    return detail::ServerShutdown(state, deadline, reason);
 }
 
 result<void> CoRpcServer::Close(std::optional<Error> reason)

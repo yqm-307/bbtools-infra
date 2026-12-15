@@ -11,10 +11,7 @@
  * 读回未命中确认清理；插入后任何失败都先按同一 _id 补偿清理再抛出，失败路径
  * 同样不留残留，且清理问题与原错误一并上报。
  *
- * 驱动方式：命令只能在协程上下文调用；写了 bbt_co_await 的表达式在协程外会先
- * 撞 AwaitHelper 的 std::logic_error（域检查先于函数体，漏写 await 则不被静态
- * 拦住），故全部调用都放在 Scheduler 的协程任务里，宿主线程等待其完成后再
- * Close owner。
+ * 等待调用在 Scheduler 的受管协程中执行并直接返回结果。宿主线程等待任务完成后再关闭 owner。
  */
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
@@ -69,7 +66,7 @@ template <class T> void RequireOk(const result<T>& value, const char* stage)
  * 不算问题（重复清理或已被删都正常），但删除本身报错要带给调用方。只在协程内
  * 调用：不进析构、不在 owner 关闭之后 await，也不宽范围删集合。
  */
-bbt_co_async(std::string) CleanupInserted(std::shared_ptr<mongo::Collection> coll, mongo::Document filter)
+bbt_co_async std::string CleanupInserted(std::shared_ptr<mongo::Collection> coll, mongo::Document filter)
 {
     std::string problems;
     const auto removed = bbt_co_await coll->DeleteOne(filter, Budget(5000));
@@ -84,7 +81,7 @@ bbt_co_async(std::string) CleanupInserted(std::shared_ptr<mongo::Collection> col
             problems += "; ";
         problems += "DeleteOne failed: " + removed.error().message;
     }
-    bbt_co_return std::move(problems);
+    return problems;
 }
 
 /**
@@ -105,7 +102,7 @@ void Crud(const std::shared_ptr<mongo::Collection>& coll, const std::string& id)
     Require(static_cast<bool>(filter), "FromJson(filter) failed");
 
     /**
-     * 写：新入口的等待方法经 bbt_co_await 消费。返回错误不代表未落库（如
+     * 写：在受管协程中执行集合操作。返回错误不代表未落库（如
      * writeConcern 错误时写入可能已完成），故同样纳入下方精确 _id 补偿路径。
      * 此后任何失败都必须先按精确 _id 补偿清理，再带原错误抛出——真实服务的
      * 失败路径同样不得遗留本轮测试数据。
@@ -249,8 +246,9 @@ void SessionAndStream(
     auto stream = stream_created.value();
     try {
         RequireOk(
-            bbt_co_await coll->InsertOne(
-                mongo::Document::FromJson("{\"_id\":\"" + id + ":cs\", \"n\": 2}").value(), Budget(5000)),
+            bbt_co_await coll
+                ->InsertOne(mongo::Document::FromJson("{\"_id\":\"" + id + ":cs\", \"n\": 2}").value(), Budget(5000))
+                ,
             "InsertOne(cs)");
         auto change = bbt_co_await stream->Next(Budget(10000));
         RequireOk(change, "ChangeStream::Next");

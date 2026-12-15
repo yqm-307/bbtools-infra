@@ -411,10 +411,10 @@ private:
     void ReaderExit(const std::shared_ptr<Session>& session);
     void WriterExit(const std::shared_ptr<Session>& session);
 
-    void Accept();
-    bool WaitAdmission(const std::shared_ptr<Session>& session, bbt::coroutine::Deadline deadline);
+    bbt_co_async void Accept();
+    bbt_co_async bool WaitAdmission(const std::shared_ptr<Session>& session, bbt::coroutine::Deadline deadline);
     bool IsSealed(const std::shared_ptr<Session>& session);
-    void ReaderLoop(const std::shared_ptr<Session>& session);
+    bbt_co_async void ReaderLoop(const std::shared_ptr<Session>& session);
 
     bool Dispatch(
         const std::shared_ptr<Session>& session,
@@ -426,22 +426,27 @@ private:
         Response response,
         std::shared_ptr<ResponseBody> source);
 
-    bool WaitSession(
+    bbt_co_async bool WaitSession(
         const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter,
         bbt::coroutine::Deadline deadline,
         const std::function<bool()>& ready_locked);
-    bbt_co_async(void) WriterLoop(const std::shared_ptr<Session>& session);
-    bbt_co_async(bool)
-        WriteRecord(const std::shared_ptr<Session>& session, const std::shared_ptr<RequestRecord>& record);
-    bool Write(
+    bbt_co_async void WriterLoop(const std::shared_ptr<Session>& session);
+    bbt_co_async bool WriteRecord(
+        const std::shared_ptr<Session>& session,
+        const std::shared_ptr<RequestRecord>& record);
+    bbt_co_async bool Write(
         const std::shared_ptr<Session>& session,
         const std::string& bytes,
         bbt::coroutine::Deadline deadline,
         std::chrono::milliseconds per_write);
-    bbt_co_async(bool) WriteStream(
+    bbt_co_async bool WriteStream(
         const std::shared_ptr<Session>& session,
         const std::shared_ptr<RequestRecord>& record,
         bool keep_alive);
+    bbt_co_async bool WriteStreamChunk(
+        const std::shared_ptr<Session>& session,
+        std::string_view data,
+        bbt::coroutine::Deadline deadline);
     void CancelSource(const std::shared_ptr<RequestRecord>& record);
 
     void SettleLocked(const std::shared_ptr<RequestRecord>& record);
@@ -604,7 +609,7 @@ result<void> Server::State::Start()
         state->started = true;
     }
     try {
-        if (state->RegisterTask([state] { state->Accept(); })) {
+        if (state->RegisterTask([state] { bbt_co_await state->Accept(); })) {
             return result<void>::ok();
         }
     } catch (...) {
@@ -862,7 +867,7 @@ bool Server::State::StartSession(const std::shared_ptr<Session>& session)
         reader_started = RegisterTask(
             [state = shared_from_this(), session] {
                 try {
-                    state->ReaderLoop(session);
+                    bbt_co_await state->ReaderLoop(session);
                 } catch (...) {
                     state->AbandonSession(session);
                 }
@@ -923,7 +928,7 @@ void Server::State::WriterExit(const std::shared_ptr<Session>& session)
     NotifyLocked();
 }
 
-void Server::State::Accept()
+bbt_co_async void Server::State::Accept()
 {
     for (;;) {
         bool full;
@@ -936,7 +941,7 @@ void Server::State::Accept()
             full = sessions.size() >= options.limits.max_connections;
         }
         if (full) {
-            bbtco_sleep(5);
+            bbt_co_await bbtco_sleep(5);
             continue;
         }
 
@@ -987,7 +992,9 @@ void Server::State::Accept()
  * （一个已接纳请求恰好占一个名额）。名额不足时暂停读 socket 与解析，内核
  * 缓冲形成背压，不丢已读字节、也不越过额度继续解析。
  */
-bool Server::State::WaitAdmission(const std::shared_ptr<Session>& session, bbt::coroutine::Deadline deadline)
+bbt_co_async bool Server::State::WaitAdmission(
+    const std::shared_ptr<Session>& session,
+    bbt::coroutine::Deadline deadline)
 {
     for (;;) {
         {
@@ -1002,7 +1009,7 @@ bool Server::State::WaitAdmission(const std::shared_ptr<Session>& session, bbt::
         if (Clock::now() >= deadline) {
             return false;
         }
-        if (!WaitSession(session->reader_wait, deadline, [&] {
+        if (!bbt_co_await WaitSession(session->reader_wait, deadline, [&] {
                 return stopping || session->closed || session->no_more_requests
                        || inflight < options.limits.max_inflight;
             })) {
@@ -1022,7 +1029,7 @@ bool Server::State::IsSealed(const std::shared_ptr<Session>& session)
  * 连接级 reader：唯一解析者、唯一序号分配者。名额不足时暂停读取；封口后
  * 停止接纳但不抢写，writer 仍负责已接纳序号。
  */
-void Server::State::ReaderLoop(const std::shared_ptr<Session>& session)
+bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& session)
 {
     std::string pending;
     for (;;) {
@@ -1033,7 +1040,7 @@ void Server::State::ReaderLoop(const std::shared_ptr<Session>& session)
             }
         }
         const auto deadline = Clock::now() + options.limits.incoming_timeout;
-        if (!WaitAdmission(session, deadline)) {
+        if (!bbt_co_await WaitAdmission(session, deadline)) {
 
             /**
              * 封口保留 writer 已接纳责任；期限到期/取消才放弃整条连接。
@@ -1165,7 +1172,7 @@ void Server::State::ReaderLoop(const std::shared_ptr<Session>& session)
                     break;
                 }
             }
-            if (!WaitAdmission(session, deadline)) {
+            if (!bbt_co_await WaitAdmission(session, deadline)) {
                 if (!IsSealed(session)) {
                     AbandonSession(session);
                 }
@@ -1327,7 +1334,7 @@ void Server::State::Publish(
  * 受管协程里的单次分片等待。判定谓词由调用方在锁内复查，分片只负责让出
  * worker 并保证 50ms 内重新观察 stopping/deadline。
  */
-bool Server::State::WaitSession(
+bbt_co_async bool Server::State::WaitSession(
     const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter,
     bbt::coroutine::Deadline deadline,
     const std::function<bool()>& ready_locked)
@@ -1348,7 +1355,7 @@ bool Server::State::WaitSession(
     case WaitStatus::TimedOut:
         return true;
     case WaitStatus::AlreadyWaiting:
-        bbtco_sleep(5);
+        bbt_co_await bbtco_sleep(5);
         return true;
     case WaitStatus::Cancelled:
     case WaitStatus::InvalidContext:
@@ -1362,31 +1369,31 @@ bool Server::State::WaitSession(
  * 单顺序 writer：唯一写 socket、唯一拉取 ResponseBody 的角色。前序未完成时
  * 后续完成记录只在 queue 等待，不抢写。
  */
-bbt_co_async(void) Server::State::WriterLoop(const std::shared_ptr<Session>& session)
+bbt_co_async void Server::State::WriterLoop(const std::shared_ptr<Session>& session)
 {
     for (;;) {
         std::shared_ptr<RequestRecord> record;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (session->closed) {
-                bbt_co_return_void;
+                return;
             }
             if (session->queue.empty()) {
                 if (session->reader_done) {
                     CloseSessionLocked(session);
                     NotifyLocked();
-                    bbt_co_return_void;
+                    return;
                 }
             } else {
                 record = session->queue.front();
             }
         }
         if (!record) {
-            if (!WaitSession(session->writer_wait, Clock::now() + 50ms, [&] {
+            if (!bbt_co_await WaitSession(session->writer_wait, Clock::now() + 50ms, [&] {
                     return session->closed || !session->queue.empty() || session->reader_done;
                 })) {
                 AbandonSession(session);
-                bbt_co_return_void;
+                return;
             }
             continue;
         }
@@ -1395,7 +1402,7 @@ bbt_co_async(void) Server::State::WriterLoop(const std::shared_ptr<Session>& ses
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (session->closed) {
-                bbt_co_return_void;
+                return;
             }
             if (!record->abandoned && !closing) {
                 if (record->complete) {
@@ -1411,11 +1418,11 @@ bbt_co_async(void) Server::State::WriterLoop(const std::shared_ptr<Session>& ses
         }
         if (!ready) {
             if (wait_more) {
-                if (!WaitSession(session->writer_wait, Clock::now() + 50ms, [&] {
+                if (!bbt_co_await WaitSession(session->writer_wait, Clock::now() + 50ms, [&] {
                         return session->closed || closing || record->abandoned || record->complete;
                     })) {
                     AbandonSession(session);
-                    bbt_co_return_void;
+                    return;
                 }
                 continue;
             }
@@ -1424,7 +1431,7 @@ bbt_co_async(void) Server::State::WriterLoop(const std::shared_ptr<Session>& ses
              * 队首未完成且已过期限/已放弃：后续序号全部明确失败，不无限等待。
              */
             AbandonSession(session);
-            bbt_co_return_void;
+            return;
         }
         const bool served = bbt_co_await WriteRecord(session, record);
         std::vector<std::shared_ptr<ResponseBody>> cancels;
@@ -1447,13 +1454,14 @@ bbt_co_async(void) Server::State::WriterLoop(const std::shared_ptr<Session>& ses
             source->Cancel();
         }
         if (close_after) {
-            bbt_co_return_void;
+            return;
         }
     }
 }
 
-bbt_co_async(bool)
-    Server::State::WriteRecord(const std::shared_ptr<Session>& session, const std::shared_ptr<RequestRecord>& record)
+bbt_co_async bool Server::State::WriteRecord(
+    const std::shared_ptr<Session>& session,
+    const std::shared_ptr<RequestRecord>& record)
 {
     bool keep_alive = false;
     {
@@ -1469,19 +1477,19 @@ bbt_co_async(bool)
         }
     }
     if (detail::CheckCall(record->deadline)) {
-        bbt_co_return false;
+        return false;
     }
     if (!record->source) {
         auto bytes = SerializeResponse(std::move(record->response), record->head, keep_alive, options);
         if (!bytes) {
-            bbt_co_return false;
+            return false;
         }
-        bbt_co_return Write(session, bytes.value(), record->deadline, options.write_timeout);
+        return bbt_co_await Write(session, bytes.value(), record->deadline, options.write_timeout);
     }
-    bbt_co_return bbt_co_await WriteStream(session, record, keep_alive);
+    return bbt_co_await WriteStream(session, record, keep_alive);
 }
 
-bool Server::State::Write(
+bbt_co_async bool Server::State::Write(
     const std::shared_ptr<Session>& session,
     const std::string& bytes,
     bbt::coroutine::Deadline deadline,
@@ -1525,7 +1533,7 @@ bool Server::State::Write(
  * 写再取 stream_write_timeout 较早者)。commit 后源错误/超时/peer EOF 取消
  * 源并关闭连接（不重发、不写 trailer），只留本地诊断责任。
  */
-bbt_co_async(bool) Server::State::WriteStream(
+bbt_co_async bool Server::State::WriteStream(
     const std::shared_ptr<Session>& session,
     const std::shared_ptr<RequestRecord>& record,
     bool keep_alive)
@@ -1545,7 +1553,7 @@ bbt_co_async(bool) Server::State::WriteStream(
     }
     if (cancel_now) {
         record->source->Cancel();
-        bbt_co_return false;
+        return false;
     }
     auto started = result<StreamStart>::err(MakeError(ErrorCode::InternalError, "stream start failed"));
     try {
@@ -1556,7 +1564,7 @@ bbt_co_async(bool) Server::State::WriteStream(
 
         /* 头提交前失败：经正常错误响应路径（500），不当作流错误。 */
         auto bytes = SerializeResponse({500, {}, {}}, record->head, keep_alive, options);
-        bbt_co_return bytes&& Write(session, bytes.value(), record->deadline, options.write_timeout);
+        return bytes && bbt_co_await Write(session, bytes.value(), record->deadline, options.write_timeout);
     }
     StreamStart& start = started.value();
     if (start.mode == StreamStart::Mode::Buffered) {
@@ -1564,41 +1572,31 @@ bbt_co_async(bool) Server::State::WriteStream(
         auto bytes = SerializeResponse(std::move(response), record->head, keep_alive, options);
         if (!bytes) {
             CancelSource(record);
-            bbt_co_return false;
+            return false;
         }
-        if (!Write(session, bytes.value(), record->deadline, options.write_timeout)) {
+        if (!bbt_co_await Write(session, bytes.value(), record->deadline, options.write_timeout)) {
             CancelSource(record);
-            bbt_co_return false;
+            return false;
         }
-        bbt_co_return true;
+        return true;
     }
     auto head_bytes = SerializeResponseHead(start.status_code, start.headers, record->head, true, keep_alive, options);
     if (!head_bytes) {
         CancelSource(record);
-        bbt_co_return false;
+        return false;
     }
 
     /**
      * commit：头发出后进入 Streaming；流期限从此时起算。
      */
-    if (!Write(session, head_bytes.value(), record->deadline, options.write_timeout)) {
+    if (!bbt_co_await Write(session, head_bytes.value(), record->deadline, options.write_timeout)) {
         CancelSource(record);
-        bbt_co_return false;
+        return false;
     }
     const auto stream_deadline = std::min(Clock::now() + streaming.max_stream_lifetime, record->deadline);
-    auto write_chunk = [&](std::string_view data) {
-        if (data.empty()) {
-            return true;
-        }
-        if (data.size() > streaming.max_chunk_bytes) {
-            return false;
-        }
-        const auto wire = EncodeChunk(data);
-        return Write(session, wire, stream_deadline, streaming.stream_write_timeout);
-    };
-    if (!write_chunk(start.first_chunk)) {
+    if (!bbt_co_await WriteStreamChunk(session, start.first_chunk, stream_deadline)) {
         CancelSource(record);
-        bbt_co_return false;
+        return false;
     }
     for (;;) {
         auto next = result<std::optional<std::string>>::err(MakeError(ErrorCode::InternalError, "stream next failed"));
@@ -1612,25 +1610,40 @@ bbt_co_async(bool) Server::State::WriteStream(
          */
         if (!next) {
             CancelSource(record);
-            bbt_co_return false;
+            return false;
         }
 
         /**
          * EOF：0-chunk 收尾
          */
         if (!next.value()) {
-            if (!Write(session, "0\r\n\r\n", stream_deadline, streaming.stream_write_timeout)) {
+            if (!bbt_co_await Write(session, "0\r\n\r\n", stream_deadline, streaming.stream_write_timeout)) {
                 CancelSource(record);
-                bbt_co_return false;
+                return false;
             }
-            bbt_co_return true;
+            return true;
         }
 
-        if (!write_chunk(next.value().value())) {
+        if (!bbt_co_await WriteStreamChunk(session, next.value().value(), stream_deadline)) {
             CancelSource(record);
-            bbt_co_return false;
+            return false;
         }
     }
+}
+
+bbt_co_async bool Server::State::WriteStreamChunk(
+    const std::shared_ptr<Session>& session,
+    std::string_view data,
+    bbt::coroutine::Deadline deadline)
+{
+    if (data.empty()) {
+        return true;
+    }
+    if (data.size() > streaming.max_chunk_bytes) {
+        return false;
+    }
+    const auto wire = EncodeChunk(data);
+    return bbt_co_await Write(session, wire, deadline, streaming.stream_write_timeout);
 }
 
 void Server::State::CancelSource(const std::shared_ptr<RequestRecord>& record)

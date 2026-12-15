@@ -79,7 +79,7 @@ public:
     /**
      * @brief 开始事务；空事务（无操作）由服务端契约在 commit 时本地确认。
      */
-    bbt_co_async(result<void>) StartTransaction(const TransactionOptions& options, const CallOptions& call);
+    bbt_co_async result<void> StartTransaction(const TransactionOptions& options, const CallOptions& call);
 
     /**
      * @brief 在指定数据库执行 session 绑定的原始命令，返回完整、独立拥有的服务端回复。
@@ -89,17 +89,17 @@ public:
      * 同样用于无事务的 causal-consistency 读取。命令空文档或超
      * kMongoLimitsMaxInputDocBytes 为 InvalidArgument。
      */
-    bbt_co_async(result<Document>) RunCommand(std::string database, const Document& command, const CallOptions& call);
+    bbt_co_async result<Document> RunCommand(std::string database, const Document& command, const CallOptions& call);
 
     /**
      * @brief 提交当前事务；标签与 raw 错误见 CommitResult 说明。
      */
-    bbt_co_async(result<CommitResult>) CommitTransaction(const CallOptions& call);
+    bbt_co_async result<CommitResult> CommitTransaction(const CallOptions& call);
 
     /**
      * @brief 中止当前事务；对未开始的事务返回 InvalidArgument（driver 状态机）。
      */
-    bbt_co_async(result<void>) AbortTransaction(const CallOptions& call);
+    bbt_co_async result<void> AbortTransaction(const CallOptions& call);
 
     /**
      * @brief 封口并请求固定 worker 释放 server session lease，不等待资源释放；reason 保留接口一致性，不改变已接纳操作的结果。

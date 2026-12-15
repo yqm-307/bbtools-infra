@@ -23,36 +23,41 @@ Session::~Session()
     m_runtime->RequestSessionClose(*m_state);
 }
 
-bbt_co_async(result<void>) Session::StartTransaction(const TransactionOptions& options, const CallOptions& call)
+bbt_co_async result<void> Session::StartTransaction(const TransactionOptions& options, const CallOptions& call)
 {
+    bbt::coroutine::RequireCoroutineContext();
     const auto client = m_client;
     (void)client;
     const auto runtime = m_runtime;
     const auto state = m_state;
     auto valid = ValidateConcernOptions(options.concerns);
     if (!valid)
-        bbt_co_return result<void>::err(std::move(valid).error());
+        return result<void>::err(std::move(valid).error());
     if (options.max_commit_time && *options.max_commit_time <= std::chrono::milliseconds{0})
-        bbt_co_return result<void>::err(
+        return result<void>::err(
             MakeError(ErrorCode::InvalidArgument, "mongo transaction: max_commit_time must be positive"));
-    auto outcome = runtime->SubmitSession(state, mongo_detail::MongoOp::Kind::SessionStartTransaction, options, call);
+    auto outcome =
+        bbt_co_await runtime->SubmitSession(state, mongo_detail::MongoOp::Kind::SessionStartTransaction, options, call);
     if (!outcome)
-        bbt_co_return result<void>::err(std::move(outcome).error());
-    bbt_co_return result<void>::ok();
+        return result<void>::err(std::move(outcome).error());
+    return result<void>::ok();
 }
 
-bbt_co_async(
-    result<Document>) Session::RunCommand(std::string database, const Document& command, const CallOptions& call)
+bbt_co_async result<Document> Session::RunCommand(
+    std::string database,
+    const Document& command,
+    const CallOptions& call)
 {
+    bbt::coroutine::RequireCoroutineContext();
     const auto client = m_client;
     (void)client;
     const auto runtime = m_runtime;
     const auto state = m_state;
     if (mongo_detail::IsEmptyBson(command) || command.Bytes().size() > kMongoLimitsMaxInputDocBytes)
-        bbt_co_return result<Document>::err(MakeError(ErrorCode::InvalidArgument, "mongo: invalid command size"));
+        return result<Document>::err(MakeError(ErrorCode::InvalidArgument, "mongo: invalid command size"));
     if (database.empty() || database.find('\0') != std::string::npos)
-        bbt_co_return result<Document>::err(MakeError(ErrorCode::InvalidArgument, "invalid mongo database name"));
-    auto outcome = runtime->SubmitSession(
+        return result<Document>::err(MakeError(ErrorCode::InvalidArgument, "invalid mongo database name"));
+    auto outcome = bbt_co_await runtime->SubmitSession(
         state,
         mongo_detail::MongoOp::Kind::SessionRunCommand,
         {},
@@ -60,32 +65,34 @@ bbt_co_async(
         mongo_detail::MongoTarget{database, {}},
         command);
     if (!outcome)
-        bbt_co_return result<Document>::err(std::move(outcome).error());
-    bbt_co_return result<Document>::ok(std::move(outcome.value().raw_reply).value());
+        return result<Document>::err(std::move(outcome).error());
+    return result<Document>::ok(std::move(outcome.value().raw_reply).value());
 }
 
-bbt_co_async(result<CommitResult>) Session::CommitTransaction(const CallOptions& call)
+bbt_co_async result<CommitResult> Session::CommitTransaction(const CallOptions& call)
 {
+    bbt::coroutine::RequireCoroutineContext();
     const auto client = m_client;
     (void)client;
     const auto runtime = m_runtime;
     const auto state = m_state;
-    auto outcome = runtime->SubmitSession(state, mongo_detail::MongoOp::Kind::SessionCommit, {}, call);
+    auto outcome = bbt_co_await runtime->SubmitSession(state, mongo_detail::MongoOp::Kind::SessionCommit, {}, call);
     if (!outcome)
-        bbt_co_return result<CommitResult>::err(std::move(outcome).error());
-    bbt_co_return result<CommitResult>::ok({outcome.value().acknowledged});
+        return result<CommitResult>::err(std::move(outcome).error());
+    return result<CommitResult>::ok({outcome.value().acknowledged});
 }
 
-bbt_co_async(result<void>) Session::AbortTransaction(const CallOptions& call)
+bbt_co_async result<void> Session::AbortTransaction(const CallOptions& call)
 {
+    bbt::coroutine::RequireCoroutineContext();
     const auto client = m_client;
     (void)client;
     const auto runtime = m_runtime;
     const auto state = m_state;
-    auto outcome = runtime->SubmitSession(state, mongo_detail::MongoOp::Kind::SessionAbort, {}, call);
+    auto outcome = bbt_co_await runtime->SubmitSession(state, mongo_detail::MongoOp::Kind::SessionAbort, {}, call);
     if (!outcome)
-        bbt_co_return result<void>::err(std::move(outcome).error());
-    bbt_co_return result<void>::ok();
+        return result<void>::err(std::move(outcome).error());
+    return result<void>::ok();
 }
 
 result<void> Session::Close(std::optional<Error>)

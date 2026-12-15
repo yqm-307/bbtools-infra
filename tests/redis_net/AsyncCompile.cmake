@@ -8,9 +8,4 @@ execute_process(COMMAND "${CXX}" ${_flags} "${SOURCE}" RESULT_VARIABLE _positive
 if(NOT _positive EQUAL 0)
     message(FATAL_ERROR "async 正例编译失败: ${_out}${_error}")
 endif()
-execute_process(COMMAND "${CXX}" ${_flags} -DBBT_NEGATIVE_ASYNC "${SOURCE}" RESULT_VARIABLE _negative
-    OUTPUT_VARIABLE _out ERROR_VARIABLE _error)
-if(_negative EQUAL 0 OR NOT _error MATCHES "value")
-    message(FATAL_ERROR "async 负例没有按直接 result 访问被拒绝: ${_out}${_error}")
-endif()
-message(STATUS "async 正例可编译，直接 value() 负例被拒绝")
+message(STATUS "redis async 正例编译通过：顺序调用直接得到 result<T>")

@@ -52,26 +52,16 @@ static_assert(
 
 void Consume(redis::CoRedisCli& client, redis::CoRedisPool& pool, const CallOptions& options)
 {
-#ifdef BBT_NEGATIVE_ASYNC
-    redis::IRedisCli& common = pool;
-    auto pending = common.Ping(options);
-
-    /**
-     * async 包装不能直接当 result 消费。
-     */
-    pending.value();
-#else
     auto one = bbt_co_await client.Ping(options);
     auto many = bbt_co_await pool.Ping(options);
     redis::IRedisCli& one_interface = client;
     redis::IRedisCli& pool_interface = pool;
     auto abstract_one = bbt_co_await one_interface.Ping(options);
     auto abstract_many = bbt_co_await pool_interface.Ping(options);
-    (void)one;
-    (void)many;
-    (void)abstract_one;
-    (void)abstract_many;
-#endif
+    static_assert(std::is_same_v<decltype(one), result<void>>);
+    static_assert(std::is_same_v<decltype(many), result<void>>);
+    static_assert(std::is_same_v<decltype(abstract_one), result<void>>);
+    static_assert(std::is_same_v<decltype(abstract_many), result<void>>);
 }
 
 void ConsumeSession(redis::RedisSession& session, const CallOptions& options)

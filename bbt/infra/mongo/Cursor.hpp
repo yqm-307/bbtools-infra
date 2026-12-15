@@ -70,22 +70,22 @@ public:
     Cursor& operator=(const Cursor&) = delete;
 
     /**
-     * @brief 拉取下一批文档（必须经 bbt_co_await 消费）；超时或取消后游标自动封口。
+     * @brief 拉取下一批文档（调用前标记 bbt_co_await）；超时或取消后游标自动封口。
      *
      * @param options 本次拉取的批次大小上限
      * @param call 绝对期限与取消选项
      * @return 本批文档及原始回执；耗尽时 documents 为空且 exhausted 为 true
      */
-    bbt_co_async(result<CursorBatch>) NextBatch(const CursorOptions& options, const CallOptions& call);
+    bbt_co_async result<CursorBatch> NextBatch(const CursorOptions& options, const CallOptions& call);
 
     /**
-     * @brief 拉取下一条文档（等价于 batch_size=1 的 NextBatch，必须经 bbt_co_await 消费）。
+     * @brief 拉取下一条文档（等价于 batch_size=1 的 NextBatch，调用前标记 bbt_co_await）。
      *
      * @param options 游标拉取选项（batch_size 会固定按 1 处理）
      * @param call 绝对期限与取消选项
      * @return 下一条文档；游标已耗尽时返回 std::nullopt
      */
-    bbt_co_async(result<std::optional<Document>>) Next(const CursorOptions& options, const CallOptions& call);
+    bbt_co_async result<std::optional<Document>> Next(const CursorOptions& options, const CallOptions& call);
 
     /**
      * @brief 封口并请求固定 worker 回收，不等待资源释放；reason 保留接口一致性，不改变已接纳操作的结果。

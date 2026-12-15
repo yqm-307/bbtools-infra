@@ -331,7 +331,7 @@ result<void> MongoRuntime::PreCheck() const
     return CheckHandleAdmission();
 }
 
-result<MongoOpOutcome> MongoRuntime::Submit(
+bbt_co_async result<MongoOpOutcome> MongoRuntime::Submit(
     MongoTarget target,
     MongoOp::Kind kind,
     mongo::Document doc,
@@ -341,10 +341,10 @@ result<MongoOpOutcome> MongoRuntime::Submit(
 {
     auto op = std::make_shared<MongoOp>(shared_from_this(), std::move(target), kind, std::move(doc), std::move(update));
     op->m_docs = std::move(docs);
-    return Submit(op, options);
+    return bbt_co_await Submit(op, options);
 }
 
-result<MongoOpOutcome> MongoRuntime::SubmitBulkWrite(
+bbt_co_async result<MongoOpOutcome> MongoRuntime::SubmitBulkWrite(
     MongoTarget target,
     std::vector<mongo::WriteModel> models,
     mongo::BulkWriteOptions options,
@@ -354,10 +354,10 @@ result<MongoOpOutcome> MongoRuntime::SubmitBulkWrite(
         shared_from_this(), std::move(target), MongoOp::Kind::BulkWrite, mongo::Document{}, mongo::Document{});
     op->m_write_models = std::move(models);
     op->m_bulk_options = options;
-    return Submit(op, call);
+    return bbt_co_await Submit(op, call);
 }
 
-result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
+bbt_co_async result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
     const std::shared_ptr<MongoCursorState>& cursor,
     MongoOp::Kind kind,
     std::size_t batch_size,
@@ -370,7 +370,7 @@ result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
     op->m_cursor_batch_size = batch_size;
     if (kind == MongoOp::Kind::CursorNext)
         op->m_worker_affinity = cursor->worker_affinity;
-    auto outcome = Submit(op, options);
+    auto outcome = bbt_co_await Submit(op, options);
     if (!outcome)
         return result<mongo::CursorBatch>::err(std::move(outcome).error());
     auto out = std::move(outcome).value();
@@ -381,7 +381,7 @@ result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
          std::move(out.raw_replies)});
 }
 
-result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options)
+bbt_co_async result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options)
 {
     auto pre = PreCheck();
     if (!pre)
@@ -645,7 +645,7 @@ void MongoRuntime::ReleaseCursor(MongoCursorState& cursor) noexcept
     WakePublishWaiters();
 }
 
-result<MongoOpOutcome> MongoRuntime::SubmitSession(
+bbt_co_async result<MongoOpOutcome> MongoRuntime::SubmitSession(
     const std::shared_ptr<MongoSessionState>& session,
     MongoOp::Kind kind,
     mongo::TransactionOptions options,
@@ -665,10 +665,10 @@ result<MongoOpOutcome> MongoRuntime::SubmitSession(
      */
     if (kind != MongoOp::Kind::SessionCreate)
         op->m_worker_affinity = session->worker_affinity;
-    return Submit(op, call);
+    return bbt_co_await Submit(op, call);
 }
 
-result<MongoOpOutcome> MongoRuntime::SubmitStream(
+bbt_co_async result<MongoOpOutcome> MongoRuntime::SubmitStream(
     const std::shared_ptr<MongoChangeStreamState>& stream,
     MongoOp::Kind kind,
     const CallOptions& call)
@@ -679,7 +679,7 @@ result<MongoOpOutcome> MongoRuntime::SubmitStream(
     op->m_stream = stream;
     if (kind != MongoOp::Kind::StreamCreate)
         op->m_worker_affinity = stream->worker_affinity;
-    return Submit(op, call);
+    return bbt_co_await Submit(op, call);
 }
 
 void MongoRuntime::RequestSessionClose(MongoSessionState& session) noexcept

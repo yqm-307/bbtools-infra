@@ -36,18 +36,20 @@ result<std::shared_ptr<CoRpcClient>> CoRpcClient::Create(std::shared_ptr<net::IS
         }));
 }
 
-bbt_co_async(result<Response>) CoRpcClient::Call(std::string_view target, Request request, const CallOptions& options)
+bbt_co_async result<Response> CoRpcClient::Call(std::string_view target, Request request, const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     const auto owner = m_owner;
     const auto call_options = options;
-    bbt_co_return detail::SessionOwnerCall(owner, std::string(target), std::move(request), call_options);
+    return detail::SessionOwnerCall(owner, std::string(target), std::move(request), call_options);
 }
 
-bbt_co_async(result<void>) CoRpcClient::Send(std::string_view target, Request message, const SendOptions& options)
+bbt_co_async result<void> CoRpcClient::Send(std::string_view target, Request message, const SendOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     const auto owner = m_owner;
     const auto call_options = options;
-    bbt_co_return detail::SessionOwnerSend(owner, std::string(target), std::move(message), call_options);
+    return detail::SessionOwnerSend(owner, std::string(target), std::move(message), call_options);
 }
 
 std::shared_ptr<SessionHooks> CoRpcClient::Hooks() const noexcept
@@ -65,10 +67,10 @@ CoRpcClient::~CoRpcClient() noexcept
     detail::SessionOwnerSeal(m_owner, SettleCloseReason(std::nullopt, "rpc client: closed by owner"));
 }
 
-bbt_co_async(result<void>) CoRpcClient::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> CoRpcClient::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     const auto owner = m_owner;
-    bbt_co_return detail::SessionOwnerShutdown(owner, deadline, reason);
+    return detail::SessionOwnerShutdown(owner, deadline, reason);
 }
 
 result<void> CoRpcClient::Close(std::optional<Error> reason)

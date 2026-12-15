@@ -2,6 +2,8 @@
 
 状态：已决策；Session、原始执行、Pipeline 与 Transaction 已在 feat-redis 工作区实现，未合入。RESP3 协商与 Push/Pub/Sub、TLS、Sentinel 与 framework Session API 不属于本 ADR（见[非目标](#非目标)）。
 
+本文代码片段保留决策时的协程语法。现行签名和调用方式见 [Redis net 指南](../guides/redis-net.md)。
+
 ## 决定
 
 Redis 的物理连接所有权由 `RedisSession` 表达。普通 `IRedisCli` 继续提供单命令 typed API，raw command、Pipeline 与 Transaction 只允许在 `RedisSession` 上运行。

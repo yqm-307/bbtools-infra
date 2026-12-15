@@ -151,8 +151,8 @@ struct ServiceSnapshot {
  *     同时交给 http::Client::CallOptions，与分阶段超时取更紧者。
  *   - token 只以 X-Consul-Token 头发送；错误消息与日志不含 token、完整请求头或
  *     注册/响应 payload。
- *   - 所有操作只在协程上下文调用（bbt_co_await）；协程外调用返回 InvalidContext，
- *     不抛异常、不静默降级。
+ *   - Register、Deregister、HealthyInstances 只在受管协程中执行，调用处标记 `bbt_co_await`。
+ *     域外调用不登记在途操作，先于关闭和参数校验返回 InvalidContext。
  *
  * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
@@ -191,7 +191,7 @@ public:
      * 本层不判重。
      * @param registration 本实例描述。
      */
-    bbt_co_async(result<void>) Register(ServiceRegistration registration);
+    bbt_co_async result<void> Register(ServiceRegistration registration);
 
     /**
      * @brief PUT /v1/agent/service/deregister/\<id\>：幂等。
@@ -200,7 +200,7 @@ public:
      * 其它非 2xx 仍是 TransportError。
      * @param id 注册时使用的实例 id。
      */
-    bbt_co_async(result<void>) Deregister(std::string_view id);
+    bbt_co_async result<void> Deregister(std::string_view id);
 
     /**
      * @brief GET /v1/health/service/\<name\>?passing=true[&dc=..][&index=N&wait=..]。
@@ -210,7 +210,7 @@ public:
      * @param service 逻辑服务名。
      * @param index 上一轮的 X-Consul-Index；0 表示不阻塞，只取一次权威快照。
      */
-    bbt_co_async(result<ServiceSnapshot>) HealthyInstances(std::string_view service, std::uint64_t index = 0);
+    bbt_co_async result<ServiceSnapshot> HealthyInstances(std::string_view service, std::uint64_t index = 0);
 
     /**
      * @brief 立即封口并中断专属 HTTP 交换；任意线程可调用，首因固定，不等待在途操作。

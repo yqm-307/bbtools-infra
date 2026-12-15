@@ -668,7 +668,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "bbt_co_async<result<Response>>Get(std::string_view, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
+            "result<Response>Get(std::string_view, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
           ],
           "deprecated": false
         },
@@ -686,7 +686,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "bbt_co_async<result<Response>>Post(std::string_view, RequestBody, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
+            "result<Response>Post(std::string_view, RequestBody, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
           ],
           "deprecated": false
         },
@@ -695,7 +695,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "bbt_co_async<result<Response>>Request(std::string_view, std::string_view, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
+            "result<Response>Request(std::string_view, std::string_view, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
           ],
           "deprecated": false
         },
@@ -704,7 +704,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "bbt_co_async<result<Response>>Send( const ClientRequest&, const CallOptions&={bbt::coroutine::Deadline::max()})"
+            "result<Response>Send( const ClientRequest&, const CallOptions&={bbt::coroutine::Deadline::max()})"
           ],
           "deprecated": false
         },
@@ -974,7 +974,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::optional<std::string>>>Next( const bbt::coroutine::WaitOptions&)=0"
+            "virtual result<std::optional<std::string>>Next( const bbt::coroutine::WaitOptions&)=0"
           ],
           "deprecated": false
         },
@@ -983,7 +983,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<StreamStart>>Start( const bbt::coroutine::WaitOptions&)=0"
+            "virtual result<StreamStart>Start( const bbt::coroutine::WaitOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2681,7 +2681,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/ChangeStream.hpp",
           "signatures": [
-            "bbt_co_async<result<ChangeEvent>>Next( const CallOptions&)"
+            "result<ChangeEvent>Next( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -2699,7 +2699,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::shared_ptr<Cursor>>>Aggregate( const AggregateOptions&, const CallOptions&)=0"
+            "virtual result<std::shared_ptr<Cursor>>Aggregate( const AggregateOptions&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2708,7 +2708,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<WriteResult>>BulkWrite( const std::vector<WriteModel>&, const BulkWriteOptions&, const CallOptions&)=0"
+            "virtual result<WriteResult>BulkWrite( const std::vector<WriteModel>&, const BulkWriteOptions&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2726,7 +2726,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::uint64_t>>CountDocuments( const Document&, const CallOptions&)=0"
+            "virtual result<std::uint64_t>CountDocuments( const Document&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2735,7 +2735,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<CreateIndexResult>>CreateIndex( const IndexModel&, const CallOptions&)=0"
+            "virtual result<CreateIndexResult>CreateIndex( const IndexModel&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2744,7 +2744,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<WriteResult>>DeleteMany( const Document&, const CallOptions&)=0"
+            "virtual result<WriteResult>DeleteMany( const Document&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2753,7 +2753,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<WriteResult>>DeleteOne( const Document&, const CallOptions&)=0"
+            "virtual result<WriteResult>DeleteOne( const Document&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2762,7 +2762,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<DistinctResult>>Distinct(std::string, const Document&, const DistinctOptions&, const CallOptions&)=0"
+            "virtual result<DistinctResult>Distinct(std::string, const Document&, const DistinctOptions&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2771,7 +2771,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<Document>>DropIndex(std::string, const CallOptions&)=0"
+            "virtual result<Document>DropIndex(std::string, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2780,7 +2780,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<Document>>DropIndexes( const CallOptions&)=0"
+            "virtual result<Document>DropIndexes( const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2789,7 +2789,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::shared_ptr<Cursor>>>Find( const Document&, const FindOptions&, const CallOptions&)=0"
+            "virtual result<std::shared_ptr<Cursor>>Find( const Document&, const FindOptions&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2798,7 +2798,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::vector<Document>>>FindAll( const Document&, const FindOptions&, const CallOptions&)=0"
+            "virtual result<std::vector<Document>>FindAll( const Document&, const FindOptions&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2807,7 +2807,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::optional<Document>>>FindOne( const Document&, const CallOptions&)=0"
+            "virtual result<std::optional<Document>>FindOne( const Document&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2816,7 +2816,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<WriteResult>>InsertMany( const std::vector<Document>&, const CallOptions&)=0"
+            "virtual result<WriteResult>InsertMany( const std::vector<Document>&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2825,7 +2825,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<WriteResult>>InsertOne( const Document&, const CallOptions&)=0"
+            "virtual result<WriteResult>InsertOne( const Document&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2843,7 +2843,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<ListIndexesResult>>ListIndexes( const CallOptions&)=0"
+            "virtual result<ListIndexesResult>ListIndexes( const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2852,7 +2852,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<WriteResult>>UpdateMany( const Document&, const Document&, const CallOptions&)=0"
+            "virtual result<WriteResult>UpdateMany( const Document&, const Document&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2861,7 +2861,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<WriteResult>>UpdateOne( const Document&, const Document&, const CallOptions&)=0"
+            "virtual result<WriteResult>UpdateOne( const Document&, const Document&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2870,7 +2870,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Collection.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::shared_ptr<ChangeStream>>>Watch( const ChangeStreamOptions&, const CallOptions&)=0"
+            "virtual result<std::shared_ptr<ChangeStream>>Watch( const ChangeStreamOptions&, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2915,7 +2915,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Cursor.hpp",
           "signatures": [
-            "bbt_co_async<result<std::optional<Document>>>Next( const CursorOptions&, const CallOptions&)"
+            "result<std::optional<Document>>Next( const CursorOptions&, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -2924,7 +2924,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Cursor.hpp",
           "signatures": [
-            "bbt_co_async<result<CursorBatch>>NextBatch( const CursorOptions&, const CallOptions&)"
+            "result<CursorBatch>NextBatch( const CursorOptions&, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -2960,7 +2960,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Database.hpp",
           "signatures": [
-            "bbt_co_async<result<Document>>CreateCollection(std::string, const CallOptions&)"
+            "result<Document>CreateCollection(std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -2969,7 +2969,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Database.hpp",
           "signatures": [
-            "bbt_co_async<result<Document>>DropCollection(std::string, const CallOptions&)"
+            "result<Document>DropCollection(std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -2987,7 +2987,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Database.hpp",
           "signatures": [
-            "bbt_co_async<result<ListCollectionNamesResult>>ListCollectionNames( const CallOptions&)"
+            "result<ListCollectionNamesResult>ListCollectionNames( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -2996,7 +2996,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Database.hpp",
           "signatures": [
-            "bbt_co_async<result<Document>>RunCommand( const Document&, const CallOptions&)"
+            "result<Document>RunCommand( const Document&, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -3005,7 +3005,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Database.hpp",
           "signatures": [
-            "bbt_co_async<result<std::shared_ptr<ChangeStream>>>Watch( const ChangeStreamOptions&, const CallOptions&)"
+            "result<std::shared_ptr<ChangeStream>>Watch( const ChangeStreamOptions&, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -3172,7 +3172,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/MongoClient.hpp",
           "signatures": [
-            "bbt_co_async<result<std::shared_ptr<Session>>>StartSession( const SessionOptions&, const CallOptions&)"
+            "result<std::shared_ptr<Session>>StartSession( const SessionOptions&, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -3181,7 +3181,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/MongoClient.hpp",
           "signatures": [
-            "bbt_co_async<result<std::shared_ptr<ChangeStream>>>Watch( const ChangeStreamOptions&, const CallOptions&)"
+            "result<std::shared_ptr<ChangeStream>>Watch( const ChangeStreamOptions&, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -3199,7 +3199,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Session.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>AbortTransaction( const CallOptions&)"
+            "result<void>AbortTransaction( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -3217,7 +3217,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Session.hpp",
           "signatures": [
-            "bbt_co_async<result<CommitResult>>CommitTransaction( const CallOptions&)"
+            "result<CommitResult>CommitTransaction( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -3235,7 +3235,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Session.hpp",
           "signatures": [
-            "bbt_co_async<result<Document>>RunCommand(std::string, const Document&, const CallOptions&)"
+            "result<Document>RunCommand(std::string, const Document&, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -3253,7 +3253,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Session.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>StartTransaction( const TransactionOptions&, const CallOptions&)"
+            "result<void>StartTransaction( const TransactionOptions&, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6886,7 +6886,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "bbt_co_async<result<RedisSession>>AcquireSession( const CallOptions&)"
+            "result<RedisSession>AcquireSession( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6922,7 +6922,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<void>>Connect( const CallOptions&)"
+            "virtual result<void>Connect( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6941,7 +6941,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>Decr(std::string_view, const CallOptions&)"
+            "virtual result<std::int64_t>Decr(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6950,7 +6950,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>DecrBy(std::string_view, std::int64_t, const CallOptions&)"
+            "virtual result<std::int64_t>DecrBy(std::string_view, std::int64_t, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6959,7 +6959,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::uint64_t>>Delete(std::vector<std::string>, const CallOptions&)"
+            "virtual result<std::uint64_t>Delete(std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6968,7 +6968,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Exists(std::string_view, const CallOptions&)"
+            "virtual result<bool>Exists(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6977,7 +6977,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Expire(std::string_view, std::chrono::milliseconds, const CallOptions&)"
+            "virtual result<bool>Expire(std::string_view, std::chrono::milliseconds, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6986,7 +6986,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::optional<std::string>>>Get(std::string_view, const CallOptions&)"
+            "virtual result<std::optional<std::string>>Get(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -6995,7 +6995,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::uint64_t>>HDel(std::string_view, std::vector<std::string>, const CallOptions&)"
+            "virtual result<std::uint64_t>HDel(std::string_view, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7004,7 +7004,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>HExists(std::string_view, std::string_view, const CallOptions&)"
+            "virtual result<bool>HExists(std::string_view, std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7013,7 +7013,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::optional<std::string>>>HGet(std::string_view, std::string_view, const CallOptions&)"
+            "virtual result<std::optional<std::string>>HGet(std::string_view, std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7022,7 +7022,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<HashEntries>>HGetAll(std::string_view, const CallOptions&)"
+            "virtual result<HashEntries>HGetAll(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7031,7 +7031,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>HSet(std::string_view, std::string_view, std::string_view, const CallOptions&)"
+            "virtual result<bool>HSet(std::string_view, std::string_view, std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7040,7 +7040,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>Incr(std::string_view, const CallOptions&)"
+            "virtual result<std::int64_t>Incr(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7049,7 +7049,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>IncrBy(std::string_view, std::int64_t, const CallOptions&)"
+            "virtual result<std::int64_t>IncrBy(std::string_view, std::int64_t, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7067,7 +7067,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<void>>Ping( const CallOptions&)"
+            "virtual result<void>Ping( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7076,8 +7076,8 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Set(std::string_view, std::string_view, const SetOptions&, const CallOptions&)",
-            "virtual bbt_co_async<result<void>>Set(std::string_view, std::string_view, const CallOptions&)"
+            "virtual result<bool>Set(std::string_view, std::string_view, const SetOptions&, const CallOptions&)",
+            "virtual result<void>Set(std::string_view, std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7086,7 +7086,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<TtlResult>>Ttl(std::string_view, const CallOptions&)"
+            "virtual result<TtlResult>Ttl(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7104,7 +7104,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "bbt_co_async<result<RedisSession>>AcquireSession( const CallOptions&)"
+            "result<RedisSession>AcquireSession( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7158,7 +7158,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<void>>Connect( const CallOptions&)"
+            "virtual result<void>Connect( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7185,7 +7185,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>Decr(std::string_view, const CallOptions&)"
+            "virtual result<std::int64_t>Decr(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7194,7 +7194,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>DecrBy(std::string_view, std::int64_t, const CallOptions&)"
+            "virtual result<std::int64_t>DecrBy(std::string_view, std::int64_t, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7203,7 +7203,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::uint64_t>>Delete(std::vector<std::string>, const CallOptions&)"
+            "virtual result<std::uint64_t>Delete(std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7212,7 +7212,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Exists(std::string_view, const CallOptions&)"
+            "virtual result<bool>Exists(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7221,7 +7221,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Expire(std::string_view, std::chrono::milliseconds, const CallOptions&)"
+            "virtual result<bool>Expire(std::string_view, std::chrono::milliseconds, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7239,7 +7239,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::optional<std::string>>>Get(std::string_view, const CallOptions&)"
+            "virtual result<std::optional<std::string>>Get(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7248,7 +7248,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::uint64_t>>HDel(std::string_view, std::vector<std::string>, const CallOptions&)"
+            "virtual result<std::uint64_t>HDel(std::string_view, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7257,7 +7257,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>HExists(std::string_view, std::string_view, const CallOptions&)"
+            "virtual result<bool>HExists(std::string_view, std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7266,7 +7266,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::optional<std::string>>>HGet(std::string_view, std::string_view, const CallOptions&)"
+            "virtual result<std::optional<std::string>>HGet(std::string_view, std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7275,7 +7275,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<HashEntries>>HGetAll(std::string_view, const CallOptions&)"
+            "virtual result<HashEntries>HGetAll(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7284,7 +7284,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>HSet(std::string_view, std::string_view, std::string_view, const CallOptions&)"
+            "virtual result<bool>HSet(std::string_view, std::string_view, std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7293,7 +7293,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>Incr(std::string_view, const CallOptions&)"
+            "virtual result<std::int64_t>Incr(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7302,7 +7302,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>IncrBy(std::string_view, std::int64_t, const CallOptions&)"
+            "virtual result<std::int64_t>IncrBy(std::string_view, std::int64_t, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7320,7 +7320,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<void>>Ping( const CallOptions&)"
+            "virtual result<void>Ping( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7329,8 +7329,8 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Set(std::string_view, std::string_view, const SetOptions&, const CallOptions&)",
-            "virtual bbt_co_async<result<void>>Set(std::string_view, std::string_view, const CallOptions&)"
+            "virtual result<bool>Set(std::string_view, std::string_view, const SetOptions&, const CallOptions&)",
+            "virtual result<void>Set(std::string_view, std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7348,7 +7348,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<TtlResult>>Ttl(std::string_view, const CallOptions&)"
+            "virtual result<TtlResult>Ttl(std::string_view, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7375,7 +7375,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<void>>Connect( const CallOptions&)=0"
+            "virtual result<void>Connect( const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7384,7 +7384,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>Decr(std::string_view, const CallOptions&)=0"
+            "virtual result<std::int64_t>Decr(std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7393,7 +7393,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>DecrBy(std::string_view, std::int64_t, const CallOptions&)=0"
+            "virtual result<std::int64_t>DecrBy(std::string_view, std::int64_t, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7402,7 +7402,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::uint64_t>>Delete(std::vector<std::string>, const CallOptions&)=0"
+            "virtual result<std::uint64_t>Delete(std::vector<std::string>, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7411,7 +7411,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Exists(std::string_view, const CallOptions&)=0"
+            "virtual result<bool>Exists(std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7420,7 +7420,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Expire(std::string_view, std::chrono::milliseconds, const CallOptions&)=0"
+            "virtual result<bool>Expire(std::string_view, std::chrono::milliseconds, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7429,7 +7429,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::optional<std::string>>>Get(std::string_view, const CallOptions&)=0"
+            "virtual result<std::optional<std::string>>Get(std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7438,7 +7438,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::uint64_t>>HDel(std::string_view, std::vector<std::string>, const CallOptions&)=0"
+            "virtual result<std::uint64_t>HDel(std::string_view, std::vector<std::string>, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7447,7 +7447,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>HExists(std::string_view, std::string_view, const CallOptions&)=0"
+            "virtual result<bool>HExists(std::string_view, std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7456,7 +7456,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::optional<std::string>>>HGet(std::string_view, std::string_view, const CallOptions&)=0"
+            "virtual result<std::optional<std::string>>HGet(std::string_view, std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7465,7 +7465,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<HashEntries>>HGetAll(std::string_view, const CallOptions&)=0"
+            "virtual result<HashEntries>HGetAll(std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7474,7 +7474,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>HSet(std::string_view, std::string_view, std::string_view, const CallOptions&)=0"
+            "virtual result<bool>HSet(std::string_view, std::string_view, std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7483,7 +7483,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>Incr(std::string_view, const CallOptions&)=0"
+            "virtual result<std::int64_t>Incr(std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7492,7 +7492,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<std::int64_t>>IncrBy(std::string_view, std::int64_t, const CallOptions&)=0"
+            "virtual result<std::int64_t>IncrBy(std::string_view, std::int64_t, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7510,7 +7510,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<void>>Ping( const CallOptions&)=0"
+            "virtual result<void>Ping( const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7519,8 +7519,8 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<bool>>Set(std::string_view, std::string_view, const SetOptions&, const CallOptions&)=0",
-            "virtual bbt_co_async<result<void>>Set(std::string_view, std::string_view, const CallOptions&)=0"
+            "virtual result<bool>Set(std::string_view, std::string_view, const SetOptions&, const CallOptions&)=0",
+            "virtual result<void>Set(std::string_view, std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7529,7 +7529,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/interface/IRedisCli.hpp",
           "signatures": [
-            "virtual bbt_co_async<result<TtlResult>>Ttl(std::string_view, const CallOptions&)=0"
+            "virtual result<TtlResult>Ttl(std::string_view, const CallOptions&)=0"
           ],
           "deprecated": false
         },
@@ -7565,7 +7565,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisPipeline.hpp",
           "signatures": [
-            "bbt_co_async<result<RedisPipelineResult>>Execute( const CallOptions&)"
+            "result<RedisPipelineResult>Execute( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7594,7 +7594,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::optional<ListPop>>>BLPop(std::vector<std::string>, std::chrono::milliseconds, const CallOptions&)"
+            "result<std::optional<ListPop>>BLPop(std::vector<std::string>, std::chrono::milliseconds, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7603,7 +7603,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::optional<ListPop>>>BRPop(std::vector<std::string>, std::chrono::milliseconds, const CallOptions&)"
+            "result<std::optional<ListPop>>BRPop(std::vector<std::string>, std::chrono::milliseconds, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7630,7 +7630,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>BitCount(std::string, const CallOptions&)"
+            "result<std::int64_t>BitCount(std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7648,7 +7648,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<RespValue>>Eval(std::string, std::vector<std::string>, std::vector<std::string>, const CallOptions&)"
+            "result<RespValue>Eval(std::string, std::vector<std::string>, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7657,7 +7657,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<RespValue>>EvalSha(std::string, std::vector<std::string>, std::vector<std::string>, const CallOptions&)"
+            "result<RespValue>EvalSha(std::string, std::vector<std::string>, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7666,7 +7666,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<RespValue>>Execute(std::vector<std::string>, const CallOptions&)"
+            "result<RespValue>Execute(std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7675,7 +7675,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<RespValue>>FCall(std::string, std::vector<std::string>, std::vector<std::string>, const CallOptions&)"
+            "result<RespValue>FCall(std::string, std::vector<std::string>, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7684,7 +7684,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::string>>FunctionLoad(std::string, bool, const CallOptions&)"
+            "result<std::string>FunctionLoad(std::string, bool, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7693,7 +7693,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<bool>>GetBit(std::string, std::uint32_t, const CallOptions&)"
+            "result<bool>GetBit(std::string, std::uint32_t, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7711,7 +7711,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<ScanPage<HashEntries::value_type>>>HScan(std::string, std::uint64_t, ScanOptions, const CallOptions&)"
+            "result<ScanPage<HashEntries::value_type>>HScan(std::string, std::uint64_t, ScanOptions, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7729,7 +7729,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::optional<std::string>>>LPop(std::string, const CallOptions&)"
+            "result<std::optional<std::string>>LPop(std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7738,7 +7738,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>LPush(std::string, std::vector<std::string>, const CallOptions&)"
+            "result<std::int64_t>LPush(std::string, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7747,7 +7747,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::vector<std::string>>>LRange(std::string, std::int64_t, std::int64_t, const CallOptions&)"
+            "result<std::vector<std::string>>LRange(std::string, std::int64_t, std::int64_t, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7756,7 +7756,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<RespValue>>NextPush( const CallOptions&)"
+            "result<RespValue>NextPush( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7765,7 +7765,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>PfAdd(std::string, std::vector<std::string>, const CallOptions&)"
+            "result<std::int64_t>PfAdd(std::string, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7774,7 +7774,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>PfCount(std::vector<std::string>, const CallOptions&)"
+            "result<std::int64_t>PfCount(std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7783,7 +7783,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>PfMerge(std::string, std::vector<std::string>, const CallOptions&)"
+            "result<void>PfMerge(std::string, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7792,7 +7792,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::optional<std::string>>>RPop(std::string, const CallOptions&)"
+            "result<std::optional<std::string>>RPop(std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7801,7 +7801,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>RPush(std::string, std::vector<std::string>, const CallOptions&)"
+            "result<std::int64_t>RPush(std::string, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7829,7 +7829,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>SAdd(std::string, std::vector<std::string>, const CallOptions&)"
+            "result<std::int64_t>SAdd(std::string, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7838,7 +7838,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<bool>>SIsMember(std::string, std::string, const CallOptions&)"
+            "result<bool>SIsMember(std::string, std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7847,7 +7847,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::vector<std::string>>>SMembers(std::string, const CallOptions&)"
+            "result<std::vector<std::string>>SMembers(std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7856,7 +7856,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>SRem(std::string, std::vector<std::string>, const CallOptions&)"
+            "result<std::int64_t>SRem(std::string, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7865,7 +7865,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<ScanPage<std::string>>>SScan(std::string, std::uint64_t, ScanOptions, const CallOptions&)"
+            "result<ScanPage<std::string>>SScan(std::string, std::uint64_t, ScanOptions, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7874,7 +7874,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<ScanPage<std::string>>>Scan(std::uint64_t, ScanOptions, const CallOptions&)"
+            "result<ScanPage<std::string>>Scan(std::uint64_t, ScanOptions, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7883,7 +7883,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::string>>ScriptLoad(std::string, const CallOptions&)"
+            "result<std::string>ScriptLoad(std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7892,7 +7892,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<bool>>SetBit(std::string, std::uint32_t, bool, const CallOptions&)"
+            "result<bool>SetBit(std::string, std::uint32_t, bool, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7910,7 +7910,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<RedisSubscription>>Subscribe(std::vector<std::string>, const CallOptions&)&&"
+            "result<RedisSubscription>Subscribe(std::vector<std::string>, const CallOptions&)&&"
           ],
           "deprecated": false
         },
@@ -7919,7 +7919,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>XAck(std::string, std::string, std::vector<std::string>, const CallOptions&)"
+            "result<std::int64_t>XAck(std::string, std::string, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7928,7 +7928,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::string>>XAdd(std::string, std::string, HashEntries, const CallOptions&)"
+            "result<std::string>XAdd(std::string, std::string, HashEntries, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7937,7 +7937,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>XGroupCreate(std::string, std::string, std::string, bool, const CallOptions&)"
+            "result<void>XGroupCreate(std::string, std::string, std::string, bool, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7946,7 +7946,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::vector<StreamEntry>>>XRange(std::string, std::string, std::string, const CallOptions&)"
+            "result<std::vector<StreamEntry>>XRange(std::string, std::string, std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7955,7 +7955,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::vector<StreamEntry>>>XRead(std::string, std::string, StreamReadOptions, const CallOptions&)"
+            "result<std::vector<StreamEntry>>XRead(std::string, std::string, StreamReadOptions, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7964,7 +7964,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::vector<StreamEntry>>>XReadGroup(std::string, std::string, std::string, std::string, StreamReadOptions, const CallOptions&)"
+            "result<std::vector<StreamEntry>>XReadGroup(std::string, std::string, std::string, std::string, StreamReadOptions, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7973,7 +7973,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>ZAdd(std::string, ScoredMember, const CallOptions&)"
+            "result<std::int64_t>ZAdd(std::string, ScoredMember, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7982,7 +7982,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::vector<ScoredMember>>>ZRange(std::string, std::int64_t, std::int64_t, const CallOptions&)"
+            "result<std::vector<ScoredMember>>ZRange(std::string, std::int64_t, std::int64_t, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -7991,7 +7991,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::int64_t>>ZRem(std::string, std::vector<std::string>, const CallOptions&)"
+            "result<std::int64_t>ZRem(std::string, std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8000,7 +8000,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<ScanPage<ScoredMember>>>ZScan(std::string, std::uint64_t, ScanOptions, const CallOptions&)"
+            "result<ScanPage<ScoredMember>>ZScan(std::string, std::uint64_t, ScanOptions, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8009,7 +8009,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSession.hpp",
           "signatures": [
-            "bbt_co_async<result<std::optional<double>>>ZScore(std::string, std::string, const CallOptions&)"
+            "result<std::optional<double>>ZScore(std::string, std::string, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8037,7 +8037,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSubscription.hpp",
           "signatures": [
-            "bbt_co_async<result<RespValue>>Execute(std::vector<std::string>, const CallOptions&)"
+            "result<RespValue>Execute(std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8046,7 +8046,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSubscription.hpp",
           "signatures": [
-            "bbt_co_async<result<RespValue>>NextPush( const CallOptions&)"
+            "result<RespValue>NextPush( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8074,7 +8074,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisSubscription.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Unsubscribe( const CallOptions&)"
+            "result<void>Unsubscribe( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8102,7 +8102,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisTransaction.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Discard( const CallOptions&)"
+            "result<void>Discard( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8111,7 +8111,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisTransaction.hpp",
           "signatures": [
-            "bbt_co_async<result<RespValue>>Exec( const CallOptions&)"
+            "result<RespValue>Exec( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8120,7 +8120,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisTransaction.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Multi( const CallOptions&)"
+            "result<void>Multi( const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8129,7 +8129,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisTransaction.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Queue(std::vector<std::string>, const CallOptions&)"
+            "result<void>Queue(std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -8148,7 +8148,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/RedisTransaction.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Watch(std::vector<std::string>, const CallOptions&)"
+            "result<void>Watch(std::vector<std::string>, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -9312,7 +9312,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/CoRpcClient.hpp",
           "signatures": [
-            "bbt_co_async<result<Response>>Call(std::string_view, Request, const CallOptions&)"
+            "result<Response>Call(std::string_view, Request, const CallOptions&)"
           ],
           "deprecated": false
         },
@@ -9375,7 +9375,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/CoRpcClient.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Send(std::string_view, Request, const SendOptions&)"
+            "result<void>Send(std::string_view, Request, const SendOptions&)"
           ],
           "deprecated": false
         },
@@ -9384,7 +9384,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/CoRpcClient.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -9475,7 +9475,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/CoRpcServer.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -9520,7 +9520,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Admission.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Complete(Response)"
+            "result<void>Complete(Response)"
           ],
           "deprecated": false
         },
@@ -9529,7 +9529,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Admission.hpp",
           "signatures": [
-            "bbt_co_async<result<void>>Fail(Error)"
+            "result<void>Fail(Error)"
           ],
           "deprecated": false
         },
@@ -10229,7 +10229,7 @@
           "kind": "typedef",
           "header": "bbt/infra/rpc/CoRpcServer.hpp",
           "signatures": [
-            "using RpcHandler=std::function<bbt_co_async<result<Response>>(Request)>"
+            "using RpcHandler=std::function<result<Response>(Request)>"
           ],
           "deprecated": false
         },
@@ -11306,7 +11306,7 @@
         "bbt/infra/consul/Client.hpp"
       ],
       "symbol_count": 31,
-      "signature_digest": "1423ee99220f52f4"
+      "signature_digest": "102ddd22cd0e4ab2"
     },
     "mcp": {
       "headers": [

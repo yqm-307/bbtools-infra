@@ -9,7 +9,7 @@
 - **依赖、跨仓与旧仓迁移**：`bbt_core` 已冻结不新增依赖（`BBT_CORE_SOURCE_DIR` 仅过渡兼容，见 `docs/conventions.md` §3）；依赖版本按 [docs/guides/development.md](docs/guides/development.md)「依赖版本选择」。framework 外程序可直接消费本仓，经 framework 使用不得绕过其生命周期、配置或安全约束。旧仓（`bbtools-http`/`rpc`/`network`/`conet`）只作历史素材，归档、只读、删除、重命名或消费者切换须先确认。
 
 <!-- omh:agent-instructions:begin -->
-- **协程入口与存量迁移**：执行域、Co-only 入口与存量迁移遵循 [docs/conventions.md](docs/conventions.md) 第十一节；旧示例不得作为新增代码的入口或原生等待先例。写调用代码时从 [bbtools-coroutine](https://github.com/yqm-307/bbtools-coroutine) README 按本次构建实际消费版本读 `.github/skills/bbtools-coroutine/SKILL.md`、`docs/guides/async-usage.md` 与 `docs/guides/user-guide.md`；公共入口用 `<bbt/coroutine/coroutine.hpp>`，顺序流程优先 `bbt_co_await` + `bbt_co_return`，仅需延迟执行、保存后消费或 detached 提交时保留 `bbt_co_bind` / `bbt_co_fire`，不照搬 `socketpair_adapter` 的原生等待、`join` 或内部接口。
+- **协程入口与存量迁移**：执行域、Co-only 入口、异步调用写法与存量迁移遵循 [docs/conventions.md](docs/conventions.md) 第十一节；旧示例不得作为新增代码的入口或原生等待先例。写调用代码时从实际消费版本的 [bbtools-coroutine](https://github.com/yqm-307/bbtools-coroutine) README 进入调用手册；公共入口用 `<bbt/coroutine/coroutine.hpp>`，不照搬 `socketpair_adapter` 的原生等待、`join` 或内部接口。
 <!-- omh:agent-instructions:end -->
 
 ## 规范与真源入口

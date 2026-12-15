@@ -94,152 +94,189 @@ public:
      * The command is admitted only while this lease is active and is never
      * exposed through ordinary IRedisCli or pool borrowing.
      */
-    bbt_co_async(result<RespValue>) Execute(std::vector<std::string> args, const CallOptions& options);
+    bbt_co_async result<RespValue> Execute(std::vector<std::string> args, const CallOptions& options);
 
     /**
      * Typed commands own all byte strings. Execute is the fallback for other commands and reply forms.
      */
-    bbt_co_async(result<std::int64_t>)
-        LPush(std::string key, std::vector<std::string> values, const CallOptions& options);
+    bbt_co_async result<std::int64_t> LPush(
+        std::string key,
+        std::vector<std::string> values,
+        const CallOptions& options);
 
     /**
      * @brief RPUSH：从列表右侧追加元素，返回写入后的列表长度。
      */
-    bbt_co_async(result<std::int64_t>)
-        RPush(std::string key, std::vector<std::string> values, const CallOptions& options);
+    bbt_co_async result<std::int64_t> RPush(
+        std::string key,
+        std::vector<std::string> values,
+        const CallOptions& options);
 
     /**
      * @brief SADD：向集合添加成员，返回新增成员数量。
      */
-    bbt_co_async(result<std::int64_t>)
-        SAdd(std::string key, std::vector<std::string> values, const CallOptions& options);
+    bbt_co_async result<std::int64_t> SAdd(
+        std::string key,
+        std::vector<std::string> values,
+        const CallOptions& options);
 
     /**
      * @brief SREM：从集合移除成员，返回实际移除数量。
      */
-    bbt_co_async(result<std::int64_t>)
-        SRem(std::string key, std::vector<std::string> values, const CallOptions& options);
+    bbt_co_async result<std::int64_t> SRem(
+        std::string key,
+        std::vector<std::string> values,
+        const CallOptions& options);
 
     /**
      * @brief ZREM：从有序集合移除成员，返回实际移除数量。
      */
-    bbt_co_async(result<std::int64_t>)
-        ZRem(std::string key, std::vector<std::string> values, const CallOptions& options);
+    bbt_co_async result<std::int64_t> ZRem(
+        std::string key,
+        std::vector<std::string> values,
+        const CallOptions& options);
 
     /**
      * @brief PFADD：向 HyperLogLog 添加元素，返回内部寄存器是否发生变化（0 或 1）。
      */
-    bbt_co_async(result<std::int64_t>)
-        PfAdd(std::string key, std::vector<std::string> values, const CallOptions& options);
+    bbt_co_async result<std::int64_t> PfAdd(
+        std::string key,
+        std::vector<std::string> values,
+        const CallOptions& options);
 
     /**
      * @brief LPOP：从列表左侧弹出元素；键不存在或列表为空返回 ok(nullopt)。
      */
-    bbt_co_async(result<std::optional<std::string>>) LPop(std::string key, const CallOptions& options);
+    bbt_co_async result<std::optional<std::string>> LPop(std::string key, const CallOptions& options);
 
     /**
      * @brief RPOP：从列表右侧弹出元素；键不存在或列表为空返回 ok(nullopt)。
      */
-    bbt_co_async(result<std::optional<std::string>>) RPop(std::string key, const CallOptions& options);
+    bbt_co_async result<std::optional<std::string>> RPop(std::string key, const CallOptions& options);
 
     /**
      * @brief LRANGE：返回列表闭区间 [start, stop] 内的元素序列。
      */
-    bbt_co_async(result<std::vector<std::string>>)
-        LRange(std::string key, std::int64_t start, std::int64_t stop, const CallOptions& options);
+    bbt_co_async result<std::vector<std::string>> LRange(
+        std::string key,
+        std::int64_t start,
+        std::int64_t stop,
+        const CallOptions& options);
 
     /**
      * @brief BLPOP：按顺序阻塞等待从列表左侧弹出元素；超时返回 ok(nullopt)。
      */
-    bbt_co_async(result<std::optional<ListPop>>)
-        BLPop(std::vector<std::string> keys, std::chrono::milliseconds timeout, const CallOptions& options);
+    bbt_co_async result<std::optional<ListPop>> BLPop(
+        std::vector<std::string> keys,
+        std::chrono::milliseconds timeout,
+        const CallOptions& options);
 
     /**
      * @brief BRPOP：按顺序阻塞等待从列表右侧弹出元素；超时返回 ok(nullopt)。
      */
-    bbt_co_async(result<std::optional<ListPop>>)
-        BRPop(std::vector<std::string> keys, std::chrono::milliseconds timeout, const CallOptions& options);
+    bbt_co_async result<std::optional<ListPop>> BRPop(
+        std::vector<std::string> keys,
+        std::chrono::milliseconds timeout,
+        const CallOptions& options);
 
     /**
      * @brief SMEMBERS：返回集合全部成员。
      */
-    bbt_co_async(result<std::vector<std::string>>) SMembers(std::string key, const CallOptions& options);
+    bbt_co_async result<std::vector<std::string>> SMembers(std::string key, const CallOptions& options);
 
     /**
      * @brief SISMEMBER：判断指定成员是否存在于集合中。
      */
-    bbt_co_async(result<bool>) SIsMember(std::string key, std::string member, const CallOptions& options);
+    bbt_co_async result<bool> SIsMember(std::string key, std::string member, const CallOptions& options);
 
     /**
      * @brief ZADD：向有序集合写入带分值成员，返回新增成员数；NaN 分值返回 InvalidArgument。
      */
-    bbt_co_async(result<std::int64_t>) ZAdd(std::string key, ScoredMember entry, const CallOptions& options);
+    bbt_co_async result<std::int64_t> ZAdd(std::string key, ScoredMember entry, const CallOptions& options);
 
     /**
      * @brief ZSCORE：查询有序集合成员分值；键或成员不存在返回 ok(nullopt)。
      */
-    bbt_co_async(result<std::optional<double>>) ZScore(std::string key, std::string member, const CallOptions& options);
+    bbt_co_async result<std::optional<double>> ZScore(std::string key, std::string member, const CallOptions& options);
 
     /**
      * @brief ZRANGE WITHSCORES：返回闭区间 [start, stop] 内的成员及其分值。
      */
-    bbt_co_async(result<std::vector<ScoredMember>>)
-        ZRange(std::string key, std::int64_t start, std::int64_t stop, const CallOptions& options);
+    bbt_co_async result<std::vector<ScoredMember>> ZRange(
+        std::string key,
+        std::int64_t start,
+        std::int64_t stop,
+        const CallOptions& options);
 
     /**
      * @brief GETBIT：读取位图指定偏移位的值。
      */
-    bbt_co_async(result<bool>) GetBit(std::string key, std::uint32_t offset, const CallOptions& options);
+    bbt_co_async result<bool> GetBit(std::string key, std::uint32_t offset, const CallOptions& options);
 
     /**
      * @brief SETBIT：设置位图指定偏移位，返回修改前的旧位值。
      */
-    bbt_co_async(result<bool>) SetBit(std::string key, std::uint32_t offset, bool value, const CallOptions& options);
+    bbt_co_async result<bool> SetBit(std::string key, std::uint32_t offset, bool value, const CallOptions& options);
 
     /**
      * @brief BITCOUNT：统计键对应字符串中置 1 位的总数。
      */
-    bbt_co_async(result<std::int64_t>) BitCount(std::string key, const CallOptions& options);
+    bbt_co_async result<std::int64_t> BitCount(std::string key, const CallOptions& options);
 
     /**
      * @brief PFCOUNT：返回指定 HyperLogLog 键集合的近似基数。
      */
-    bbt_co_async(result<std::int64_t>) PfCount(std::vector<std::string> keys, const CallOptions& options);
+    bbt_co_async result<std::int64_t> PfCount(std::vector<std::string> keys, const CallOptions& options);
 
     /**
      * @brief PFMERGE：将多个源 HyperLogLog 合并写入目标键。
      */
-    bbt_co_async(result<void>)
-        PfMerge(std::string destination, std::vector<std::string> keys, const CallOptions& options);
+    bbt_co_async result<void> PfMerge(
+        std::string destination,
+        std::vector<std::string> keys,
+        const CallOptions& options);
 
     /**
      * @brief XADD：向 Stream 追加记录并返回写入后的记录 ID。
      */
-    bbt_co_async(result<std::string>)
-        XAdd(std::string key, std::string id, HashEntries fields, const CallOptions& options);
+    bbt_co_async result<std::string> XAdd(
+        std::string key,
+        std::string id,
+        HashEntries fields,
+        const CallOptions& options);
 
     /**
      * @brief XRANGE：按 ID 闭区间 [start, end] 查询 Stream 记录。
      */
-    bbt_co_async(result<std::vector<StreamEntry>>)
-        XRange(std::string key, std::string start, std::string end, const CallOptions& options);
+    bbt_co_async result<std::vector<StreamEntry>> XRange(
+        std::string key,
+        std::string start,
+        std::string end,
+        const CallOptions& options);
 
     /**
      * @brief XGROUP CREATE：为 Stream 创建消费组；make_stream 为 true 时附带 MKSTREAM。
      */
-    bbt_co_async(result<void>)
-        XGroupCreate(std::string key, std::string group, std::string id, bool make_stream, const CallOptions& options);
+    bbt_co_async result<void> XGroupCreate(
+        std::string key,
+        std::string group,
+        std::string id,
+        bool make_stream,
+        const CallOptions& options);
 
     /**
      * @brief XREAD：从指定 ID 之后读取单个 Stream 的记录。
      */
-    bbt_co_async(result<std::vector<StreamEntry>>)
-        XRead(std::string key, std::string id, StreamReadOptions read, const CallOptions& options);
+    bbt_co_async result<std::vector<StreamEntry>> XRead(
+        std::string key,
+        std::string id,
+        StreamReadOptions read,
+        const CallOptions& options);
 
     /**
      * @brief XREADGROUP：以消费组成员身份读取 Stream 记录。
      */
-    bbt_co_async(result<std::vector<StreamEntry>>) XReadGroup(
+    bbt_co_async result<std::vector<StreamEntry>> XReadGroup(
         std::string key,
         std::string group,
         std::string consumer,
@@ -250,47 +287,58 @@ public:
     /**
      * @brief XACK：确认消费组中已处理的记录 ID 列表，返回确认数量。
      */
-    bbt_co_async(result<std::int64_t>)
-        XAck(std::string key, std::string group, std::vector<std::string> ids, const CallOptions& options);
+    bbt_co_async result<std::int64_t> XAck(
+        std::string key,
+        std::string group,
+        std::vector<std::string> ids,
+        const CallOptions& options);
 
     /**
      * @brief SCAN：增量迭代当前库键空间，返回下一页游标与键列表。
      */
-    bbt_co_async(result<ScanPage<std::string>>)
-        Scan(std::uint64_t cursor, ScanOptions scan, const CallOptions& options);
+    bbt_co_async result<ScanPage<std::string>> Scan(std::uint64_t cursor, ScanOptions scan, const CallOptions& options);
 
     /**
      * @brief HSCAN：增量迭代 Hash 字段对，返回下一页游标与 field/value 列表。
      */
-    bbt_co_async(result<ScanPage<HashEntries::value_type>>)
-        HScan(std::string key, std::uint64_t cursor, ScanOptions scan, const CallOptions& options);
+    bbt_co_async result<ScanPage<HashEntries::value_type>> HScan(
+        std::string key,
+        std::uint64_t cursor,
+        ScanOptions scan,
+        const CallOptions& options);
 
     /**
      * @brief SSCAN：增量迭代集合成员，返回下一页游标与成员列表。
      */
-    bbt_co_async(result<ScanPage<std::string>>)
-        SScan(std::string key, std::uint64_t cursor, ScanOptions scan, const CallOptions& options);
+    bbt_co_async result<ScanPage<std::string>> SScan(
+        std::string key,
+        std::uint64_t cursor,
+        ScanOptions scan,
+        const CallOptions& options);
 
     /**
      * @brief ZSCAN：增量迭代有序集合成员与分值，返回下一页游标与结果列表。
      */
-    bbt_co_async(result<ScanPage<ScoredMember>>)
-        ZScan(std::string key, std::uint64_t cursor, ScanOptions scan, const CallOptions& options);
+    bbt_co_async result<ScanPage<ScoredMember>> ZScan(
+        std::string key,
+        std::uint64_t cursor,
+        ScanOptions scan,
+        const CallOptions& options);
 
     /**
      * @brief SCRIPT LOAD：将 Lua 脚本载入服务端缓存并返回其 SHA1 摘要。
      */
-    bbt_co_async(result<std::string>) ScriptLoad(std::string script, const CallOptions& options);
+    bbt_co_async result<std::string> ScriptLoad(std::string script, const CallOptions& options);
 
     /**
      * @brief FUNCTION LOAD：加载 Redis Functions 库并返回库名；replace 为 true 时覆盖同名库。
      */
-    bbt_co_async(result<std::string>) FunctionLoad(std::string library, bool replace, const CallOptions& options);
+    bbt_co_async result<std::string> FunctionLoad(std::string library, bool replace, const CallOptions& options);
 
     /**
      * @brief EVAL：直接执行 Lua 脚本并返回服务端原始 RespValue。
      */
-    bbt_co_async(result<RespValue>) Eval(
+    bbt_co_async result<RespValue> Eval(
         std::string script,
         std::vector<std::string> keys,
         std::vector<std::string> args,
@@ -299,7 +347,7 @@ public:
     /**
      * @brief EVALSHA：按 SHA1 执行已缓存的 Lua 脚本并返回服务端原始 RespValue。
      */
-    bbt_co_async(result<RespValue>) EvalSha(
+    bbt_co_async result<RespValue> EvalSha(
         std::string sha,
         std::vector<std::string> keys,
         std::vector<std::string> args,
@@ -308,7 +356,7 @@ public:
     /**
      * @brief FCALL：调用已加载的 Redis Function 并返回服务端原始 RespValue。
      */
-    bbt_co_async(result<RespValue>) FCall(
+    bbt_co_async result<RespValue> FCall(
         std::string function,
         std::vector<std::string> keys,
         std::vector<std::string> args,
@@ -328,13 +376,13 @@ public:
      * Read the next RESP3 Push using the Session's single reader; concurrent I/O is refused.
      * A wait timeout permits another read. Cancellation or queue overflow retires the stream.
      */
-    bbt_co_async(result<RespValue>) NextPush(const CallOptions& options);
+    bbt_co_async result<RespValue> NextPush(const CallOptions& options);
 
     /**
      * Transfer this Session to an RESP3 subscription for distinct binary-safe channels.
      * The source handle is consumed even on failure or if the operation is never awaited.
      */
-    bbt_co_async(result<RedisSubscription>) Subscribe(std::vector<std::string> topics, const CallOptions& options) &&;
+    bbt_co_async result<RedisSubscription> Subscribe(std::vector<std::string> topics, const CallOptions& options) &&;
 
 private:
     friend class CoRedisCli;
@@ -349,13 +397,13 @@ private:
      * Invoked synchronously on the owning reply while the command still owns the lease.
      */
     using ReplyProjector = std::function<bool(RespValue&)>;
-    static bbt_co_async(result<RespValue>) ExecuteChecked(
+    bbt_co_async static result<RespValue> ExecuteChecked(
         std::shared_ptr<Lease> lease,
         std::vector<std::string> args,
         const CallOptions& options,
         ReplyProjector project);
     template <class T, class Projection>
-    bbt_co_async(result<T>) Project(std::vector<std::string> args, const CallOptions& options, Projection projection);
+    bbt_co_async result<T> Project(std::vector<std::string> args, const CallOptions& options, Projection projection);
 
     result<void> CheckPipelineAdmission() const;
     static result<void> CloseLease(
@@ -363,7 +411,7 @@ private:
         std::optional<bbt::coroutine::Deadline> deadline,
         const std::optional<Error>& reason,
         const std::shared_ptr<RedisTransaction::State>& transaction = {});
-    static bbt_co_async(result<RedisPipelineResult>) ExecutePipeline(
+    bbt_co_async static result<RedisPipelineResult> ExecutePipeline(
         std::shared_ptr<Lease> lease,
         std::vector<std::vector<std::string>> commands,
         const CallOptions& options);

@@ -3,7 +3,7 @@
  * 覆盖两类证据，全部经真实网络栈（不 mock HTTP、不 mock JSON）：
  * 1) 参数/协议/关闭错误面：被拒绝的 agent 地址与注册字段、HTTP 非 2xx、非法
  * JSON、缺失或非法 X-Consul-Index、非法实例端口、critical 实例过滤、
- * 封口后拒绝新操作——用自有 loopback 对端返回固定字节（对端只产生协议
+ * 域外零接纳和封口后拒绝新操作——用自有 loopback 对端返回固定字节（对端只产生协议
  * 字节，不替代 Consul 语义）；
  * 2) 真后端闭环：以官方固定版 Consul（BBT_TEST_CONSUL_BIN，SHA256 已核）在
  * 本进程租用的动态端口上 -dev 启动，走真实注册/健康查询/阻塞查询 index/
@@ -15,6 +15,7 @@
 #include "../net/ProcessRuntimeTestMain.hpp"
 
 #include <bbt/infra/consul/Client.hpp>
+#include <bbt/infra/consul/detail/ClientState.hpp>
 #include <bbt/infra/consul/detail/ClientTestAccess.hpp>
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/net/Engine.hpp>
@@ -38,6 +39,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -54,6 +56,11 @@ extern char** environ;
 using namespace http_net_test; // NOLINT
 namespace consul = bbt::infra::consul;
 namespace http = bbt::infra::http;
+
+std::unique_lock<std::mutex> consul::ClientTestAccess::LockOperationAdmission(const Client& client)
+{
+    return std::unique_lock<std::mutex>(client.m_state->mutex);
+}
 
 namespace {
 
@@ -892,32 +899,55 @@ void CaseWireAndErrors(Host& host)
         CHECK(deregistered.error().code == ErrorCode::TransportError);
         (void)fixture.client->Close();
     }
+}
 
-    /**
-     * 7) 封口后拒绝新操作；Close 幂等。
-     */
-    {
-        CannedPeer peer(RawResponse(200, "OK", "[]", {{"X-Consul-Index", "1"}}));
-        auto fixture = MakeClient(host, peer.base_url());
-        CHECK(!fixture.client->IsClosed());
-        (void)fixture.client->Close();
-        CHECK(fixture.client->IsClosed());
+void CaseOperationContext(Host& host)
+{
+    CannedPeer peer(RawResponse(200, "OK", "[]", {{"X-Consul-Index", "1"}}));
+    auto fixture = MakeClient(host, peer.base_url());
+    auto& client = *fixture.client;
+
+    auto expect_rejection = [&](ErrorCode expected) {
+        for (const std::string id : {"native-gate", ""}) {
+            const auto registered = bbt_co_await client.Register(Catalog(id, 1234));
+            CHECK(!registered && registered.error().code == expected);
+            const auto deregistered = bbt_co_await client.Deregister(id);
+            CHECK(!deregistered && deregistered.error().code == expected);
+            const auto snapshot = bbt_co_await client.HealthyInstances(id);
+            CHECK(!snapshot && snapshot.error().code == expected);
+        }
+    };
+    auto expect_native_rejection = [&] {
+        std::future<void> caller;
+        bool finished_before_unlock;
+        {
+
+            /* 锁住登记入口，要求域外调用仍能完成，以验证它从未尝试登记。 */
+            const auto admission = consul::ClientTestAccess::LockOperationAdmission(client);
+            caller = std::async(std::launch::async, [&] { expect_rejection(ErrorCode::InvalidContext); });
+            finished_before_unlock = caller.wait_for(2s) == std::future_status::ready;
+        }
 
         /**
-         * 幂等
+         * 退出锁作用域后才报告失败，避免 future 析构持锁等待调用线程。
          */
-        (void)fixture.client->Close();
-        auto registered =
-            Await(host, [&] { return bbt_co_await fixture.client->Register(Catalog("after-close", 1234)); });
-        CHECK(!registered);
-        CHECK(registered.error().code == ErrorCode::Closed);
-        auto snapshot = Await(host, [&] { return bbt_co_await fixture.client->HealthyInstances("ecommerce-catalog"); });
-        CHECK(!snapshot);
-        CHECK(snapshot.error().code == ErrorCode::Closed);
-        auto deregistered = Await(host, [&] { return bbt_co_await fixture.client->Deregister("after-close"); });
-        CHECK(!deregistered);
-        CHECK(deregistered.error().code == ErrorCode::Closed);
-    }
+        CHECK(finished_before_unlock);
+        caller.get();
+        CHECK(!peer.WaitFirstRequest(200ms));
+    };
+
+    CHECK(!client.IsClosed());
+    expect_native_rejection();
+    (void)client.Close();
+    CHECK(client.IsClosed());
+
+    /**
+     * 重复 Close 后仍按原执行域返回 InvalidContext 或 Closed。
+     */
+    (void)client.Close();
+    expect_native_rejection();
+    host.Call([&] { expect_rejection(ErrorCode::Closed); });
+    CHECK(!peer.WaitFirstRequest(200ms));
 }
 
 /**
@@ -1565,6 +1595,7 @@ int Run(int argc, char** argv)
             CaseValidation(host);
             CaseUnreachable(host);
             CaseWireAndErrors(host);
+            CaseOperationContext(host);
             CaseCloseContract(host);
         }
         if (mode != Mode::protocol) {

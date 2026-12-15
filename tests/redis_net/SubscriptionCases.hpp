@@ -61,10 +61,17 @@ void SubscriptionSettlement()
     auto pool = MakeSubscriptionPool(host, peer.address, 1);
     auto session = host.Call([&] { return bbt_co_await pool->AcquireSession(Until()); });
     CHECK(session);
-    auto deferred = session.value().NextPush(Until());
+    ExpectLogicError([&] { (void)bbt_co_await std::move(session.value()).Subscribe({"rejected"}, Until()); });
+    CHECK(session.value().GetState() == SessionState::Leased);
+
+    /* Pipeline retains the lease but cannot use it once Subscribe takes ownership. */
+    auto pipeline = session.value().BeginPipeline();
+    CHECK(pipeline);
+    CHECK(pipeline.value().Append({"ECHO", "not subscribed work"}));
     auto sub = host.Call([&] { return bbt_co_await std::move(session.value()).Subscribe({"a", "b"}, Until()); });
     CHECK(sub);
-    ExpectCode(host.Call([&] { return bbt_co_await std::move(deferred); }), ErrorCode::Overloaded);
+    ExpectCode(host.Call([&] { return bbt_co_await session.value().NextPush(Until()); }), ErrorCode::Closed);
+    ExpectCode(host.Call([&] { return bbt_co_await pipeline.value().Execute(Until()); }), ErrorCode::Overloaded);
     ExpectCode(host.Call([&] { return bbt_co_await sub.value().Execute({"sUbScRiBe", "c"}, Until()); }),
         ErrorCode::InvalidArgument);
     CheckPubSubMessage(host.Call([&] { return bbt_co_await sub.value().NextPush(Until()); }), "a", "first");
