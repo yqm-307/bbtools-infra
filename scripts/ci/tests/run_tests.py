@@ -977,6 +977,297 @@ class WorkflowOrchestrationTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# 门禁构建目标覆盖守卫：
+# 1) network_gate.sh 与 release_gate.sh 主构建不得使用手工 --target 白名单，
+#    避免 tests/ 新增可执行目标后遗漏编译、直到深层 ctest 才报 Not Run；
+# 2) 所有仍使用 --target 子集构建的门禁脚本（redis_net_gate / live_redis_gate /
+#    debug_gate / release_gate 子构建 / ci.yml live），必须完整覆盖其 CTest
+#    选集所依赖的每一个测试可执行目标。
+# --------------------------------------------------------------------------- #
+class GateTargetCoverageTests(unittest.TestCase):
+    @staticmethod
+    def _strip_cmake_comments(text: str) -> str:
+        return re.sub(r"#[^\n]*", "", text)
+
+    @staticmethod
+    def _strip_optional_off_blocks(text: str) -> str:
+        # 剔除默认 OFF 的可选 CMake 分支（如 BBT_INFRA_PERF_BENCH），避免把不进默认 ALL 的目标算入基线
+        return re.sub(
+            r"if\(\s*BBT_INFRA_PERF_BENCH\s*\).*?endif\(\)",
+            "",
+            text,
+            flags=re.S,
+        )
+
+    @staticmethod
+    def _unwrap_continuations(text: str) -> str:
+        unwrapped = re.sub(r"\\\r?\n[ \t]*", " ", text)
+        return re.sub(r"(?m)^\s*#[^\n]*", "", unwrapped)
+
+    @classmethod
+    def _expand_foreach(cls, text: str) -> str:
+        inner = re.compile(
+            r"foreach\(\s*(\w+)\s+([^)]*)\)((?:(?!foreach\().)*?)endforeach\(\)",
+            re.S,
+        )
+        while True:
+            match = inner.search(text)
+            if not match:
+                break
+            var, values, body = match.groups()
+            expanded = "\n".join(
+                body.replace("${" + var + "}", val) for val in values.split()
+            )
+            text = text[:match.start()] + expanded + text[match.end():]
+        return text
+
+    @classmethod
+    def _collect_cmake_inventory(cls, extra_texts: dict[str, str] | None = None):
+        """收集 tests/ 与 examples/ 的可执行目标、EXCLUDE_FROM_ALL 标记与 test->{exe...} 映射。"""
+        all_exes: dict[str, tuple[str, bool]] = {}
+        test_to_exes: dict[str, set[str]] = {}
+        raw_tests: list[tuple[str, str, str]] = []
+        overrides = extra_texts or {}
+        for root_name in ("tests", "examples"):
+            base_dir = os.path.join(WORKTREE, root_name)
+            for dirpath, dirnames, filenames in os.walk(base_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in ("consumers", "perf"))
+                if "CMakeLists.txt" not in filenames:
+                    continue
+                path = os.path.join(dirpath, "CMakeLists.txt")
+                rel = os.path.relpath(path, WORKTREE).replace("\\", "/")
+                source_txt = overrides.get(rel, raw(path))
+                cleaned = cls._expand_foreach(
+                    cls._strip_optional_off_blocks(cls._strip_cmake_comments(source_txt))
+                )
+                for match in re.finditer(r"add_executable\((.*?)\)", cleaned, re.S):
+                    tokens = match.group(1).split()
+                    if tokens:
+                        all_exes[tokens[0]] = (rel, "EXCLUDE_FROM_ALL" in tokens[1:])
+                for match in re.finditer(
+                    r"add_test\(\s*NAME\s+([^\s)]+)\s+COMMAND\s+(.*?)\)", cleaned, re.S
+                ):
+                    raw_tests.append((rel, match.group(1), match.group(2)))
+
+        for _, test_name, cmd_args in raw_tests:
+            exes = test_to_exes.setdefault(test_name, set())
+            tokens = cmd_args.split()
+            if tokens:
+                first = tokens[0].strip('"')
+                if first in all_exes:
+                    exes.add(first)
+            for tf in re.finditer(r"\$<TARGET_FILE:([A-Za-z0-9_]+)>", cmd_args):
+                if tf.group(1) in all_exes:
+                    exes.add(tf.group(1))
+        return all_exes, test_to_exes
+
+    @classmethod
+    def _build_invocations(cls, script_text: str, build_dir_token: str) -> list[list[str]]:
+        normalized = cls._unwrap_continuations(script_text)
+        pattern = re.compile(
+            r"cmake\s+--build\s+" + re.escape(build_dir_token) + r"(?=\s|$)([^\n]*)"
+        )
+        matches = list(pattern.finditer(normalized))
+        if not matches:
+            raise AssertionError(f"未找到 cmake --build {build_dir_token}")
+        return [m.group(1).split() for m in matches]
+
+    def _assert_no_target_filter(self, script_text: str, build_dir_token: str, label: str) -> None:
+        invocations = self._build_invocations(script_text, build_dir_token)
+        self.assertEqual(len(invocations), 1, f"{label}: 期望恰有 1 条主构建命令")
+        for tok in invocations[0]:
+            if tok in ("&&", "||", ";", "|"):
+                break
+            if tok in ("--target", "-t") or tok.startswith(("--target=", "-t")):
+                raise AssertionError(f"{label} 不得使用 {tok} 目标白名单")
+
+    @classmethod
+    def _extract_build_targets(cls, script_text: str, build_dir_token: str) -> list[str]:
+        targets: list[str] = []
+        for tokens in cls._build_invocations(script_text, build_dir_token):
+            idx = 0
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok in ("--target", "-t"):
+                    idx += 1
+                    while idx < len(tokens):
+                        nxt = tokens[idx]
+                        if nxt.startswith("-") or nxt in ("&&", "||", ";", "|"):
+                            break
+                        targets.append(nxt)
+                        idx += 1
+                    continue
+                if tok.startswith("--target="):
+                    targets.extend(t for t in tok.split("=", 1)[1].split(",") if t)
+                elif tok.startswith("-t") and len(tok) > 2:
+                    targets.extend(t for t in tok[2:].split(",") if t)
+                idx += 1
+        return targets
+
+    def _verify_targets_cover_tests(
+        self, built_targets: set[str], test_names: list[str], test_to_exes: dict[str, set[str]], label: str
+    ) -> None:
+        self.assertTrue(test_names, f"{label}: 匹配到的 CTest 集合为空")
+        for test_name in test_names:
+            self.assertIn(test_name, test_to_exes, f"{label}: 用例 {test_name} 未在 CMakeLists 注册")
+            for exe in sorted(test_to_exes[test_name]):
+                self.assertIn(
+                    exe,
+                    built_targets,
+                    f"{label}: 测试 {test_name} 依赖目标 {exe}，但构建列表缺失",
+                )
+
+    def _assert_network_default_all_targets(self, extra_texts: dict[str, str] | None = None) -> dict[str, set[str]]:
+        all_exes, test_to_exes = self._collect_cmake_inventory(extra_texts=extra_texts)
+        for exe, (rel, excluded) in all_exes.items():
+            if rel in (
+                "tests/net/CMakeLists.txt",
+                "examples/co_net_service/CMakeLists.txt",
+                "examples/ico_connection/CMakeLists.txt",
+            ):
+                self.assertFalse(excluded, f"{rel} 中的 {exe} 不得标记 EXCLUDE_FROM_ALL")
+        return test_to_exes
+
+    def test_network_gate_builds_all_without_target_whitelist(self):
+        network_sh = raw(os.path.join(CI_DIR, "network_gate.sh"))
+        self._assert_no_target_filter(network_sh, '"$BUILD_DIR"', "network_gate.sh")
+        self.assertIn("libbbt_infra_net_header_selfcheck.a", network_sh)
+
+        # 确保 NETWORK_ONLY 默认 ALL 目标确实包含头文件自检与全部默认 net 测试/示例（256 项）
+        net_cmake = self._strip_cmake_comments(raw(os.path.join(WORKTREE, "bbt", "infra", "net", "CMakeLists.txt")))
+        self.assertNotRegex(net_cmake, r"add_library\(\s*bbt_infra_net_header_selfcheck\b[^)]*EXCLUDE_FROM_ALL")
+        test_to_exes = self._assert_network_default_all_targets()
+        self.assertEqual(
+            sum(1 for name in test_to_exes if name.startswith(("net.", "example_co_net_", "example_ico_"))),
+            256,
+        )
+
+    def test_release_gate_main_build_has_no_target_whitelist(self):
+        rel_sh = raw(os.path.join(CI_DIR, "release_gate.sh"))
+        self._assert_no_target_filter(rel_sh, ".", "release_gate.sh 主构建")
+
+    def test_targeted_gate_builds_cover_all_selected_tests(self):
+        _, test_to_exes = self._collect_cmake_inventory()
+        all_test_names = sorted(test_to_exes)
+
+        # 1) redis_net_gate.sh / live_redis_gate.sh / ci.yml live job / live_mongo_gate.sh
+        redis_tests = [
+            n for n in all_test_names
+            if n.startswith("redis.net.") or n == "example_redis_net_consumer"
+        ]
+        redis_gate_sh = raw(os.path.join(CI_DIR, "redis_net_gate.sh"))
+        redis_targets = set(self._extract_build_targets(redis_gate_sh, '"$BUILD_DIR"'))
+        self.assertIn("bbt_infra_redis_net_header_selfcheck", redis_targets)
+        self._verify_targets_cover_tests(redis_targets, redis_tests, test_to_exes, "redis_net_gate.sh")
+
+        live_redis_sh = raw(os.path.join(CI_DIR, "live_redis_gate.sh"))
+        live_list_match = re.search(r"for\s+name\s+in\s+([^;]+);", live_redis_sh)
+        self.assertIsNotNone(live_list_match)
+        live_redis_checked = set(live_list_match.group(1).split())
+        self._verify_targets_cover_tests(live_redis_checked, redis_tests, test_to_exes, "live_redis_gate.sh")
+
+        ci_wf = raw(os.path.join(WORKTREE, ".github", "workflows", "ci.yml"))
+        live_job = ci_wf[ci_wf.index("\n  live:"):ci_wf.index("\n  result:")]
+        ci_live_targets = set(self._extract_build_targets(live_job, '"$BUILD_DIR"'))
+        self._verify_targets_cover_tests(ci_live_targets, redis_tests, test_to_exes, "ci.yml live")
+        self.assertIn("Test_mongo_live", ci_live_targets)
+        live_mongo_sh = raw(os.path.join(CI_DIR, "live_mongo_gate.sh"))
+        self.assertIn("Test_mongo_live", live_mongo_sh)
+
+        # 2) release_gate.sh & debug_gate.sh 的 RPC/HTTP 子构建
+        rpc_http_tests = [n for n in all_test_names if re.match(r"^(rpc|http)\.net\.", n)]
+        req_rpc_http = [
+            line.strip()
+            for line in raw(os.path.join(CI_DIR, "required_rpc_http_net.txt")).splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        for script_name, var_name in (
+            ("release_gate.sh", '"$RPC_BUILD_DIR"'),
+            ("debug_gate.sh", '"$RPC_BUILD_DIR"'),
+        ):
+            script_txt = raw(os.path.join(CI_DIR, script_name))
+            targets = set(self._extract_build_targets(script_txt, var_name))
+            self.assertIn("bbt_infra_rpc_net_header_selfcheck", targets)
+            self.assertIn("bbt_infra_http_net_header_selfcheck", targets)
+            self._verify_targets_cover_tests(targets, rpc_http_tests, test_to_exes, f"{script_name} RPC_BUILD_DIR")
+            self._verify_targets_cover_tests(targets, req_rpc_http, test_to_exes, f"{script_name} required_rpc_http")
+
+        # 3) debug_gate.sh DEBUG_BUILD_DIR 必须覆盖 required_debug.txt 全部测试
+        debug_txt = raw(os.path.join(CI_DIR, "debug_gate.sh"))
+        debug_targets = set(self._extract_build_targets(debug_txt, '"$DEBUG_BUILD_DIR"'))
+        req_debug = [
+            line.strip()
+            for line in raw(os.path.join(CI_DIR, "required_debug.txt")).splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self._verify_targets_cover_tests(debug_targets, req_debug, test_to_exes, "debug_gate.sh DEBUG_BUILD_DIR")
+
+        # 4) release_gate.sh EXP_BUILD_DIR & NO_WIRE_BUILD_DIR
+        rel_txt = raw(os.path.join(CI_DIR, "release_gate.sh"))
+        exp_targets = set(self._extract_build_targets(rel_txt, '"$EXP_BUILD_DIR"'))
+        self.assertIn("bbt_infra_consul_header_selfcheck", exp_targets)
+        self.assertIn("bbt_infra_mcp_http_header_selfcheck", exp_targets)
+        exp_tests = [
+            n for n in all_test_names
+            if n == "infra.consul.protocol" or re.match(r"^mcp\.(http|stream)\.", n)
+        ]
+        self._verify_targets_cover_tests(exp_targets, exp_tests, test_to_exes, "release_gate.sh EXP_BUILD_DIR")
+
+        no_wire_targets = set(self._extract_build_targets(rel_txt, '"$NO_WIRE_BUILD_DIR"'))
+        self._verify_targets_cover_tests(
+            no_wire_targets, ["http.net.get_post_reuse"], test_to_exes, "release_gate.sh NO_WIRE_BUILD_DIR"
+        )
+
+    def test_negative_and_boundary_probes(self):
+        _, test_to_exes = self._collect_cmake_inventory()
+        # 1) 精确校验缺项拒绝（先核真实映射，再匹配专属缺失报错）
+        self.assertEqual(test_to_exes["redis.net.resp2_decode"], {"Test_redis_resp2"})
+        incomplete = {"Test_redis_net_contract", "Test_redis_net_tls", "redis_net_example"}
+        with self.assertRaisesRegex(AssertionError, r"依赖目标 Test_redis_resp2，但构建列表缺失"):
+            self._verify_targets_cover_tests(
+                incomplete, ["redis.net.resp2_decode"], test_to_exes, "negative-probe"
+            )
+
+        # 2) 多目标测试反例：直接执行 Test_a 且参数带 $<TARGET_FILE:Test_helper> 时，缺后者必报错
+        multi_probe = raw(os.path.join(WORKTREE, "tests", "redis_net", "CMakeLists.txt")) + (
+            "\nadd_executable(Test_helper Test_helper.cc)\n"
+            "add_test(NAME redis.net.multi_probe COMMAND Test_redis_resp2 $<TARGET_FILE:Test_helper>)\n"
+        )
+        _, multi_map = self._collect_cmake_inventory({"tests/redis_net/CMakeLists.txt": multi_probe})
+        self.assertEqual(multi_map["redis.net.multi_probe"], {"Test_redis_resp2", "Test_helper"})
+        with self.assertRaisesRegex(AssertionError, r"依赖目标 Test_helper，但构建列表缺失"):
+            self._verify_targets_cover_tests(
+                {"Test_redis_resp2"}, ["redis.net.multi_probe"], multi_map, "multi-probe"
+            )
+
+        # 3) 短参数 -t / --target= 白名单回退必须被拦截
+        for bad_build in (
+            'cmake --build "$BUILD_DIR" --parallel "$JOBS" -t Test_net_tcp\n',
+            'cmake --build "$BUILD_DIR" -tTest_net_tcp --parallel "$JOBS"\n',
+            'cmake --build . --parallel "$JOBS" --target=Test_contract_basics\n',
+        ):
+            tok = '"$BUILD_DIR"' if '"$BUILD_DIR"' in bad_build else "."
+            with self.assertRaisesRegex(AssertionError, r"目标白名单"):
+                self._assert_no_target_filter(bad_build, tok, "probe")
+
+        # 4) 默认 OFF 的 PERF_BENCH 可选分支加 EXCLUDE_FROM_ALL 不误报，默认目标加则必报
+        net_cmake = raw(os.path.join(WORKTREE, "tests", "net", "CMakeLists.txt"))
+        self._assert_network_default_all_targets({
+            "tests/net/CMakeLists.txt": net_cmake.replace(
+                "add_executable(bbt_net_tcp_loadgen ",
+                "add_executable(bbt_net_tcp_loadgen EXCLUDE_FROM_ALL ",
+            )
+        })
+        with self.assertRaisesRegex(AssertionError, r"EXCLUDE_FROM_ALL"):
+            self._assert_network_default_all_targets({
+                "tests/net/CMakeLists.txt": net_cmake.replace(
+                    "add_executable(Test_net_tls ",
+                    "add_executable(Test_net_tls EXCLUDE_FROM_ALL ",
+                )
+            })
+
+
+# --------------------------------------------------------------------------- #
 # run_test_profile.sh 契约：复用 test_test_profile.py 的假 ctest 桩测试类，
 # 保证 `python3 scripts/ci/tests/run_tests.py` 单入口覆盖 profile 选集、
 # 注册集=实跑集、零跳过判定。

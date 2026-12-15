@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-15",
+  "commit": "fca6c680a14f8c2c297ae49fa29aac2040bee38d",
+  "base": "1706782a2ed9b672d40e06fbfd0901a55aeafe40",
+  "result": "pass",
+  "reviewer": "acpx:reviewer",
+  "summary": "两轮独立审查通过：network_gate.sh 改为全量构建 NETWORK_ONLY=ON 默认目标并校验 bbt_infra_net_header_selfcheck 归档产出；run_tests.py 新增 GateTargetCoverageTests（多目标集合校验、剔除默认 OFF 分支核验 256 项、同步拦截 --target/-t/--target=/-t*、交叉校验全部子构建门禁覆盖且含正反例），终审 PASS 无 Findings。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "acpx reviewer 独立复审 origin/main..fca6c680a14f 闭合全部 4 项 P2/P3 守卫建议，实跑 GateTargetCoverageTests 与脚本检查全通过，conclusion=PASS，0 Findings。",
+      "evidence": {
+        "reviewer": "acpx:reviewer",
+        "scope": "origin/main..fca6c680a14f8c2c297ae49fa29aac2040bee38d (scripts/ci/network_gate.sh, scripts/ci/tests/run_tests.py)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      "scripts/ci/network_gate.sh 在内容一致的前一提交上严格实跑通过（256/256 passed, 0 failed, 0 skipped；co_pingpong_strict x5 通过；libbbt_infra_net_header_selfcheck.a 校验通过）；commit fca6c68 后通过 run_tests.py (66 tests) 与 CI 离线单测 (68 tests)。",
+      "本地连续实跑期间曾偶发观察到既有 Test_net_contract_regressions 线程交错测试 net.request_close_write_readiness 与 net.staged_recv_busy_close 各单次失败（紧接复跑通过），归入 v0.1.0-rc.1 发布后的压测/排稳清单处理。"
+    ]
+  }
+}

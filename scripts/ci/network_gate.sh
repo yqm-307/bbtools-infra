@@ -21,14 +21,11 @@ cmake -S "$REPO_DIR" -B "$BUILD_DIR" -G Ninja \
 # （写 GITHUB_ENV 只作用于下一 step，无法送达本 step 内 ctest 的子 cmake）。
 export CMAKE_PREFIX_PATH="$BOOST_PREFIX"
 export BOOST_ROOT="$BOOST_PREFIX"
-cmake --build "$BUILD_DIR" --parallel "$JOBS" --target \
-    bbt_infra_net_header_selfcheck Test_net_primitives Test_net_allocation \
-    Test_net_foundation Test_net_reactor_driver Test_net_tcp Test_net_contract_regressions \
-    Test_net_freeze_contract Test_net_append_busy_hook \
-    net_foundation_consumer Example_co_net_service \
-    Test_net_reclaim_receipt Test_net_accept_stop Test_net_accept_stop_fd \
-    Test_net_ico_write_close Test_net_copy_consume Test_net_buffer_oom Test_net_co_lifecycle \
-    Example_ico_connection
+# 全量构建 NETWORK_ONLY=ON 默认目标（含全部 net 测试、示例与 bbt_infra_net_header_selfcheck），
+# 不使用手工 --target 白名单，防止新增测试可执行文件被遗漏并在后续 ctest 中 Not Run。
+cmake --build "$BUILD_DIR" --parallel "$JOBS"
+test -f "$BUILD_DIR/bbt_infra_net/libbbt_infra_net_header_selfcheck.a" \
+    || { echo "FAIL: 缺少头文件自检静态库 bbt_infra_net/libbbt_infra_net_header_selfcheck.a" >&2; exit 1; }
 
 ctest --test-dir "$BUILD_DIR" --show-only=json-v1 > "$BUILD_DIR/registered.json"
 ctest --test-dir "$BUILD_DIR" -j1 --no-tests=error \
