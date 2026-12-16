@@ -72,14 +72,14 @@ public:
      * 等到 socket 真实写终态才返回：成功等价于「对端可能已经收到」。
      * 仅受管协程内可调用；非首次调用或无效凭据返回 InvalidArgument。
      */
-    bbt_co_async(result<void>) Complete(Response response);
+    bbt_co_async result<void> Complete(Response response);
 
     /**
      * @brief 发布错误终态（Call 错误 Response / SendAccepted 错误）。
      *
      * 与 Complete 同域、同等待语义；同样只有第一次调用生效。
      */
-    bbt_co_async(result<void>) Fail(Error error);
+    bbt_co_async result<void> Fail(Error error);
 
     /**
      * @brief 是否已发布过终态（观测事实，不是成功凭据）。

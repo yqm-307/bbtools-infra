@@ -135,7 +135,7 @@ void SessionSingleLease()
     CHECK(WaitUntil([&] { return received.load() == 2; }));
     CHECK(session.GetState() == SessionState::Executing);
     ExpectCode(host.Call([&] { return bbt_co_await SessionAccess::Ping(session, Until()); }), ErrorCode::Overloaded);
-    auto deferred = SessionAccess::Ping(session, Until());
+    const auto late_ping_options = Until();
     ExpectCode(host.Call([&] { return session.Shutdown(Until(30ms).deadline); }), ErrorCode::TimedOut);
     CHECK(session.GetState() == SessionState::Closing);
     CHECK(!session.Released());
@@ -146,7 +146,11 @@ void SessionSingleLease()
 
     auto next = host.Call([&] { return bbt_co_await client->AcquireSession(Until()); });
     CHECK(next);
-    ExpectCode(host.Call([&] { return bbt_co_await std::move(deferred); }), ErrorCode::Closed);
+
+    /**
+     * 旧租约已经归还并重新借出，旧 Session 不能借新租约发送命令。
+     */
+    ExpectCode(host.Call([&] { return bbt_co_await SessionAccess::Ping(session, late_ping_options); }), ErrorCode::Closed);
     CHECK(session.Close());
     CHECK(next.value().GetState() == SessionState::Leased);
     replies.store(3);

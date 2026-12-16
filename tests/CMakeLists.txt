@@ -132,9 +132,9 @@ if(TARGET bbt_infra_mongo)
             SKIP_RETURN_CODE 77)
     endif()
 
-    # Mongo 新入口 async/await 正负编译门禁（与 tests/redis_net 同规约）：
-    # 正例（4 个 CRUD 经 bbt_co_await 消费）必须可编译；负例（漏写 await、
-    # 直接按 result 访问）必须被拒绝。只做 -fsyntax-only，不需要后端/链接。
+    # Mongo 协程接口编译契约：顺序调用直接返回 result<T>；
+    # 空 await 标记不由编译器强制。
+    # 只做 -fsyntax-only，不需要后端或链接。
     # 探针不链接目标，须显式传入 coroutine 公开头依赖的 Boost 路径；
     # Boost 可以装在编译器默认搜索路径之外。
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mongo-async-includes.txt"

@@ -5,6 +5,7 @@
 
 #include <atomic>
 
+#include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/mongo/MongoClient.hpp>
 
 #include <bbt/infra/mongo/detail/MongoRuntime.hpp>
@@ -25,50 +26,63 @@ public:
      */
     ~MongoCollImpl() override;
 
-    bbt_co_async(result<mongo::WriteResult>) InsertOne(const mongo::Document& doc, const CallOptions& options) override;
-    bbt_co_async(result<std::optional<mongo::Document>>)
-        FindOne(const mongo::Document& filter, const CallOptions& options) override;
-    bbt_co_async(result<mongo::WriteResult>)
-        UpdateOne(const mongo::Document& filter, const mongo::Document& update, const CallOptions& options) override;
-    bbt_co_async(result<mongo::WriteResult>)
-        DeleteOne(const mongo::Document& filter, const CallOptions& options) override;
+    bbt_co_async result<mongo::WriteResult> InsertOne(const mongo::Document& doc, const CallOptions& options) override;
+    bbt_co_async result<std::optional<mongo::Document>> FindOne(
+        const mongo::Document& filter,
+        const CallOptions& options) override;
+    bbt_co_async result<mongo::WriteResult> UpdateOne(
+        const mongo::Document& filter,
+        const mongo::Document& update,
+        const CallOptions& options) override;
+    bbt_co_async result<mongo::WriteResult> DeleteOne(
+        const mongo::Document& filter,
+        const CallOptions& options) override;
 
-    bbt_co_async(result<mongo::WriteResult>)
-        InsertMany(const std::vector<mongo::Document>& docs, const CallOptions& options) override;
-    bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
-        Find(
-            const mongo::Document& filter,
-            const mongo::FindOptions& find_options,
-            const CallOptions& options) override;
-    bbt_co_async(result<mongo::WriteResult>)
-        UpdateMany(const mongo::Document& filter, const mongo::Document& update, const CallOptions& options) override;
-    bbt_co_async(result<mongo::WriteResult>)
-        DeleteMany(const mongo::Document& filter, const CallOptions& options) override;
-    bbt_co_async(result<std::uint64_t>)
-        CountDocuments(const mongo::Document& filter, const CallOptions& options) override;
+    bbt_co_async result<mongo::WriteResult> InsertMany(
+        const std::vector<mongo::Document>& docs,
+        const CallOptions& options) override;
+    bbt_co_async result<std::shared_ptr<mongo::Cursor>> Find(
+        const mongo::Document& filter,
+        const mongo::FindOptions& find_options,
+        const CallOptions& options) override;
+    bbt_co_async result<mongo::WriteResult> UpdateMany(
+        const mongo::Document& filter,
+        const mongo::Document& update,
+        const CallOptions& options) override;
+    bbt_co_async result<mongo::WriteResult> DeleteMany(
+        const mongo::Document& filter,
+        const CallOptions& options) override;
+    bbt_co_async result<std::uint64_t> CountDocuments(
+        const mongo::Document& filter,
+        const CallOptions& options) override;
 
-    bbt_co_async(result<mongo::DistinctResult>) Distinct(
+    bbt_co_async result<mongo::DistinctResult> Distinct(
         std::string field,
         const mongo::Document& filter,
         const mongo::DistinctOptions& options,
         const CallOptions& call) override;
-    bbt_co_async(result<mongo::WriteResult>) BulkWrite(
+    bbt_co_async result<mongo::WriteResult> BulkWrite(
         const std::vector<mongo::WriteModel>& models,
         const mongo::BulkWriteOptions& options,
         const CallOptions& call) override;
-    bbt_co_async(result<mongo::CreateIndexResult>)
-        CreateIndex(const mongo::IndexModel& model, const CallOptions& call) override;
-    bbt_co_async(result<mongo::ListIndexesResult>) ListIndexes(const CallOptions& call) override;
-    bbt_co_async(result<mongo::Document>) DropIndex(std::string name, const CallOptions& call) override;
-    bbt_co_async(result<mongo::Document>) DropIndexes(const CallOptions& call) override;
+    bbt_co_async result<mongo::CreateIndexResult> CreateIndex(
+        const mongo::IndexModel& model,
+        const CallOptions& call) override;
+    bbt_co_async result<mongo::ListIndexesResult> ListIndexes(const CallOptions& call) override;
+    bbt_co_async result<mongo::Document> DropIndex(std::string name, const CallOptions& call) override;
+    bbt_co_async result<mongo::Document> DropIndexes(const CallOptions& call) override;
 
-    bbt_co_async(result<std::shared_ptr<mongo::Cursor>>)
-        Aggregate(const mongo::AggregateOptions& options, const CallOptions& call) override;
-    bbt_co_async(result<std::vector<mongo::Document>>)
-        FindAll(const mongo::Document& filter, const mongo::FindOptions& options, const CallOptions& call) override;
+    bbt_co_async result<std::shared_ptr<mongo::Cursor>> Aggregate(
+        const mongo::AggregateOptions& options,
+        const CallOptions& call) override;
+    bbt_co_async result<std::vector<mongo::Document>> FindAll(
+        const mongo::Document& filter,
+        const mongo::FindOptions& options,
+        const CallOptions& call) override;
 
-    bbt_co_async(result<std::shared_ptr<mongo::ChangeStream>>)
-        Watch(const mongo::ChangeStreamOptions& options, const CallOptions& call) override;
+    bbt_co_async result<std::shared_ptr<mongo::ChangeStream>> Watch(
+        const mongo::ChangeStreamOptions& options,
+        const CallOptions& call) override;
 
     /**
      * 句柄关闭只做接纳门禁：封口后新命令前置校验返回 Closed；已提交的
@@ -83,9 +97,14 @@ public:
     std::shared_ptr<MongoRuntime> Runtime() const { return m_client->m_runtime; }
 
 private:
-    result<MongoOpOutcome> SubmitCommand(MongoOp::Kind kind, mongo::Document command, const CallOptions& call);
-    result<mongo::Document> DropIndexByName(const std::string& name, const CallOptions& call);
-    result<std::shared_ptr<mongo::Cursor>> OpenCursor(std::shared_ptr<MongoCursorState> state, const CallOptions& call);
+    bbt_co_async result<MongoOpOutcome> SubmitCommand(
+        MongoOp::Kind kind,
+        mongo::Document command,
+        const CallOptions& call);
+    bbt_co_async result<mongo::Document> DropIndexByName(const std::string& name, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<mongo::Cursor>> OpenCursor(
+        std::shared_ptr<MongoCursorState> state,
+        const CallOptions& call);
     const std::shared_ptr<mongo::MongoClient> m_client;
     const MongoTarget m_target;
     std::atomic<bool> m_closed{false};

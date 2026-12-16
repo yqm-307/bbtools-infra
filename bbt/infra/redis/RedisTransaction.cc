@@ -23,39 +23,41 @@ RedisTransaction::~RedisTransaction() noexcept
     (void)Close();
 }
 
-bbt_co_async(result<void>)
-    RedisTransaction::ExecuteStatus(Step step, std::vector<std::string> args, CallOptions options)
+bbt_co_async result<void> RedisTransaction::ExecuteStatus(Step step, std::vector<std::string> args, CallOptions options)
 {
-    return bbt_co_bind([state = state_, step, args = std::move(args), options]() mutable -> result<void> {
-        auto reply = bbt_co_await Execute(std::move(state), step, std::move(args), options);
-        return reply ? result<void>::ok() : result<void>::err(std::move(reply.error()));
-    });
+    auto reply = bbt_co_await Execute(state_, step, std::move(args), options);
+    return reply ? result<void>::ok() : result<void>::err(std::move(reply.error()));
 }
 
-bbt_co_async(result<void>) RedisTransaction::Watch(std::vector<std::string> keys, const CallOptions& options)
+bbt_co_async result<void> RedisTransaction::Watch(std::vector<std::string> keys, const CallOptions& options)
 {
+    bbt::coroutine::RequireCoroutineContext();
     keys.insert(keys.begin(), "WATCH");
-    return ExecuteStatus(Step::Watch, std::move(keys), options);
+    return bbt_co_await ExecuteStatus(Step::Watch, std::move(keys), options);
 }
 
-bbt_co_async(result<void>) RedisTransaction::Multi(const CallOptions& options)
+bbt_co_async result<void> RedisTransaction::Multi(const CallOptions& options)
 {
-    return ExecuteStatus(Step::Multi, {"MULTI"}, options);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await ExecuteStatus(Step::Multi, {"MULTI"}, options);
 }
 
-bbt_co_async(result<void>) RedisTransaction::Queue(std::vector<std::string> args, const CallOptions& options)
+bbt_co_async result<void> RedisTransaction::Queue(std::vector<std::string> args, const CallOptions& options)
 {
-    return ExecuteStatus(Step::Queue, std::move(args), options);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await ExecuteStatus(Step::Queue, std::move(args), options);
 }
 
-bbt_co_async(result<RespValue>) RedisTransaction::Exec(const CallOptions& options)
+bbt_co_async result<RespValue> RedisTransaction::Exec(const CallOptions& options)
 {
-    return Execute(state_, Step::Exec, {"EXEC"}, options);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await Execute(state_, Step::Exec, {"EXEC"}, options);
 }
 
-bbt_co_async(result<void>) RedisTransaction::Discard(const CallOptions& options)
+bbt_co_async result<void> RedisTransaction::Discard(const CallOptions& options)
 {
-    return ExecuteStatus(Step::Discard, {"DISCARD"}, options);
+    bbt::coroutine::RequireCoroutineContext();
+    return bbt_co_await ExecuteStatus(Step::Discard, {"DISCARD"}, options);
 }
 
 // clang-format off

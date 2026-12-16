@@ -496,7 +496,7 @@ private:
     std::shared_ptr<AdmissionLease> m_lease;
 };
 
-bbt_co_async(void) RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::RpcHandler handler, AdmissionItem item)
+bbt_co_async void RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::RpcHandler handler, AdmissionItem item)
 {
     RouteResponsibility responsibility(std::move(server));
     RouteLeaseGuard lease_guard(std::move(item.lease));
@@ -518,7 +518,7 @@ bbt_co_async(void) RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::Rp
             (void)completion;
         }
     }
-    bbt_co_return_void;
+    return;
 }
 
 } // namespace

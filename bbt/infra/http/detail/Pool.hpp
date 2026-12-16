@@ -123,8 +123,10 @@ public:
      * 同一把锁内检查状态并 inflight++（非 Open 即拒绝）；本入口失败即
      * inflight--，成功则把这份在途责任随租借移交归还方（Release/Retire）。
      */
-    bbt_co_async(result<Lease>)
-        Acquire(const Origin& origin, const net::Address& address, const PhaseDeadlines& deadlines);
+    bbt_co_async result<Lease> Acquire(
+        const Origin& origin,
+        const net::Address& address,
+        const PhaseDeadlines& deadlines);
 
     /**
      * @brief 立即逻辑封口（任意线程）。

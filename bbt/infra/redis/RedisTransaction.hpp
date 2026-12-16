@@ -41,27 +41,27 @@ public:
     /**
      * @brief 发送 WATCH 监视指定键以启用乐观锁。
      */
-    bbt_co_async(result<void>) Watch(std::vector<std::string> keys, const CallOptions& options);
+    bbt_co_async result<void> Watch(std::vector<std::string> keys, const CallOptions& options);
 
     /**
      * @brief 发送 MULTI 开启服务端事务块。
      */
-    bbt_co_async(result<void>) Multi(const CallOptions& options);
+    bbt_co_async result<void> Multi(const CallOptions& options);
 
     /**
      * @brief 在事务块内按序入队一条二进制安全命令。
      */
-    bbt_co_async(result<void>) Queue(std::vector<std::string> args, const CallOptions& options);
+    bbt_co_async result<void> Queue(std::vector<std::string> args, const CallOptions& options);
 
     /**
      * Array replies own every item, including Redis Errors. Nil is a WATCH abort.
      */
-    bbt_co_async(result<RespValue>) Exec(const CallOptions& options);
+    bbt_co_async result<RespValue> Exec(const CallOptions& options);
 
     /**
      * @brief 发送 DISCARD 放弃已入队命令并结束事务，释放底层 Session。
      */
-    bbt_co_async(result<void>) Discard(const CallOptions& options);
+    bbt_co_async result<void> Discard(const CallOptions& options);
 
     /**
      * Abandoning server-side transaction state retires the Session's connection.
@@ -75,9 +75,12 @@ private:
     enum class Step { Watch, Multi, Queue, Exec, Discard };
 
     explicit RedisTransaction(std::shared_ptr<State> state) noexcept;
-    static bbt_co_async(result<RespValue>)
-        Execute(std::shared_ptr<State> state, Step step, std::vector<std::string> args, CallOptions options);
-    bbt_co_async(result<void>) ExecuteStatus(Step step, std::vector<std::string> args, CallOptions options);
+    bbt_co_async static result<RespValue> Execute(
+        std::shared_ptr<State> state,
+        Step step,
+        std::vector<std::string> args,
+        CallOptions options);
+    bbt_co_async result<void> ExecuteStatus(Step step, std::vector<std::string> args, CallOptions options);
 
     std::shared_ptr<State> state_;
 };

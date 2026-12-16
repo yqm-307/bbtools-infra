@@ -239,15 +239,15 @@ result<Http11Connection::ExchangeResult> Http11Connection::ReadResponse(
     return R::err(ProtocolError("too many informational responses"));
 }
 
-bbt_co_async(result<Http11Connection::ExchangeResult>) Http11Connection::Exchange(
+bbt_co_async result<Http11Connection::ExchangeResult> Http11Connection::Exchange(
     const ClientRequest& request,
     const std::string& serialized,
     const PhaseDeadlines& deadlines)
 {
     if (auto written = WriteRequest(serialized, StageDeadline(deadlines.write_timeout, deadlines.total)); !written) {
-        bbt_co_return R::err(std::move(written.error()));
+        return R::err(std::move(written.error()));
     }
-    bbt_co_return ReadResponse(request, deadlines);
+    return ReadResponse(request, deadlines);
 }
 
 // clang-format off

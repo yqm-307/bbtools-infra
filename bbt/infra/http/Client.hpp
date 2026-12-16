@@ -334,7 +334,7 @@ public:
     /**
      * @brief GET 请求。
      *
-     * 这一族入口挂起等待，须在协程上下文调用（bbt_co_await 消费）。省略 call 时
+     * 这一族入口挂起等待，须在受管协程中调用，并在调用前写 `bbt_co_await`。省略 call 时
      * 默认无总期限（Deadline::max()），各阶段默认超时限速仍生效；显式传
      * CallOptions{} 表示已过期（deadline 为 epoch），会被拒绝——省略与显式零值是
      * 两种语义，不是同一缺省。
@@ -344,10 +344,10 @@ public:
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
-    bbt_co_async(result<Response>)
-        Get(std::string_view url,
-            const RequestOptions& options,
-            const CallOptions& call = {bbt::coroutine::Deadline::max()});
+    bbt_co_async result<Response> Get(
+        std::string_view url,
+        const RequestOptions& options,
+        const CallOptions& call = {bbt::coroutine::Deadline::max()});
 
     /**
      * @brief POST 请求（原始 body）。
@@ -358,7 +358,7 @@ public:
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
-    bbt_co_async(result<Response>) Post(
+    bbt_co_async result<Response> Post(
         std::string_view url,
         RequestBody body,
         const RequestOptions& options,
@@ -373,7 +373,7 @@ public:
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
-    bbt_co_async(result<Response>) Request(
+    bbt_co_async result<Response> Request(
         std::string_view method,
         std::string_view url,
         const RequestOptions& options,
@@ -386,8 +386,9 @@ public:
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
-    bbt_co_async(result<Response>)
-        Send(const ClientRequest& request, const CallOptions& call = {bbt::coroutine::Deadline::max()});
+    bbt_co_async result<Response> Send(
+        const ClientRequest& request,
+        const CallOptions& call = {bbt::coroutine::Deadline::max()});
 
     // clang-format off
 

@@ -130,37 +130,36 @@ public:
 
     void Release() { release->Notify(); }
 
-    bbt_co_async(result<http::StreamStart>) Start(const bbt::coroutine::WaitOptions&) override
+    bbt_co_async result<http::StreamStart> Start(const bbt::coroutine::WaitOptions&) override
     {
         ++starts;
-        bbt_co_return result<http::StreamStart>::ok(start);
+        return result<http::StreamStart>::ok(start);
     }
 
-    bbt_co_async(result<std::optional<std::string>>) Next(const bbt::coroutine::WaitOptions& options) override
+    bbt_co_async result<std::optional<std::string>> Next(const bbt::coroutine::WaitOptions& options) override
     {
         const auto index = nexts.fetch_add(1);
         if (index >= steps.size()) {
-            bbt_co_return result<std::optional<std::string>>::ok(std::optional<std::string>{});
+            return result<std::optional<std::string>>::ok(std::optional<std::string>{});
         }
         const auto& step = steps[index];
         switch (step.kind) {
         case Step::Kind::Chunk:
-            bbt_co_return result<std::optional<std::string>>::ok(std::optional<std::string>{step.data});
+            return result<std::optional<std::string>>::ok(std::optional<std::string>{step.data});
         case Step::Kind::Eof:
-            bbt_co_return result<std::optional<std::string>>::ok(std::optional<std::string>{});
+            return result<std::optional<std::string>>::ok(std::optional<std::string>{});
         case Step::Kind::Error:
-            bbt_co_return result<std::optional<std::string>>::err(MakeError(step.code, "source error"));
+            return result<std::optional<std::string>>::err(MakeError(step.code, "source error"));
         case Step::Kind::Pause: {
             ++pauses;
             const auto status = release->WaitWithCallback(options, [] { return true; });
             if (status == bbt::coroutine::WaitStatus::TimedOut || status == bbt::coroutine::WaitStatus::Cancelled) {
-                bbt_co_return result<std::optional<std::string>>::err(
-                    MakeError(ErrorCode::TimedOut, "source wait expired"));
+                return result<std::optional<std::string>>::err(MakeError(ErrorCode::TimedOut, "source wait expired"));
             }
-            bbt_co_return result<std::optional<std::string>>::ok(std::optional<std::string>{step.data});
+            return result<std::optional<std::string>>::ok(std::optional<std::string>{step.data});
         }
         }
-        bbt_co_return result<std::optional<std::string>>::err(MakeError(ErrorCode::InternalError, "unreachable"));
+        return result<std::optional<std::string>>::err(MakeError(ErrorCode::InternalError, "unreachable"));
     }
 
     void Cancel() noexcept override
@@ -470,16 +469,16 @@ public:
     {
     }
 
-    bbt_co_async(result<http::StreamStart>) Start(const bbt::coroutine::WaitOptions&) override
+    bbt_co_async result<http::StreamStart> Start(const bbt::coroutine::WaitOptions&) override
     {
         ++m_inner->starts;
-        bbt_co_return result<http::StreamStart>::err(MakeError(ErrorCode::InternalError, "start failed"));
+        return result<http::StreamStart>::err(MakeError(ErrorCode::InternalError, "start failed"));
     }
 
-    bbt_co_async(result<std::optional<std::string>>) Next(const bbt::coroutine::WaitOptions&) override
+    bbt_co_async result<std::optional<std::string>> Next(const bbt::coroutine::WaitOptions&) override
     {
         ++m_inner->nexts;
-        bbt_co_return result<std::optional<std::string>>::err(MakeError(ErrorCode::InternalError, "must not reach"));
+        return result<std::optional<std::string>>::err(MakeError(ErrorCode::InternalError, "must not reach"));
     }
 
     void Cancel() noexcept override { ++m_inner->cancels; }
@@ -693,19 +692,19 @@ void StartDeadline()
         std::shared_ptr<bbt::coroutine::sync::CoWaiter> release{bbt::coroutine::sync::CoWaiter::Create()};
         std::atomic<unsigned> cancels{0};
 
-        bbt_co_async(result<http::StreamStart>) Start(const bbt::coroutine::WaitOptions& options) override
+        bbt_co_async result<http::StreamStart> Start(const bbt::coroutine::WaitOptions& options) override
         {
             const auto status = release->WaitWithCallback(options, [] { return true; });
             if (status == bbt::coroutine::WaitStatus::TimedOut) {
-                bbt_co_return result<http::StreamStart>::err(MakeError(ErrorCode::TimedOut, "start expired"));
+                return result<http::StreamStart>::err(MakeError(ErrorCode::TimedOut, "start expired"));
             }
-            bbt_co_return result<http::StreamStart>::ok(
+            return result<http::StreamStart>::ok(
                 http::StreamStart{http::StreamStart::Mode::Chunked, 200, {}, {}, "late"});
         }
 
-        bbt_co_async(result<std::optional<std::string>>) Next(const bbt::coroutine::WaitOptions&) override
+        bbt_co_async result<std::optional<std::string>> Next(const bbt::coroutine::WaitOptions&) override
         {
-            bbt_co_return result<std::optional<std::string>>::ok(std::optional<std::string>{});
+            return result<std::optional<std::string>>::ok(std::optional<std::string>{});
         }
 
         void Cancel() noexcept override
@@ -753,17 +752,17 @@ void EofDeadline()
             return body;
         }
 
-        bbt_co_async(result<http::StreamStart>) Start(const bbt::coroutine::WaitOptions&) override
+        bbt_co_async result<http::StreamStart> Start(const bbt::coroutine::WaitOptions&) override
         {
             ++starts;
-            bbt_co_return result<http::StreamStart>::ok(start);
+            return result<http::StreamStart>::ok(start);
         }
 
-        bbt_co_async(result<std::optional<std::string>>) Next(const bbt::coroutine::WaitOptions& options) override
+        bbt_co_async result<std::optional<std::string>> Next(const bbt::coroutine::WaitOptions& options) override
         {
             const auto index = nexts.fetch_add(1);
             if (index == 0) {
-                bbt_co_return result<std::optional<std::string>>::ok(std::optional<std::string>{std::string("second")});
+                return result<std::optional<std::string>>::ok(std::optional<std::string>{std::string("second")});
             }
 
             /* 等待传入期限届满再返回 EOF，不用固定 sleep 猜测时序。 */
@@ -775,9 +774,9 @@ void EofDeadline()
                  * 未到期就被唤醒/取消：仍返回 EOF（例如关闭路径），
                  * 本用例只依赖到期路径的区分。
                  */
-                bbt_co_return result<std::optional<std::string>>::ok(std::optional<std::string>{});
+                return result<std::optional<std::string>>::ok(std::optional<std::string>{});
             }
-            bbt_co_return result<std::optional<std::string>>::ok(std::optional<std::string>{});
+            return result<std::optional<std::string>>::ok(std::optional<std::string>{});
         }
 
         void Cancel() noexcept override { ++cancels; }

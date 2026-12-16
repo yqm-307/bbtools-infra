@@ -123,6 +123,9 @@ worker 组、`max_queue` 背压、deadline/取消与 Close 收口语义**一行�
    `Close(wait_release=true)` 才在有限 deadline 内等待真实物理落定（在途 driver 返回 +
    ops 清空 + worker 全退 + lease 归还），不是固定 5 秒窗口。
 
+现行调用方式见 [Mongo 接口契约](../architecture/mongo-api-contract.md)。新版 await 不拦截实参求值，
+现行集合操作直接返回结果，和其他顺序入口一样在函数体开头检查受管协程上下文。
+
 验证锚点（本轮实测，构建目录与日志在仓外私有 scratch）：
 
 - `mongo.unit`：新增 `mongo_bson` suite 6 例（`t_bson_from_json_canonical_roundtrip`、

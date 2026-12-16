@@ -9,7 +9,7 @@
  * t_command_prechecks — 未 Start RuntimeUnavailable；空文档/
  * 空 filter 空 update InvalidArgument；
  * Close 后 Closed。
- * t_invalid_context_plain — 普通线程直接调命令 → InvalidContext。
+ * t_invalid_context_plain — 普通线程直接调用在入口抛 std::logic_error；受管协程在关闭后得到 Closed。
  * t_invalid_bson — 不良构 BSON → InvalidArgument（校验在
  * worker 内、driver 调用之前，不需要服务端）。
  * t_server_unreachable — server selection 超时 → Unavailable
@@ -638,9 +638,22 @@ BOOST_AUTO_TEST_CASE(t_invalid_context_plain)
     auto selected = GetCollection(cli, "bbt_ut", "c");
     BOOST_REQUIRE(selected);
     auto coll = selected.value();
-    BOOST_CHECK_THROW((void)(bbt_co_await coll->FindOne(EmptyDoc(), Opt())), std::logic_error);
+
+    /**
+     * 域外调用在参数校验前拒绝。同样的无效文档在受管协程中得到 InvalidArgument。
+     */
+    BOOST_CHECK_THROW((void)coll->FindOne(Document{}, Opt()), std::logic_error);
+
     CloseClientDrained(cli);
-    BOOST_CHECK_THROW((void)(bbt_co_await coll->FindOne(EmptyDoc(), Opt())), std::logic_error);
+
+    /**
+     * 关闭状态不能掩盖上下文误用。受管协程对同一调用得到 Closed。
+     */
+    BOOST_CHECK_THROW((void)coll->FindOne(EmptyDoc(), Opt()), std::logic_error);
+    std::optional<result<std::optional<Document>>> out;
+    BOOST_REQUIRE(RunInCoroutine([&] { out.emplace(bbt_co_await coll->FindOne(EmptyDoc(), Opt())); }));
+    BOOST_REQUIRE(!*out);
+    BOOST_CHECK(out->error().code == ErrorCode::Closed);
 }
 
 BOOST_AUTO_TEST_CASE(t_invalid_bson)
@@ -669,15 +682,27 @@ BOOST_AUTO_TEST_CASE(t_server_unreachable)
      * server selection 超时（2s）后 driver 失败 → Unavailable。
      */
     auto cli = NewOwner(MakeRtCfg(1, 4, 2000));
+    auto rt = RuntimeOf(cli);
+    BOOST_REQUIRE(rt);
     auto selected = GetCollection(cli, "bbt_ut", "c");
     BOOST_REQUIRE(selected);
     auto coll = selected.value();
+    BOOST_CHECK_THROW((void)coll->FindOne(EmptyDoc(), Opt(20000)), std::logic_error);
+    BOOST_CHECK_EQUAL(rt->QueuedOpsForTest(), 0);
+    BOOST_CHECK_EQUAL(rt->DriverCallsInFlightForTest(), 0);
+#ifdef BBT_INFRA_STRINGENT_DEBUG
+    BOOST_CHECK_EQUAL(rt->PeakDriverCallsForTest(), 0);
+#endif
 
+    /* 受管协程直接调用仍经由 worker/driver，按既有规则映射错误。 */
     std::optional<result<std::optional<Document>>> out;
     BOOST_REQUIRE(RunInCoroutine([&] { out.emplace(bbt_co_await coll->FindOne(EmptyDoc(), Opt(20000))); }));
     BOOST_REQUIRE(!*out);
     BOOST_CHECK(out->error().code == ErrorCode::Unavailable);
     BOOST_CHECK_EQUAL(out->error().backend_category, "mongocxx");
+#ifdef BBT_INFRA_STRINGENT_DEBUG
+    BOOST_CHECK_EQUAL(rt->PeakDriverCallsForTest(), 1);
+#endif
 
     CloseClientDrained(cli);
 }
@@ -1458,10 +1483,7 @@ BOOST_AUTO_TEST_CASE(t_dp_invalid_context_plain)
     BOOST_REQUIRE(g_prepared.load());
 
     /*
-     * 协程外（普通线程）调 5 个新入口：bbt_co_await 的域前置检查先于函数体，
-     * 非协程直调抛 std::logic_error（上游 async/await 的实际语义，见
-     * docs/decisions/0007 对非协程入口口径的裁决）：不退化成长返回
-     * InvalidContext。
+     * 普通线程直接调用这 5 个入口时抛 std::logic_error，不返回 InvalidContext。
      */
     auto oh = NewHandle(MakeRtCfg(1, 4, 8000), "dp_ctx");
     auto* coll = oh.coll.get();
@@ -1478,11 +1500,11 @@ BOOST_AUTO_TEST_CASE(t_dp_invalid_context_plain)
         }
         BOOST_CHECK(thrown);
     };
-    expect_logic_error([&] { bbt_co_await coll->InsertMany(one, Opt()); });
-    expect_logic_error([&] { bbt_co_await coll->FindAll(EmptyDoc(), fo, Opt()); });
-    expect_logic_error([&] { bbt_co_await coll->UpdateMany(NonEmptyDoc(), UpdateDoc(), Opt()); });
-    expect_logic_error([&] { bbt_co_await coll->DeleteMany(NonEmptyDoc(), Opt()); });
-    expect_logic_error([&] { bbt_co_await coll->CountDocuments(EmptyDoc(), Opt()); });
+    expect_logic_error([&] { (void)coll->InsertMany(one, Opt()); });
+    expect_logic_error([&] { (void)coll->FindAll(EmptyDoc(), fo, Opt()); });
+    expect_logic_error([&] { (void)coll->UpdateMany(NonEmptyDoc(), UpdateDoc(), Opt()); });
+    expect_logic_error([&] { (void)coll->DeleteMany(NonEmptyDoc(), Opt()); });
+    expect_logic_error([&] { (void)coll->CountDocuments(EmptyDoc(), Opt()); });
 
     CloseOwner(oh);
 }

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-16",
+  "commit": "a15a308b79740ccba9c62ebe1c351aecaa08ae43",
+  "base": "68ab7df5f1e0d1350f13b0941fdc431ec5ade2ec",
+  "result": "pass",
+  "reviewer": "独立 reviewer 子代理（deleg_5602b0ad / sa-0-889951bc）",
+  "summary": "独立只读审查 PASS，无阻断。范围 68ab7df5..a15a308b（89 个文件，含 pub 指针升级）。核对顺序协程接口迁移、执行域拒绝、Redis 排队参数保活与 Pipeline 接纳、Mongo 驱动接纳、HTTP/RPC 返回类型、Consul 在飞登记及测试清理保留项；未发现阻断回归。public API 146 个 Stable 符号变化按重载逐项核对无新增或删除符号，属本次 RC 接口调整。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立审查 PASS：核对 base..a15a308 全部 89 个文件对象、API 清单和测试证据，无阻断问题。",
+      "evidence": {
+        "reviewer": "独立 reviewer 子代理（deleg_5602b0ad / sa-0-889951bc）",
+        "scope": "68ab7df5f1e0d1350f13b0941fdc431ec5ade2ec..a15a308b79740ccba9c62ebe1c351aecaa08ae43 (89 files; pub gitlink 7c4a6fd, coroutine pin d3a26dd)"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      "本地验证：提交门禁全规则 PASS；最终增量构建后定向非 live 68/68（零失败零跳过，Redis 64、Mongo 3、close 1）。此前产品复核含 HTTP/RPC/Consul 与 live 验证；最终候选未重跑 live。",
+      "API 契约：Stable 签名变化 146 项（Redis 101、Mongo 32、RPC 7、HTTP 6），为 RC 期间已决定的顺序接口调整；候选 API 清单自校通过，合并前待维护者按 BBT_CI_API_BREAKING_WAIVER 受控放行。",
+      "非阻断 P2：docs/dependencies/bbtools-coroutine-pin.provenance.md 将 d3a26dd 称为 merge commit，实际为单父提交；pin 本身正确，未阻塞本次提交。",
+      "review_prep 4 条 R-202 为既有 Redis 测试实现头内的用例/模板辅助函数，非生产接口头泄漏；词法 gaps 见 review-prep.json，未运行 clang-tidy。"
+    ]
+  }
+}

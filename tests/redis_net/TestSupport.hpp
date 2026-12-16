@@ -79,6 +79,17 @@ template <class T> void ExpectCode(const result<T>& value, ErrorCode code)
     CHECK(value.error().code == code);
 }
 
+template <class F> void ExpectLogicError(F&& call)
+{
+    bool thrown = false;
+    try {
+        std::forward<F>(call)();
+    } catch (const std::logic_error&) {
+        thrown = true;
+    }
+    CHECK(thrown);
+}
+
 inline int RedisPort()
 {
     const char* port = std::getenv("BBT_REDIS_PORT");

@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### BREAKING
+- 接入新版协程语法。HTTP、Redis、RPC 和 Mongo 的顺序接口直接返回 `result<T>`。受管协程内的原位调用仍可写 `auto result = bbt_co_await cli->Set(key, value, options);`。以前保存命令返回值再执行的代码，应先保存拥有型参数，到实际执行时再调用。Redis Pipeline 仍用 `Append` 组批、`Execute` 提交，`Execute` 直接返回结果。
+- 自定义 `IRedisCli`、Mongo `Collection` 或 HTTP `ResponseBody` 覆写，以及 RPC handler 的显式返回类型，改用 `bbt_co_async result<T>` 和原生 `return`。`CoRpcServer::RpcHandler` 的类型改为 `std::function<result<Response>(Request)>`。头文件和库一起升级，并重新编译调用方。
+- `bbt_co_await` 是空标记。实参先求值，执行域检查由被调函数负责。调用顺序接口前应已进入受管协程，相关约定见[协程入口与调用约定](docs/conventions.md#11-执行域co-only-入口与存量迁移)。
+
 ## [0.1.0] - Unreleased
 
 ### Added

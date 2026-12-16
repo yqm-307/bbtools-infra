@@ -156,8 +156,7 @@ endif()
 # 公共头引用 bbt/coroutine：coroutine 经 common 的链接接口传播给所有模块消费者。
 target_link_libraries(bbt_infra_common PUBLIC bbt_coroutine)
 
-# bbt_co_async/bbt_co_await 误用兜底升级为错误；必须在 coroutine 接入之后
-# include（directory 级 COMPILE_OPTIONS 只作用于之后创建的目标）。
+# 返回值与丢弃延迟操作的编译诊断，仅施加给之后创建的本仓目标。
 include("${CMAKE_CURRENT_LIST_DIR}/AsyncMisuseErrors.cmake")
 
 find_package(Threads REQUIRED)

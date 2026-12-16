@@ -99,7 +99,7 @@ auto created = http::Client::Create(
 if (!created) { return 1; }
 auto client = std::move(created).value();
 
-// 3) 业务协程内：Get/Post/Request 以 bbt_co_await 消费。
+// 3) 业务协程内：Get/Post/Request 直接返回结果，调用前标记 bbt_co_await。
 http::RequestOptions options;
 options.params = {{"page", "1"}};
 options.SetReadTimeout(std::chrono::seconds(30)); // 只覆盖读取，其他阶段继承 Client

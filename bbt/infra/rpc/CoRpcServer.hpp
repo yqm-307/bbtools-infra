@@ -70,7 +70,7 @@ public:
      * Server 只负责路由、限流和回复提交；Mailbox、业务调度和 handler 的内部
      * 并发策略由上层负责。回调捕获对象的寿命由注册方保证。
      */
-    using RpcHandler = std::function<bbt_co_async(result<Response>)(Request)>;
+    using RpcHandler = std::function<result<Response>(Request)>;
 
     /**
      * @brief 单路由令牌桶配置；两个字段都为零表示不启用限流。
@@ -147,7 +147,7 @@ public:
     /**
      * 拒新后在受管协程内限时等待队列、已接纳回复及写责任归还。
      */
-    bbt_co_async(result<void>) Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询本 Server 是否已逻辑封口。

@@ -347,9 +347,9 @@ void RegisteredRoute()
     AppHost client("route-client");
     AppHost server("route-server");
     std::atomic<bool> entered{false};
-    rpc::CoRpcServer::RpcHandler handler = [&entered](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
+    rpc::CoRpcServer::RpcHandler handler = [&entered](rpc::Request request) -> result<rpc::Response> {
         entered.store(true);
-        bbt_co_return result<rpc::Response>::ok(Echo(request));
+        return result<rpc::Response>::ok(Echo(request));
     };
     rpc::CoRpcServer::RouteOptions limit;
     limit.burst_tokens = 1;
@@ -3882,12 +3882,12 @@ void CloseSelfWait()
     std::atomic<bool> entered{false};
     std::atomic<bool> close_rejected{false};
 
-    rpc::CoRpcServer::RpcHandler handler = [&](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
+    rpc::CoRpcServer::RpcHandler handler = [&](rpc::Request request) -> result<rpc::Response> {
         entered.store(true);
         auto closed = bbt_co_await server_ptr->Shutdown(std::chrono::steady_clock::now() + 200ms);
         close_rejected.store(!closed && closed.error().code == ErrorCode::InvalidContext);
 
-        bbt_co_return result<rpc::Response>::ok(Echo(request));
+        return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
 
@@ -3924,8 +3924,8 @@ void CoStartRoundtrip()
 {
     AppHost server("co-start-server", {}, {}, StartMode::Co);
     AppHost client("co-start-client");
-    rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        bbt_co_return result<rpc::Response>::ok(Echo(request));
+    rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> result<rpc::Response> {
+        return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
 
@@ -4007,8 +4007,8 @@ void CoStartRegistrationFailureRollback()
     CHECK(!server.server->IsClosed());
 
     AppHost client("co-rollback-client");
-    rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> bbt_co_async(result<rpc::Response>) {
-        bbt_co_return result<rpc::Response>::ok(Echo(request));
+    rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> result<rpc::Response> {
+        return result<rpc::Response>::ok(Echo(request));
     };
     CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
     const auto retried = CallCo([&] { return server.server->Start(); });

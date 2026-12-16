@@ -20,10 +20,10 @@
 
 ```cpp
 // 由装配方传入 CoRedisCli 或 CoRedisPool；options 仍携带绝对 deadline。
-bbt_co_async(result<std::optional<std::string>>)
+bbt_co_async result<std::optional<std::string>>
 LoadValue(redis::IRedisCli& client, std::string_view key, const CallOptions& options)
 {
-    return client.Get(key, options);
+    return bbt_co_await client.Get(key, options);
 }
 ```
 
@@ -35,7 +35,7 @@ LoadValue(redis::IRedisCli& client, std::string_view key, const CallOptions& opt
 
 - `Execute(args, options) -> result<RespValue>`：原始命令，参数二进制安全；Redis 错误回复作为 `RespValue` 的 Error 值返回，连接继续可用。
 - 类型化数据族（List、Set、Sorted Set、Bitmap、HyperLogLog、单流 Stream 读写与 XACK、SCAN 族、Script、Function）按命令映射合法 RESP2/RESP3 回复。例如 `SMEMBERS` 接受 Set，`ZSCORE` 接受 Double，`ZRANGE WITHSCORES` 接受成员与分数成对的数组，`XREAD`/`XREADGROUP` 接受单流 Map。类型化投影忽略回复及其元素的 Attribute 元数据，返回 `RespValue` 的成功回复保留 Attribute。顶层 Redis 错误映射为 `RemoteError`。
-- `BeginPipeline`（返回 `RedisPipeline`）在消费惰性 `Execute` 时封口并取走整批，写前检查和编码，再一次写出并按序读取回复。每项的 `Reply`、`Error`、`Writing`、`Unknown` 或 `NotStarted` 及 `transferred_bytes` 按本项编码范围结算。整体 `terminal_error` 记录批次累计字节数。Pipeline 的 `Close` 不等待，丢弃尚未接纳的批次，已接纳操作由 Session 结算。
+- `BeginPipeline`（返回 `RedisPipeline`）用 `Append` 只组批、不发包；调用 `Execute` 才封口并取走整批，写前检查和编码，再一次写出并按序读取回复。每项的 `Reply`、`Error`、`Writing`、`Unknown` 或 `NotStarted` 及 `transferred_bytes` 按本项编码范围结算。整体 `terminal_error` 记录批次累计字节数。Pipeline 的 `Close` 不等待，丢弃尚未接纳的批次，已接纳操作由 Session 结算。
 - `BeginTransaction`（经 `RedisTransaction`）：WATCH/MULTI/EXEC/DISCARD 期间独占该 Session；未完成的 WATCH/MULTI 在归还前退役连接。
 - `NextPush`：RESP3 下读取 Push，单读者、无后台线程；Push 队列上限 64 帧、32 MiB（账面值），溢出退役连接。
 - `Subscribe(topics)`（仅 RESP3，`&&` 转移 Session）：返回 `RedisSubscription`，提供 `NextPush`、`Execute` 与 `Unsubscribe`；`Unsubscribe` 等全部确认后才结算 Session，未确认清理的关闭退役连接，不自动重订阅。
@@ -83,7 +83,7 @@ hiredis 用于 RESP2 reader 和命令编码；锁定版本不能正确解析 RES
 
 由 `RedisHandshake::tls` 提供的本地 TLS 配置无效时，`Connect` 在拨号前返回 `InvalidArgument`（`NotStarted`）；直接注入的来源保留其自身错误契约。
 
-`Connect` 与全部命令入口返回惰性操作：创建时持有共享状态和参数快照（包括 `string_view` 的内容），不接纳命令、不执行 I/O。调用方在受管协程内用 `bbt_co_await` 取得 `result<T>`；在协程域外使用 `bbt_co_await` 会抛 `std::logic_error`。调用方式：
+`Connect` 与命令入口在当前受管协程中直接执行并返回 `result<T>`。在协程域外调用会在接纳工作前抛出 `std::logic_error`；`bbt_co_await` 仅标记可能挂起的调用，不拦截实参求值。连接池在等待借连接前保存命令需要的字节和选项。如果要稍后执行，由调用方负责保存拥有型输入并在合适时机调用。调用方式：
 
 ```cpp
 auto reply = bbt_co_await client->Get(key, options);

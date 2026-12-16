@@ -15,10 +15,10 @@
 ```cpp
 // bbt/infra/rpc/CoRpcClient.hpp
 static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
-bbt_co_async(result<Response>) Call(std::string_view target, Request request, const CallOptions& options);
-bbt_co_async(result<void>)     Send(std::string_view target, Request message, const SendOptions& options);
+bbt_co_async result<Response> Call(std::string_view target, Request request, const CallOptions& options);
+bbt_co_async result<void> Send(std::string_view target, Request message, const SendOptions& options);
 result<void>                   Close(std::optional<Error> reason = std::nullopt);
-bbt_co_async(result<void>)      Shutdown(Deadline deadline, std::optional<Error> reason = std::nullopt);
+bbt_co_async result<void> Shutdown(Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 // bbt/infra/rpc/CoRpcServer.hpp
 static result<std::shared_ptr<CoRpcServer>> Create(std::shared_ptr<net::IAcceptor> acceptor,
@@ -28,13 +28,14 @@ result<void> RegisterRpc(std::string rpc_name, RpcHandler handler);             
 result<void> RegisterRpc(std::string rpc_name, RpcHandler handler, RouteOptions options);  // 只接 Required
 result<void> Start();                                                                      // 任意域；acceptor 执行域与 scheduler 已启动
 result<void>               Close(std::optional<Error> reason = std::nullopt);
-bbt_co_async(result<void>) Shutdown(Deadline deadline, std::optional<Error> reason = std::nullopt);
+bbt_co_async result<void> Shutdown(Deadline deadline, std::optional<Error> reason = std::nullopt);
 ```
 
 其余查询接口（`IsClosed`、`CloseReason`、`Stats`、`LocalAddress`、`UnregisterRpc`、`Hooks` 等）见头文件。
 
 ## 调用约定
 
+- `Call` 和 `Send` 只能在受管协程中执行。域外调用在入口抛出 `std::logic_error`，早于工作接纳；`bbt_co_await` 只是标记，不拦截实参求值。
 - `target` 只接受 `tcp://<numeric-ip>:<port>`（IPv6 用方括号）。无 DNS，不接受 scheme 之外的路径、查询或主机名。
 - `Call` 要求 `Request::Reply() == Required`，且 `Traffic` 为 Service/Actor；`Send` 要求 `Reply() == None`。
 - 每次传输尝试使用新的关联 ID：`Call` 用 `request_id`，`Send` 用 `message_id`（包括不等远端确认的 Send）。留空由 RPC 自动生成；合法的显式值原样发出，`Response` / `SendAccepted` 原样回显。

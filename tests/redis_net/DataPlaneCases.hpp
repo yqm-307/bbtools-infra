@@ -1223,94 +1223,80 @@ void CloseDuringHandshake()
 }
 
 /**
- * 惰性命令参数所有权（COMMON）：暂存后原地改写调用方字符缓冲的字符（缓冲仍
- * 存活，不用悬空/UB 作判据），消费时必须仍按暂存时的旧参数提交，且暂存与
- * 改写期间不得向对端提交任何命令（Redis 参数所有权，覆盖 Cli 与 Pool）。
+ * 域外拒绝的 SET/HSET 不写线；单槽池中已入队的 HSET 保留入口参数，且只提交一次。
  */
-void LazyCommandArgumentOwnership()
+void SequentialCommandArguments()
 {
-
-    /**
-     * Client SET：key/value 是调用方 string 上的视图。
-     */
-    {
-        std::atomic<bool> probe{false}, probed{false}, early{false};
-        std::vector<std::string> received;
-        Peer peer([&](int fd) {
-            CHECK(WaitUntil([&] { return probe.load(); }));
+    const auto reply_once = [](std::string wire, std::string reply) {
+        return [wire = std::move(wire), reply = std::move(reply)](int fd) {
+            std::string seen(wire.size(), '\0');
 
             /**
-             * 暂存 + 改写已完成：此刻可读说明消费前就已提交。
+             * 只读取这一帧的长度，保留同一次 TCP 到达的多余字节。
              */
-            pollfd readable{fd, POLLIN, 0};
-            early.store(::poll(&readable, 1, 0) == 1 && (readable.revents & POLLIN) != 0);
-            probed.store(true);
-            received = Peer::ReadCommand(fd);
-            CHECK(Peer::Send(fd, "+OK\r\n"));
-        });
+            CHECK(::recv(fd, seen.data(), seen.size(), MSG_WAITALL) == static_cast<ssize_t>(seen.size()));
+            CHECK(Peer::Send(fd, reply));
+            CHECK(seen == wire);
+            char extra;
+
+            /**
+             * 直接读到 EOF，确认客户端关闭前没有第二帧或多余字节。
+             */
+            CHECK(::recv(fd, &extra, 1, 0) == 0);
+        };
+    };
+    {
+        Peer peer(reply_once("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n", "+OK\r\n"));
         Host host;
         auto cli = host.Make(peer.address);
         host.Connect(cli);
-
-        std::string key = "qa:lazy-set-key";
-        std::string value = "qa:lazy-set-value";
-        auto staged = cli->Set(key, value, Until());
-        std::fill(key.begin(), key.end(), 'k');
-        std::fill(value.begin(), value.end(), 'v');
-        CHECK(key != "qa:lazy-set-key");
-        CHECK(value != "qa:lazy-set-value");
-
-        probe.store(true);
-        CHECK(WaitUntil([&] { return probed.load(); }));
-        CHECK(!early.load());
-        CHECK(host.Call([&] { return bbt_co_await std::move(staged); }));
+        ExpectLogicError([&] { (void)cli->Set("rejected", "value", Until()); });
+        auto stored = host.Call([&] { return bbt_co_await cli->Set("key", "value", Until()); });
+        (void)cli->Close();
         peer.Join();
-        CHECK((received == std::vector<std::string>({"SET", "qa:lazy-set-key", "qa:lazy-set-value"})));
+        CHECK(stored);
         cli.reset();
         host.Finish();
-        std::cout << "lazy_command_args cli=SET staged_old=1 not_submitted=1\n";
     }
-
-    /**
-     * Pool HSET：连接池转发层同样必须在暂存时保存 key/field/value。
-     */
     {
-        std::atomic<bool> probe{false}, probed{false}, early{false};
-        std::vector<std::string> received;
-        Peer peer([&](int fd) {
-            CHECK(WaitUntil([&] { return probe.load(); }));
-            pollfd readable{fd, POLLIN, 0};
-            early.store(::poll(&readable, 1, 0) == 1 && (readable.revents & POLLIN) != 0);
-            probed.store(true);
-            received = Peer::ReadCommand(fd);
-            CHECK(Peer::Send(fd, ":1\r\n"));
-        });
+        Peer peer(reply_once("*4\r\n$4\r\nHSET\r\n$3\r\nkey\r\n$5\r\nfield\r\n$5\r\nvalue\r\n", ":1\r\n"));
         Host host;
-        auto pool = PeerPool(host, peer.address);
+        auto pool = PeerPool(host, peer.address, 1, 1);
+        ExpectLogicError([&] { (void)pool->HSet("rejected", "field", "value", Until()); });
+        CHECK(PoolAccess::Queued(*pool) == 0);
 
-        std::string key = "qa:lazy-hset-key";
-        std::string field = "qa:lazy-hset-field";
-        std::string value = "qa:lazy-hset-value";
-        auto staged = pool->HSet(key, field, value, Until());
-        std::fill(key.begin(), key.end(), 'k');
-        std::fill(field.begin(), field.end(), 'f');
-        std::fill(value.begin(), value.end(), 'v');
-        CHECK(key != "qa:lazy-hset-key");
-        CHECK(field != "qa:lazy-hset-field");
-        CHECK(value != "qa:lazy-hset-value");
+        /* 借出唯一连接作为屏障。槽不可能因对端响应或命令超时自行归还。 */
+        auto taken = host.Call([&] { return bbt_co_await PoolAccess::Take(*pool, Until()); });
+        CHECK(taken);
+        std::optional<redis::CoRedisPool::Borrow> held(std::move(taken).value());
 
-        probe.store(true);
-        CHECK(WaitUntil([&] { return probed.load(); }));
-        CHECK(!early.load());
-        auto inserted = host.Call([&] { return bbt_co_await std::move(staged); });
-        CHECK(inserted && inserted.value());
-        peer.Join();
-        CHECK(
-            (received
-             == std::vector<std::string>({"HSET", "qa:lazy-hset-key", "qa:lazy-hset-field", "qa:lazy-hset-value"})));
+        struct Args {
+            std::string key{"key"};
+            std::string field{"field"};
+            std::string value{"value"};
+        };
+
+        auto args = std::make_shared<Args>();
+        auto pending = host.Submit([pool, args] {
+            return bbt_co_await pool->HSet(args->key, args->field, args->value, Until(4s));
+        });
+        CHECK(WaitUntil([&] { return PoolAccess::Queued(*pool) == 1; }, 2s));
+
+        /**
+         * Queued() 在池锁内观察入队，原地改写保持 view 的地址和长度不变。
+         * 改写后才归还槽并唤醒调用。异常退出时 held 析构会归还槽。
+         */
+        for (auto* arg : {&args->key, &args->field, &args->value}) {
+            std::fill(arg->begin(), arg->end(), 'x');
+        }
+        held.reset();
+        auto inserted = Get(pending);
         (void)pool->Close();
+        peer.Join();
+        CHECK(inserted && inserted.value());
+        CHECK(PoolAccess::Queued(*pool) == 0);
         pool.reset();
         host.Finish();
-        std::cout << "lazy_command_args pool=HSET staged_old=1 not_submitted=1\n";
     }
+    std::cout << "sequential_command_arguments native_rejections_no_wire=1 queued_hset_original_once=1\n";
 }

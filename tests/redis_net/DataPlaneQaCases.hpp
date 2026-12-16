@@ -414,7 +414,12 @@ void PipelineCloseAdmission()
     std::atomic<int> received{0};
     std::atomic<bool> release{false};
     std::atomic<bool> no_extra{false};
+    std::atomic<bool> probe{false}, probed{false}, early{false};
     Peer peer([&](int fd) {
+        CHECK(WaitUntil([&] { return probe.load(); }));
+        pollfd readable{fd, POLLIN, 0};
+        early.store(::poll(&readable, 1, 0) != 0);
+        probed.store(true);
         const auto batch = ReadExactly(fd, {Encoded({"PING"}), Encoded({"ECHO", "x"})});
         CHECK(batch == Encoded({"PING"}) + Encoded({"ECHO", "x"}));
         received.store(2);
@@ -439,6 +444,7 @@ void PipelineCloseAdmission()
      */
     auto open = session.BeginPipeline();
     CHECK(open);
+    CHECK(open.value().Append({"ECHO", "discarded"}));
     CHECK(open.value().Close());
     CHECK(open.value().Close());
     CHECK(!open.value().Append({"PING"}));
@@ -451,10 +457,16 @@ void PipelineCloseAdmission()
     auto busy = session.BeginPipeline();
     CHECK(busy);
     CHECK(busy.value().Append({"PING"}));
+    ExpectLogicError([&] { (void)bbt_co_await busy.value().Execute(Until()); });
     CHECK(busy.value().Append({"ECHO", "x"}));
+    probe.store(true);
+    CHECK(WaitUntil([&] { return probed.load(); }));
+    CHECK(!early.load());
+
     auto first = host.Submit([&] { return bbt_co_await busy.value().Execute(Until()); });
-    auto second = host.Submit([&] { return bbt_co_await busy.value().Execute(Until()); });
     CHECK(WaitUntil([&] { return received.load() == 2; }));
+    CHECK(first.wait_for(0ms) == std::future_status::timeout);
+    ExpectCode(host.Call([&] { return bbt_co_await busy.value().Execute(Until()); }), ErrorCode::Closed);
 
     const auto appended = busy.value().Append({"PING"});
     if (appended) {
@@ -465,13 +477,10 @@ void PipelineCloseAdmission()
     CHECK(busy.value().Close());
     release.store(true);
 
-    auto first_result = Get(first);
-    auto second_result = Get(second);
-    CHECK((first_result ? 1 : 0) + (second_result ? 1 : 0) == 1);
-    const auto& accepted = first_result ? first_result : second_result;
-    const auto& rejected = first_result ? second_result : first_result;
-    CHECK(accepted.value().items.size() == 2);
-    ExpectCode(rejected, ErrorCode::Closed);
+    const auto accepted = Get(first);
+    CHECK(accepted && accepted.value().items.size() == 2);
+    CHECK(accepted.value().items[0].state == redis::RedisPipelineItem::State::Reply);
+    CHECK(accepted.value().items[1].state == redis::RedisPipelineItem::State::Reply);
 
     CHECK(!busy.value().Append({"PING"}));
     ExpectCode(host.Call([&] { return bbt_co_await busy.value().Execute(Until()); }), ErrorCode::Closed);

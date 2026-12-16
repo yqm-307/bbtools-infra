@@ -53,7 +53,7 @@ private:
      * 方法与 target（target 以 '/' 开头的 origin-form）。
      * 调用方持有 OpScope 并立即等待，保证 HTTP Client 活到交换结束。
      */
-    bbt_co_async(result<http::Response>) Send(
+    bbt_co_async result<http::Response> Send(
         std::string_view method,
         const std::string& target,
         std::string body,

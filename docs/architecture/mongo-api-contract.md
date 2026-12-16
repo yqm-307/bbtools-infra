@@ -105,7 +105,7 @@ MongoClient
 
 ## 公共对象与接口形态
 
-下面的签名表达职责和返回语义。具体 include、默认值和 option 字段在实现切片中冻结。
+下面的签名表达职责和返回语义。`bbt_co_async` 标注的顺序入口在受管协程中直接执行并返回结果；集合方法也是顺序调用，入口检查执行域，执行期间保有参数和 owner。`bbt_co_await` 只标记调用，不负责执行或检查上下文。
 
 ```cpp
 class MongoClient {
@@ -114,8 +114,8 @@ public:
 
     result<void> Start();
     result<std::shared_ptr<Database>> GetDatabase(std::string name);
-    bbt_co_async(result<std::shared_ptr<Session>>) StartSession(const SessionOptions& options, const CallOptions& call);
-    bbt_co_async(result<std::shared_ptr<ChangeStream>>) Watch(const ChangeStreamOptions& options, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<Session>> StartSession(const SessionOptions& options, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<ChangeStream>> Watch(const ChangeStreamOptions& options, const CallOptions& call);
     result<void> Close(std::optional<Error> reason = std::nullopt);
     result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
     bool IsClosed() const noexcept;
@@ -125,11 +125,11 @@ public:
 class Database {
 public:
     result<std::shared_ptr<Collection>> GetCollection(std::string name);
-    bbt_co_async(result<Document>) RunCommand(const Document& command, const CallOptions& call);
-    bbt_co_async(result<ListCollectionNamesResult>) ListCollectionNames(const CallOptions& call);
-    bbt_co_async(result<Document>) CreateCollection(std::string name, const CallOptions& call);
-    bbt_co_async(result<Document>) DropCollection(std::string name, const CallOptions& call);
-    bbt_co_async(result<std::shared_ptr<ChangeStream>>) Watch(const ChangeStreamOptions& options, const CallOptions& call);
+    bbt_co_async result<Document> RunCommand(const Document& command, const CallOptions& call);
+    bbt_co_async result<ListCollectionNamesResult> ListCollectionNames(const CallOptions& call);
+    bbt_co_async result<Document> CreateCollection(std::string name, const CallOptions& call);
+    bbt_co_async result<Document> DropCollection(std::string name, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<ChangeStream>> Watch(const ChangeStreamOptions& options, const CallOptions& call);
 };
 
 // 源码中 Collection 是抽象句柄接口（virtual），由 detail 的 MongoCollImpl 实现；此处省略 virtual 只表达签名。
@@ -138,27 +138,27 @@ public:
     virtual void Close() noexcept = 0;
     virtual bool IsClosed() const noexcept = 0;
 
-    bbt_co_async(result<WriteResult>) InsertOne(const Document& doc, const CallOptions& call);
-    bbt_co_async(result<WriteResult>) InsertMany(const std::vector<Document>& docs, const CallOptions& call);
-    bbt_co_async(result<WriteResult>) UpdateOne(const Document& filter, const Document& update, const CallOptions& call);
-    bbt_co_async(result<WriteResult>) UpdateMany(const Document& filter, const Document& update, const CallOptions& call);
-    bbt_co_async(result<WriteResult>) DeleteOne(const Document& filter, const CallOptions& call);
-    bbt_co_async(result<WriteResult>) DeleteMany(const Document& filter, const CallOptions& call);
-    bbt_co_async(result<WriteResult>) BulkWrite(const std::vector<WriteModel>& models, const BulkWriteOptions& options, const CallOptions& call);
+    bbt_co_async result<WriteResult> InsertOne(const Document& doc, const CallOptions& call);
+    bbt_co_async result<WriteResult> InsertMany(const std::vector<Document>& docs, const CallOptions& call);
+    bbt_co_async result<WriteResult> UpdateOne(const Document& filter, const Document& update, const CallOptions& call);
+    bbt_co_async result<WriteResult> UpdateMany(const Document& filter, const Document& update, const CallOptions& call);
+    bbt_co_async result<WriteResult> DeleteOne(const Document& filter, const CallOptions& call);
+    bbt_co_async result<WriteResult> DeleteMany(const Document& filter, const CallOptions& call);
+    bbt_co_async result<WriteResult> BulkWrite(const std::vector<WriteModel>& models, const BulkWriteOptions& options, const CallOptions& call);
 
-    bbt_co_async(result<std::optional<Document>>) FindOne(const Document& filter, const CallOptions& call);
-    bbt_co_async(result<std::shared_ptr<Cursor>>) Find(const Document& filter, const FindOptions& options, const CallOptions& call);
-    bbt_co_async(result<std::vector<Document>>) FindAll(const Document& filter, const FindOptions& options, const CallOptions& call);
-    bbt_co_async(result<std::shared_ptr<Cursor>>) Aggregate(const AggregateOptions& options, const CallOptions& call);
-    bbt_co_async(result<std::uint64_t>) CountDocuments(const Document& filter, const CallOptions& call);
-    bbt_co_async(result<DistinctResult>) Distinct(std::string field, const Document& filter, const DistinctOptions& options, const CallOptions& call);
+    bbt_co_async result<std::optional<Document>> FindOne(const Document& filter, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<Cursor>> Find(const Document& filter, const FindOptions& options, const CallOptions& call);
+    bbt_co_async result<std::vector<Document>> FindAll(const Document& filter, const FindOptions& options, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<Cursor>> Aggregate(const AggregateOptions& options, const CallOptions& call);
+    bbt_co_async result<std::uint64_t> CountDocuments(const Document& filter, const CallOptions& call);
+    bbt_co_async result<DistinctResult> Distinct(std::string field, const Document& filter, const DistinctOptions& options, const CallOptions& call);
 
-    bbt_co_async(result<CreateIndexResult>) CreateIndex(const IndexModel& model, const CallOptions& call);
-    bbt_co_async(result<ListIndexesResult>) ListIndexes(const CallOptions& call);
-    bbt_co_async(result<Document>) DropIndex(std::string name, const CallOptions& call);
-    bbt_co_async(result<Document>) DropIndexes(const CallOptions& call);
+    bbt_co_async result<CreateIndexResult> CreateIndex(const IndexModel& model, const CallOptions& call);
+    bbt_co_async result<ListIndexesResult> ListIndexes(const CallOptions& call);
+    bbt_co_async result<Document> DropIndex(std::string name, const CallOptions& call);
+    bbt_co_async result<Document> DropIndexes(const CallOptions& call);
 
-    bbt_co_async(result<std::shared_ptr<ChangeStream>>) Watch(const ChangeStreamOptions& options, const CallOptions& call);
+    bbt_co_async result<std::shared_ptr<ChangeStream>> Watch(const ChangeStreamOptions& options, const CallOptions& call);
 };
 ```
 
@@ -285,11 +285,11 @@ Cursor 提供批次、单项读取和关闭，不暴露 driver iterator 或 view
 ```cpp
 class Cursor {
 public:
-    bbt_co_async(result<CursorBatch>) NextBatch(
+    bbt_co_async result<CursorBatch> NextBatch(
         const CursorOptions& options,
         const CallOptions& call);
 
-    bbt_co_async(result<std::optional<Document>>) Next(
+    bbt_co_async result<std::optional<Document>> Next(
         const CursorOptions& options,
         const CallOptions& call);
     result<void> Close(std::optional<Error> reason = std::nullopt);
@@ -311,24 +311,24 @@ public:
 for (;;) {
     auto batch = bbt_co_await cursor->NextBatch(options, call);
     if (!batch)
-        bbt_co_return result<void>::err(std::move(batch).error());
+        return result<void>::err(std::move(batch).error());
 
     for (const auto& document : batch.value()) {
         auto handled = bbt_co_await Handle(document);
         if (!handled)
-            bbt_co_return result<void>::err(std::move(handled).error());
+            return result<void>::err(std::move(handled).error());
     }
 
     if (batch.value().exhausted)
         break;
 }
-bbt_co_return_void;
+return result<void>::ok();
 ```
 
 Cursor 另外提供单项读取，适合业务需要逐项处理的场景。
 
 ```cpp
-bbt_co_async(result<std::optional<Document>>) Next(
+bbt_co_async result<std::optional<Document>> Next(
     const CursorOptions& options,
     const CallOptions& call);
 ```
@@ -339,15 +339,15 @@ bbt_co_async(result<std::optional<Document>>) Next(
 for (;;) {
     auto item = bbt_co_await cursor->Next(options, call);
     if (!item)
-        bbt_co_return result<void>::err(std::move(item).error());
+        return result<void>::err(std::move(item).error());
     if (!item.value())
         break;
 
     auto handled = bbt_co_await Handle(*item.value());
     if (!handled)
-        bbt_co_return result<void>::err(std::move(handled).error());
+        return result<void>::err(std::move(handled).error());
 }
-bbt_co_return_void;
+return result<void>::ok();
 ```
 
 如果上层把文档映射为带异步业务方法的对象，循环体可以自然写成 `bbt_co_await item->Foo()`。这个 await 只负责业务处理，下一项的获取仍由 Cursor 的 `Next` 负责。
@@ -355,7 +355,7 @@ bbt_co_return_void;
 `Cursor` 不直接实现标准 `begin/end`，原因有两点。
 
 - 标准 range-for 的 `operator++` 没有异步返回位置，无法等待 MongoDB 的 getMore。
-- 在 `operator++` 内部隐藏挂起会绕过 `bbt_co_async` 的类型约束，也无法把 `result` 错误自然交给调用者。
+- 在 `operator++` 内部隐藏挂起会隐藏 `bbt_co_async` 声明与调用标记，也无法把 `result` 错误自然交给调用者。
 
 `bbt_co_for` 如果需要，应作为 bbtools-coroutine 的通用语法糖设计，不能在 Mongo 模块内单独定义一套宏。它必须同时解决下一项等待、`result` 错误传播、循环体内异步操作和 Cursor 关闭。C++17 预处理器也无法可靠地把 `bbt_co_for (auto item : cursor)` 拆成变量声明和 range 表达式，因此候选语法应采用明确的参数形态，例如 `bbt_co_for(item, cursor)`。在 coroutine 层冻结通用语义之前，Mongo 先提供 `NextBatch`、`Next` 和 batch 的普通 range-for，避免把异步控制流藏进普通迭代器。
 
@@ -369,7 +369,7 @@ page.limit = 20;
 page.sort = sort;
 auto rows = bbt_co_await collection->FindAll(filter, page, call);
 if (!rows)
-    bbt_co_return result<void>::err(std::move(rows).error());
+    return result<void>::err(std::move(rows).error());
 for (const auto& document : rows.value())
     Consume(document);
 ```
@@ -413,11 +413,11 @@ Index 属于 Collection 的管理入口。
 ```cpp
 class Session {
 public:
-    bbt_co_async(result<void>) StartTransaction(
+    bbt_co_async result<void> StartTransaction(
         const TransactionOptions& options,
         const CallOptions& call);
-    bbt_co_async(result<CommitResult>) CommitTransaction(const CallOptions& call);
-    bbt_co_async(result<void>) AbortTransaction(const CallOptions& call);
+    bbt_co_async result<CommitResult> CommitTransaction(const CallOptions& call);
+    bbt_co_async result<void> AbortTransaction(const CallOptions& call);
     result<void> Close(std::optional<Error> reason = std::nullopt);
 };
 ```
@@ -515,7 +515,7 @@ T1 到 T3 是第一可交付垂直切片。T4 到 T7 依次扩展能力。T8 必
 
 本节记录当前验证覆盖与未覆盖范围，不记录一次运行的数字；运行结果以对应提交的验证记录为准。
 
-- 自动化覆盖：`mongo.unit`（owner、句柄、CRUD、游标、回执所有权与关闭语义的单元用例）、`mongo.async_compile`（协程入口的正负编译门禁）、`mongo.live`（真实 MongoDB 用例，包括 `t_owning_raw_replies_live`）。
+- 自动化覆盖：`mongo.unit`（owner、句柄、CRUD、游标、回执所有权与关闭语义的单元用例）、`mongo.async_compile`（静态校验协程入口顺序调用直接返回 `result<T>`）、`mongo.live`（真实 MongoDB 用例，包括 `t_owning_raw_replies_live`）。
 - `mongo.live` 需要 `BBT_TEST_MONGO_URI`。未注入时用例输出 `skip:` 并计为 Skipped，不计为通过。
 - 原始回执的真实后端证据来自单机（standalone）MongoDB 的 `BBT_MONGO_PHASE=A` 定向运行，只覆盖所选用例。
 - 尚未覆盖，不得据此宣称通过：副本集场景（事务、Change Stream 与 resume token 依赖副本集）；`tests/mongo-live/run.sh` 的 PHASE=B（停止态必须失败）与 PHASE=C（重启后新 client 恢复）；完整 live 验收。

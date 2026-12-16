@@ -55,7 +55,7 @@ private:
 }
 // clang-format on
 
-bbt_co_async(void) detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueueImpl> impl)
+bbt_co_async void detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueueImpl> impl)
 {
     for (;;) {
         AdmissionItem item;
@@ -81,7 +81,7 @@ bbt_co_async(void) detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQue
                             server->close_signal->Notify();
                         }
                     }
-                    bbt_co_return_void;
+                    return;
                 }
             }
             const auto status = impl->signal->WaitWithCallback({}, [impl] {
@@ -317,11 +317,11 @@ std::uint64_t AdmissionQueue::BytesQueued(std::size_t lane) const noexcept
 /**
  * --- ReplyCompletion / AdmissionLease 公共方法 --------------------------------
  */
-bbt_co_async(result<void>) ReplyCompletion::Complete(Response response)
+bbt_co_async result<void> ReplyCompletion::Complete(Response response)
 {
     const auto impl = m_impl;
     if (!impl) {
-        bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
+        return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
     }
 
     /**
@@ -330,15 +330,15 @@ bbt_co_async(result<void>) ReplyCompletion::Complete(Response response)
      * infra 完成，本条不产生任何写责任）。
      */
     if (!bbt::coroutine::IsInCoroutineContext()) {
-        bbt_co_return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
+        return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
     }
     if (impl->terminal.exchange(true)) {
-        bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
+        return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
     }
     OpenReplyGuard reply_guard{impl->server};
     auto session = impl->session.lock();
     if (!session || session->dead.load()) {
-        bbt_co_return ErrV(ErrorCode::Closed, "session closed before reply");
+        return ErrV(ErrorCode::Closed, "session closed before reply");
     }
     const auto write_deadline = impl->reply_deadline;
 
@@ -347,7 +347,7 @@ bbt_co_async(result<void>) ReplyCompletion::Complete(Response response)
      * stream 会在接纳后超时并把整条 link 退役。只发布本条终态，不产生写责任。
      */
     if (write_deadline != RpcClock::time_point::max() && write_deadline <= RpcClock::now()) {
-        bbt_co_return ErrV(ErrorCode::TimedOut, "reply deadline expired before write");
+        return ErrV(ErrorCode::TimedOut, "reply deadline expired before write");
     }
     SessionFrame frame;
     frame.session_epoch = session->epoch;
@@ -403,18 +403,18 @@ bbt_co_async(result<void>) ReplyCompletion::Complete(Response response)
              * 调用方面前始终保留 ProtocolError 语义（关联违规的判定，
              * 不描述写终态本身）。
              */
-            bbt_co_return ErrV(ErrorCode::ProtocolError, "response correlation mismatch");
+            return ErrV(ErrorCode::ProtocolError, "response correlation mismatch");
         }
         auto built = ResponseToSessionFrame(response, session->epoch);
         if (!built) {
-            bbt_co_return result<void>::err(built.error());
+            return result<void>::err(built.error());
         }
         frame = std::move(built.value());
         frame.traffic = impl->lane;
     }
     auto bytes = EncodeFramedSessionFrame(frame, session->owner->options.MaxFrameBytes());
     if (!bytes) {
-        bbt_co_return result<void>::err(bytes.error());
+        return result<void>::err(bytes.error());
     }
     SessionCore::OutItem item;
     item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
@@ -424,7 +424,7 @@ bbt_co_async(result<void>) ReplyCompletion::Complete(Response response)
     auto settle = item.settle;
     auto enqueued = session->Enqueue(std::move(item));
     if (!enqueued) {
-        bbt_co_return std::move(enqueued);
+        return enqueued;
     }
 
     /**
@@ -435,25 +435,25 @@ bbt_co_async(result<void>) ReplyCompletion::Complete(Response response)
     const auto wait_deadline = write_deadline == RpcClock::time_point::max()
                                    ? RpcClock::now() + kReplyWriteBudget
                                    : std::min(write_deadline, RpcClock::now() + kReplyWriteBudget);
-    bbt_co_return settle->Wait(wait_deadline);
+    return settle->Wait(wait_deadline);
 }
 
-bbt_co_async(result<void>) ReplyCompletion::Fail(Error error)
+bbt_co_async result<void> ReplyCompletion::Fail(Error error)
 {
     const auto impl = m_impl;
     if (!impl) {
-        bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
+        return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
     }
     if (!bbt::coroutine::IsInCoroutineContext()) {
-        bbt_co_return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
+        return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
     }
     if (impl->terminal.exchange(true)) {
-        bbt_co_return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
+        return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
     }
     OpenReplyGuard reply_guard{impl->server};
     auto session = impl->session.lock();
     if (!session || session->dead.load()) {
-        bbt_co_return ErrV(ErrorCode::Closed, "session closed before reply");
+        return ErrV(ErrorCode::Closed, "session closed before reply");
     }
     const auto write_deadline = impl->reply_deadline;
 
@@ -462,7 +462,7 @@ bbt_co_async(result<void>) ReplyCompletion::Fail(Error error)
      * stream 会在接纳后超时并把整条 link 退役。只发布本条终态，不产生写责任。
      */
     if (write_deadline != RpcClock::time_point::max() && write_deadline <= RpcClock::now()) {
-        bbt_co_return ErrV(ErrorCode::TimedOut, "reply deadline expired before write");
+        return ErrV(ErrorCode::TimedOut, "reply deadline expired before write");
     }
     SessionFrame frame;
     frame.session_epoch = session->epoch;
@@ -494,7 +494,7 @@ bbt_co_async(result<void>) ReplyCompletion::Fail(Error error)
     }
     auto bytes = EncodeFramedSessionFrame(frame, session->owner->options.MaxFrameBytes());
     if (!bytes) {
-        bbt_co_return result<void>::err(bytes.error());
+        return result<void>::err(bytes.error());
     }
     SessionCore::OutItem item;
     item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
@@ -504,7 +504,7 @@ bbt_co_async(result<void>) ReplyCompletion::Fail(Error error)
     auto settle = item.settle;
     auto enqueued = session->Enqueue(std::move(item));
     if (!enqueued) {
-        bbt_co_return std::move(enqueued);
+        return enqueued;
     }
 
     /**
@@ -513,7 +513,7 @@ bbt_co_async(result<void>) ReplyCompletion::Fail(Error error)
     const auto wait_deadline = write_deadline == RpcClock::time_point::max()
                                    ? RpcClock::now() + kReplyWriteBudget
                                    : std::min(write_deadline, RpcClock::now() + kReplyWriteBudget);
-    bbt_co_return settle->Wait(wait_deadline);
+    return settle->Wait(wait_deadline);
 }
 
 bool ReplyCompletion::IsTerminal() const noexcept

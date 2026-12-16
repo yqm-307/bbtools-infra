@@ -233,7 +233,7 @@ std::optional<std::uint16_t> PortMember(const boost::json::object& object, std::
 // clang-format on
 
 /**
- * 在飞登记：封口后拒绝新操作；析构归还名额，最后一个离开的操作负责启动专属
+ * 在飞登记：域外调用不进入登记，封口后拒绝新操作；析构归还名额，最后一个离开的操作负责启动专属
  * HTTP Client 的关闭（终态与唤醒的发布机制见 detail/ClientState.hpp）。
  */
 class Client::OpScope {
@@ -241,6 +241,10 @@ public:
     explicit OpScope(std::shared_ptr<State> state) :
         m_state(std::move(state))
     {
+        if (m_task == 0) {
+            m_error = MakeError(ErrorCode::InvalidContext, "consul: operation requires coroutine context");
+            return;
+        }
         std::lock_guard<std::mutex> lock(m_state->mutex);
         if (m_state->closed.load()) {
             m_error = ClosedError();
@@ -341,15 +345,15 @@ Client::~Client() noexcept
     (void)Close();
 }
 
-bbt_co_async(result<void>) Client::Register(ServiceRegistration registration)
+bbt_co_async result<void> Client::Register(ServiceRegistration registration)
 {
     OpScope scope(m_state);
     if (!scope.entered()) {
-        bbt_co_return result<void>::err(scope.error());
+        return result<void>::err(scope.error());
     }
     const auto& state = scope.state();
     if (auto valid = ValidateRegistration(registration); !valid) {
-        bbt_co_return scope.Deliver(result<void>::err(std::move(valid.error())));
+        return scope.Deliver(result<void>::err(std::move(valid.error())));
     }
     boost::json::object payload;
     payload["ID"] = registration.id;
@@ -376,25 +380,25 @@ bbt_co_async(result<void>) Client::Register(ServiceRegistration registration)
     auto response = bbt_co_await state->Send(
         "PUT", "/v1/agent/service/register", boost::json::serialize(payload), state->options.request_timeout);
     if (!response) {
-        bbt_co_return scope.Deliver(result<void>::err(std::move(response.error())));
+        return scope.Deliver(result<void>::err(std::move(response.error())));
     }
-    bbt_co_return scope.Deliver(CheckStatus(response.value(), "register"));
+    return scope.Deliver(CheckStatus(response.value(), "register"));
 }
 
-bbt_co_async(result<void>) Client::Deregister(std::string_view id)
+bbt_co_async result<void> Client::Deregister(std::string_view id)
 {
     OpScope scope(m_state);
     if (!scope.entered()) {
-        bbt_co_return result<void>::err(scope.error());
+        return result<void>::err(scope.error());
     }
     if (id.empty()) {
-        bbt_co_return scope.Deliver(result<void>::err(InvalidArgument("deregister id must not be empty")));
+        return scope.Deliver(result<void>::err(InvalidArgument("deregister id must not be empty")));
     }
     const auto& state = scope.state();
     auto response = bbt_co_await state->Send(
         "PUT", "/v1/agent/service/deregister/" + PercentEncode(id), std::string{}, state->options.request_timeout);
     if (!response) {
-        bbt_co_return scope.Deliver(result<void>::err(std::move(response.error())));
+        return scope.Deliver(result<void>::err(std::move(response.error())));
     }
 
     /**
@@ -403,20 +407,20 @@ bbt_co_async(result<void>) Client::Deregister(std::string_view id)
      * 仍是明确拒绝，避免把错误代理/路径误判为幂等成功。
      */
     if (response.value().status_code == 404 && response.value().body.find("Unknown service ID") != std::string::npos) {
-        bbt_co_return scope.Deliver(result<void>::ok());
+        return scope.Deliver(result<void>::ok());
     }
-    bbt_co_return scope.Deliver(CheckStatus(response.value(), "deregister"));
+    return scope.Deliver(CheckStatus(response.value(), "deregister"));
 }
 
-bbt_co_async(result<ServiceSnapshot>) Client::HealthyInstances(std::string_view service, std::uint64_t index)
+bbt_co_async result<ServiceSnapshot> Client::HealthyInstances(std::string_view service, std::uint64_t index)
 {
-    const std::string owned_service(service);
     OpScope scope(m_state);
     if (!scope.entered()) {
-        bbt_co_return result<ServiceSnapshot>::err(scope.error());
+        return result<ServiceSnapshot>::err(scope.error());
     }
+    const std::string owned_service(service);
     if (owned_service.empty()) {
-        bbt_co_return scope.Deliver(result<ServiceSnapshot>::err(InvalidArgument("service name must not be empty")));
+        return scope.Deliver(result<ServiceSnapshot>::err(InvalidArgument("service name must not be empty")));
     }
     const auto& state = scope.state();
     http::QueryParams params;
@@ -446,7 +450,7 @@ bbt_co_async(result<ServiceSnapshot>) Client::HealthyInstances(std::string_view 
     const bool blocking = index != 0 && state->options.query_wait > std::chrono::milliseconds{0};
     auto response = bbt_co_await state->Send("GET", target, std::string{}, state->ReadBudgetForQuery(blocking));
     if (!response) {
-        bbt_co_return scope.Deliver(result<ServiceSnapshot>::err(std::move(response.error())));
+        return scope.Deliver(result<ServiceSnapshot>::err(std::move(response.error())));
     }
 
     /**
@@ -559,7 +563,7 @@ bbt_co_async(result<ServiceSnapshot>) Client::HealthyInstances(std::string_view 
         wait.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
         (void)pause->resume->Wait(wait);
     }
-    bbt_co_return scope.Deliver(std::move(outcome));
+    return scope.Deliver(std::move(outcome));
 }
 
 result<void> Client::Close(std::optional<Error> reason)

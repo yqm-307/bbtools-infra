@@ -77,9 +77,9 @@ public:
     result<void> Append(std::vector<std::string> args);
 
     /**
-     * @brief 消费惰性操作时封口并取走整批；只接纳一次。
+     * @brief 执行时封口并取走整批；只接纳一次。
      */
-    bbt_co_async(result<RedisPipelineResult>) Execute(const CallOptions& options);
+    bbt_co_async result<RedisPipelineResult> Execute(const CallOptions& options);
 
     /**
      * @brief 仅支持非等待 Immediate；丢弃未接纳的整批，不中断已接纳的操作。

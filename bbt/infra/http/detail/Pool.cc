@@ -27,18 +27,20 @@ ConnectionPool::ConnectionPool(
 {
 }
 
-bbt_co_async(result<ConnectionPool::Lease>)
-    ConnectionPool::Acquire(const Origin& origin, const net::Address& address, const PhaseDeadlines& deadlines)
+bbt_co_async result<ConnectionPool::Lease> ConnectionPool::Acquire(
+    const Origin& origin,
+    const net::Address& address,
+    const PhaseDeadlines& deadlines)
 {
     const auto state = m_state;
     if (bbt::coroutine::GetLocalCoroutineId() == 0) {
-        bbt_co_return result<Lease>::err(MakeError(ErrorCode::InvalidContext, "http pool: coroutine context required"));
+        return result<Lease>::err(MakeError(ErrorCode::InvalidContext, "http pool: coroutine context required"));
     }
     const auto coro_id = bbt::coroutine::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->phase != Phase::Open) {
-            bbt_co_return result<Lease>::err(state->ClosedErrorLocked());
+            return result<Lease>::err(state->ClosedErrorLocked());
         }
         ++state->inflight;
         ++state->operation_tasks[coro_id];
@@ -86,7 +88,7 @@ bbt_co_async(result<ConnectionPool::Lease>)
          */
         guard.Release();
     }
-    bbt_co_return std::move(lease_result);
+    return lease_result;
 }
 
 void ConnectionPool::RequestClose(Error reason) noexcept

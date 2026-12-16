@@ -18,6 +18,8 @@
 
 消费函数接收 `IRedisCli&` 或 `std::shared_ptr<IRedisCli>`，仍用 `bbt_co_await client.Get(key, options)`。接口不改变当前的返回值、绝对 deadline、参数校验、二进制安全、RemoteError 和 OutcomeUnknown 契约；详细规则见 [Redis 指南](../guides/redis-net.md)。单连接竞争时立即 Overloaded，池可按其配置有界等待，统一接口不承诺相同并发容量或排队策略。
 
+下文编译验证描述保留决策时的语法。现行接口在受管协程中直接执行并返回结果；如需延迟，由调用方负责保存参数并决定执行时机。见 [Redis 指南](../guides/redis-net.md)。
+
 `Connect` 显式建立或修复实现拥有的连接；`Close` 幂等封口、不可重开，不关闭 source 背后的共享网络执行域；`IsClosed` 不代表物理回收完成。公开句柄寿命与宿主任务排空责任不变，不继承语义不同的旧 `ICoCloseable`。接口虚析构只支持正确的多态销毁，不增加等待行为。
 
 ## 扩展与兼容
