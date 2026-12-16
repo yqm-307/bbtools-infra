@@ -1,9 +1,10 @@
 # bbtools-infra 受控发布流水线（对齐 bbtools-coroutine release.yml 范式，全免费 hosted ubuntu-24.04）。
 # 流程：
 #   gate -> 全套发布门禁（资格/版本同源/main CI 校验 + Release full + Debug + Network
-#           + Redis net + Experimental CONSUL/MCP_HTTP + Live Redis/Mongo + DOCS_WERROR=1
+#           + Redis net + Live Redis/Mongo + DOCS_WERROR=1
 #           文档/API 基线打包；预留 stress_gate 压测/疲劳槽位）
-#   publish -> 独立一次性 runner + Environment 审批（release-rc / release-stable）
+#   sanitizer -> 两档独立 runner（ASan+UBSan、TSan），与 gate 并行
+#   publish -> gate 与 sanitizer 全部成功后，经独立 runner 和 Environment 审批
 #           -> 不可移动 tag + GitHub Release（含文档/基线/SHA256SUMS 附件）+ 远端回读校验
 name: Release
 
@@ -121,7 +122,7 @@ jobs:
       - name: "文档链接与命名门禁"
         run: python3 -I "$REPO_DIR/third-party/bbtools-pub/tools/check-docs/check-bbtools-docs.py" --root "$REPO_DIR"
 
-      - name: "安装构建/文档/Redis live 工具、固定版 Doxygen 并验证零告警 + API 基线"
+      - name: "安装构建/文档/Redis live 工具，验证 Stable 文档零告警及 API 基线"
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -150,6 +151,7 @@ jobs:
           git clone -q --depth 1 --branch "$DOXYGEN_AWESOME_TAG" https://github.com/jothepro/doxygen-awesome-css.git "$RUNNER_TEMP/awesome"
           test "$(git -C "$RUNNER_TEMP/awesome" rev-parse HEAD)" = "$DOXYGEN_AWESOME_SHA"
           DOCS_OUT="$REPO_DIR/build-release-docs" \
+            DOCS_SCOPE=stable \
             DOCS_VERSION="$VERSION" \
             DOXYGEN_AWESOME_CSS="$RUNNER_TEMP/awesome/doxygen-awesome.css" \
             DOCS_WERROR=1 \
@@ -158,6 +160,15 @@ jobs:
             --xml-dir "$REPO_DIR/build-release-docs/xml" \
             --modules "$REPO_DIR/scripts/docs/modules.json" \
             --baseline "$REPO_DIR/docs/api-surface.json"
+          python3 -I - "$REPO_DIR/build-release-docs/ai/manifest.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          tiers = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["stability"]
+          if set(tiers.values()) != {"stable"}:
+              sys.exit("FAIL: 发布文档必须包含 Stable 模块且排除 Experimental；请使用支持 DOCS_SCOPE=stable 的候选")
+          PY
 
       - name: "初始化缓存目录与依赖"
         run: |
@@ -235,7 +246,7 @@ jobs:
       - name: "资源前缀拒绝路径回归（早停）"
         run: bash "$REPO_DIR/tests/resource-prefix/run.sh"
 
-      - name: "Release Full 门禁（含 Experimental CONSUL/MCP_HTTP + 符号/ldd 校验）"
+      - name: "Stable Release Full 门禁（含符号/ldd 校验）"
         timeout-minutes: 35
         env:
           LAUNCHER: -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -295,10 +306,85 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  sanitizer:
+    name: "Release Sanitizer (${{ matrix.mode }})"
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [asan-ubsan, tsan]
+    env:
+      BUILD_DIR: ${{ github.workspace }}/build-sanitizer-${{ matrix.mode }}
+      SANITIZER_SOURCE_DIR: ${{ github.workspace }}/infra
+      SANITIZER_MODE: ${{ matrix.mode }}
+    steps:
+      - name: "固定受信任插桩门禁版本（main）"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: "检出候选源码 @ source_sha"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: infra
+          persist-credentials: false
+      - name: "核对提交身份与 coroutine pin"
+        id: pin
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C infra rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C trusted rev-parse HEAD)" = "$GITHUB_SHA"
+          bash trusted/scripts/ci/verify_coroutine_pin.sh infra/cmake/coroutine.sha
+      - name: "检出锁定 coroutine"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: yqm-307/bbtools-coroutine
+          ref: ${{ steps.pin.outputs.coroutine_pin_sha }}
+          path: coroutine
+          persist-credentials: false
+      - name: "安装 ccache 并准备锁定 Boost.Context"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ccache
+          bash trusted/scripts/ci/prepare_boost.sh "$BOOST_PREFIX" --jobs "$JOBS"
+      - name: "记录身份并执行插桩与诊断对照"
+        run: |
+          set -euo pipefail
+          {
+            printf 'run=%s\nattempt=%s\nsource=%s\nrules=%s\nmode=%s\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SOURCE_SHA" "$GITHUB_SHA" "$SANITIZER_MODE"
+            printf 'coroutine=%s\n' "$(git -C "$COROUTINE_DIR" rev-parse HEAD)"
+            bash trusted/scripts/ci/prepare_boost.sh --print-plan
+            c++ --version
+          } > "$RUNNER_TEMP/sanitizer-inputs.txt"
+          bash trusted/scripts/ci/sanitizer_gate.sh "$SANITIZER_MODE" 2>&1 \
+            | tee "$RUNNER_TEMP/sanitizer.log"
+      - name: "上传本档测试与诊断证据"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-sanitizer-${{ matrix.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sanitizer-inputs.txt
+            ${{ runner.temp }}/sanitizer.log
+            ${{ env.BUILD_DIR }}/sanitizer.xml
+            ${{ env.BUILD_DIR }}/probe-*.log
+            ${{ env.BUILD_DIR }}/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 30
+
   publish:
     name: "Publish GitHub Release"
-    needs: [gate]
-    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true }}
+    needs: [gate, sanitizer]
+    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true && needs.gate.result == 'success' && needs.sanitizer.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:

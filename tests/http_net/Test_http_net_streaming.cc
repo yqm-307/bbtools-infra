@@ -4,6 +4,13 @@
 #include <boost/beast/http.hpp>
 #include "../net/ProcessRuntimeTestMain.hpp"
 
+#if defined(BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY)
+#include "../net/ObserveSendmsg.hpp"
+#include "../net/SocketIdentity.hpp"
+#include <algorithm>
+#include <cerrno>
+#endif
+
 /**
  * server 端 chunked streaming 契约（architecture §7）：
  *   - wire 字节：Transfer-Encoding: chunked + 十六进制块 + 0 终止块；
@@ -16,6 +23,26 @@
 using namespace http_net_test;
 namespace http = bbt::infra::http;
 namespace wire = boost::beast::http;
+
+#if defined(BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY)
+namespace {
+std::atomic<int> g_observed_send_fd{-1};
+std::atomic<bool> g_observed_send_eagain{false};
+// clang-format off
+}
+// clang-format on
+
+extern "C" ssize_t __real_sendmsg(int fd, const msghdr* message, int flags);
+
+extern "C" ssize_t __wrap_sendmsg(int fd, const msghdr* message, int flags)
+{
+    return bbt_net_test::ObserveSendmsg(
+        __real_sendmsg, fd, message, flags, g_observed_send_fd, [](ssize_t, bool blocked) {
+            if (blocked)
+                g_observed_send_eagain.store(true);
+        });
+}
+#endif
 
 namespace {
 
@@ -196,13 +223,16 @@ struct Peer {
     int fd{-1};
     std::string pending;
 
-    explicit Peer(const net::Address& address)
+    explicit Peer(const net::Address& address, int recv_buffer = 0)
     {
         fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         CHECK(fd >= 0);
         timeval timeout{5, 0};
         CHECK(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
         CHECK(::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
+        if (recv_buffer > 0) {
+            CHECK(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_buffer, sizeof(recv_buffer)) == 0);
+        }
         sockaddr_in target{};
         target.sin_family = AF_INET;
         target.sin_port = htons(address.Port());
@@ -275,13 +305,14 @@ struct Peer {
         return out;
     }
 
-    http::Response Read(bool head = false)
+    http::Response Read(bool head = false, std::optional<std::chrono::steady_clock::time_point> deadline = {})
     {
         wire::response_parser<wire::string_body> parser;
         parser.body_limit(16 * 1024 * 1024);
         parser.eager(true);
         parser.skip(head);
         while (!parser.is_done()) {
+            CHECK(!deadline || std::chrono::steady_clock::now() < *deadline);
             if (!pending.empty()) {
                 boost::system::error_code error;
                 const auto consumed = parser.put(boost::asio::buffer(pending), error);
@@ -295,7 +326,17 @@ struct Peer {
                 }
             }
             char bytes[32768];
-            auto size = ::recv(fd, bytes, sizeof(bytes), 0);
+            if (deadline) {
+                const auto left =
+                    std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
+                CHECK(left > 0ms);
+                pollfd pfd{fd, POLLIN, 0};
+                CHECK(::poll(&pfd, 1, static_cast<int>(left.count())) == 1);
+            }
+            auto size = ::recv(fd, bytes, sizeof(bytes), deadline ? MSG_DONTWAIT : 0);
+            if (deadline && size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                continue;
+            }
             CHECK(size > 0);
             pending.append(bytes, static_cast<std::size_t>(size));
         }
@@ -626,6 +667,91 @@ void SlowReaderBackpressure()
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
     host.Finish();
 }
+
+#if defined(BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY)
+class ObserveSendBackpressure {
+public:
+    explicit ObserveSendBackpressure(int fd)
+    {
+        g_observed_send_eagain.store(false);
+        g_observed_send_fd.store(fd);
+    }
+
+    ~ObserveSendBackpressure() { g_observed_send_fd.store(-1); }
+};
+
+/**
+ * 与写超时反例互补：真实 TCP 背压下仍占 inflight；撤压后完整结束流，
+ * 同一会话能继续服务，而非把暂时的不可写当作取消或提前结算。
+ */
+void SlowReaderRecovery()
+{
+    using Clock = std::chrono::steady_clock;
+    constexpr unsigned chunk_count = 3;
+    constexpr std::size_t chunk_bytes = 32 * 1024;
+    std::string expected;
+    std::vector<Step> steps;
+    for (unsigned i = 0; i < chunk_count; ++i) {
+        const auto chunk = std::string(chunk_bytes, static_cast<char>('A' + i));
+        expected += chunk;
+        steps.push_back(Chunk(chunk));
+    }
+    steps.push_back(Eof());
+    auto body = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, {}, {}}, std::move(steps));
+    std::atomic<unsigned> calls{0};
+    http::StreamingOptions streaming;
+    streaming.max_chunk_bytes = chunk_bytes;
+    streaming.stream_write_timeout = 5s;
+    ServerHost host(
+        Route([&](IncomingCallContext, http::IncomingRequest request) {
+            ++calls;
+            if (request.target == "/stream") {
+                return Stream(body);
+            }
+            return request.target == "/replay" ? Buffered(200, "recovered") : Buffered(404, "unexpected");
+        }),
+        {},
+        streaming,
+        true,
+        1024 * 1024,
+        1,
+        2048);
+    Peer peer(host.address, 2048);
+    int accepted_fd = -1;
+    CHECK(WaitUntil([&] { return (accepted_fd = Access::FirstConnectionFd(*host.engine)) >= 0; }, 2s));
+    const bbt_net_test::SocketIdentity accepted(accepted_fd), native_peer(peer.fd);
+    CHECK(accepted.IsOpen() && native_peer.IsOpen());
+    {
+        ObserveSendBackpressure observe(accepted_fd);
+        peer.Send("GET /stream HTTP/1.1\r\nHost: a\r\n\r\n");
+        CHECK(WaitUntil([] { return g_observed_send_eagain.load(); }, 2s));
+        const auto stats = host.server->Stats();
+        CHECK(stats.inflight == 1 && stats.sessions == 1);
+        const auto pulls = body->nexts.load();
+        CHECK(body->starts == 1 && pulls > 0 && pulls <= chunk_count && body->cancels == 0);
+    }
+
+    const auto streamed = peer.Read(false, Clock::now() + 4s);
+    CHECK(streamed.status_code == 200 && streamed.body == expected && peer.pending.empty());
+    CHECK(std::any_of(streamed.headers.begin(), streamed.headers.end(), [](const auto& field) {
+        return field.first == "Transfer-Encoding" && field.second == "chunked";
+    }));
+    CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0; }, 1s));
+
+    const auto replay_deadline = Clock::now() + 2s;
+    peer.Send("GET /replay HTTP/1.1\r\nHost: a\r\n\r\n");
+    const auto replay = peer.Read(false, replay_deadline);
+    CHECK(replay.status_code == 200 && replay.body == "recovered" && peer.pending.empty());
+    CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0; }, 1s));
+    CHECK(calls == 2 && accepted.IsOpen());
+
+    host.Finish();
+    CHECK(accepted.IsClosed() && native_peer.IsOpen());
+    CHECK(body->starts == 1 && body->nexts == chunk_count + 1 && body->cancels == 0);
+    std::cout << "stage_evidence sendmsg_eagain=1 pre_read_inflight=1 stream_bytes=" << streamed.body.size()
+              << " same_socket_replay=1 cancels=0 accepted_reclaimed_while_peer_open=1\n";
+}
+#endif
 
 /**
  * 生命周期收口：Shutdown(超时)→Close(取消源)→Shutdown(逻辑结算)→宿主回收。
@@ -1083,6 +1209,10 @@ int Run(int argc, char** argv)
             PeerAbort();
         } else if (name == "stream_slow_reader") {
             SlowReaderBackpressure();
+#if defined(BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY)
+        } else if (name == "stream_slow_reader_recovery") {
+            SlowReaderRecovery();
+#endif
         } else if (name == "stream_lifecycle") {
             LifecycleDrain();
         } else if (name == "stream_lifetime") {

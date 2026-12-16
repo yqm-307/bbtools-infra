@@ -1,14 +1,31 @@
 #include "CancelTarget.hpp"
+#include "ObserveSendmsg.hpp"
+#include "SlowReaderStaircase.hpp"
 #include "TlsTestSupport.hpp"
 #include "SocketIdentity.hpp"
 
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
+#include <cstdint>
+#include <exception>
+#include <fcntl.h>
+#include <iterator>
+#include <mutex>
+#include <optional>
+#include <poll.h>
+#include <sstream>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include <netinet/in.h>
 #include <openssl/ssl.h>
 #include <sys/socket.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <bbt/infra/net/Error.hpp>
@@ -31,10 +48,20 @@ std::atomic<int> selected_fd{-1};
 std::atomic<std::size_t> wire_bytes{0};
 std::atomic<std::size_t> wire_budget{0};
 std::atomic<unsigned> send_calls{0};
+std::atomic<unsigned> injected_eagain{0};
 std::atomic<unsigned> encrypted_records{0};
 std::atomic<int> send_failure{EAGAIN};
+std::atomic<bool> pace_injected_eagain{false};
 std::atomic<bool> cleartext_seen{false};
 std::atomic<bool> saw_sni{false};
+thread_local unsigned local_ssl_writes = 0;
+
+/* The slow-reader case observes the original syscall, separate from SendTap injection. */
+std::atomic<int> pressure_fd{-1};
+
+std::atomic<unsigned> pressure_calls{0};
+std::atomic<unsigned> pressure_eagain{0};
+std::atomic<std::size_t> pressure_wire{0};
 
 // clang-format off
 }
@@ -44,14 +71,37 @@ extern "C" ssize_t __real_sendmsg(int, const msghdr*, int);
 
 extern "C" ssize_t __wrap_sendmsg(int fd, const msghdr* message, int flags)
 {
+    if (fd == pressure_fd.load()) {
+        return bbt_net_test::ObserveSendmsg(
+            __real_sendmsg, fd, message, flags, pressure_fd, [](ssize_t sent, bool blocked) {
+                ++pressure_calls;
+                if (sent > 0)
+                    pressure_wire.fetch_add(sent);
+                else if (blocked)
+                    ++pressure_eagain;
+            });
+    }
     if (fd != selected_fd.load())
         return __real_sendmsg(fd, message, flags);
-    ++send_calls;
     const auto* first = static_cast<const unsigned char*>(message->msg_iov[0].iov_base);
     if (wire_bytes == 0 && first[0] != SSL3_RT_APPLICATION_DATA)
         cleartext_seen = true;
+    ++send_calls;
     auto remaining = wire_budget.load();
     if (remaining == 0) {
+#if defined(__linux__) && defined(SYS_nanosleep)
+
+        /**
+         * Injected EAGAIN leaves the socket writable, so pace readiness retries.
+         * This holds the TCP write lock and delays the shared owner: functional progress, not performance.
+         * Use the syscall on this native thread because the runtime hooks libc nanosleep.
+         */
+        if (pace_injected_eagain.load()) {
+            const timespec delay{0, 1000000};
+            (void)::syscall(SYS_nanosleep, &delay, nullptr);
+            ++injected_eagain;
+        }
+#endif
         errno = send_failure.load();
         return -1;
     }
@@ -77,6 +127,7 @@ extern "C" int __real_SSL_write(SSL*, const void*, int);
 
 extern "C" int __wrap_SSL_write(SSL* ssl, const void* data, int length)
 {
+    ++local_ssl_writes;
     if (selected_fd.load() >= 0)
         ++encrypted_records;
     return __real_SSL_write(ssl, data, length);
@@ -96,6 +147,7 @@ extern "C" int __wrap_SSL_do_handshake(SSL* ssl)
 
 namespace {
 using bbt_net_test::SocketIdentity;
+using ConnectionPair = std::pair<net::ConnectionResult, net::ConnectionResult>;
 
 struct Pair {
     Certificate identity;
@@ -106,27 +158,57 @@ struct Pair {
     net::ISource& source = tls_source;
     net::IAcceptor& acceptor = tls_acceptor;
 
+    ConnectionPair ConnectResults()
+    {
+        net::ConnectionResult client;
+
+        /* Each task owns its TLS wrapper and lower role, not a reference to Pair. */
+        auto pending = StartCo([role = tls_acceptor]() mutable { return role.Accept(Until()); });
+
+        try {
+            client = Take(StartCo([role = tls_source, address = listener.Address()]() mutable {
+                return role.Connect(address, Until());
+            }));
+        } catch (...) {
+            try {
+                (void)Take(std::move(pending));
+            } catch (...) {
+            }
+
+            /**
+             * Preserve the client exception if the already-started accept also failed.
+             */
+            throw;
+        }
+        auto server = Take(std::move(pending));
+        return {std::move(client), std::move(server)};
+    }
+
     auto Connect()
     {
-        auto pending = StartCo([&] { return acceptor.Accept(Until()); });
-        auto client = Take(StartCo([&] { return source.Connect(listener.Address(), Until()); }));
-        auto server = Take(std::move(pending));
-        Delivered(client);
-        Delivered(server);
-        return std::make_pair(std::move(client), std::move(server));
+        auto result = ConnectResults();
+        Delivered(result.first);
+        Delivered(result.second);
+        return result;
     }
 };
 
 struct SendTap {
-    explicit SendTap(Host& dialer, std::size_t budget, int error = EAGAIN)
+    explicit SendTap(Host& dialer, std::size_t budget, int error = EAGAIN) :
+        SendTap(EngineTestAccess::FirstConnectionFd(*dialer.engine), budget, error)
     {
-        const auto fd = EngineTestAccess::FirstConnectionFd(*dialer.engine);
+    }
+
+    SendTap(int fd, std::size_t budget, int error, bool pace = false)
+    {
         TLS_CHECK(fd >= 0);
         wire_bytes = 0;
         send_calls = 0;
+        injected_eagain = 0;
         encrypted_records = 0;
         wire_budget = budget;
         send_failure = error;
+        pace_injected_eagain = pace;
         cleartext_seen = false;
         selected_fd = fd;
     }
@@ -198,63 +280,295 @@ void HandshakeRejected(std::string_view kind)
         TLS_CHECK(std::get<0>(client) == errc::protocol_error);
 }
 
-void HandshakeWait(bool cancel)
+struct StalledTransport {
+    net::ConnectionResult plain;
+    SocketIdentity dialed;
+    SocketIdentity accepted;
+};
+
+void ObserveClientHello(net::IConnection& plain)
 {
-    Pair pair;
+    Take(StartCo([&] {
+        std::string bytes;
+        const auto deadline = Until();
+        while (bytes.size() < 6) {
+            auto [chunk, error] = plain.CoRead(deadline);
+            TLS_CHECK(!error && !chunk.Empty());
+            chunk.AppendTo(bytes);
+        }
+        const auto record_size = (static_cast<unsigned char>(bytes[3]) << 8) | static_cast<unsigned char>(bytes[4]);
+        TLS_CHECK(
+            bytes[0] == SSL3_RT_HANDSHAKE && bytes[1] == 3 && record_size >= 4 && bytes[5] == SSL3_MT_CLIENT_HELLO);
+    }));
+}
+
+template <class CheckResult>
+StalledTransport InterruptHandshake(Pair& pair, bool cancel, std::chrono::milliseconds timeout, CheckResult check)
+{
     auto client_options = pair.identity.Client();
-    client_options.handshake_timeout = cancel ? 3s : 100ms;
+    client_options.handshake_timeout = timeout;
     net::TlsSource source(pair.dialer.client, client_options);
+    const auto address = pair.listener.Address();
     auto shutdown = std::make_shared<std::promise<void>>();
     auto resume = std::make_shared<std::promise<void>>();
+
+    struct ResumeOnExit {
+        std::promise<void>& resume;
+
+        ~ResumeOnExit() { resume.set_value(); }
+    } release_barrier{*resume};
+
     EngineTestAccess::SetShutdownBarrierOnce(*pair.dialer.engine, [shutdown, resume] {
         shutdown->set_value();
         if (resume->get_future().wait_for(4s) != std::future_status::ready)
             std::terminate();
     });
-    auto caller = std::make_shared<std::promise<co::detail::Coroutine*>>();
-    EngineTestAccess::ArmHook(
-        *pair.dialer.engine,
-        net::HookPoint::AfterDialSubmitBeforeAttach,
-        [caller] { caller->set_value(g_bbt_tls_coroutine_co); },
-        true);
-    const auto started = std::chrono::steady_clock::now();
-    auto connecting = StartCo([&] { return source.Connect(pair.listener.Address(), Until(3s)); });
-    auto* coroutine = Take(caller->get_future());
-    auto plain = Take(StartCo([&] { return pair.listener.server->Accept(Until()); }));
-    Delivered(plain);
-    Take(StartCo([&] {
-        auto [hello, error] = std::get<1>(plain)->CoRead(Until());
-        std::string bytes;
-        hello.AppendTo(bytes);
-        TLS_CHECK(!error && bytes.size() >= 5 && bytes.front() == SSL3_RT_HANDSHAKE);
-    }));
+
+    struct BorrowedCaller {
+        std::mutex mutex;
+        co::detail::Coroutine* active = nullptr;
+    };
+
+    auto caller = std::make_shared<BorrowedCaller>();
     if (cancel)
-        coroutine->RequestCancel();
-    const auto failed = Take(std::move(connecting));
-    Take(shutdown->get_future());
-    SocketIdentity socket;
+        EngineTestAccess::ArmHook(
+            *pair.dialer.engine,
+            net::HookPoint::AfterDialSubmitBeforeAttach,
+            [caller] {
+                std::lock_guard lock(caller->mutex);
+                caller->active = g_bbt_tls_coroutine_co;
+            },
+            true);
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = Until(3s);
+
+    /**
+     * Serialize cancellation with coroutine exit without parking a runtime worker.
+     */
+    auto connecting = StartCo([&] {
+        struct ClearOnExit {
+            BorrowedCaller& caller;
+            ~ClearOnExit()
+            {
+                std::lock_guard lock(caller.mutex);
+                caller.active = nullptr;
+            }
+        } clear{*caller};
+        return source.Connect(address, deadline);
+    });
+    StalledTransport transport;
+    std::exception_ptr observation_error;
+    std::chrono::steady_clock::duration hello_elapsed{};
     try {
-        TLS_CHECK(std::get<0>(failed) == (cancel ? errc::operation_canceled : errc::timed_out));
-        if (!cancel) {
-            const auto elapsed = std::chrono::steady_clock::now() - started;
-            TLS_CHECK(elapsed >= 80ms && elapsed < 1s);
+
+        /**
+         * The plain server exclusively consumes this TCP accept and never replies to TLS.
+         */
+        transport.plain = Take(StartCo([&] { return pair.listener.server->Accept(Until()); }));
+        Delivered(transport.plain);
+        transport.accepted = SocketIdentity(EngineTestAccess::FirstConnectionFd(*pair.listener.engine));
+        TLS_CHECK(transport.accepted.IsOpen());
+        ObserveClientHello(*std::get<1>(transport.plain));
+        hello_elapsed = std::chrono::steady_clock::now() - started;
+        if (cancel) {
+            std::lock_guard lock(caller->mutex);
+            TLS_CHECK(caller->active);
+            caller->active->RequestCancel();
         }
-        TLS_CHECK(!std::get<1>(failed));
-        socket = SocketIdentity(EngineTestAccess::FirstConnectionFd(*pair.dialer.engine));
-        TLS_CHECK(socket.IsOpen());
     } catch (...) {
-        resume->set_value();
-        throw;
+        observation_error = std::current_exception();
     }
-    resume->set_value();
-    Await([&] { return EngineTestAccess::FirstConnectionFd(*pair.dialer.engine) == -1 && socket.IsClosed(); });
+    const auto failed = Take(std::move(connecting));
+    if (observation_error)
+        std::rethrow_exception(observation_error);
+    check(failed, started, hello_elapsed);
+    Take(shutdown->get_future());
+    transport.dialed = SocketIdentity(EngineTestAccess::FirstConnectionFd(*pair.dialer.engine));
+    TLS_CHECK(transport.dialed.IsOpen());
+    return transport;
+}
+
+template <class CheckResult> void CheckEmptyTlsAccept(Pair& pair, CheckResult check)
+{
     Take(StartCo([&] {
-        Release(plain);
         const auto deadline = Until(150ms);
         const auto extra = pair.acceptor.Accept(deadline);
-        TLS_CHECK(std::get<0>(extra) == errc::timed_out && !std::get<1>(extra));
-        TLS_CHECK(std::chrono::steady_clock::now() >= deadline.deadline);
+        check(extra, deadline.deadline);
     }));
+}
+
+void HandshakeWait(bool cancel)
+{
+    Pair pair;
+    std::chrono::steady_clock::time_point started;
+    const auto transport =
+        InterruptHandshake(pair, cancel, cancel ? 3s : 100ms, [&](const auto& failed, auto at, auto) {
+            started = at;
+            TLS_CHECK(std::get<0>(failed) == (cancel ? errc::operation_canceled : errc::timed_out));
+            TLS_CHECK(!std::get<1>(failed));
+        });
+    if (!cancel) {
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        TLS_CHECK(elapsed >= 80ms && elapsed < 1s);
+    }
+    Await(
+        [&] { return EngineTestAccess::FirstConnectionFd(*pair.dialer.engine) == -1 && transport.dialed.IsClosed(); });
+    Take(StartCo([&] { Release(transport.plain); }));
+    CheckEmptyTlsAccept(pair, [](const auto& extra, auto deadline) {
+        TLS_CHECK(std::get<0>(extra) == errc::timed_out && !std::get<1>(extra));
+        TLS_CHECK(std::chrono::steady_clock::now() >= deadline);
+    });
+}
+
+constexpr std::string_view kExchange = "exchange:";
+constexpr std::string_view kTlsOps[] = {"", "reclaim_failed", "no_delivery", "connect", kExchange, "reclaim_good"};
+
+bool ParseUint64(std::string_view text, std::uint64_t& value)
+{
+    if (text.empty())
+        return false;
+    const auto end = text.data() + text.size();
+    const auto [ptr, error] = std::from_chars(text.data(), end, value);
+    return error == std::errc{} && ptr == end;
+}
+
+bool ReadTlsHistory(std::string_view mode, std::string_view input, std::vector<std::string>& ops)
+{
+    std::uint64_t seed{};
+    if (mode == "--seed") {
+        if (!ParseUint64(input, seed))
+            return false;
+        for (auto name : kTlsOps)
+            ops.emplace_back(name);
+        ops.front() = seed % 2 == 0 ? "cancel" : "timeout";
+        ops[4] += std::to_string(seed);
+        return true;
+    }
+
+    if (mode != "--replay" || input.size() > 256)
+        return false;
+    std::istringstream stream{std::string(input)};
+    for (std::string token; stream >> token;) {
+        const auto step = ops.size();
+        if (step >= std::size(kTlsOps))
+            return false;
+        if (step == 0) {
+            if (token != "cancel" && token != "timeout")
+                return false;
+        } else if (kTlsOps[step] == kExchange) {
+            if (std::string_view(token).substr(0, kExchange.size()) != kExchange)
+                return false;
+            const auto bytes = std::string_view(token).substr(kExchange.size());
+            if (!ParseUint64(bytes, seed) || bytes != std::to_string(seed))
+                return false;
+        } else if (token != kTlsOps[step]) {
+            return false;
+        }
+        ops.push_back(std::move(token));
+    }
+
+    /**
+     * Each nonempty prefix is safe: no incomplete coroutine call or held barrier crosses a step.
+     */
+    return !ops.empty();
+}
+
+void TlsExpect(bool condition, const char* id)
+{
+
+    /**
+     * Run emits the exception only after the fixture unwinds. TLS_CHECK/Await/Take
+     * failures and process timeouts do not carry a shrinkable model signature.
+     */
+    if (!condition)
+        throw std::runtime_error(std::string("STATEFUL_FAILURE ") + id);
+}
+
+void CheckReclaimed(Host& host, const SocketIdentity& socket, const char* id)
+{
+
+    /**
+     * Registry removal follows owner release; check the actual socket identities
+     * as well, without stopping either engine or relying on a reused fd number.
+     */
+    Await([&] { return EngineTestAccess::ConnectionCount(*host.engine) == 0; });
+    TlsExpect(socket.IsClosed(), id);
+}
+
+void ExecuteTlsHistory(const std::vector<std::string>& ops)
+{
+    Pair pair;
+    StalledTransport stalled;
+    ConnectionPair good;
+    SocketIdentity dialed, accepted;
+    std::size_t completed = 0;
+    for (std::string_view op : ops) {
+        if (op == "cancel" || op == "timeout") {
+            const bool cancel = op == "cancel";
+            const auto timeout = cancel ? 3s : 500ms;
+            const auto expected = cancel ? errc::operation_canceled : errc::timed_out;
+
+            /**
+             * Keep ClientHello, interruption, result, and barrier release in one
+             * op: shrinking must not leave a borrowed caller or paused owner live.
+             */
+            stalled = InterruptHandshake(pair, cancel, timeout, [&](const auto& failed, auto started, auto hello) {
+                TLS_CHECK(cancel || hello < timeout);
+                TlsExpect(!std::get<1>(failed), "tls.handshake.delivered");
+                TlsExpect(std::get<0>(failed) == expected, cancel ? "tls.cancel.error" : "tls.timeout.error");
+
+                /* A timeout at the outer dial deadline is not evidence of the TLS timer. */
+                const auto elapsed = std::chrono::steady_clock::now() - started;
+
+                TLS_CHECK(cancel || elapsed < 3s);
+                TlsExpect(cancel || elapsed >= timeout, "tls.timeout.early");
+            });
+        } else if (op == "reclaim_failed") {
+
+            /**
+             * Peer close must not be what makes the failed dialer retire its socket.
+             */
+            CheckReclaimed(pair.dialer, stalled.dialed, "tls.failed.dialer_socket");
+            Take(StartCo([&] { Release(stalled.plain); }));
+            CheckReclaimed(pair.listener, stalled.accepted, "tls.failed.peer_socket");
+            std::get<1>(stalled.plain).reset();
+        } else if (op == "no_delivery") {
+            CheckEmptyTlsAccept(pair, [](const auto& extra, auto deadline) {
+                TlsExpect(!std::get<1>(extra), "tls.accept.delivered");
+                TlsExpect(std::get<0>(extra) == errc::timed_out, "tls.accept.error");
+                TlsExpect(std::chrono::steady_clock::now() >= deadline, "tls.accept.early_timeout");
+            });
+        } else if (op == "connect") {
+            saw_sni = false;
+            good = pair.ConnectResults();
+            const auto check = [](const auto& result, const char* id) {
+                const auto& [error, connection] = result;
+                TLS_CHECK(error != errc::timed_out);
+                TlsExpect(!error && connection && connection->Valid(), id);
+            };
+            check(good.first, "tls.recovery.client");
+            check(good.second, "tls.recovery.server");
+            TlsExpect(saw_sni, "tls.recovery.server_handshake");
+            dialed = SocketIdentity(EngineTestAccess::FirstConnectionFd(*pair.dialer.engine));
+            accepted = SocketIdentity(EngineTestAccess::FirstConnectionFd(*pair.listener.engine));
+            TLS_CHECK(dialed.IsOpen() && accepted.IsOpen());
+        } else if (op.substr(0, kExchange.size()) == kExchange) {
+            const std::string payload(op.substr(kExchange.size()));
+            Take(StartCo([&] {
+                WriteBytes(*std::get<1>(good.first), payload);
+                TlsExpect(ReadBytes(*std::get<1>(good.second), payload.size()) == payload, "tls.recovery.bytes");
+            }));
+        } else if (op == "reclaim_good") {
+            Take(StartCo([&] {
+                Release(good.first);
+                Release(good.second);
+            }));
+            CheckReclaimed(pair.dialer, dialed, "tls.recovery.dialer_socket");
+            CheckReclaimed(pair.listener, accepted, "tls.recovery.peer_socket");
+        }
+        std::cout << "STATEFUL_STEP " << ++completed << ' ' << op << std::endl;
+    }
 }
 
 class CloseGate final : public net::RawHandler {
@@ -429,6 +743,223 @@ void WriteCase(std::string_view kind)
     TLS_CHECK(dialed.IsClosed());
 }
 
+#if defined(__linux__) && defined(SYS_nanosleep)
+struct MixedTlsFast {
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kSlot = 200ms;
+    static constexpr unsigned kFrame = 64;
+
+    Pair pair;
+    const char* phase = "setup";
+    unsigned persistent = 0;
+    unsigned churn = 0;
+    unsigned reclaimed = 0;
+    unsigned capacity_rejected = 0;
+    unsigned concurrent_writer_rejected = 0;
+    std::size_t healthy_bytes_each_way = 0;
+    std::size_t recovered_bytes = 0;
+
+    void Report(const char* status) const
+    {
+        std::cerr << "mixed TLS " << status << " phase=" << phase << " persistent=" << persistent << " churn=" << churn
+                  << " churn_reclaimed=" << reclaimed << " healthy_bytes_each_way=" << healthy_bytes_each_way
+                  << " injected_eagain=" << injected_eagain << " capacity_rejected=" << capacity_rejected
+                  << " concurrent_writer_rejected=" << concurrent_writer_rejected
+                  << " recovered_plaintext_bytes=" << recovered_bytes << " selected_ciphertext_bytes=" << wire_bytes
+                  << std::endl;
+    }
+
+    bool OwnerCounts(std::size_t expected) const
+    {
+        return EngineTestAccess::ConnectionCount(*pair.dialer.engine) == expected
+               && EngineTestAccess::ConnectionCount(*pair.listener.engine) == expected;
+    }
+
+    void Exchange(const ConnectionPair& lane, std::string frame)
+    {
+        Take(StartCo([lane, frame = std::move(frame)] {
+            auto& client = *std::get<1>(lane.first);
+            auto& server = *std::get<1>(lane.second);
+            WriteBytes(client, frame);
+            TLS_CHECK(ReadBytes(server, frame.size()) == frame);
+            const std::string reply(frame.rbegin(), frame.rend());
+            WriteBytes(server, reply);
+            TLS_CHECK(ReadBytes(client, reply.size()) == reply);
+        }));
+    }
+
+    void Mix(const ConnectionPair& stable, unsigned slots)
+    {
+        const auto first_persistent = persistent;
+        const auto first_churn = churn;
+        for (unsigned slot = 0; slot < slots; ++slot) {
+            const auto end = Clock::now() + kSlot;
+            std::string frame(kFrame, 's');
+            frame.front() = static_cast<char>(persistent);
+            Exchange(stable, frame);
+            ++persistent;
+            healthy_bytes_each_way += frame.size();
+
+            if (slot % 2 == 0) {
+                const auto short_lived = pair.Connect();
+                ++churn;
+                TLS_CHECK(OwnerCounts(3));
+                frame.back() = 'c';
+                Exchange(short_lived, frame);
+                healthy_bytes_each_way += frame.size();
+                Release(short_lived.first);
+                Release(short_lived.second);
+
+                /**
+                 * Verify owner removal before dialing again, with both other lanes still live.
+                 */
+                Await([&] { return OwnerCounts(2); });
+                TLS_CHECK(std::get<1>(short_lived.first)->IsClosed() && std::get<1>(short_lived.second)->IsClosed());
+                ++reclaimed;
+            }
+            TLS_CHECK(Clock::now() < end);
+
+            /**
+             * No catch-up bursts.
+             */
+            std::this_thread::sleep_until(end);
+        }
+        TLS_CHECK(persistent - first_persistent == slots && churn - first_churn == slots / 2 && reclaimed == churn);
+        Report("complete");
+    }
+
+    void RequireWriteRejection(net::IConnection& client)
+    {
+        const auto before = local_ssl_writes;
+        TLS_CHECK(client.AsyncWrite(std::string(kFrame, '!')) == errc::no_buffer_space);
+
+        /**
+         * AsyncWrite is synchronous; unrelated SSL writes on workers don't count.
+         */
+        TLS_CHECK(local_ssl_writes == before);
+    }
+
+    void Run()
+    {
+        const auto slow = pair.Connect();
+        TLS_CHECK(OwnerCounts(1));
+        const int fd = EngineTestAccess::FirstConnectionFd(*pair.dialer.engine);
+        const SocketIdentity dialed(fd), accepted(EngineTestAccess::FirstConnectionFd(*pair.listener.engine));
+        TLS_CHECK(dialed.IsOpen() && accepted.IsOpen());
+        const auto stable = pair.Connect();
+        TLS_CHECK(OwnerCounts(2));
+        const auto client = std::get<1>(slow.first);
+        const auto server = std::get<1>(slow.second);
+        std::string payload(kFrame, 'p');
+        payload.front() = '\0';
+
+        /**
+         * Same stream and frame size while unpressured.
+         */
+        Exchange(slow, payload);
+
+        phase = "normal";
+        Report("begin");
+        const auto started = Clock::now();
+        Mix(stable, 10);
+
+        phase = "injected_pressure";
+
+        /**
+         * Fault injection on the pre-selected socket only, not kernel saturation.
+         */
+        SendTap tap(fd, 0, EAGAIN, true);
+        const auto before = local_ssl_writes;
+        TLS_CHECK(!client->AsyncWrite(payload));
+        TLS_CHECK(local_ssl_writes == before + 1);
+        Await([] { return injected_eagain.load() != 0; });
+        TLS_CHECK(wire_bytes == 0 && !cleartext_seen);
+        RequireWriteRejection(*client);
+        ++capacity_rejected;
+        Report("active_record");
+        const auto pressure_started = Clock::now();
+        Mix(stable, 30);
+        RequireWriteRejection(*client);
+        ++capacity_rejected;
+        TLS_CHECK(wire_bytes == 0 && !cleartext_seen && client->Status().write == net::AcceptanceState::Open);
+        TLS_CHECK(dialed.IsOpen() && accepted.IsOpen());
+        const auto window = Clock::now() - started;
+        std::cerr << "mixed TLS fast_window_ms="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(window).count() << " pressure_ms="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - pressure_started).count()
+                  << std::endl;
+        TLS_CHECK(window >= 5s && window <= 10s);
+
+        phase = "recovery";
+        const auto recovery_started = Clock::now();
+        wire_budget = 2 * (payload.size() + kOverhead);
+        const auto replay = std::string(payload.rbegin(), payload.rend());
+        Take(StartCo([client, server, payload, replay] {
+            TLS_CHECK(ReadBytes(*server, payload.size()) == payload);
+
+            /**
+             * New admission and send receipt on the same stream.
+             */
+            WriteBytes(*client, replay);
+
+            TLS_CHECK(ReadBytes(*server, replay.size()) == replay);
+        }));
+        TLS_CHECK(dialed.IsOpen() && accepted.IsOpen() && wire_budget == 0);
+        TLS_CHECK(wire_bytes == 2 * (payload.size() + kOverhead));
+        TLS_CHECK(Clock::now() - recovery_started < 2s);
+        recovered_bytes = payload.size() + replay.size();
+        std::cerr << "mixed TLS recovery_ms="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - recovery_started).count()
+                  << std::endl;
+        Report("complete");
+
+        phase = "loaded_close";
+        const auto sent = wire_bytes.load();
+        const auto blocked = injected_eagain.load();
+        auto pending = StartCo([client, payload] { return client->CoWrite(payload, Until()); });
+        Await([&] { return injected_eagain.load() > blocked; });
+
+        /**
+         * CoWrite owns the TLS writer gate; this rejection does not probe the transport record slot.
+         */
+        RequireWriteRejection(*client);
+        ++concurrent_writer_rejected;
+        TLS_CHECK(wire_bytes == sent && pending.wait_for(0ms) == std::future_status::timeout);
+        Report("active_record");
+
+        /**
+         * The writer's owner closes first; the live peer cannot supply the cancel cause.
+         */
+        TLS_CHECK(!pair.dialer.engine->Close());
+        pair.dialer.loop.join();
+        const auto [count, error] = Take(std::move(pending));
+        TLS_CHECK(count == 0 && error == errc::operation_canceled && wire_bytes == sent);
+        const auto status = client->Status();
+        TLS_CHECK(status.closed && status.write == net::AcceptanceState::Closed && status.close_reason == error);
+        const auto after = local_ssl_writes;
+        TLS_CHECK(client->AsyncWrite("after owner close") == error && local_ssl_writes == after);
+        pair.listener.Stop();
+        TLS_CHECK(!pair.dialer.run_error && pair.dialer.engine->Phase() == net::EnginePhase::Stopped);
+        TLS_CHECK(!pair.listener.run_error && pair.listener.engine->Phase() == net::EnginePhase::Stopped);
+        TLS_CHECK(OwnerCounts(0) && dialed.IsClosed() && accepted.IsClosed());
+        std::cerr << "mixed TLS loaded_write_n=" << count << " loaded_write_error=" << error.message()
+                  << " engines_stopped=2 selected_sockets_reclaimed=2" << std::endl;
+        Report("PASS");
+    }
+};
+
+void MixedWorkloadFast()
+{
+    MixedTlsFast test;
+    try {
+        test.Run();
+    } catch (...) {
+        test.Report("FAIL");
+        throw;
+    }
+}
+#endif
+
 void BadPeerThenGoodPeer()
 {
     Pair pair;
@@ -498,12 +1029,9 @@ void ReleaseFence()
     }));
 }
 
-void PeerAlert()
-{
-    Pair pair;
-
+struct NativeTlsPeer {
     struct Socket {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
 
         ~Socket()
         {
@@ -512,24 +1040,41 @@ void PeerAlert()
         }
     } socket;
 
-    TLS_CHECK(socket.fd >= 0);
-    timeval limit{3, 0};
-    TLS_CHECK(::setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0);
-    TLS_CHECK(::setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)) == 0);
-    const sockaddr_in address{AF_INET, htons(pair.listener.Address().Port()), {htonl(INADDR_LOOPBACK)}, {}};
-    TLS_CHECK(::connect(socket.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
-    auto pending = StartCo([&] { return pair.acceptor.Accept(Until()); });
-    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
-    TLS_CHECK(context && SSL_CTX_set_max_proto_version(context.get(), TLS1_2_VERSION) == 1);
-    TLS_CHECK(SSL_CTX_load_verify_locations(context.get(), pair.identity.cert.c_str(), nullptr) == 1);
-    SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
-    std::unique_ptr<SSL, decltype(&SSL_free)> peer(SSL_new(context.get()), SSL_free);
-    TLS_CHECK(peer && SSL_set_fd(peer.get(), socket.fd) == 1);
-    TLS_CHECK(SSL_set1_host(peer.get(), "localhost") == 1 && SSL_connect(peer.get()) == 1);
-    const auto server = Take(std::move(pending));
-    Delivered(server);
-    TLS_CHECK(SSL_write(peer.get(), "tail", 4) == 4);
-    TLS_CHECK(SSL_shutdown(peer.get()) == 0);
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl{nullptr, SSL_free};
+
+    net::ConnectionResult Connect(Host& host, net::TlsAcceptor acceptor, const Certificate& identity, int rcvbuf = 0)
+    {
+        TLS_CHECK(socket.fd >= 0);
+        const timeval limit{3, 0};
+        TLS_CHECK(::setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0);
+        TLS_CHECK(::setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)) == 0);
+        if (rcvbuf > 0)
+            TLS_CHECK(::setsockopt(socket.fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) == 0);
+        const sockaddr_in address{AF_INET, htons(host.Address().Port()), {htonl(INADDR_LOOPBACK)}, {}};
+        TLS_CHECK(::connect(socket.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+        std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+        TLS_CHECK(context && SSL_CTX_set_max_proto_version(context.get(), TLS1_2_VERSION) == 1);
+        TLS_CHECK(SSL_CTX_load_verify_locations(context.get(), identity.cert.c_str(), nullptr) == 1);
+        SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
+        ssl.reset(SSL_new(context.get()));
+        TLS_CHECK(ssl && SSL_set_fd(ssl.get(), socket.fd) == 1 && SSL_set1_host(ssl.get(), "localhost") == 1);
+        auto pending = StartCo([role = std::move(acceptor)]() mutable { return role.Accept(Until()); });
+        const int handshake = SSL_connect(ssl.get());
+        const auto server = Take(std::move(pending));
+        TLS_CHECK(handshake == 1 && SSL_version(ssl.get()) == TLS1_2_VERSION);
+        Delivered(server);
+        return server;
+    }
+};
+
+void PeerAlert()
+{
+    Certificate identity;
+    Host listener;
+    NativeTlsPeer peer;
+    const auto server = peer.Connect(listener, net::TlsAcceptor(listener.server, identity.Server()), identity);
+    TLS_CHECK(SSL_write(peer.ssl.get(), "tail", 4) == 4);
+    TLS_CHECK(SSL_shutdown(peer.ssl.get()) == 0);
 
     /**
      * Keep TCP open so only the authenticated close_notify can explain EOF.
@@ -543,12 +1088,428 @@ void PeerAlert()
     }));
 }
 
+struct KernelPressureTap {
+    KernelPressureTap()
+    {
+        TLS_CHECK(selected_fd.load() < 0 && pressure_fd.load() < 0);
+        pressure_calls = 0;
+        pressure_eagain = 0;
+        pressure_wire = 0;
+    }
+
+    explicit KernelPressureTap(int fd) :
+        KernelPressureTap()
+    {
+        Select(fd);
+    }
+
+    void Select(int fd)
+    {
+        TLS_CHECK(fd >= 0 && pressure_fd.load() < 0);
+        pressure_fd = fd;
+    }
+
+    ~KernelPressureTap() { pressure_fd = -1; }
+};
+
+struct SlowReaderPressure {
+    using Clock = bbt_net_test::StaircaseClock;
+    static constexpr auto kRecoveryWindow = 3s;
+    static constexpr std::size_t kWireRecord = kRecord + kOverhead;
+    static constexpr unsigned kPressureTicks = bbt_net_test::kStaircaseTicks;
+    static constexpr std::size_t kReservedOfferBytes = (1 + kPressureTicks) * kRecord;
+    const bool staircase;
+    const unsigned generation = 0;
+    const std::size_t offer_limit = staircase ? 8 * 1024 * 1024 : 512 * 1024;
+    std::optional<KernelPressureTap> generation_tap = std::nullopt;
+    const char* stage = "setup";
+    std::size_t offered = 0;
+    unsigned admitted = 0;
+    unsigned capacity_rejected = 0;
+    unsigned healthy = 0;
+    std::size_t drained = 0;
+
+    const char* Name() const { return staircase ? "slow_reader_staircase" : "slow_reader_pressure"; }
+
+    void Report(const char* result) const
+    {
+        std::cerr << Name() << ' ' << result << " stage=" << stage;
+        if (generation)
+            std::cerr << " generation=" << generation << " async_offer_ceiling_plain=" << offer_limit;
+        std::cerr << " async_offered_plain=" << offered << " async_admitted=" << admitted
+                  << " capacity_rejected=" << capacity_rejected << " healthy_roundtrips=" << healthy
+                  << " drained_plain=" << drained << " sendmsg_calls=" << pressure_calls.load()
+                  << " kernel_eagain=" << pressure_eagain.load() << " ciphertext_sent=" << pressure_wire.load()
+                  << std::endl;
+    }
+
+    static int SocketBuffer(int fd, int option)
+    {
+        int value = 0;
+        socklen_t size = sizeof(value);
+        TLS_CHECK(::getsockopt(fd, SOL_SOCKET, option, &value, &size) == 0 && size == sizeof(value) && value > 0);
+        return value;
+    }
+
+    static void SetNonblocking(NativeTlsPeer& peer)
+    {
+        const int fd = peer.socket.fd;
+        const int flags = ::fcntl(fd, F_GETFL);
+        TLS_CHECK(flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0);
+    }
+
+    /**
+     * Staircase peers only. Keep even native SSL I/O inside the absolute
+     * phase deadline, without parking a connection owner or injecting EAGAIN.
+     */
+    template <class Operation> static int NativeIo(NativeTlsPeer& peer, Clock::time_point deadline, Operation operation)
+    {
+        for (;;) {
+            TLS_CHECK(Clock::now() < deadline);
+            const auto count = operation(peer.ssl.get());
+            if (count > 0)
+                return count;
+            const auto error = SSL_get_error(peer.ssl.get(), count);
+            if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
+                return count;
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+            TLS_CHECK(remaining > 0ms);
+            pollfd descriptor{peer.socket.fd, static_cast<short>(error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT), 0};
+            const int ready = ::poll(&descriptor, 1, static_cast<int>(remaining.count()));
+            TLS_CHECK(ready > 0 || (ready < 0 && errno == EINTR));
+        }
+    }
+
+    static void ReadExact(
+        NativeTlsPeer& peer,
+        std::string_view expected,
+        Clock::time_point deadline = Until().deadline,
+        bool nonblocking = false)
+    {
+        char buf[4096];
+        while (!expected.empty()) {
+            TLS_CHECK(std::chrono::steady_clock::now() < deadline);
+            const auto read = [&](SSL* ssl) {
+                return SSL_read(ssl, buf, std::min(sizeof(buf), expected.size()));
+            };
+            const auto got = nonblocking ? NativeIo(peer, deadline, read) : read(peer.ssl.get());
+            if (got <= 0)
+                std::cerr << "SSL_read error=" << SSL_get_error(peer.ssl.get(), got)
+                          << " remaining_plain=" << expected.size() << std::endl;
+            TLS_CHECK(got > 0 && std::string_view(buf, got) == expected.substr(0, got));
+            expected.remove_prefix(got);
+        }
+    }
+
+    static void Exchange(
+        NativeTlsPeer& peer,
+        const std::shared_ptr<net::IConnection>& conn,
+        const std::string& frame,
+        std::optional<Clock::time_point> deadline = std::nullopt)
+    {
+        const auto write = [&](SSL* ssl) {
+            return SSL_write(ssl, frame.data(), frame.size());
+        };
+        TLS_CHECK(
+            (deadline ? NativeIo(peer, *deadline, write) : write(peer.ssl.get())) == static_cast<int>(frame.size()));
+        const std::string reply(frame.rbegin(), frame.rend());
+        if (deadline) {
+            const co::WaitOptions limit{*deadline};
+            auto response = StartCo([conn, frame, reply, limit] {
+                std::string received;
+                while (received.size() < frame.size()) {
+                    auto [part, error] = conn->CoRead(limit);
+                    TLS_CHECK(!error && !part.Empty());
+                    part.AppendTo(received);
+                }
+                TLS_CHECK(received == frame);
+                const auto [count, error] = conn->CoWrite(reply, limit);
+                TLS_CHECK(!error && count == reply.size());
+            });
+            ReadExact(peer, reply, *deadline, true);
+            TLS_CHECK(response.wait_until(*deadline) == std::future_status::ready);
+            response.get();
+            TLS_CHECK(Clock::now() < *deadline);
+            return;
+        }
+        auto response = StartCo([conn, frame, reply] {
+            TLS_CHECK(ReadBytes(*conn, frame.size()) == frame);
+            WriteBytes(*conn, reply);
+        });
+        ReadExact(peer, reply);
+        Take(std::move(response));
+    }
+
+    void OfferWhileHeld(net::IConnection& conn, std::size_t end)
+    {
+        if (staircase)
+            TLS_CHECK(pressure_wire.load() < end);
+        TLS_CHECK(offered + kRecord <= offer_limit);
+        offered += kRecord;
+        const auto encrypted = local_ssl_writes;
+        TLS_CHECK(conn.AsyncWrite(std::string(kRecord, '!')) == errc::no_buffer_space);
+        TLS_CHECK(local_ssl_writes == encrypted && pressure_wire.load() < end);
+        ++capacity_rejected;
+    }
+
+    std::string Fill(net::IConnection& conn, std::size_t initial_wire)
+    {
+
+        /* No CoWrite (nor any other TLS operation) on this stream during admission. */
+        const auto deadline = Until().deadline;
+
+        std::string expected;
+        std::size_t end = initial_wire;
+        const auto fill_limit = staircase ? offer_limit - kReservedOfferBytes : offer_limit;
+        while (offered + kRecord <= fill_limit && std::chrono::steady_clock::now() < deadline) {
+            std::string record(kRecord, static_cast<char>(admitted + 1));
+            record.replace(0, 4, "\0TLS", 4);
+
+            /**
+             * Distinguish records across the low byte wrap.
+             */
+            if (staircase)
+                record[4] = static_cast<char>(admitted >> 8);
+
+            const auto before = pressure_eagain.load();
+            offered += record.size();
+            const auto error = conn.AsyncWrite(record);
+
+            /**
+             * A full syscall receipt can briefly precede owner settlement.
+             */
+            if (error == errc::no_buffer_space) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            TLS_CHECK(!error);
+            ++admitted;
+            expected += record;
+            end += kWireRecord;
+            while (std::chrono::steady_clock::now() < deadline && pressure_eagain.load() == before
+                   && pressure_wire.load() < end)
+                std::this_thread::sleep_for(1ms);
+            if (pressure_wire.load() == end)
+                continue;
+
+            if (staircase) {
+                TLS_CHECK(pressure_eagain.load() > before);
+                if (!bbt_net_test::QualifyStaircaseHold([] { return pressure_wire.load(); }, end, deadline)) {
+                    std::cerr << Name() << " generation=" << generation
+                              << " transient_block_resolved ciphertext=" << end << std::endl;
+                    continue;
+                }
+            } else {
+                TLS_CHECK(pressure_eagain.load() > before && pressure_wire.load() < end);
+            }
+            stage = staircase ? "saturated" : "capacity";
+            OfferWhileHeld(conn, end);
+            if (staircase)
+                TLS_CHECK(Clock::now() < deadline);
+            return expected;
+        }
+        throw std::runtime_error("no stuck AsyncWrite within bounded real-pressure offers");
+    }
+
+    void Run()
+    {
+
+        /**
+         * Member outlives the local Host on success and failure.
+         */
+        if (staircase)
+            generation_tap.emplace();
+
+        Certificate identity;
+        Host listener;
+        net::TlsAcceptor acceptor(listener.server, identity.Server());
+        NativeTlsPeer slow;
+        auto conn = std::get<1>(slow.Connect(listener, acceptor, identity, staircase ? 0 : 8192));
+        TLS_CHECK(listener.engine->CountConnections() == 1);
+        const int fd = EngineTestAccess::FirstConnectionFd(*listener.engine);
+        const SocketIdentity accepted(fd), native(slow.socket.fd);
+        TLS_CHECK(accepted.IsOpen() && native.IsOpen());
+        if (staircase) {
+            std::cerr << Name() << " default_sndbuf=" << SocketBuffer(fd, SO_SNDBUF)
+                      << " default_rcvbuf=" << SocketBuffer(slow.socket.fd, SO_RCVBUF) << std::endl;
+        } else {
+            const int sndbuf = 16384;
+            TLS_CHECK(::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) == 0);
+        }
+        std::optional<KernelPressureTap> tap;
+        if (staircase) {
+            generation_tap->Select(fd);
+            SetNonblocking(slow);
+        } else {
+            tap.emplace(fd);
+        }
+
+        stage = "normal";
+        const std::string normal("request\0TLS", 11);
+        Exchange(slow, conn, normal, staircase ? std::optional{Until().deadline} : std::nullopt);
+        const auto normal_wire = pressure_wire.load();
+        TLS_CHECK(normal_wire == 11 + kOverhead);
+        NativeTlsPeer steady;
+        auto healthy_conn = std::get<1>(steady.Connect(listener, acceptor, identity));
+        TLS_CHECK(listener.engine->CountConnections() == 2);
+        if (staircase)
+            SetNonblocking(steady);
+
+        stage = staircase ? "ramp" : "fill_async";
+        const auto expected = Fill(*conn, normal_wire);
+        const auto full_wire = normal_wire + admitted * kWireRecord;
+        if (staircase) {
+            const auto sent = pressure_wire.load();
+            TLS_CHECK(sent < full_wire);
+            std::cerr << Name() << " held_record_wire_remaining=" << full_wire - sent << std::endl;
+        }
+        Report("active_record");
+        stage = staircase ? "overload" : "healthy_under_pressure";
+
+        /**
+         * Fill advances only after the preceding record's full wire receipt.
+         * No reads on this stream and no further admission while below full_wire.
+         */
+        if (staircase) {
+            const auto pressure = bbt_net_test::PaceStaircase([&](unsigned tick, Clock::time_point deadline) {
+                OfferWhileHeld(*conn, full_wire);
+                Exchange(steady, healthy_conn, std::string(256, 'a' + tick), deadline);
+                TLS_CHECK(pressure_wire.load() < full_wire);
+                ++healthy;
+            });
+            TLS_CHECK(healthy == kPressureTicks && capacity_rejected == 1 + kPressureTicks);
+            std::cerr << Name() << " generation=" << generation << " pressure_ticks=" << healthy
+                      << " held_pressure_ms=" << pressure.count() << std::endl;
+        } else {
+            for (; healthy < 3; ++healthy) {
+                Exchange(steady, healthy_conn, std::string(256, 'a' + healthy));
+                TLS_CHECK(pressure_wire.load() < full_wire);
+            }
+        }
+        TLS_CHECK(conn->Status().write == net::AcceptanceState::Open && accepted.IsOpen());
+        if (staircase)
+            Report("overload_complete");
+
+        /**
+         * Stop all overload offers, resume reads, then replay the same normal work on this stream.
+         */
+        stage = staircase ? "reduce_and_drain" : "recovery";
+        const auto recovery_start = std::chrono::steady_clock::now();
+        const auto recovery_deadline = recovery_start + kRecoveryWindow;
+        ReadExact(slow, expected, recovery_deadline, staircase);
+        drained = expected.size();
+        Await([&] {
+            if (staircase)
+                TLS_CHECK(std::chrono::steady_clock::now() < recovery_deadline);
+            return pressure_wire.load() >= full_wire;
+        });
+        TLS_CHECK(pressure_wire.load() == full_wire);
+        stage = "recovery";
+
+        /* The exact reply also detects any bytes queued by a rejected AsyncWrite. */
+        const std::string reuse = staircase ? normal : "reuse after drain";
+
+        Exchange(slow, conn, reuse, staircase ? std::optional{recovery_deadline} : std::nullopt);
+        TLS_CHECK(pressure_wire.load() == full_wire + reuse.size() + kOverhead);
+        if (staircase) {
+            const auto recovered_at = std::chrono::steady_clock::now();
+            TLS_CHECK(recovered_at < recovery_deadline);
+            std::cerr << Name() << " recovery_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(recovered_at - recovery_start).count()
+                      << std::endl;
+        }
+        Report("recovered");
+
+        stage = "loaded_close";
+        const auto before_wire = pressure_wire.load();
+        const auto before_eagain = pressure_eagain.load();
+
+        /*
+         * No native SSL reads during this CoWrite. The goal is completion/prefix
+         * accounting, not a second capacity probe through the TLS writer gate.
+         */
+        auto pending = StartCo([conn, limit = offer_limit] { return conn->CoWrite(std::string(limit, 'z'), Until()); });
+
+        Await([&] { return pressure_eagain.load() > before_eagain; });
+        TLS_CHECK(pending.wait_for(0ms) == std::future_status::timeout && accepted.IsOpen() && native.IsOpen());
+        Report("before_close");
+        TLS_CHECK(!listener.engine->Close());
+        listener.loop.join();
+        const auto [count, error] = Take(std::move(pending));
+        const auto ciphertext = pressure_wire.load() - before_wire;
+        const auto calls_at_stop = pressure_calls.load();
+        const auto status = conn->Status();
+        std::cerr << Name() << " loaded_offered_plain=" << offer_limit << " loaded_plain_n=" << count
+                  << " loaded_ciphertext=" << ciphertext
+                  << " loaded_kernel_eagain=" << pressure_eagain.load() - before_eagain << " write_error=" << error
+                  << " close_reason=" << status.close_reason << " engine_run_error=" << listener.run_error
+                  << " engine_stopped=" << (listener.engine->Phase() == net::EnginePhase::Stopped)
+                  << " accepted_reclaimed=" << accepted.IsClosed() << " native_open=" << native.IsOpen() << std::endl;
+        TLS_CHECK(error == errc::operation_canceled && count == (ciphertext / kWireRecord) * kRecord);
+        TLS_CHECK(count > 0 && count < offer_limit && count < ciphertext);
+        TLS_CHECK(status.closed && status.write == net::AcceptanceState::Closed && status.close_reason == error);
+        const auto encrypted = local_ssl_writes;
+        TLS_CHECK(conn->AsyncWrite("after owner close") == error && local_ssl_writes == encrypted);
+        const auto retry = Take(StartCo([conn] { return conn->CoWrite("after owner close", Until()); }));
+        TLS_CHECK(std::get<0>(retry) == 0 && std::get<1>(retry) == error);
+        TLS_CHECK(pressure_calls.load() == calls_at_stop);
+        TLS_CHECK(!listener.run_error && listener.engine->Phase() == net::EnginePhase::Stopped);
+        TLS_CHECK(listener.engine->CountConnections() == 0 && accepted.IsClosed() && native.IsOpen());
+        Report("PASS");
+    }
+};
+
+void SlowReader(bool staircase, unsigned generation = 0)
+{
+    SlowReaderPressure test{staircase, generation};
+    try {
+        test.Run();
+    } catch (...) {
+        test.Report("FAIL");
+        throw;
+    }
+}
+
 // clang-format off
 }
 // clang-format on
 
 int main(int argc, char** argv)
 {
+    const std::string_view mode = argc > 1 ? argv[1] : "";
+    if (mode.substr(0, 2) == "--") {
+        std::vector<std::string> ops;
+        if (argc != 3 || !ReadTlsHistory(mode, argv[2], ops)) {
+            std::cerr << "invalid TLS stateful input: use --seed UINT64 or --replay 'operation ...'\n";
+            return 2;
+        }
+        std::cout << "STATEFUL_TRACE";
+        for (const auto& op : ops)
+            std::cout << ' ' << op;
+        std::cout << std::endl;
+        std::signal(SIGPIPE, SIG_IGN);
+        return Run([&] { ExecuteTlsHistory(ops); });
+    }
+#if defined(__linux__) && defined(SYS_nanosleep)
+    if (argc == 2 && mode == "mixed_workload_fast") {
+        g_bbt_coroutine_config->m_cfg_processer_auto_scale = false;
+        std::signal(SIGPIPE, SIG_IGN);
+        return Run(MixedWorkloadFast);
+    }
+#endif
+    if (argc == 2 && mode == "slow_reader_staircase") {
+        g_bbt_coroutine_config->m_cfg_processer_auto_scale = false;
+        std::signal(SIGPIPE, SIG_IGN);
+
+        /**
+         * Warm the runtime's lazy poller descriptors before sampling. No Engine exists yet.
+         */
+        return Run([] {
+            Take(StartCo([] { bbtco_sleep(1); }));
+            bbt_net_test::RunStaircaseGenerations(
+                "TLS slow_reader_staircase", [](unsigned generation) { SlowReader(true, generation); });
+        });
+    }
     return Run([&] {
         TLS_CHECK(argc == 2);
         std::signal(SIGPIPE, SIG_IGN);
@@ -567,6 +1528,8 @@ int main(int argc, char** argv)
             ReleaseFence();
         else if (test == "peer_alert")
             PeerAlert();
+        else if (test == "slow_reader_pressure")
+            SlowReader(false);
         else if (
             test == "pressure_timeout" || test == "pressure_cancel" || test == "zero_timeout" || test == "zero_cancel"
             || test == "zero_failure" || test == "partial" || test == "deferred")

@@ -503,3 +503,42 @@ foreach(_case ready_release run_failure close_before_run control_gate single_wor
     add_test(NAME net.lifecycle_${_case} COMMAND Test_net_lifecycle_seam ${_case})
     set_tests_properties(net.lifecycle_${_case} PROPERTIES TIMEOUT 60 LABELS "unit")
 endforeach()
+
+# Only the clean control is a CTest. The gate runs the isolated negative modes
+# directly and must match their specific sanitizer diagnostics.
+option(BBT_INFRA_NET_SANITIZER_PROBE "Build the opt-in net sanitizer diagnostic probe" OFF)
+if(BBT_INFRA_NET_SANITIZER_PROBE)
+    add_executable(Test_net_sanitizer_probe Test_net_sanitizer_probe.cc)
+    target_link_libraries(Test_net_sanitizer_probe PRIVATE bbt::infra_net)
+    target_compile_options(Test_net_sanitizer_probe PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME net.sanitizer_probe_clean COMMAND Test_net_sanitizer_probe clean)
+    set_tests_properties(net.sanitizer_probe_clean PROPERTIES TIMEOUT 15 LABELS "unit")
+endif()
+
+option(BBT_INFRA_NET_STATEFUL "Build the opt-in Linux net stateful test" OFF)
+if(BBT_INFRA_NET_STATEFUL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(Test_net_stateful Test_net_stateful.cc)
+    target_link_libraries(Test_net_stateful PRIVATE bbt::infra_net)
+    target_compile_options(Test_net_stateful PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_options(Test_net_stateful PRIVATE -rdynamic -Wl,--wrap=sendmsg)
+    add_test(NAME net.stateful_seed COMMAND Test_net_stateful --seed 42)
+    set_tests_properties(net.stateful_seed PROPERTIES TIMEOUT 20 LABELS "unit")
+endif()
+
+option(BBT_INFRA_NET_MIXED_WORKLOAD "Enable the opt-in Linux TCP and TLS workload tests" OFF)
+if(BBT_INFRA_NET_MIXED_WORKLOAD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(Test_net_mixed_workload Test_net_mixed_workload.cc)
+    target_link_libraries(Test_net_mixed_workload PRIVATE bbt::infra_net)
+    target_compile_options(Test_net_mixed_workload PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_options(Test_net_mixed_workload PRIVATE -rdynamic -Wl,--wrap=sendmsg)
+    add_test(NAME net.mixed_workload_fast COMMAND Test_net_mixed_workload)
+    add_test(NAME net.slow_reader_staircase COMMAND Test_net_mixed_workload slow_reader_staircase)
+    add_test(NAME net.tls.mixed_workload_fast COMMAND Test_net_tls mixed_workload_fast)
+    add_test(NAME net.tls.slow_reader_pressure COMMAND Test_net_tls slow_reader_pressure)
+    add_test(NAME net.tls.slow_reader_staircase COMMAND Test_net_tls slow_reader_staircase)
+    set_tests_properties(
+        net.mixed_workload_fast net.slow_reader_staircase net.tls.mixed_workload_fast net.tls.slow_reader_pressure
+        net.tls.slow_reader_staircase
+        PROPERTIES TIMEOUT 25 LABELS "perf"
+    )
+endif()

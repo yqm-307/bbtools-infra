@@ -1,0 +1,19 @@
+# MCP/Consul independent gate. Schema and real Consul are opt-in developer tests.
+mcp.json
+mcp.protocol
+mcp.server
+mcp.registry
+mcp.subscribe
+mcp.stdio_transport
+mcp.teardown
+mcp.http.headers
+mcp.http.modern_headers
+mcp.http.mcp_name
+mcp.http.responses
+mcp.http.legacy
+mcp.http.bind
+mcp.http.lifecycle
+mcp.http.close_options
+mcp.stream.sse
+mcp.stream.sse_queue
+infra.consul.protocol
