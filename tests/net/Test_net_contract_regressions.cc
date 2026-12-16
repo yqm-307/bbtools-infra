@@ -2468,6 +2468,7 @@ static void FairnessOneSub()
 static void StagedRecvBusyClose()
 {
     StartRuntime(3);
+    std::atomic<int> busy_seen{0};
     auto handler = std::make_shared<StoreHandler>();
     Engine engine(handler);
     EngineTestAccess::ClearConnectInjection(engine);
@@ -2497,9 +2498,9 @@ static void StagedRecvBusyClose()
      */
     ReadContention hold(conn1);
     CHECK(bool(hold));
-    std::atomic<int> busy_seen{0};
     EngineTestAccess::ArmHook(engine, HookPoint::ReceiveLockBusy, [&] { busy_seen.fetch_add(1); }, false);
-    CHECK(SendAll(client1, "first", 1000ms));
+    const std::string payload = "first";
+    CHECK(SendAll(client1, payload, 1000ms));
     EngineTestAccess::KickOwner(engine);
     CHECK(WaitUntil([&] { return busy_seen.load() >= 1; }, 3000ms));
 
@@ -2513,14 +2514,32 @@ static void StagedRecvBusyClose()
     CHECK(conn1->ReadableBytes() == 0);
     hold.Reset();
 
-    /**
-     * 释放后已 recv 入库的字节完整可读、只交付一次。
-     */
-    CHECK(WaitUntil([&] { return conn1->ReadableBytes() >= 5; }, 3000ms));
+    /* ReadableBytes 只报告已入库字节，不保证 TryRead 此刻能拿到数据锁。 */
     std::string tail;
-    CHECK(conn1->TryRead(tail).status == ReadStatus::Ok);
-    CHECK(tail == "first");
-    CHECK(conn1->TryRead(tail).status != ReadStatus::Ok);
+    std::string extra;
+    bool tail_read = false;
+    CHECK(WaitUntil(
+        [&] {
+            if (!tail_read) {
+                if (conn1->ReadableBytes() < payload.size()) {
+                    return false;
+                }
+                const auto result = conn1->TryRead(tail);
+                if (result.status == ReadStatus::Busy) {
+                    return false;
+                }
+                CHECK(result.status == ReadStatus::Ok);
+                CHECK(tail == payload);
+                tail_read = true;
+            }
+            const auto result = conn1->TryRead(extra);
+            if (result.status == ReadStatus::Busy) {
+                return false;
+            }
+            CHECK(result.status == ReadStatus::WouldBlock);
+            return true;
+        },
+        3000ms));
     EngineTestAccess::ArmHook(engine, HookPoint::ReceiveLockBusy, {}, false);
     (void)client1.Close();
     (void)client2.Close();
