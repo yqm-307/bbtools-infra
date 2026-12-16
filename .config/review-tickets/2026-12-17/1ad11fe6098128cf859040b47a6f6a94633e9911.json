@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "1ad11fe6098128cf859040b47a6f6a94633e9911",
+  "base": "fe616707d055c8f8c703a5c39872c540c447848b",
+  "result": "pass",
+  "reviewer": "独立 reviewer / deleg_e6876026",
+  "summary": "Stable 与完整文档导出及工作流同组，静态审查通过。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "核对文档构建范围和导出调用，五文件与审查快照一致。",
+      "evidence": {
+        "reviewer": "deleg_e6876026",
+        "scope": "fe61670..1ad11fe，b4ee226 组 9，scripts/docs 与 docs.yml"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
