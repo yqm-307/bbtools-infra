@@ -133,6 +133,8 @@ import json, sys
 selected = set(json.load(open(sys.argv[1])))
 required = {line.strip() for line in open(sys.argv[2])
             if line.strip() and not line.lstrip().startswith("#")}
+if not required:
+    raise SystemExit("[test-profile] FATAL: 必选清单为空")
 missing = required - selected
 if missing:
     raise SystemExit(f"[test-profile] FATAL: 必选注册集缺项: {sorted(missing)}")

@@ -225,6 +225,17 @@ class ContractEnforcementTests(unittest.TestCase):
             self.assertEqual(p.returncode, 1, p.stderr)
             self.assertIn("not.registered", p.stderr)
 
+    def test_require_file_empty_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            build, _ = make_env(td)
+            req = os.path.join(td, "req.txt")
+            with open(req, "w") as f:
+                f.write("# no required tests\n\n")
+            p = run_profile(["--build-dir", build, "--profile", "smoke",
+                             "--require-file", req], td)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("必选清单为空", p.stderr)
+
     def test_notrun_mismatch_fails(self):
         # 实跑集比注册集少一个 → 注册集≠实跑集 FATAL
         with tempfile.TemporaryDirectory() as td:

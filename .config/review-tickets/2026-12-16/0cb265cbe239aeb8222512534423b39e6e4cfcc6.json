@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-16",
+  "commit": "0cb265cbe239aeb8222512534423b39e6e4cfcc6",
+  "base": "68ab7df5f1e0d1350f13b0941fdc431ec5ade2ec",
+  "result": "pass",
+  "reviewer": "alice",
+  "summary": "自查目标提交：只处理 run_test_profile.sh 的必选清单 fail-closed 缺口，并增加对应最小回归测试；空清单、缺项、脚本失败均不会放行。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "已审查目标脚本与对应单元测试，确认空的必选清单现在直接失败，原有缺项、ctest 失败、skipped 和实跑集不一致检查保持不变。",
+      "evidence": {
+        "reviewer": "alice",
+        "scope": "base..0cb265cbe239aeb8222512534423b39e6e4cfcc6；scripts/ci/run_test_profile.sh、scripts/ci/test_test_profile.py；python3 -B -m unittest scripts/ci/test_test_profile.py -q（15/15）、bash -n、git diff --check"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
