@@ -37,6 +37,11 @@ scripts/prepare_resource_deps.sh --print-cache-key
 # -> bbt-resource-deps-hiredis-616f2286-mongoc-ad87ab88-mongocxx-5cfce9d7
 ```
 
+Fast 构建可以显式指定 `--components hiredis` 或 `--components mongo`；后者同时
+构建 mongoc 与 mongocxx。局部前缀使用独立的 `bbt-resource-deps/partial-v1`
+manifest，只记录实际构建的组件、前缀和库摘要；hiredis-only 的 `glibcxx` 为 `null`。
+不传 `--components` 仍生成原全量 v1 前缀，供完整发布、Live 及下游复用；不得将局部前缀打包成全量依赖。
+
 - 只安装进 `<empty-prefix-root>/{hiredis,mongoc,mongocxx}`，manifest 落在
   `<empty-prefix-root>/resource-deps.manifest.json`。
 - 并行度默认 `nproc/4`（最小 2）；存在 `ccache` 时自动

@@ -17,7 +17,7 @@
 #   - 不发布 bundle/镜像、不引入新包管理器，构建只在 workspace/scratch 内进行。
 #
 # 用法：
-#   scripts/prepare_resource_deps.sh <empty-prefix-root> [--jobs N]
+#   scripts/prepare_resource_deps.sh <empty-prefix-root> [--jobs N] [--components all|hiredis|mongo]
 #   scripts/prepare_resource_deps.sh --print-cache-key
 #   scripts/prepare_resource_deps.sh --help
 #
@@ -51,11 +51,12 @@ JOBS_DEFAULT=$(( $(nproc) / 4 ))
 usage() {
     cat <<'EOF'
 用法：
-  scripts/prepare_resource_deps.sh <empty-prefix-root> [--jobs N]
+  scripts/prepare_resource_deps.sh <empty-prefix-root> [--jobs N] [--components all|hiredis|mongo]
       从固定源码构建 hiredis/mongoc/mongocxx 到 <empty-prefix-root> 下
       （hiredis/、mongoc/、mongocxx/ 子目录），并写出 manifest 与缓存键。
       <empty-prefix-root> 必须不存在；已存在（不论是否为空、是否为悬浮符号链接）
       一律拒绝。
+      --components 缺省 all；mongo 同时生成 mongoc 和 mongocxx。
   scripts/prepare_resource_deps.sh --print-cache-key
       只打印确定性缓存键后退出（不产生任何副作用），供 actions/cache key 使用。
   scripts/prepare_resource_deps.sh --help
@@ -68,12 +69,16 @@ EOF
 
 PREFIX=""
 JOBS="$JOBS_DEFAULT"
+COMPONENTS=all
 while [ $# -gt 0 ]; do
     case "$1" in
         --print-cache-key) printf '%s\n' "$CACHE_KEY"; exit 0 ;;
         --jobs)
             [ $# -ge 2 ] || { echo "[resource-deps] FATAL: --jobs 需要参数" >&2; exit 2; }
             JOBS="$2"; shift 2 ;;
+        --components)
+            [ $# -ge 2 ] || { echo "[resource-deps] FATAL: --components 需要参数" >&2; exit 2; }
+            COMPONENTS="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         -*)
             echo "[resource-deps] FATAL: 未知选项: $1" >&2; usage >&2; exit 2 ;;
@@ -85,6 +90,12 @@ done
 case "$JOBS" in ''|*[!0-9]*) echo "[resource-deps] FATAL: --jobs 必须为正整数" >&2; exit 2 ;; esac
 [ "$JOBS" -ge 1 ] || { echo "[resource-deps] FATAL: --jobs 必须为正整数" >&2; exit 2; }
 [ -n "$PREFIX" ] || { echo "[resource-deps] FATAL: 缺少 <empty-prefix-root>" >&2; usage >&2; exit 2; }
+case "$COMPONENTS" in
+    all) SUBDIRS=(hiredis mongoc mongocxx) ;;
+    hiredis) SUBDIRS=(hiredis); CACHE_KEY="bbt-resource-deps-hiredis-${HIREDIS_COMMIT:0:8}" ;;
+    mongo) SUBDIRS=(mongoc mongocxx); CACHE_KEY="bbt-resource-deps-mongoc-${MONGOC_COMMIT:0:8}-mongocxx-${MONGOCXX_COMMIT:0:8}" ;;
+    *) echo "[resource-deps] FATAL: --components 必须是 all、hiredis 或 mongo" >&2; exit 2 ;;
+esac
 
 # fail closed：目标前缀已存在即拒绝，绝不覆盖既有（含非空）前缀。
 # 先判「调用方原始参数」：realpath -m 会把结尾的悬浮符号链接解析成它不存在的目标，
@@ -136,7 +147,10 @@ fi
 # 安装产物写入指向「最终前缀」的 RUNPATH：三份前缀不自带系统安装路径，若不写会把
 # 构建期（staging）路径烘进 .so，重命名后成为死路径。写入最终前缀后前缀在
 # install_root 处自定位；前缀若被移动，消费方回退注入 LD_LIBRARY_PATH（见 provenance 文档）。
-INSTALL_RPATH="$PREFIX/hiredis/lib;$PREFIX/mongoc/lib;$PREFIX/mongocxx/lib"
+INSTALL_RPATH=""
+for subdir in "${SUBDIRS[@]}"; do
+    INSTALL_RPATH+="${INSTALL_RPATH:+;}$PREFIX/$subdir/lib"
+done
 
 log() { printf '[resource-deps] %s\n' "$*"; }
 
@@ -185,6 +199,7 @@ log "并行度: --parallel ${JOBS}（nproc=$(nproc) / 4，最小 2）"
 log "编译缓存: $( [ -n "$USE_CCACHE" ] && echo ccache || echo 未启用 )"
 
 # --- hiredis（Redis 官方 C 客户端；decision 0003）---------------------------
+build_hiredis() {
 clone_locked "$HIREDIS_REPO" "$HIREDIS_TAG" "$HIREDIS_COMMIT" "$WORK/hiredis"
 cmake -S "$WORK/hiredis" -B "$WORK/hiredis/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -198,8 +213,10 @@ cmake --install "$WORK/hiredis/build" >/dev/null
 check_version hiredis \
     "$(find_header "$STAGING/hiredis/include" -name hiredis.h)" \
     '^#define HIREDIS_(MAJOR|MINOR|PATCH)' "$HIREDIS_VERSION"
+}
 
 # --- mongo-c-driver（decision 0004）-----------------------------------------
+build_mongo() {
 clone_locked "$MONGOC_REPO" "$MONGOC_TAG" "$MONGOC_COMMIT" "$WORK/mongoc"
 cmake -S "$WORK/mongoc" -B "$WORK/mongoc/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -235,6 +252,10 @@ cmake --install "$WORK/mongocxx/build" >/dev/null
 check_version mongocxx \
     "$(find_header "$STAGING/mongocxx/include" -path '*mongocxx/v1/config/version.hpp')" \
     '^#define MONGOCXX_VERSION_(MAJOR|MINOR|PATCH)' "$MONGOCXX_VERSION"
+}
+
+if [ "$COMPONENTS" != mongo ]; then build_hiredis; fi
+if [ "$COMPONENTS" != hiredis ]; then build_mongo; fi
 
 # ---------------------------------------------------------------------------
 # manifest：SHA/版本 + 实际库来源（安装前缀内真实 .so 的相对名、realpath、sha256）
@@ -292,48 +313,63 @@ max_symbol_version() {
 CI_CXX="$(g++ --version 2>/dev/null | head -1 || echo unknown)"
 CMAKE_VER="$(cmake --version 2>/dev/null | head -1 || echo unknown)"
 GEN_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-ABI_LIB_DIRS=("$STAGING/hiredis/lib" "$STAGING/mongoc/lib" "$STAGING/mongocxx/lib")
+ABI_LIB_DIRS=()
+for subdir in "${SUBDIRS[@]}"; do
+    [ -d "$STAGING/$subdir/lib" ] || abi_fatal "缺少组件库目录: $subdir"
+    ABI_LIB_DIRS+=("$STAGING/$subdir/lib")
+done
 GLIBC_REQUIRED="$(max_symbol_version glibc 'GLIBC_[0-9]+(\.[0-9]+)*' "${ABI_LIB_DIRS[@]}")"
-GLIBCXX_REQUIRED="$(max_symbol_version glibcxx 'GLIBCXX_[0-9]+(\.[0-9]+)*' "${ABI_LIB_DIRS[@]}")"
+GLIBCXX_REQUIRED=null
+if [ "$COMPONENTS" != hiredis ]; then
+    glibcxx=$(max_symbol_version glibcxx 'GLIBCXX_[0-9]+(\.[0-9]+)*' "${ABI_LIB_DIRS[@]}")
+    GLIBCXX_REQUIRED="\"$glibcxx\""
+fi
+
+print_component() {
+    local name=$1 role=$2 repo=$3 tag=$4 commit=$5 version=$6 targets=$7 libs
+    libs=$(json_libs "$STAGING/$name/lib")
+    printf '    {\n'
+    printf '      "name": "%s", "role": "%s",\n' "$name" "$role"
+    printf '      "upstream": "%s", "tag": "%s", "commit": "%s",\n' "$repo" "$tag" "$commit"
+    printf '      "installed_version": "%s", "install_subdir": "%s",\n' "$version" "$name"
+    printf '      "cmake_package_targets": %s,\n' "$targets"
+    printf '      "libs": %s\n' "$libs"
+    printf '    }'
+}
 
 {
     printf '{\n'
-    printf '  "schema": "bbt-resource-deps/v1",\n'
+    if [ "$COMPONENTS" = all ]; then
+        printf '  "schema": "bbt-resource-deps/v1",\n'
+    else
+        printf '  "schema": "bbt-resource-deps/partial-v1",\n'
+    fi
     printf '  "generated_by": "bbtools-infra scripts/prepare_resource_deps.sh",\n'
     printf '  "generated_at_utc": "%s",\n' "$GEN_TS"
     printf '  "cache_key": "%s",\n' "$CACHE_KEY"
     printf '  "install_root": "%s",\n' "$(json_escape "$PREFIX")"
-    printf '  "cmake_prefix_paths": ["%s", "%s", "%s"],\n' \
-        "$(json_escape "$PREFIX/hiredis")" "$(json_escape "$PREFIX/mongoc")" "$(json_escape "$PREFIX/mongocxx")"
+    printf '  "cmake_prefix_paths": ['
+    sep=""
+    for subdir in "${SUBDIRS[@]}"; do
+        printf '%s"%s"' "$sep" "$(json_escape "$PREFIX/$subdir")"
+        sep=', '
+    done
+    printf '],\n'
     printf '  "toolchain": {"compiler": "%s", "cmake": "%s"},\n' \
         "$(json_escape "$CI_CXX")" "$(json_escape "$CMAKE_VER")"
-    printf '  "abi_requirements": {"glibc": "%s", "glibcxx": "%s"},\n' \
+    printf '  "abi_requirements": {"glibc": "%s", "glibcxx": %s},\n' \
         "$GLIBC_REQUIRED" "$GLIBCXX_REQUIRED"
     printf '  "components": [\n'
-    printf '    {\n'
-    printf '      "name": "hiredis", "role": "redis-client",\n'
-    printf '      "upstream": "%s", "tag": "%s", "commit": "%s",\n' \
-        "$HIREDIS_REPO" "$HIREDIS_TAG" "$HIREDIS_COMMIT"
-    printf '      "installed_version": "%s", "install_subdir": "hiredis",\n' "$HIREDIS_VERSION"
-    printf '      "cmake_package_targets": ["hiredis::hiredis"],\n'
-    printf '      "libs": %s\n' "$(json_libs "$STAGING/hiredis/lib")"
-    printf '    },\n'
-    printf '    {\n'
-    printf '      "name": "mongoc", "role": "mongo-c-driver",\n'
-    printf '      "upstream": "%s", "tag": "%s", "commit": "%s",\n' \
-        "$MONGOC_REPO" "$MONGOC_TAG" "$MONGOC_COMMIT"
-    printf '      "installed_version": "%s", "install_subdir": "mongoc",\n' "$MONGOC_VERSION"
-    printf '      "cmake_package_targets": ["mongoc::shared", "bson::shared"],\n'
-    printf '      "libs": %s\n' "$(json_libs "$STAGING/mongoc/lib")"
-    printf '    },\n'
-    printf '    {\n'
-    printf '      "name": "mongocxx", "role": "mongo-cxx-driver",\n'
-    printf '      "upstream": "%s", "tag": "%s", "commit": "%s",\n' \
-        "$MONGOCXX_REPO" "$MONGOCXX_TAG" "$MONGOCXX_COMMIT"
-    printf '      "installed_version": "%s", "install_subdir": "mongocxx",\n' "$MONGOCXX_VERSION"
-    printf '      "cmake_package_targets": ["mongo::mongocxx_shared", "mongo::bsoncxx_shared"],\n'
-    printf '      "libs": %s\n' "$(json_libs "$STAGING/mongocxx/lib")"
-    printf '    }\n'
+    if [ "$COMPONENTS" != mongo ]; then
+        print_component hiredis redis-client "$HIREDIS_REPO" "$HIREDIS_TAG" "$HIREDIS_COMMIT" "$HIREDIS_VERSION" '["hiredis::hiredis"]'
+    fi
+    if [ "$COMPONENTS" != hiredis ]; then
+        if [ "$COMPONENTS" = all ]; then printf ',\n'; fi
+        print_component mongoc mongo-c-driver "$MONGOC_REPO" "$MONGOC_TAG" "$MONGOC_COMMIT" "$MONGOC_VERSION" '["mongoc::shared", "bson::shared"]'
+        printf ',\n'
+        print_component mongocxx mongo-cxx-driver "$MONGOCXX_REPO" "$MONGOCXX_TAG" "$MONGOCXX_COMMIT" "$MONGOCXX_VERSION" '["mongo::mongocxx_shared", "mongo::bsoncxx_shared"]'
+    fi
+    printf '\n'
     printf '  ]\n'
     printf '}\n'
 } > "$STAGING/resource-deps.manifest.json"
@@ -350,13 +386,13 @@ mv -T "$STAGING" "$PREFIX"
     echo "[resource-deps] FATAL: staging 未完成迁移: $STAGING" >&2
     exit 5
 }
-[ -f "$PREFIX/resource-deps.manifest.json" ] &&
-[ -d "$PREFIX/hiredis" ] &&
-[ -d "$PREFIX/mongoc" ] &&
-[ -d "$PREFIX/mongocxx" ] || {
+[ -f "$PREFIX/resource-deps.manifest.json" ] || {
     echo "[resource-deps] FATAL: 最终前缀完整性校验失败: $PREFIX" >&2
     exit 5
 }
+for subdir in "${SUBDIRS[@]}"; do
+    [ -d "$PREFIX/$subdir/lib" ] || abi_fatal "最终前缀缺少组件: $subdir"
+done
 rm -rf "$LOCK"
 LOCK=""
 trap - EXIT INT TERM HUP
@@ -364,8 +400,6 @@ rm -rf "$WORK"
 WORK=""
 
 log "完成。前缀："
-log "  BBT_HIREDIS_PREFIX=$PREFIX/hiredis"
-log "  BBT_MONGOC_PREFIX=$PREFIX/mongoc"
-log "  BBT_MONGOCXX_PREFIX=$PREFIX/mongocxx"
+for subdir in "${SUBDIRS[@]}"; do log "  BBT_${subdir^^}_PREFIX=$PREFIX/$subdir"; done
 log "  manifest=$PREFIX/resource-deps.manifest.json"
 log "  cache_key=$CACHE_KEY"

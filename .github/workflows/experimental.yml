@@ -1,0 +1,47 @@
+name: Experimental
+on:
+  pull_request: {branches: [main]}
+  push: {branches: [main]}
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: Experimental-${{ github.event_name == 'pull_request' && github.ref || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  protocols:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {contents: read}
+    env:
+      BUILD_DIR: ${{ github.workspace }}/build-experimental
+      COROUTINE_DIR: ${{ github.workspace }}/coroutine
+      BOOST_PREFIX: ${{ github.workspace }}/boost-prefix
+      JOBS: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {path: infra, persist-credentials: false}
+      - name: "读取 coroutine pin"
+        id: pin
+        run: bash infra/scripts/ci/verify_coroutine_pin.sh infra/cmake/coroutine.sha
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: yqm-307/bbtools-coroutine
+          ref: ${{ steps.pin.outputs.coroutine_pin_sha }}
+          path: coroutine
+          persist-credentials: false
+      - name: "构建锁定 Boost.Context"
+        run: bash infra/scripts/ci/prepare_boost.sh "$BOOST_PREFIX" --jobs "$JOBS"
+      - name: "构建及实跑 MCP / Consul 契约"
+        run: bash infra/scripts/ci/experimental_gate.sh
+      - name: "上传 Experimental 测试报告"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: experimental-test-results
+          path: |
+            ${{ env.BUILD_DIR }}/junit-full.xml
+            ${{ env.BUILD_DIR }}/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 7

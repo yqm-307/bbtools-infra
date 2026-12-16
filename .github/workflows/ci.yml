@@ -57,6 +57,7 @@ jobs:
     outputs:
       classification: ${{ steps.diff.outputs.classification }}
       focused: ${{ steps.diff.outputs.focused }}
+      stable_impact: ${{ steps.diff.outputs.stable_impact }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {fetch-depth: 0, persist-credentials: false}
@@ -88,7 +89,7 @@ jobs:
         with: {fetch-depth: 1, persist-credentials: false, submodules: recursive}
       - run: python3 -I third-party/bbtools-pub/tools/check-docs/check-bbtools-docs.py --root .
   # api-contract：与 build-and-gates 完全并行（约 1-2 分钟）；恒跑并纳入 result required。
-  # 验证版本同源、Doxygen 1.15.0 零告警（DOCS_WERROR=1）、HTML Experimental 警示与双基线 API 守门：
+  # 验证版本同源、Stable Doxygen 1.15.0 零告警与双基线 API 守门；完整文档由 Docs 独立检查：
   #   1) 候选导出 vs 候选 docs/api-surface.json（防忘记刷新）；
   #   2) 候选导出 vs 可信 base（PR 取 origin/<base_ref>，push 取 before）的 docs/api-surface.json
   #      （防 PR 删除 Stable 符号并顺手改基线绕过破坏性拦截）。
@@ -115,9 +116,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/doxygen"
           tar -xzf "$RUNNER_TEMP/doxygen.tar.gz" -C "$RUNNER_TEMP/doxygen" --strip-components=1
           echo "$RUNNER_TEMP/doxygen/bin" >> "$GITHUB_PATH"
-      - name: "Doxygen 零告警导出、HTML 产物核验与双基线公开 API 守门"
+      - name: "Stable Doxygen 零告警导出、HTML 产物核验与双基线公开 API 守门"
         env:
           DOCS_OUT: ${{ github.workspace }}/build-docs
+          DOCS_SCOPE: stable
           DOCS_WERROR: "1"
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
@@ -131,7 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/docs/build_docs.sh
-          # 产物级核验：HTML 不输出 *_source.html 原文、零 detail:: 泄漏，且 Experimental 页面包含不稳定警示
+          # 产物级核验：Stable HTML 不输出 *_source.html 原文或 detail:: 符号。
           if find "$DOCS_OUT/html" -name '*_source.html' | grep -q .; then
             echo "FAIL: HTML 产物不应包含 *_source.html 内部源码页" >&2
             exit 1
@@ -140,10 +142,6 @@ jobs:
             echo "FAIL: HTML 公开文档泄漏内部 detail 命名空间符号" >&2
             exit 1
           fi
-          for page in classbbt_1_1infra_1_1mcp_1_1McpServer.html classbbt_1_1infra_1_1consul_1_1Client.html; do
-            grep -q "Experimental" "$DOCS_OUT/html/$page" \
-              || { echo "FAIL: HTML 页面 $page 缺少 Experimental 警示" >&2; exit 1; }
-          done
           # 断言 1：候选提交的 docs/api-surface.json 与候选代码实际导出一致
           python3 -I scripts/ci/api_surface.py --check \
             --xml-dir "$DOCS_OUT/xml" \
@@ -206,6 +204,9 @@ jobs:
     env:
       REPO_DIR: ${{ github.workspace }}/infra
       WORKSPACE: ${{ github.workspace }}
+      STABLE_IMPACT: ${{ needs.changes.outputs.stable_impact }}
+      # 首先启用已实测的单模块闭包；混合、未知和手动深度入口保留原门禁。
+      FAST_MODULE: ${{ github.event_name != 'workflow_dispatch' && !fromJSON(needs.changes.outputs.stable_impact).experimental && contains(fromJSON('["config","net","http","rpc","redis","mongo"]'), join(fromJSON(needs.changes.outputs.stable_impact).direct, ',')) && join(fromJSON(needs.changes.outputs.stable_impact).direct, ',') || '' }}
       # 缓存目录放在 runner.temp（工作区之外），避免被打包/门禁步骤扫到。
       # job 级 env 不允许 runner context：两个路径由下面的初始化步骤写进
       # $GITHUB_ENV，缓存步骤的 path 用步骤级 runner.temp。
@@ -297,7 +298,17 @@ jobs:
         env:
           COROUTINE_PIN_SHA: ${{ steps.pin.outputs.coroutine_pin_sha }}
         run: |
+          scope=all
+          components=all
+          case "$FAST_MODULE" in
+            config|http) scope=boost ;;
+            net) components=hiredis ;;
+            rpc) scope=boost-protobuf ;;
+            redis) scope=boost-resources; components=hiredis ;;
+            mongo) scope=boost-resources; components=mongo ;;
+          esac
           bash infra/scripts/ci/prepare_deps.sh \
+            --dependency-scope "$scope" --resource-components "$components" \
             --repo-dir "$GITHUB_WORKSPACE/infra" \
             --coroutine-dir "$COROUTINE_DIR" --core-dir "$CORE_DIR" \
             --boost-prefix "$BOOST_PREFIX" --deps-prefix "$DEPS_PREFIX" \
@@ -358,14 +369,31 @@ jobs:
           command -v redis-cli >/dev/null
           redis-server --version
           redis-cli --version
+      - name: "Fast 模块闭包及根契约实跑"
+        if: ${{ env.FAST_MODULE != '' }}
+        timeout-minutes: 10
+        env:
+          USE_CCACHE: ${{ steps.cache-meta.outputs.enabled }}
+        run: |
+          args=()
+          if [ "$USE_CCACHE" = true ]; then args+=(--ccache); fi
+          case "$FAST_MODULE" in
+            net) args+=(--deps-prefix "$DEPS_PREFIX" --protobuf-prefix "$PROTOBUF_PREFIX") ;;
+            rpc) args+=(--protobuf-prefix "$PROTOBUF_PREFIX") ;;
+            redis|mongo) args+=(--deps-prefix "$DEPS_PREFIX") ;;
+          esac
+          python3 -B infra/scripts/ci/fast_gate.py --impact "$STABLE_IMPACT" \
+            --build-dir "$BUILD_DIR" --coroutine-dir "$COROUTINE_DIR" \
+            --boost-prefix "$BOOST_PREFIX" "${args[@]}"
       - name: "Release 构建 + smoke profile 选集实跑（注册集=实跑集零跳过）"
+        if: ${{ env.FAST_MODULE == '' }}
         timeout-minutes: 25
         env:
           LAUNCHER: ${{ steps.cache-meta.outputs.enabled == 'true' && '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache' || '' }}
           RELEASE_GATE_MODE: ${{ (env.TEST_DEPTH == 'extended' || env.TEST_DEPTH == 'full') && 'full' || 'smoke' }}
         run: bash infra/scripts/ci/release_gate.sh
       - name: "必要 focused 实跑（映射命中时；同一构建树）"
-        if: ${{ needs.changes.outputs.focused != '' }}
+        if: ${{ env.FAST_MODULE == '' && needs.changes.outputs.focused != '' }}
         timeout-minutes: 10
         env:
           # 子 consumer 由 CTest 另行 configure，不继承父 cache；与 network_gate.sh 同口径传 Boost 前缀。
@@ -383,6 +411,7 @@ jobs:
           path: |
             ${{ github.workspace }}/build/junit-smoke.xml
             ${{ github.workspace }}/build/junit-focused.xml
+            ${{ github.workspace }}/build/junit-fast.xml
             ${{ github.workspace }}/build/Testing/Temporary/LastTest.log
           if-no-files-found: warn
           retention-days: 7

@@ -24,6 +24,12 @@ import changed_files  # noqa: E402
 import result as result_mod  # noqa: E402
 
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+ALL_STABLE = ["config", "http", "mongo", "net", "redis", "rpc"]
+NET_SMOKE = [
+    "http.net.get_post_reuse", "http_net.tls_roundtrip",
+    "rpc.net.v2s_roundtrip", "rpc_net.tls_roundtrip",
+    "redis.net.fragmented_reply", "redis.net.tls_roundtrip",
+]
 
 
 class ClassifyPathTests(unittest.TestCase):
@@ -122,24 +128,43 @@ class ClassifyChangesTests(unittest.TestCase):
 class ChangedFilesRoutingTests(unittest.TestCase):
     """真实 git diff → GITHUB_OUTPUT 的路由（沿用既有口径，新增 classification 输出）。"""
 
+    PERFORMANCE_DOC = "docs/performance.md"
+    PERFORMANCE_BASE = (
+        "# 性能基线与历史\n\n"
+        "## 生效基线\n\n"
+        "<!-- bbt-performance-baseline: disabled -->\n\n"
+        "## 比较口径\n\n"
+        "- 使用配对样本。\n\n"
+        "## 已审核记录\n\n"
+        "| 候选与基线 SHA | 模块、场景及口径 | 已证实变化 | 结论或基线变更理由 | 运行证据 |\n"
+        "|---|---|---|---|---|\n"
+    )
+    FIRST_ROW = "| candidate-a / baseline | net TCP | +1% | 已审核 | run-a |\n"
+    NEXT_ROW = "| candidate-b / baseline | net TCP | +2% | 已审核 | run-b |\n"
+
     def _git(self, repo, *args):
         return subprocess.run(["git", "-C", repo, *args], env=ENV,
                               capture_output=True, text=True, check=False)
 
+    def _git_checked(self, repo, *args):
+        proc = self._git(repo, *args)
+        self.assertEqual(proc.returncode, 0, f"git {args}: {proc.stderr}")
+        return proc.stdout.strip()
+
     def _init_repo(self, repo):
-        self._git(repo, "init", "-q", "-b", "main")
-        self._git(repo, "config", "user.email", "ci@test")
-        self._git(repo, "config", "user.name", "ci")
-        self._git(repo, "config", "commit.gpgsign", "false")
+        self._git_checked(repo, "init", "-q", "-b", "main")
+        self._git_checked(repo, "config", "user.email", "ci@test")
+        self._git_checked(repo, "config", "user.name", "ci")
+        self._git_checked(repo, "config", "commit.gpgsign", "false")
 
     def _commit(self, repo, relpath, content, message):
         full = os.path.join(repo, relpath)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w", encoding="utf-8") as handle:
             handle.write(content)
-        self._git(repo, "add", relpath)
-        self._git(repo, "commit", "-q", "-m", message)
-        return self._git(repo, "rev-parse", "HEAD").stdout.strip()
+        self._git_checked(repo, "add", relpath)
+        self._git_checked(repo, "commit", "-q", "-m", message)
+        return self._git_checked(repo, "rev-parse", "HEAD")
 
     def _run(self, repo, env_extra):
         out_path = os.path.join(repo, ".ci-output")
@@ -151,6 +176,133 @@ class ChangedFilesRoutingTests(unittest.TestCase):
             values = dict(line.split("=", 1)
                           for line in handle.read().splitlines() if "=" in line)
         return proc, values
+
+    def _assert_performance_route(self, repo, env, classification, scope, *, extra_paths=()):
+        proc, values = self._run(repo, env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(values["classifier_status"], "ok")
+        self.assertCountEqual(json.loads(values["changed_files_json"]),
+                              [self.PERFORMANCE_DOC, *extra_paths])
+        self.assertEqual(values["classification"], classification)
+        impact = json.loads(values["stable_impact"])
+        self.assertCountEqual(impact["direct"], scope)
+        self.assertCountEqual(impact["build"], scope)
+        self.assertIs(impact["conservative"], scope == ALL_STABLE)
+        if scope != ALL_STABLE:
+            self.assertEqual(impact["dependencies"], ["boost"] if scope else [])
+
+    def test_push_performance_history_append_is_docs_only(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self._init_repo(repo)
+            before = self._commit(repo, self.PERFORMANCE_DOC, self.PERFORMANCE_BASE, "base")
+            head = self._commit(repo, self.PERFORMANCE_DOC,
+                                self.PERFORMANCE_BASE + self.FIRST_ROW + self.NEXT_ROW, "append rows")
+            self._assert_performance_route(
+                repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head}, "docs-only", [])
+
+    def test_push_performance_append_with_config_change_keeps_config_scope(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self._init_repo(repo)
+            old = self.PERFORMANCE_BASE + self.FIRST_ROW
+            before = self._commit(repo, self.PERFORMANCE_DOC, old, "base with history")
+            self._commit(repo, self.PERFORMANCE_DOC, old + self.NEXT_ROW, "append a row")
+            config_path = "bbt/infra/config/Watch.cc"
+            head = self._commit(repo, config_path, "int watch = 1;\n", "config")
+            # The append is in the push range, not in the final commit's diff.
+            self._assert_performance_route(
+                repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head},
+                "code", ["config"], extra_paths=[config_path])
+
+    def test_push_performance_append_with_ignored_gitlink_change_is_full_code(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self._init_repo(repo)
+            gitlink = "third-party/synthetic-dependency"
+            old_oid = self._commit(
+                repo, ".gitmodules",
+                f'[submodule "fixture"]\n\tpath = {gitlink}\n\turl = ./synthetic-dependency\n',
+                "declare submodule")
+            new_oid = self._commit(repo, self.PERFORMANCE_DOC, self.PERFORMANCE_BASE, "base document")
+            self._git_checked(repo, "config", "--local", "submodule.fixture.ignore", "all")
+            self._git_checked(repo, "update-index", "--add", "--cacheinfo", f"160000,{old_oid},{gitlink}")
+            self._git_checked(repo, "commit", "-qm", "pin old gitlink")
+            before = self._git_checked(repo, "rev-parse", "HEAD")
+            self._git_checked(repo, "update-index", "--cacheinfo", f"160000,{new_oid},{gitlink}")
+            head = self._commit(repo, self.PERFORMANCE_DOC,
+                                self.PERFORMANCE_BASE + self.FIRST_ROW, "append row and update gitlink")
+
+            # Without an explicit override, the local config hides the committed gitlink change.
+            self.assertEqual(self._git_checked(repo, "diff", "--name-only", before, head),
+                             self.PERFORMANCE_DOC)
+            self._assert_performance_route(
+                repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head},
+                "code", ALL_STABLE, extra_paths=[gitlink])
+
+    def test_push_performance_edits_do_not_get_append_exception(self):
+        old = self.PERFORMANCE_BASE + self.FIRST_ROW
+        for case, new in (
+            ("change active marker and append", old.replace("disabled", f"{'a' * 40} v1") + self.NEXT_ROW),
+            ("edit comparison rules", old.replace("使用配对样本", "使用独立样本")),
+            ("edit old row", old.replace("+1%", "+9%")),
+            ("delete old row", self.PERFORMANCE_BASE),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as repo:
+                self._init_repo(repo)
+                before = self._commit(repo, self.PERFORMANCE_DOC, old, "base")
+                head = self._commit(repo, self.PERFORMANCE_DOC, new, case)
+                self._assert_performance_route(
+                    repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head}, "code", ALL_STABLE)
+
+    def test_push_performance_append_requires_valid_rows_in_final_unique_history(self):
+        base = self.PERFORMANCE_BASE
+        for case, old, suffix in (
+            ("four cells", base, "| a | net TCP | +1% | run-a |\n"),
+            ("heading after Unicode line separator", base,
+             self.NEXT_ROW.replace("已审核", "已审核\u2028## 生效基线")),
+            ("history not final", base + "\n## 其他\n" + self.FIRST_ROW, self.NEXT_ROW),
+            ("duplicate history", base.replace("## 比较口径", "## 已审核记录"), self.NEXT_ROW),
+            ("oversized blob", base, f"| {'a' * changed_files.MAX_JSON_BYTES} | b | c | d | e |\n"),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as repo:
+                self._init_repo(repo)
+                before = self._commit(repo, self.PERFORMANCE_DOC, old, "base")
+                head = self._commit(repo, self.PERFORMANCE_DOC, old + suffix, case)
+                self._assert_performance_route(
+                    repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head}, "code", ALL_STABLE)
+
+    def test_push_performance_file_lifecycle_changes_are_code(self):
+        for case in ("first addition", "deletion", "append and executable mode"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as repo:
+                self._init_repo(repo)
+                content = self.PERFORMANCE_BASE + self.FIRST_ROW
+                if case == "first addition":
+                    before = self._commit(repo, "README.md", "# Base\n", "base without performance doc")
+                    head = self._commit(repo, self.PERFORMANCE_DOC, content, case)
+                else:
+                    before = self._commit(repo, self.PERFORMANCE_DOC, content, "base")
+                    if case == "deletion":
+                        self._git_checked(repo, "rm", "--", self.PERFORMANCE_DOC)
+                    else:
+                        self._commit(repo, self.PERFORMANCE_DOC, content + self.NEXT_ROW, "append a row")
+                        self._git_checked(repo, "update-index", "--chmod=+x", "--", self.PERFORMANCE_DOC)
+                    self._git_checked(repo, "commit", "-qm", case)
+                    head = self._git_checked(repo, "rev-parse", "HEAD")
+                self._assert_performance_route(
+                    repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head}, "code", ALL_STABLE)
+
+    def test_pr_performance_append_compares_against_merge_base(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self._init_repo(repo)
+            base = self.PERFORMANCE_BASE
+            fork = self._commit(repo, self.PERFORMANCE_DOC, base, "fork point")
+            # The base tip adds a different row; only the merge base is a byte prefix of the PR blob.
+            self._commit(repo, self.PERFORMANCE_DOC, base + self.FIRST_ROW, "main history")
+            # A two-dot path diff would also include this base-only code change.
+            main = self._commit(repo, "bbt/infra/config/Watch.cc", "int watch = 1;\n", "main code")
+            self._git_checked(repo, "update-ref", "refs/remotes/origin/main", main)
+            self._git_checked(repo, "checkout", "-qb", "feat", fork)
+            head = self._commit(repo, self.PERFORMANCE_DOC, base + self.NEXT_ROW, "PR history")
+            self._assert_performance_route(
+                repo, {"EVENT_NAME": "pull_request", "BASE_REF": "main", "SHA": head}, "docs-only", [])
 
     def test_push_code_change_classified_code(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -176,6 +328,28 @@ class ChangedFilesRoutingTests(unittest.TestCase):
                        "REF_NAME": "main"})
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(values["classification"], "docs-only")
+            impact = json.loads(values["stable_impact"])
+            self.assertEqual(impact["build"], [])
+            self.assertIs(impact["conservative"], False)
+
+    @unittest.skipUnless(os.name == "posix", "requires arbitrary Git path bytes")
+    def test_push_undecodable_path_is_not_dropped_from_docs_change(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self._init_repo(repo)
+            before = self._commit(repo, "x.cc", "x", "base")
+            self._commit(repo, "README.md", "docs", "docs")
+            invalid_path = b"docs/invalid-\xff.md"
+            head = self._commit(repo, os.fsdecode(invalid_path), "invalid path", "non-UTF-8 path")
+            diff = subprocess.run(["git", "-C", repo, "diff", "--name-only", "-z", before, head],
+                                  env=ENV, capture_output=True, check=True)
+            self.assertCountEqual(diff.stdout.split(b"\0"), [b"README.md", invalid_path, b""])
+            proc, values = self._run(repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(values["classifier_status"], "unknown")
+            self.assertEqual(values["classification"], "unknown")
+            impact = json.loads(values["stable_impact"])
+            self.assertIs(impact["conservative"], True)
+            self.assertCountEqual(impact["build"], ALL_STABLE)
 
     def test_pr_cmake_change_is_code(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -195,23 +369,125 @@ class ChangedFilesRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as repo:
             self._init_repo(repo)
             first = self._commit(repo, "bbt/infra/x.cc", "x", "one")
-            proc, values = self._run(
-                repo, {"EVENT_NAME": "push", "BEFORE": "f" * 40, "SHA": first})
+            for before, head in (("f" * 40, first), (first, "malformed-sha")):
+                with self.subTest(before=before, head=head):
+                    proc, values = self._run(
+                        repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head})
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(values["changed_files_json"], "[]")
+                    self.assertEqual(values["classifier_status"], "unknown")
+                    self.assertEqual(values["classification"], "unknown")
+                    impact = json.loads(values["stable_impact"])
+                    self.assertIs(impact["conservative"], True)
+                    self.assertCountEqual(impact["direct"], ALL_STABLE)
+
+    def test_rename_and_deletion_preserve_affected_paths(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self._init_repo(repo)
+            source = "bbt/infra/config/Watch.cc"
+            dest = "bbt/infra/consul/Watch.cc"
+            deleted = "proto/legacy.proto"
+            self._commit(repo, source, "watch\n", "config")
+            before = self._commit(repo, deleted, "rpc\n", "rpc")
+            os.makedirs(os.path.join(repo, os.path.dirname(dest)))
+            for args in (("config", "diff.renames", "true"), ("mv", source, dest), ("rm", deleted),
+                         ("commit", "-qm", "move config to experimental and drop proto")):
+                proc = self._git(repo, *args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            head = self._git(repo, "rev-parse", "HEAD").stdout.strip()
+            proc, values = self._run(repo, {"EVENT_NAME": "push", "BEFORE": before, "SHA": head})
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(values["changed_files_json"], "[]")
-            self.assertEqual(values["classifier_status"], "unknown")
-            self.assertEqual(values["classification"], "unknown")
+            self.assertEqual(values["classifier_status"], "ok")
+            self.assertCountEqual(json.loads(values["changed_files_json"]), [source, dest, deleted])
+            impact = json.loads(values["stable_impact"])
+            self.assertCountEqual(impact["direct"], ["config", "rpc"])
+            self.assertIs(impact["experimental"], True)
+            self.assertIs(impact["conservative"], False)
+
+
+class StableImpactTests(unittest.TestCase):
+    def assert_impact(self, paths, *, status="ok", direct=(), build=(), deps=(), smoke=(),
+                      conservative=False, experimental=False):
+        impact = changed_files.plan_stable_impact(paths, status)
+        self.assertCountEqual(impact["direct"], direct)
+        self.assertCountEqual(impact["build"], build)
+        self.assertCountEqual(impact["dependencies"], deps)
+        self.assertCountEqual(impact["downstream_smoke"], smoke)
+        self.assertIs(impact["conservative"], conservative)
+        self.assertIs(impact["experimental"], experimental)
+
+    def test_config_needs_only_boost(self):
+        self.assert_impact(["bbt/infra/config/Watch.cc"], direct=["config"], build=["config"],
+                           deps=["boost"])
+
+    def test_net_selects_exact_consumer_smokes_and_dependencies(self):
+        self.assert_impact(["bbt/infra/net/Connection.cc"], direct=["net"],
+                           build=["net", "http", "rpc", "redis"],
+                           deps=["boost", "protobuf", "hiredis"], smoke=NET_SMOKE)
+
+    def test_http_and_rpc_require_net_without_selecting_its_consumers(self):
+        for module, path, deps in (
+            ("http", "bbt/infra/http/Client.cc", ["boost"]),
+            ("rpc", "tests/rpc_net/Test_rpc_net.cc", ["boost", "protobuf"]),
+        ):
+            with self.subTest(module=module):
+                self.assert_impact([path], direct=[module], build=[module, "net"], deps=deps)
+
+    def test_overlapping_changes_deduplicate_and_direct_wins(self):
+        self.assert_impact(
+            ["bbt/infra/net/Engine.cc", "bbt/infra/net/Connection.cc", "bbt/infra/http/Client.cc",
+             "bbt/infra/config/Watch.cc"],
+            direct=["config", "http", "net"], build=["config", "http", "net", "redis", "rpc"],
+            deps=["boost", "protobuf", "hiredis"],
+            smoke=["rpc.net.v2s_roundtrip", "rpc_net.tls_roundtrip",
+                   "redis.net.fragmented_reply", "redis.net.tls_roundtrip"],
+        )
+
+    def test_docs_and_experimental_have_no_stable_scope(self):
+        self.assert_impact(["docs/guides/ci.md", "README.md"])
+        self.assert_impact(["bbt/infra/mcp/Server.cc", "tests/consul/Test_consul.cc"],
+                           experimental=True)
+
+    def test_shared_protected_or_unknown_input_routes_all_stable(self):
+        for status, paths in (
+            ("ok", ["CMakeLists.txt"]),
+            ("ok", ["bbt/infra/rpc/codec/PositionalCodec.cc"]),
+            ("ok", ["bbt/infra/unmapped.cc"]),
+            ("ok", ["docs/performance.md"]),
+            ("ok", ["examples/http_net/main.cc"]),
+            ("ok", ["examples/co_net_service/main.cc"]),
+            ("ok", ["examples/ico_connection/main.cc"]),
+            ("ok", ["examples/rpc_net/session_main.cc"]),
+            ("ok", ["examples/redis_net/main.cc"]),
+            ("ok", []),
+            ("unknown", ["docs/guides/ci.md"]),
+            ("over-budget", ["bbt/infra/config/Watch.cc"]),
+        ):
+            with self.subTest(status=status, paths=paths):
+                self.assert_impact(paths, status=status, direct=ALL_STABLE, build=ALL_STABLE,
+                                   deps=["boost", "protobuf", "hiredis", "mongo"], conservative=True)
+        self.assertEqual(changed_files.classify_changes(["docs/performance.md"]), "code")
 
 
 class FocusedRegexTests(unittest.TestCase):
     """FOCUS_MAP：变更路径前缀 → ctest 测试名正则。"""
 
     def test_module_paths_map_to_test_prefixes(self):
-        cases = {'bbt/infra/config/Watch.cc': '^config\\.', 'bbt/infra/mongo/detail/MongoSupport.hpp': '^mongo\\.', 'bbt/infra/mongo/MongoClient.hpp': '^mongo\\.', 'bbt/infra/net/Engine.cc': '^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.net\\.', 'bbt/infra/http/Client.cc': '^http\\.net\\.|^rpc\\.net\\.|^mcp\\.http', 'bbt/infra/redis/CoRedisCli.cc': '^redis\\.net\\.', 'bbt/infra/debug/InfraDebug.hpp': '^mongo\\.', 'tests/Test_config_watch.cc': '^config\\.', 'tests/Test_mongo_unit.cc': '^mongo\\.', 'tests/Test_rpc_payload.cc': '^rpc\\.payload', 'tests/http_net/Test_x.cc': '^http\\.net\\.', 'tests/redis_net/Test_x.cc': '^redis\\.net\\.', 'tests/rpc_net/Test_x.cc': '^rpc\\.net\\.', 'cmake/RpcNet.cmake': '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.', 'CMakeLists.txt': '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.'}
+        cases = {'bbt/infra/config/Watch.cc': '^config\\.', 'bbt/infra/mongo/detail/MongoSupport.hpp': '^mongo\\.', 'bbt/infra/mongo/MongoClient.hpp': '^mongo\\.', 'bbt/infra/net/Engine.cc': '^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.net\\.', 'bbt/infra/http/Client.cc': '^http\\.net\\.|^rpc\\.net\\.', 'bbt/infra/redis/CoRedisCli.cc': '^redis\\.net\\.', 'bbt/infra/debug/InfraDebug.hpp': '^mongo\\.', 'tests/Test_config_watch.cc': '^config\\.', 'tests/Test_mongo_unit.cc': '^mongo\\.', 'tests/Test_rpc_payload.cc': '^rpc\\.payload', 'tests/http_net/Test_x.cc': '^http\\.net\\.', 'tests/redis_net/Test_x.cc': '^redis\\.net\\.', 'tests/rpc_net/Test_x.cc': '^rpc\\.net\\.', 'cmake/RpcNet.cmake': '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.', 'CMakeLists.txt': '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.'}
         for path, expected in cases.items():
             with self.subTest(path=path):
                 self.assertEqual(
                     changed_files.focused_regex([path], "ok"), expected)
+
+    def test_experimental_paths_do_not_select_or_suppress_stable_focus(self):
+        experimental = ["bbt/infra/mcp/Server.cc", "tests/mcp/Test_mcp_server.cc",
+                        "bbt/infra/consul/Client.cc", "tests/consul/Test_infra_consul.cc"]
+        for paths, expected in (
+            (experimental, ""),
+            (experimental + ["bbt/infra/http/Client.cc"], r"^http\.net\.|^rpc\.net\."),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(changed_files.focused_regex(paths, "ok"), expected)
 
     def test_unmatched_and_non_ok_status_yield_empty(self):
         self.assertEqual(changed_files.focused_regex(["docs/a.md"], "ok"), "")

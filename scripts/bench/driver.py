@@ -46,15 +46,20 @@ import time
 
 READY_PREFIX = "PORT="
 READY_TIMEOUT_S = 15.0
+FRAME_HEADER_BYTES = 33  # perf_common.hpp wire layout
+
+
+class _RunCancelled(Exception):
+    pass
 
 
 class _StdoutLines:
     """单进程 stdout 的持久按行读取器（一次启动，直到 EOF；None 哨兵）。"""
 
-    def __init__(self, proc):
+    def __init__(self, proc, check_cancelled=lambda: None):
         self.proc = proc
         self.q = queue.Queue()
-        self.eof = False
+        self.check_cancelled = check_cancelled
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
@@ -62,14 +67,17 @@ class _StdoutLines:
             for raw in iter(self.proc.stdout.readline, b""):
                 self.q.put(raw.decode("utf-8", "replace").rstrip("\r\n"))
         finally:
-            self.eof = True
             self.q.put(None)
 
     def next_line(self, timeout_s):
-        try:
-            return self.q.get(timeout=max(0.0, timeout_s))
-        except queue.Empty:
-            return ""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            self.check_cancelled()
+            try:
+                return self.q.get(timeout=min(0.1, max(0.0, deadline - time.monotonic())))
+            except queue.Empty:
+                if time.monotonic() >= deadline:
+                    return ""
 
     def await_ready(self, timeout_s):
         """等 PORT= 行；返回 (port, early_lines)。超时/EOF → (0, early)。"""
@@ -113,7 +121,10 @@ class _StdoutLines:
         deadline = time.monotonic() + timeout_s
         last = None
         while time.monotonic() < deadline:
-            line = self.next_line(0.05)
+            try:
+                line = self.next_line(min(0.05, deadline - time.monotonic()))
+            except _RunCancelled:
+                break  # Hand off any evidence read before cancellation.
             if line is None:
                 break  # EOF sentinel follows every stdout line in FIFO order.
             if line == "":
@@ -127,38 +138,40 @@ class _StdoutLines:
 
 
 def _start_process(cmd, stderr_path):
-    fh = open(stderr_path, "wb")
-    return subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=fh, bufsize=0, preexec_fn=os.setsid)
+    with open(stderr_path, "wb") as stderr:
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=stderr, bufsize=0, start_new_session=True)
 
 
-def _kill_pgroup(proc, sig):
+def _signal_group(proc, sig):
     try:
-        os.killpg(os.getpgid(proc.pid), sig)
+        os.killpg(proc.pid, sig)  # start_new_session makes PID the process group ID.
         return True
-    except (ProcessLookupError, PermissionError):
-        try:
-            proc.send_signal(sig)
-        except ProcessLookupError:
-            pass
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        return True  # The group exists, even if a signal was refused.
 
 
 def _teardown(proc, grace_s):
-    """SIGTERM → grace → SIGKILL（进程组级），回收退出码；幂等。"""
-    if proc.poll() is not None:
-        return proc.returncode
-    _kill_pgroup(proc, signal.SIGTERM)
-    try:
-        return proc.wait(timeout=grace_s)
-    except subprocess.TimeoutExpired:
-        pass
-    _kill_pgroup(proc, signal.SIGKILL)
-    try:
-        return proc.wait(timeout=grace_s)
-    except subprocess.TimeoutExpired:
-        return -9
+    """Reap the leader and wait for the group, even if the leader exits first."""
+    def group_gone():
+        proc.poll()
+        return not _signal_group(proc, 0) and proc.returncode is not None
+
+    if group_gone():
+        return proc.returncode, True
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        _signal_group(proc, sig)
+        deadline = time.monotonic() + grace_s
+        while not group_gone():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+        else:
+            return proc.returncode, True
+    return proc.returncode, False
 
 
 def _stdin_cmd(proc, text):
@@ -204,12 +217,61 @@ def _schema_ok(obj, keys):
     return isinstance(obj, dict) and all(k in obj for k in keys)
 
 
+def _open_loop_error(sample, rate, duration_ms):
+    fields = ("rate", "scheduled", "missed", "sent", "send_failed", "late", "completed",
+              "latency_samples", "latency_histogram_overflow", "max_dispatch_lag_ns",
+              "timeouts", "send_timeouts", "recv_timeouts", "recv_eof", "recv_io_errors", "seq_bad")
+    if any(type(sample.get(key)) is not int or sample[key] < 0 for key in fields):
+        return "invalid open-loop counters"
+    counts = sample.get("latency_histogram_counts")
+    if (sample.get("latency_histogram_layout") != "binary-6-ns-v1"
+            or sample.get("latency_histogram_max_ns") != (1 << 33) - 1
+            or not isinstance(counts, list) or len(counts) != 1792
+            or any(type(count) is not int or count < 0 for count in counts)):
+        return "invalid open-loop histogram"
+    if (sample.get("mode") != "open-loop" or sample["rate"] != rate
+            or sample["scheduled"] != (rate * duration_ms + 999) // 1000
+            or sample["scheduled"] != sample["missed"] + sample["sent"] + sample["send_failed"]
+            or sample["late"] > sample["sent"] + sample["send_failed"]
+            or not (sum(counts) + sample["latency_histogram_overflow"]
+                    == sample["latency_samples"] == sample["completed"] <= sample["sent"])):
+        return "open-loop plan, completions or samples do not reconcile"
+    recv_failures = sum(sample[key] for key in ("recv_timeouts", "recv_eof", "recv_io_errors", "seq_bad"))
+    if (sample["timeouts"] != sample["send_timeouts"] + sample["recv_timeouts"]
+            or sample["send_timeouts"] > sample["send_failed"]
+            or sample["sent"] != sample["completed"] + recv_failures):
+        return "open-loop failure outcomes do not reconcile"
+    if sample["missed"] or sample["send_failed"] or sample["sent"] != sample["completed"]:
+        return "open-loop scheduled work did not complete"
+    if sample["latency_histogram_overflow"]:
+        return "open-loop histogram overflow"
+    p99 = sample.get("latency_p99_ns", False)
+    if sample["latency_samples"] < 10000:
+        if p99 is not None:
+            return "open-loop p99 reported with insufficient samples"
+    else:
+        rank = (sample["latency_samples"] * 99 + 99) // 100
+        for index, count in enumerate(counts):
+            rank -= count
+            if rank <= 0:
+                if index < 128:
+                    expected = index
+                else:
+                    band, offset = divmod(index - 128, 64)
+                    expected = ((65 + offset) << (band + 1)) - 1
+                if type(p99) not in (int, float) or p99 != expected:
+                    return "open-loop p99 does not match histogram"
+                break
+    return None
+
+
 def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
             duration_ms, warmup_ms, runtime_workers, subs, timeout_ms,
-            log_dir, meta):
+            log_dir, meta, rate=None, *, cancelled_by=lambda: None):
     """单次配对运行；返回聚合 dict。任何阶段异常都先 teardown 再如实上报。"""
     os.makedirs(log_dir, exist_ok=True)
-    result = {
+    process_groups_clean: dict[str, bool] = {}
+    result: dict = {
         "mode": mode, "workload": workload, "clients": clients,
         "payload_bytes": payload_bytes, "duration_ms": duration_ms,
         "warmup_ms": warmup_ms, "runtime_workers": runtime_workers,
@@ -217,22 +279,36 @@ def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
         "port": 0, "server": None, "loadgen": None,
         "warmup_loadgen": None,
         "server_rc": None, "loadgen_rc": None, "warmup_rc": None,
+        "process_groups_clean": process_groups_clean,
         "ok": False, "error": None,
     }
     server = None
     loadgen = None
     warm = None
+    rate_args = [] if rate is None else [f"--rate={rate}"]
+
+    def check_cancelled():
+        signum = cancelled_by()
+        if signum is not None:
+            raise _RunCancelled(signum)
+
+    def finish(role, child, grace_s):
+        rc, clean = _teardown(child, grace_s)
+        result[f"{role}_rc"] = rc
+        process_groups_clean[role] = clean
+        return clean
+
     try:
+        check_cancelled()
         server = _start_process(
             [server_bin, f"--mode={mode}",
              f"--runtime-workers={runtime_workers}", f"--subs={subs}"],
             os.path.join(log_dir, "server.stderr"))
-        server_lines = _StdoutLines(server)
+        server_lines = _StdoutLines(server, check_cancelled)
         port, early = server_lines.await_ready(READY_TIMEOUT_S)
         if port == 0:
             result["error"] = "server 未在 %ss 内输出 PORT=（early=%s）" % (
                 READY_TIMEOUT_S, early[:5])
-            result["server_rc"] = _teardown(server, 3.0)
             return result
         result["port"] = port
 
@@ -240,29 +316,34 @@ def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
         # warmup_ms），等其退出且 server 报告连接全释放，再取 stat 起点快照。
         warmup_json = None
         if warmup_ms > 0:
+            check_cancelled()
             warm = _start_process(
                 [loadgen_bin, f"--mode={workload}", f"--port={port}",
                  f"--clients={clients}", f"--payload-bytes={payload_bytes}",
-                 f"--duration-ms={warmup_ms}", "--warmup-ms=0"],
+                 f"--duration-ms={warmup_ms}", "--warmup-ms=0", *rate_args],
                 os.path.join(log_dir, "loadgen-warmup.stderr"))
-            warm_lines = _StdoutLines(warm)
+            warm_lines = _StdoutLines(warm, check_cancelled)
             # warmup 窗口 + 收尾余量（fin/drain 最长 ~4s）作为硬上限。
             warm_budget = max(timeout_ms / 1000.0, warmup_ms / 1000.0 + 12.0)
             warmup_json = warm_lines.await_last_json(warm_budget)
-            result["warmup_rc"] = (_teardown(warm, 3.0)
-                                   if warm.poll() is None else warm.returncode)
+            result["warmup_loadgen"] = warmup_json
+            check_cancelled()
+            if not finish("warmup", warm, 3.0):
+                result["error"] = "warmup process group did not exit"
+                return result
             warm = None
             if warmup_json is None:
                 result["error"] = ("warmup loadgen 未产生 JSON（rc=%s）"
                                    % result["warmup_rc"])
                 return result
-            # warmup 失败同样计入证据（server 错误已在其计数器累计，不归零）。
-            result["warmup_loadgen"] = warmup_json
             if (result["warmup_rc"] != 0 or not _schema_ok(warmup_json, _LOADGEN_KEYS)
                     or not warmup_json.get("proc_ok")
                     or int(warmup_json.get("completed", 0)) <= 0
                     or any(warmup_json.get(k, 0) for k in ("errors", "seq_bad", "timeouts"))):
                 result["error"] = "warmup failed; measured phase refused"
+                return result
+            if workload == "open-loop" and (error := _open_loop_error(warmup_json, rate, warmup_ms)):
+                result["error"] = f"warmup failed: {error}"
                 return result
             # 等 server 把 warmup 连接全部释放（测量窗边界=无残留连接）。
             idle = _await_conns_idle(server_lines, server, 15.0)
@@ -287,21 +368,26 @@ def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
 
         if "measurement_start" not in result:
             result["measurement_start"] = _server_stat(server_lines, server)
-        if not result["measurement_start"] or not result["measurement_start"].get("proc_ok"):
+        start = result["measurement_start"]
+        if not isinstance(start, dict) or not start.get("proc_ok"):
             result["error"] = "measurement start /proc snapshot unavailable"
             return result
 
         # ---- measured 调用（warmup=0）：全部业务指标只覆盖测量窗。
+        check_cancelled()
         loadgen = _start_process(
             [loadgen_bin, f"--mode={workload}", f"--port={port}",
              f"--clients={clients}", f"--payload-bytes={payload_bytes}",
-             f"--duration-ms={duration_ms}", "--warmup-ms=0"],
+             f"--duration-ms={duration_ms}", "--warmup-ms=0", *rate_args],
             os.path.join(log_dir, "loadgen.stderr"))
-        lg_lines = _StdoutLines(loadgen)
+        lg_lines = _StdoutLines(loadgen, check_cancelled)
         lg_json = lg_lines.await_last_json(
             max(timeout_ms / 1000.0, duration_ms / 1000.0 + 12.0))
-        result["loadgen_rc"] = (_teardown(loadgen, 3.0)
-                                if loadgen.poll() is None else loadgen.returncode)
+        result["loadgen"] = lg_json
+        check_cancelled()
+        if not finish("loadgen", loadgen, 3.0):
+            result["error"] = "loadgen process group did not exit"
+            return result
         loadgen = None
 
         if workload == "conns":
@@ -320,7 +406,6 @@ def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
             result["fin_overhead_end"] = fin
 
         result["measurement_end"] = _server_stat(server_lines, server)
-        start = result["measurement_start"]
         end = result["measurement_end"]
         if not end or not end.get("proc_ok"):
             result["error"] = "measurement end /proc snapshot unavailable"
@@ -344,11 +429,11 @@ def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
             except (BrokenPipeError, ValueError):
                 pass
         srv_json = server_lines.await_last_json(10.0)
-        result["server_rc"] = (_teardown(server, 3.0)
-                               if server.poll() is None else server.returncode)
-
         result["server"] = srv_json
-        result["loadgen"] = lg_json
+        check_cancelled()
+        if not finish("server", server, 3.0):
+            result["error"] = "server process group did not exit"
+            return result
 
         # ---- fail-closed 校验：schema、proc_ok、工作量、字节对账。
         if lg_json is None:
@@ -377,7 +462,7 @@ def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
             # 故用测量窗 delta（final - measurement_start 快照）与
             # loadgen.completed 一致（丢帧/截断在两侧都不能藏）。无 warmup 时
             # 起点快照缺失，delta 即全量。
-            start_snap = result.get("measurement_start") or {}
+            start_snap = start
             srv_completed = (int(srv_json.get("completed", -1))
                              - int(start_snap.get("completed", 0)))
             lg_completed = int(lg_json.get("completed", -1))
@@ -390,6 +475,21 @@ def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
                     % (srv_completed, lg_completed,
                        srv_json.get("completed"),
                        start_snap.get("completed")))
+            if workload == "open-loop":
+                arrival_error = _open_loop_error(lg_json, rate, duration_ms)
+                expected_bytes = lg_completed * (FRAME_HEADER_BYTES + payload_bytes)
+                byte_fields = ("bytes_in", "bytes_out")
+                if not arrival_error and any(type(start_snap.get(k)) is not int or type(srv_json[k]) is not int
+                                             for k in byte_fields):
+                    arrival_error = "invalid open-loop server byte counters"
+                if not arrival_error and any(lg_json[k] != expected_bytes
+                                             or srv_json[k] - start_snap[k] != expected_bytes for k in byte_fields):
+                    arrival_error = "open-loop bytes do not reconcile"
+                if not arrival_error and srv_json["active_conns_end"] != 0:
+                    arrival_error = "open-loop teardown left active connections"
+                if arrival_error:
+                    ok = False
+                    result["error"] = result["error"] or arrival_error
             if ok and workload == "conns":
                 fin_end = result.get("fin_overhead_end")
                 fin_start = result.get("fin_overhead_start") or {}
@@ -424,17 +524,21 @@ def run_one(server_bin, loadgen_bin, mode, workload, clients, payload_bytes,
                                    % (srv_bad, lg_bad,
                                       result["server_rc"], result["loadgen_rc"]))
         return result
+    except _RunCancelled as interrupted:
+        result["error"] = f"measurement cancelled by signal {interrupted.args[0]}"
+        return result
     finally:
-        for p in (warm, loadgen, server):
-            if p is not None and p.poll() is None:
-                _teardown(p, 2.0)
+        for role, child in (("warmup", warm), ("loadgen", loadgen), ("server", server)):
+            if child is not None and role not in process_groups_clean:
+                finish(role, child, 2.0)
 
 
 def main(argv):
     ap = argparse.ArgumentParser(description="infra-perf TCP echo 基准 driver")
     ap.add_argument("--mode", required=True, choices=["raw", "co"])
     ap.add_argument("--workload", required=True,
-                    choices=["pingpong", "transfer", "conns"])
+                    choices=["pingpong", "transfer", "conns", "open-loop"])
+    ap.add_argument("--rate", type=int, help="total planned arrivals per second for open-loop")
     ap.add_argument("--server-bin", required=True)
     ap.add_argument("--loadgen-bin", required=True)
     ap.add_argument("--clients", type=int, default=2)
@@ -455,6 +559,10 @@ def main(argv):
     ap.add_argument("--toolchain", default="", help="工具链描述（元数据）")
     ap.add_argument("--flags", default="", help="编译 flag 描述（元数据）")
     args = ap.parse_args(argv)
+    if args.workload == "open-loop" and (args.rate is None or args.rate <= 0):
+        ap.error("open-loop requires a positive --rate")
+    if args.workload != "open-loop" and args.rate is not None:
+        ap.error("--rate requires --workload=open-loop")
 
     workers = args.runtime_workers if args.runtime_workers > 0 else args.subs + 1
     meta = {
@@ -466,16 +574,34 @@ def main(argv):
         "loadgen_bin": os.path.abspath(args.loadgen_bin),
         "pid": os.getpid(),
     }
-    result = run_one(args.server_bin, args.loadgen_bin, args.mode,
-                     args.workload, args.clients, args.payload_bytes,
-                     args.duration_ms, args.warmup_ms, workers,
-                     args.subs, args.timeout_ms, args.log_dir, meta)
-    line = json.dumps(result, ensure_ascii=False)
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-    print(line)
-    return 0 if result.get("ok") else 1
+    interrupted_by = None
+
+    def on_signal(signum, _frame):
+        # Do not unwind between Popen creating a child and the caller owning it.
+        nonlocal interrupted_by
+        if interrupted_by is None:
+            interrupted_by = signum
+
+    handlers = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        result = run_one(args.server_bin, args.loadgen_bin, args.mode,
+                         args.workload, args.clients, args.payload_bytes,
+                         args.duration_ms, args.warmup_ms, workers,
+                         args.subs, args.timeout_ms, args.log_dir, meta, args.rate,
+                         cancelled_by=lambda: interrupted_by)
+        if interrupted_by is not None:
+            result.update(ok=False, error=f"measurement cancelled by signal {interrupted_by}")
+        line = json.dumps(result, ensure_ascii=False)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        print(line)
+        if interrupted_by is not None:
+            return 128 + interrupted_by
+        return 0 if result.get("ok") else 1
+    finally:
+        for sig, previous in handlers.items():
+            signal.signal(sig, previous)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "52cf762d8decb7a57f1498e267344f2875a7b3f5",
+  "base": "189070a59ff9287ced8280d2ea52bdc5359aa488",
+  "result": "pass",
+  "reviewer": "独立 reviewer / deleg_e6876026",
+  "summary": "默认全量不变，组件选择与局部清单匹配。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "默认全量不变，组件选择与局部清单匹配。",
+      "evidence": {
+        "reviewer": "独立 reviewer / deleg_e6876026",
+        "scope": "189070a59ff9287ced8280d2ea52bdc5359aa488..52cf762d8decb7a57f1498e267344f2875a7b3f5；b4ee226 对应文件完整差异"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

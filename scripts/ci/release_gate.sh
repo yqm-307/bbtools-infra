@@ -54,7 +54,7 @@ cd "$BUILD_DIR"
 cmake "$REPO_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=ON -DBBT_INFRA_HTTP_NET=ON -DBBT_INFRA_REDIS_NET=ON -DBBT_INFRA_RPC_NET=ON \
-    -DBBT_INFRA_MCP=ON \
+    -DBBT_INFRA_MCP=OFF -DBBT_INFRA_MCP_HTTP=OFF -DBBT_INFRA_MCP_SCHEMA=OFF -DBBT_INFRA_CONSUL=OFF \
     -DBBT_PROTOBUF_PREFIX="$PROTOBUF_PREFIX" \
     -DBOOST_ROOT="$BOOST_PREFIX" \
     -DCMAKE_PREFIX_PATH="$BOOST_PREFIX" \
@@ -121,29 +121,6 @@ bash "$SCRIPT_DIR/run_ctest_label.sh" \
     --timeout 180 \
     --junit "$RPC_BUILD_DIR/rpc-http.xml" \
     --require-file "$SCRIPT_DIR/required_rpc_http_net.txt"
-
-# ---- Experimental 模块（CONSUL + MCP_HTTP）编译与核心协议/loopback 门禁 ----
-EXP_BUILD_DIR="${BUILD_DIR}-experimental-release"
-EXP_LAUNCHER=""
-[ -n "$LAUNCHER" ] && EXP_LAUNCHER="$LAUNCHER"
-cmake -S "$REPO_DIR" -B "$EXP_BUILD_DIR" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release $EXP_LAUNCHER \
-    -DBUILD_TESTING=ON -DBBT_INFRA_HTTP_NET=ON \
-    -DBBT_INFRA_CONSUL=ON -DBBT_INFRA_MCP=ON -DBBT_INFRA_MCP_HTTP=ON \
-    -DBBT_INFRA_CONFIG=OFF -DBBT_INFRA_MONGO=OFF \
-    -DBOOST_ROOT="$BOOST_PREFIX" -DCMAKE_PREFIX_PATH="$BOOST_PREFIX" \
-    -DBBT_COROUTINE_SOURCE_DIR="$COROUTINE_DIR"
-cmake --build "$EXP_BUILD_DIR" --parallel "$JOBS" --target \
-    bbt_infra_consul_header_selfcheck Test_infra_consul \
-    bbt_infra_mcp_http_header_selfcheck Test_mcp_http_transport
-ctest --test-dir "$EXP_BUILD_DIR" -j1 -R '^infra\.consul\.protocol$' \
-    --no-tests=error --output-on-failure --timeout 60
-bash "$SCRIPT_DIR/run_ctest_label.sh" \
-    --build-dir "$EXP_BUILD_DIR" \
-    --regex '^mcp\.(http|stream)\.' \
-    --timeout 120 \
-    --require-count 10 \
-    --junit "$EXP_BUILD_DIR/mcp-http.xml"
 
 # ---- HTTP-only 无 protobuf 依赖及 RPC 缺前缀拒绝门禁 ----
 NO_WIRE_BUILD_DIR="${BUILD_DIR}-http-no-wire"

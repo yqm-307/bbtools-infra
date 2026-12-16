@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "2af87182785df88b9906363a0f6cb362f6dc9078",
+  "base": "69829d0492c6a3f9e846fabe70ca9228753394c6",
+  "result": "pass",
+  "reviewer": "deleg_e6876026 / deleg_f69b3a7f",
+  "summary": "基线与判级、开环采样和回收同交，独立静态审查与精简后复审通过。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "移除无调用包装与冗余字段不改变判级与豁免；已有 perf 注册，不依赖下一组。",
+    "evidence": {"reviewer": "deleg_e6876026 / deleg_f69b3a7f", "scope": "69829d0..2af8718 scripts/bench 与 tests/net/perf 九文件，匹配 291358f 复审快照"}
+  }],
+  "merge_review": {"unresolved_p1": [], "explained_p1": [], "notes": []}
+}

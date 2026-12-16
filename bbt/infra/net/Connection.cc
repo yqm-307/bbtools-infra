@@ -789,7 +789,11 @@ bool Connection::DeliverTerminalOwner()
 void Connection::PumpWritesOwner()
 {
     std::size_t budget = kWriteByteBudget;
-    for (std::size_t i = 0; i < kWriteRounds && budget; ++i) {
+
+    /**
+     * EAGAIN 后只由可写回调恢复发送，已排队的唤醒不代表套接字可写。
+     */
+    for (std::size_t i = 0; i < kWriteRounds && budget && !m_write_waiting; ++i) {
         if (i && m_testHooks)
             m_testHooks->Invoke(HookPoint::BetweenWriteRounds);
         WriteGuard lock(*this, true);

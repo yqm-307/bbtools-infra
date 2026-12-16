@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "467d00fdb8a66657b0c4275fc7c900f047ea1ab0",
+  "base": "f0d69ebf12e302af83639ce0c7bfce1b7d8561c4",
+  "result": "pass",
+  "reviewer": "独立 reviewer / deleg_e6876026",
+  "summary": "等待期间禁重复发送，可写回调恢复，终态交付保留。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "等待期间禁重复发送，可写回调恢复，终态交付保留。",
+      "evidence": {
+        "reviewer": "独立 reviewer / deleg_e6876026",
+        "scope": "f0d69ebf12e302af83639ce0c7bfce1b7d8561c4..467d00fdb8a66657b0c4275fc7c900f047ea1ab0；b4ee226 组1；后续仅按门禁调整说明注释"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

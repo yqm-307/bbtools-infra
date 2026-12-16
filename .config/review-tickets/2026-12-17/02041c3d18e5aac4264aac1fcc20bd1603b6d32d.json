@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "02041c3d18e5aac4264aac1fcc20bd1603b6d32d",
+  "base": "d7d97583b743e11497adfb6c24f41cfbfda7bce5",
+  "result": "pass",
+  "reviewer": "deleg_e6876026 / deleg_f69b3a7f",
+  "summary": "两项 R-602 已修复并通过定向复审。测试私有模板四项预筛已分诊。",
+  "checks": [{
+    "id": "llm-review", "kind": "attested", "status": "pass",
+    "summary": "默认关闭的测试与清单解析同交；五个示例路径回退原构建并有回归断言。",
+    "evidence": {"reviewer": "deleg_f69b3a7f", "scope": "d7d9758..02041c3，291358f 复审第二组，网络与 HTTP 测试、CI 脚本及工作流 23 文件"}
+  }],
+  "merge_review": {"unresolved_p1": [], "explained_p1": [], "notes": []}
+}

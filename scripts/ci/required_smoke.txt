@@ -4,8 +4,6 @@
 contract.basics
 contract.version
 config.unit
-mcp.server
-mcp.registry
 
 http.net.get_post_reuse
 http.net.close_cancel_race

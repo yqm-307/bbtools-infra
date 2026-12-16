@@ -1,4 +1,6 @@
 #include <bbt/infra/config/Watch.hpp>
+
+#ifdef BBT_CLOSE_FULL_SURFACE
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/mongo/ChangeStream.hpp>
@@ -18,9 +20,6 @@
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 #include <bbt/infra/rpc/CoRpcServer.hpp>
 
-#include <type_traits>
-#include <utility>
-
 #ifdef BBT_CLOSE_MCP
 #include <bbt/infra/mcp/McpHttpTransport.hpp>
 #include <bbt/infra/mcp/McpServer.hpp>
@@ -29,6 +28,11 @@
 #ifdef BBT_CLOSE_CONSUL
 #include <bbt/infra/consul/Client.hpp>
 #endif
+#endif
+
+#include <optional>
+#include <type_traits>
+#include <utility>
 
 namespace {
 template <class T, class = void> struct HasRequestClose : std::false_type {};
@@ -63,6 +67,19 @@ template <class T>
 struct HasDeadlineShutdown<T, std::void_t<decltype(std::declval<T&>().Shutdown(bbt::coroutine::Deadline{}))>>
     : std::true_type {};
 
+template <class T, bool SupportsShutdown> constexpr bool SplitClose()
+{
+    static_assert(!HasCloseImmediate<T>::value);
+    static_assert(!HasRequestClose<T>::value && !HasWaitStopped<T>::value);
+    static_assert(HasShutdown<T>::value == SupportsShutdown);
+    static_assert(HasDeadlineShutdown<T>::value == SupportsShutdown && !HasNoArgShutdown<T>::value);
+    static_assert(std::is_same_v<decltype(std::declval<T&>().Close()), bbt::infra::result<void>>);
+    return std::is_same_v<decltype(std::declval<T&>().Close(std::nullopt)), bbt::infra::result<void>>;
+}
+
+static_assert(SplitClose<bbt::infra::config::Watcher, true>());
+
+#ifdef BBT_CLOSE_FULL_SURFACE
 template <class T, class = void> struct HasClose : std::false_type {};
 
 template <class T> struct HasClose<T, std::void_t<decltype(std::declval<T&>().Close())>> : std::true_type {};
@@ -89,16 +106,6 @@ template <class T, class = void> struct HasReleasedField : std::false_type {};
 
 template <class T> struct HasReleasedField<T, std::void_t<decltype(std::declval<T&>().released)>> : std::true_type {};
 
-template <class T, bool SupportsShutdown> constexpr bool SplitClose()
-{
-    static_assert(!HasCloseImmediate<T>::value);
-    static_assert(!HasRequestClose<T>::value && !HasWaitStopped<T>::value);
-    static_assert(HasShutdown<T>::value == SupportsShutdown);
-    static_assert(HasDeadlineShutdown<T>::value == SupportsShutdown && !HasNoArgShutdown<T>::value);
-    static_assert(std::is_same_v<decltype(std::declval<T&>().Close()), bbt::infra::result<void>>);
-    return std::is_same_v<decltype(std::declval<T&>().Close(std::nullopt)), bbt::infra::result<void>>;
-}
-
 static_assert(SplitClose<bbt::infra::http::Client, true>());
 static_assert(SplitClose<bbt::infra::http::Server, true>());
 static_assert(SplitClose<bbt::infra::rpc::CoRpcClient, true>());
@@ -110,7 +117,6 @@ static_assert(SplitClose<bbt::infra::redis::RedisSession, true>());
 static_assert(SplitClose<bbt::infra::redis::RedisSubscription, true>());
 static_assert(SplitClose<bbt::infra::redis::RedisPipeline, false>());
 static_assert(SplitClose<bbt::infra::redis::RedisTransaction, false>());
-static_assert(SplitClose<bbt::infra::config::Watcher, true>());
 static_assert(SplitClose<bbt::infra::mongo::MongoClient, true>());
 static_assert(SplitClose<bbt::infra::mongo::Cursor, false>());
 static_assert(SplitClose<bbt::infra::mongo::Session, false>());
@@ -164,12 +170,15 @@ static_assert(noexcept(std::declval<bbt::infra::mcp::McpServer&>().Close()));
 #ifdef BBT_CLOSE_CONSUL
 static_assert(SplitClose<bbt::infra::consul::Client, true>());
 #endif
+#endif
 // clang-format off
 }
 // clang-format on
 
 int main()
 {
+#ifdef BBT_CLOSE_FULL_SURFACE
     const auto connection = bbt::infra::net::ConnectionTestAccess::Make(1, 4096, 4096, 1, nullptr);
     return connection->Close() ? 1 : 0;
+#endif
 }

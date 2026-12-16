@@ -43,7 +43,7 @@ GATE_SCRIPTS = [
     "verify_coroutine_pin.sh", "prepare_deps.sh", "resolve_ccache.sh",
     "run_ctest_label.sh", "run_test_profile.sh", "release_gate.sh", "debug_gate.sh",
     "live_redis_gate.sh", "live_mongo_gate.sh", "network_gate.sh",
-    "redis_net_gate.sh",
+    "redis_net_gate.sh", "experimental_gate.sh",
 ]
 
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -361,7 +361,7 @@ class ChangedFilesRoutingTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(values["classification"], "code")
-            self.assertEqual(values["focused"], "^http\\.net\\.|^rpc\\.net\\.|^mcp\\.http")
+            self.assertEqual(values["focused"], r"^http\.net\.|^rpc\.net\.")
 
     def test_docs_only_change_emits_empty_focused(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -630,9 +630,8 @@ class NetworkReportTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# smoke profile 选集钉定：required_smoke.txt 必须与 tests/CMakeLists.txt 中
-# LABELS 含 smoke 的 add_test 注册集完全一致（label 改动须同步清单，否则
-# release_gate.sh smoke 模式的 --require-file 选集校验会 FATAL）。
+# Stable smoke profile：required_smoke.txt 必须与 Stable CMake 注册中的 smoke
+# 标签集一致。MCP/Consul 的 smoke 标签保留给本地显式启用的构建。
 # --------------------------------------------------------------------------- #
 class SmokeSelectionTests(unittest.TestCase):
     REQUIRED_SMOKE = os.path.join(CI_DIR, "required_smoke.txt")
@@ -640,7 +639,7 @@ class SmokeSelectionTests(unittest.TestCase):
 
     def _labels(self):
         labels = {}
-        for module in ("", "net", "http_net", "redis_net", "mcp"):
+        for module in ("", "net", "http_net", "redis_net"):
             text = raw(os.path.join(WORKTREE, "tests", module, "CMakeLists.txt"))
             # Expand the actual flat foreach case lists before parsing properties.
             def expand(match):
@@ -688,13 +687,53 @@ class SmokeSelectionTests(unittest.TestCase):
 class WorkflowOrchestrationTests(unittest.TestCase):
     WORKFLOW = os.path.join(WORKTREE, ".github", "workflows", "ci.yml")
 
-    def test_pr_path_runs_smoke_release_gate(self):
+    def _build_job(self):
         text = raw(self.WORKFLOW)
-        # PR 默认路径经 release_gate.sh 的 smoke 模式承载（run_test_profile.sh
-        # 由脚本内部调用，不直接出现在 workflow）。
-        self.assertIn("RELEASE_GATE_MODE", text)
-        self.assertIn("release_gate.sh", text)
-        self.assertIn("'smoke'", text)
+        return text[text.index("\n  build-and-gates:\n"):text.index("\n  live:\n")]
+
+    def _build_step(self, marker):
+        job = self._build_job()
+        blocks = [b for b in self._step_blocks() if b in job and marker in b]
+        self.assertEqual(len(blocks), 1, f"build-and-gates: {marker}")
+        return blocks[0]
+
+    def test_fast_requires_auto_event_and_exact_single_module_impact(self):
+        text = raw(self.WORKFLOW)
+        changes = text[text.index("\n  changes:\n"):text.index("\n  docs-check:\n")]
+        self.assertIn("      stable_impact: ${{ steps.diff.outputs.stable_impact }}", changes.splitlines())
+        job = self._build_job().splitlines()
+        impact = "needs.changes.outputs.stable_impact"
+        direct = f"join(fromJSON({impact}).direct, ',')"
+        self.assertIn(f"      STABLE_IMPACT: ${{{{ {impact} }}}}", job)
+        # 数组精确匹配，混合模块不会因包含一个可 Fast 模块而进入 Fast。
+        self.assertEqual(
+            [line for line in job if line.startswith("      FAST_MODULE:")],
+            ["      FAST_MODULE: ${{ github.event_name != 'workflow_dispatch'"
+            f" && !fromJSON({impact}).experimental"
+            f" && contains(fromJSON('[\"config\",\"net\",\"http\",\"rpc\",\"redis\",\"mongo\"]'), {direct})"
+            f" && {direct} || '' }}}}"],
+        )
+        fast = self._build_step("infra/scripts/ci/fast_gate.py")
+        self.assertIn("        if: ${{ env.FAST_MODULE != '' }}", fast.splitlines())
+        self.assertIn('--impact "$STABLE_IMPACT"', fast)
+        self.assertIn('--build-dir "$BUILD_DIR"', fast)
+        self.assertIn('--boost-prefix "$BOOST_PREFIX" "${args[@]}"', fast)
+        self.assertIn(
+            '          case "$FAST_MODULE" in\n'
+            '            net) args+=(--deps-prefix "$DEPS_PREFIX" --protobuf-prefix "$PROTOBUF_PREFIX") ;;\n'
+            '            rpc) args+=(--protobuf-prefix "$PROTOBUF_PREFIX") ;;\n'
+            '            redis|mongo) args+=(--deps-prefix "$DEPS_PREFIX") ;;\n'
+            '          esac\n', fast,
+        )
+
+    def test_pr_path_runs_smoke_release_gate(self):
+        # 未命中 Fast（包括混合、Experimental、手动）的路径保留 smoke/full 分流。
+        release = self._build_step("run: bash infra/scripts/ci/release_gate.sh").splitlines()
+        self.assertIn("        if: ${{ env.FAST_MODULE == '' }}", release)
+        self.assertIn(
+            "          RELEASE_GATE_MODE: ${{ (env.TEST_DEPTH == 'extended' || "
+            "env.TEST_DEPTH == 'full') && 'full' || 'smoke' }}", release,
+        )
 
     def test_live_gated_to_dispatch_depth(self):
         text = raw(self.WORKFLOW)
@@ -719,9 +758,117 @@ class WorkflowOrchestrationTests(unittest.TestCase):
         # 构建树按非空条件追加 run_test_profile.sh --profile focused。
         text = raw(self.WORKFLOW)
         self.assertIn("focused: ${{ steps.diff.outputs.focused }}", text)
-        self.assertIn("needs.changes.outputs.focused != ''", text)
-        self.assertIn("--profile focused", text)
-        self.assertIn("junit-focused.xml", text)
+        focused = self._build_step("--profile focused")
+        self.assertIn(
+            "        if: ${{ env.FAST_MODULE == '' && needs.changes.outputs.focused != '' }}",
+            focused.splitlines(),
+        )
+        self.assertIn('bash infra/scripts/ci/run_test_profile.sh --build-dir "$BUILD_DIR"', focused)
+        self.assertIn('--regex "${{ needs.changes.outputs.focused }}"', focused)
+        self.assertIn('--junit "$BUILD_DIR/junit-focused.xml"', focused)
+
+    def test_experimental_gate_is_independent_of_ci_and_release(self):
+        workflows = os.path.dirname(self.WORKFLOW)
+        experimental = raw(os.path.join(workflows, "experimental.yml"))
+        self.assertRegex(experimental, r"(?m)^        run: bash infra/scripts/ci/experimental_gate\.sh$")
+        for name in ("ci.yml", "release.yml"):
+            with self.subTest(workflow=name):
+                self.assertNotRegex(raw(os.path.join(workflows, name)),
+                                    r"experimental_gate\.sh|experimental\.ya?ml")
+
+    def test_release_requires_both_sanitizers_before_publish(self):
+        release = raw(os.path.join(os.path.dirname(self.WORKFLOW), "release.yml"))
+        sanitizer = release[release.index("\n  sanitizer:\n"):release.index("\n  publish:\n")]
+        job = sanitizer.split("\n    steps:\n", 1)[0]
+        self.assertIn("    if: github.ref == 'refs/heads/main'", job.splitlines())
+        self.assertRegex(job, r"(?m)^    permissions:\n      contents: read\n    \S")
+        # 钉住整个 strategy，避免 include/exclude 或输入表达式悄悄少跑一档。
+        self.assertRegex(job, r"(?m)^    strategy:\n      fail-fast: false\n"
+                         r"      matrix:\n        mode: \[asan-ubsan, tsan\]\n    \S")
+        for setting in (
+            "BUILD_DIR: ${{ github.workspace }}/build-sanitizer-${{ matrix.mode }}",
+            "SANITIZER_SOURCE_DIR: ${{ github.workspace }}/infra",
+            "SANITIZER_MODE: ${{ matrix.mode }}",
+        ):
+            self.assertIn("      " + setting, job.splitlines())
+        self.assertIn("  SOURCE_SHA: ${{ inputs.source_sha }}", release.splitlines())
+        self.assertNotRegex(sanitizer, r"(?m)^ +(?:- )?continue-on-error\s*:")
+
+        steps = self._step_blocks(sanitizer)
+        for step in steps:
+            # 仅上传证据可在失败后条件执行；检出、校验、实跑步骤均不可跳过。
+            if "uses: actions/upload-artifact@" not in step:
+                self.assertNotRegex(step, r"(?m)^ {6}(?:- |  )if\s*:")
+            if "uses: actions/checkout@" in step:
+                self.assertIn("          persist-credentials: false", step.splitlines())
+        for path, ref in (("trusted", "github.sha"), ("infra", "inputs.source_sha")):
+            with self.subTest(checkout=path):
+                checkouts = [s for s in steps if f"          path: {path}" in s.splitlines()]
+                self.assertEqual(len(checkouts), 1)
+                self.assertRegex(checkouts[0], r"(?m)^        uses: actions/checkout@[0-9a-f]{40}$")
+                self.assertIn("          ref: ${{ " + ref + " }}", checkouts[0].splitlines())
+                self.assertNotRegex(checkouts[0], r"(?m)^          repository:")
+
+        identity = [s for s in steps if "        id: pin" in s.splitlines()]
+        self.assertEqual(len(identity), 1)
+        for path, sha in (("infra", "SOURCE_SHA"), ("trusted", "GITHUB_SHA")):
+            self.assertIn(f'          test "$(git -C {path} rev-parse HEAD)" = "${sha}"',
+                          identity[0].splitlines())
+        self.assertIn('          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]', identity[0].splitlines())
+
+        gates = [s for s in steps if "sanitizer_gate.sh" in s]
+        self.assertEqual(len(gates), 1)
+        self.assertLess(steps.index(identity[0]), steps.index(gates[0]))
+        for step in (identity[0], gates[0]):
+            self.assertIn("        run: |\n          set -euo pipefail\n", step)
+        # tee 成功不能掩盖插桩失败；只允许受信副本的脚本接收本档 mode。
+        self.assertEqual(gates[0].splitlines()[-2:], [
+            '          bash trusted/scripts/ci/sanitizer_gate.sh "$SANITIZER_MODE" 2>&1 \\',
+            '            | tee "$RUNNER_TEMP/sanitizer.log"',
+        ])
+
+        dispatch = release[release.index("\n    inputs:\n"):release.index("\npermissions:")]
+        self.assertRegex(dispatch, r"(?m)^      dry_run:\n(?:        [^\n]*\n)*"
+                         r"        type: boolean\n        default: false$")
+        publish = release[release.index("\n  publish:\n"):].split("\n    steps:\n", 1)[0]
+        self.assertIn("    needs: [gate, sanitizer]", publish.splitlines())
+        self.assertIn(
+            "    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true"
+            " && needs.gate.result == 'success' && needs.sanitizer.result == 'success' }}",
+            publish.splitlines(),
+        )
+        self.assertIn("    environment:\n      name: ${{ inputs.release_kind == 'stable'"
+                      " && 'release-stable' || 'release-rc' }}\n", publish)
+        self.assertNotRegex(raw(self.WORKFLOW), r"(?m)^  sanitizer:|sanitizer_gate\.sh|asan-ubsan|\btsan\b")
+
+    def test_fast_junit_is_uploaded_with_smoke_artifact(self):
+        self.assertIn("  BUILD_DIR: ${{ github.workspace }}/build", raw(self.WORKFLOW).splitlines())
+        artifact = self._build_step("name: smoke-test-results")
+        self.assertIn("uses: actions/upload-artifact@", artifact)
+        lines = artifact.splitlines()
+        self.assertIn("        if: ${{ always() && env.TEST_DEPTH == 'smoke' }}", lines)
+        for profile in ("smoke", "focused", "fast"):
+            self.assertIn(f"            ${{{{ github.workspace }}}}/build/junit-{profile}.xml", lines)
+        self.assertRegex(raw(os.path.join(CI_DIR, "fast_gate.py")),
+                         r'"--junit",\s*str\(out / "junit-fast\.xml"\)')
+
+    def test_deps_fast_routes_use_minimal_module_scopes(self):
+        deps = self._build_step("id: deps")
+        self.assertNotRegex(deps, r"(?m)^        if:")
+        self.assertIn(
+            '          scope=all\n'
+            '          components=all\n'
+            '          case "$FAST_MODULE" in\n'
+            '            config|http) scope=boost ;;\n'
+            '            net) components=hiredis ;;\n'
+            '            rpc) scope=boost-protobuf ;;\n'
+            '            redis) scope=boost-resources; components=hiredis ;;\n'
+            '            mongo) scope=boost-resources; components=mongo ;;\n'
+            '          esac\n'
+            '          bash infra/scripts/ci/prepare_deps.sh \\\n'
+            '            --dependency-scope "$scope" --resource-components "$components" \\\n', deps,
+        )
+        self.assertIn('            --protobuf-prefix "$PROTOBUF_PREFIX" \\', deps.splitlines())
 
     def test_required_gate_inputs_classified_code(self):
         # F-02：仅改 scripts/ci/required_*.txt 不得落入 docs-only。
@@ -732,10 +879,12 @@ class WorkflowOrchestrationTests(unittest.TestCase):
                 changed_files.classify_path(f"scripts/ci/{name}"), "code")
 
     # ---- 跨 run 缓存契约：pinned action、受限 path、先于 deps、fork/bypass 禁用 ----
-    def _step_blocks(self):
-        text = raw(self.WORKFLOW)
+    def _step_blocks(self, text=None):
+        if text is None:
+            text = raw(self.WORKFLOW)
         markers = [m.start() for m in re.finditer(
             r"(?m)^      - |^  [A-Za-z][A-Za-z0-9_-]*:$", text)]
+        markers.append(len(text))
         return [text[markers[i]:markers[i + 1]]
                 for i in range(len(markers) - 1)
                 if text.startswith("      - ", markers[i])]
@@ -861,20 +1010,52 @@ class WorkflowOrchestrationTests(unittest.TestCase):
 
     def test_api_contract_parallel_and_pr_skips_deps_bundle_pack(self):
         text = raw(self.WORKFLOW)
-        self.assertIn("\n  api-contract:\n", text)
-        self.assertIn('DOCS_WERROR: "1"', text)
         self.assertIn("check_version_sync.py", text)
-        self.assertIn("api_surface.py --check", text)
-        self.assertIn('needs: [changes, docs-check, api-contract, build-and-gates, live]', text)
-        self.assertIn('"required":["changes","docs-check","api-contract"]', text)
+        result = text[text.index("\n  result:"):]
+        self.assertIn("    needs: [changes, docs-check, api-contract, build-and-gates, live]",
+                      result.splitlines())
+        self.assertIn('"required":["changes","docs-check","api-contract"]', result)
         pack_blocks = [b for b in self._step_blocks() if "打包 prepared deps" in b]
         self.assertEqual(len(pack_blocks), 1)
         self.assertIn("inputs.test-depth == 'full' || inputs.test-depth == 'live'", pack_blocks[0])
 
+    def test_stable_api_docs_and_full_docs_use_separate_gates(self):
+        ci = raw(self.WORKFLOW)
+        api_job = ci[ci.index("\n  api-contract:\n"):ci.index("\n  build-and-gates:\n")]
+        docs = raw(os.path.join(WORKTREE, ".github", "workflows", "docs.yml"))
+        docs_job = docs[docs.index("\n  build:\n"):docs.index("\n  deploy:\n")]
+
+        def docs_step(job, scope):
+            steps = [b.splitlines() for b in self._step_blocks(job)]
+            builds = [lines for lines in steps if "          bash scripts/docs/build_docs.sh" in lines]
+            self.assertEqual(len(builds), 1, f"{scope} docs build step")
+            lines = builds[0]
+            self.assertIn(f"          DOCS_SCOPE: {scope}", lines)
+            self.assertIn('          DOCS_WERROR: "1"', lines)
+            return lines
+
+        stable = docs_step(api_job, "stable")
+        full = docs_step(docs_job, "full")
+        run = re.sub(r" +\\\n +", " ", "\n".join(stable)).splitlines()
+        check = "python3 -I scripts/ci/api_surface.py --check"
+        inputs = '--xml-dir "$DOCS_OUT/xml" --modules scripts/docs/modules.json'
+        self.assertIn(f"          {check} {inputs} --baseline docs/api-surface.json", run)
+        self.assertIn('              git show "${base_rev}:docs/api-surface.json" > '
+                      '"$RUNNER_TEMP/base-api-surface.json"', run)
+        self.assertIn(f"              {check} --allow-compatible-additions $extra_flag {inputs} "
+                      '--baseline "$RUNNER_TEMP/base-api-surface.json"', run)
+
+        pages = "classbbt_1_1infra_1_1mcp_1_1McpServer.html classbbt_1_1infra_1_1consul_1_1Client.html"
+        self.assertRegex("\n".join(full),
+                         rf"(?m)^          for page in {re.escape(pages)}; do\n"
+                         r'            grep -q "Experimental" "\$DOCS_OUT/html/\$page" \\\n'
+                         r"              \|\| \{ .+; exit 1; \}\n          done$")
+        for page in pages.split():
+            self.assertFalse(any(page in line for line in run if not line.lstrip().startswith("#")), page)
+
     def test_docs_and_release_workflows_exist_with_guards(self):
         docs_wf = raw(os.path.join(WORKTREE, ".github", "workflows", "docs.yml"))
         self.assertIn("workflow_run:", docs_wf)
-        self.assertIn('DOCS_WERROR: "1"', docs_wf)
         self.assertIn("actions/deploy-pages@", docs_wf)
 
         rel_wf = raw(os.path.join(WORKTREE, ".github", "workflows", "release.yml"))
@@ -991,13 +1172,22 @@ class GateTargetCoverageTests(unittest.TestCase):
 
     @staticmethod
     def _strip_optional_off_blocks(text: str) -> str:
-        # 剔除默认 OFF 的可选 CMake 分支（如 BBT_INFRA_PERF_BENCH），避免把不进默认 ALL 的目标算入基线
-        return re.sub(
-            r"if\(\s*BBT_INFRA_PERF_BENCH\s*\).*?endif\(\)",
-            "",
-            text,
-            flags=re.S,
-        )
+        # 仅忽略已知的 opt-in 平坦分支，且同一文件中的 option 必须声明为 OFF。
+        for option, suffix in (
+            ("BBT_INFRA_PERF_BENCH", ""),
+            ("BBT_INFRA_NET_SANITIZER_PROBE", ""),
+            ("BBT_INFRA_NET_STATEFUL", r'\s+AND\s+CMAKE_SYSTEM_NAME\s+STREQUAL\s+"Linux"'),
+            ("BBT_INFRA_NET_MIXED_WORKLOAD", r'\s+AND\s+CMAKE_SYSTEM_NAME\s+STREQUAL\s+"Linux"'),
+        ):
+            if re.search(rf'(?m)^\s*option\(\s*{option}\s+"[^"]*"\s+OFF\s*\)', text):
+                text = re.sub(
+                    rf"^\s*if\(\s*{option}{suffix}\s*\)"
+                    rf"(?:(?!^\s*(?:if|elseif|else|endif)\s*\().)*^\s*endif\(\s*\)",
+                    "\n",
+                    text,
+                    flags=re.M | re.S,
+                )
+        return text
 
     @staticmethod
     def _unwrap_continuations(text: str) -> str:
@@ -1060,6 +1250,19 @@ class GateTargetCoverageTests(unittest.TestCase):
                 if tf.group(1) in all_exes:
                     exes.add(tf.group(1))
         return all_exes, test_to_exes
+
+    @classmethod
+    def _collect_net_opt_in_inventory(cls, option: str):
+        rel = "tests/net/CMakeLists.txt"
+        # 仅在内存中启用指定选项，其他 opt-in 分支仍按默认 OFF 处理。
+        enabled, changes = re.subn(
+            rf'(option\(\s*{re.escape(option)}\s+"[^"]*"\s+)OFF(\s*\))',
+            r"\g<1>ON\2",
+            cls._strip_cmake_comments(raw(os.path.join(WORKTREE, rel))),
+        )
+        if changes != 1:
+            raise AssertionError(f"{option} must be explicitly opt-in")
+        return cls._collect_cmake_inventory(extra_texts={rel: enabled})
 
     @classmethod
     def _build_invocations(cls, script_text: str, build_dir_token: str) -> list[list[str]]:
@@ -1142,9 +1345,35 @@ class GateTargetCoverageTests(unittest.TestCase):
             256,
         )
 
+    def test_network_opt_in_targets_enter_inventory_if_default_is_on(self):
+        rel = "tests/net/CMakeLists.txt"
+        default_exes, default_tests = self._collect_cmake_inventory()
+        for option, target, test in (
+            ("BBT_INFRA_NET_SANITIZER_PROBE", "Test_net_sanitizer_probe", "net.sanitizer_probe_clean"),
+            ("BBT_INFRA_NET_STATEFUL", "Test_net_stateful", "net.stateful_seed"),
+            ("BBT_INFRA_NET_MIXED_WORKLOAD", "Test_net_mixed_workload", "net.mixed_workload_fast"),
+        ):
+            with self.subTest(option=option):
+                self.assertNotIn(target, default_exes)
+                self.assertNotIn(test, default_tests)
+                exes, tests = self._collect_net_opt_in_inventory(option)
+                self.assertEqual(exes[target], (rel, False))
+                self.assertEqual(tests[test], {target})
+                if option == "BBT_INFRA_NET_MIXED_WORKLOAD":
+                    tls_test = "net.tls.mixed_workload_fast"
+                    self.assertEqual(default_exes["Test_net_tls"], (rel, False))
+                    self.assertNotIn(tls_test, default_tests)
+                    self.assertEqual(tests[tls_test], {"Test_net_tls"})
+
     def test_release_gate_main_build_has_no_target_whitelist(self):
         rel_sh = raw(os.path.join(CI_DIR, "release_gate.sh"))
         self._assert_no_target_filter(rel_sh, ".", "release_gate.sh 主构建")
+        configure = next((line.split() for line in self._unwrap_continuations(rel_sh).splitlines()
+                          if line.startswith('cmake "$REPO_DIR" ')), [])
+        for module in ("MCP", "MCP_HTTP", "MCP_SCHEMA", "CONSUL"):
+            with self.subTest(module=module):
+                flag = f"-DBBT_INFRA_{module}="
+                self.assertEqual([arg for arg in configure if arg.startswith(flag)], [flag + "OFF"])
 
     def test_targeted_gate_builds_cover_all_selected_tests(self):
         _, test_to_exes = self._collect_cmake_inventory()
@@ -1202,21 +1431,36 @@ class GateTargetCoverageTests(unittest.TestCase):
         ]
         self._verify_targets_cover_tests(debug_targets, req_debug, test_to_exes, "debug_gate.sh DEBUG_BUILD_DIR")
 
-        # 4) release_gate.sh EXP_BUILD_DIR & NO_WIRE_BUILD_DIR
         rel_txt = raw(os.path.join(CI_DIR, "release_gate.sh"))
-        exp_targets = set(self._extract_build_targets(rel_txt, '"$EXP_BUILD_DIR"'))
-        self.assertIn("bbt_infra_consul_header_selfcheck", exp_targets)
-        self.assertIn("bbt_infra_mcp_http_header_selfcheck", exp_targets)
-        exp_tests = [
-            n for n in all_test_names
-            if n == "infra.consul.protocol" or re.match(r"^mcp\.(http|stream)\.", n)
-        ]
-        self._verify_targets_cover_tests(exp_targets, exp_tests, test_to_exes, "release_gate.sh EXP_BUILD_DIR")
-
         no_wire_targets = set(self._extract_build_targets(rel_txt, '"$NO_WIRE_BUILD_DIR"'))
         self._verify_targets_cover_tests(
             no_wire_targets, ["http.net.get_post_reuse"], test_to_exes, "release_gate.sh NO_WIRE_BUILD_DIR"
         )
+
+        exp_sh = raw(os.path.join(CI_DIR, "experimental_gate.sh"))
+        self.assertIn('--require-file "$script_dir/required_experimental.txt"',
+                      self._unwrap_continuations(exp_sh))
+        exp_targets = set(self._extract_build_targets(exp_sh, '"$BUILD_DIR"'))
+        for target in (
+            "bbt_infra_consul_header_selfcheck", "bbt_infra_mcp_header_selfcheck",
+            "bbt_infra_mcp_http_header_selfcheck", "Example_mcp_stdio_server", "Example_mcp_http_server",
+        ):
+            self.assertIn(target, exp_targets, "experimental_gate.sh BUILD_DIR")
+        exp_tests = [
+            name for name in all_test_names
+            if name == "infra.consul.protocol" or (
+                name.startswith("mcp.") and name not in ("mcp.tools", "mcp.schema"))
+        ]
+        req_exp = [
+            line.strip()
+            for line in raw(os.path.join(CI_DIR, "required_experimental.txt")).splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(len(exp_tests), 18)
+        self.assertCountEqual(req_exp, exp_tests)
+        for name in exp_tests:
+            self.assertTrue(test_to_exes[name], f"Experimental 用例 {name} 未解析出 CMake 可执行目标")
+        self._verify_targets_cover_tests(exp_targets, req_exp, test_to_exes, "experimental_gate.sh BUILD_DIR")
 
     def test_negative_and_boundary_probes(self):
         _, test_to_exes = self._collect_cmake_inventory()
@@ -1265,6 +1509,64 @@ class GateTargetCoverageTests(unittest.TestCase):
                     "add_executable(Test_net_tls EXCLUDE_FROM_ALL ",
                 )
             })
+
+
+class FastGateTargetCoverage(unittest.TestCase):
+    def test_exact_targets_cover_selected_ctest_cases(self):
+        from changed_files import STABLE_PATHS, plan_stable_impact
+        from fast_gate import selection
+
+        _, default_inventory = GateTargetCoverageTests._collect_cmake_inventory()
+        _, fast_net_inventory = GateTargetCoverageTests._collect_net_opt_in_inventory(
+            "BBT_INFRA_NET_MIXED_WORKLOAD",
+        )
+        mixed_case = "net.mixed_workload_fast"
+        mixed_target = "Test_net_mixed_workload"
+        root_cases = {"contract.basics", "contract.version"}
+        command_only_cases = {"mongo.async_compile"}
+        scopes = [{module} for module in STABLE_PATHS] + [{"net", "http"}, set(STABLE_PATHS)]
+        for direct in scopes:
+            with self.subTest(direct=sorted(direct)):
+                paths = [STABLE_PATHS[module][0] + "FastGateProbe.cc" for module in sorted(direct)]
+                impact = plan_stable_impact(paths, "ok")
+                self.assertEqual(set(impact["direct"]), direct)
+                build, names, targets = selection(impact)
+                owns_net = "net" in direct
+                if direct == {"http"}:
+                    self.assertIn("net", build, "HTTP must exercise net as a build-only dependency")
+                self.assertEqual(mixed_case in names, owns_net, mixed_case)
+                self.assertEqual(mixed_target in targets, owns_net, mixed_target)
+                test_to_exes = fast_net_inventory if owns_net else default_inventory
+                self.assertLess(root_cases, set(names), "Fast must also select module cases")
+                self.assertLessEqual(set(impact["downstream_smoke"]), set(names))
+                if direct == {"config"}:
+                    self.assertCountEqual(names, root_cases | {
+                        "config.unit", "config.watch", "example_config_consume", "close.public_surface",
+                    })
+                elif direct == set(STABLE_PATHS):
+                    self.assertIn("close.public_surface", names)
+                built_targets = set(targets)
+                expected_targets = set()
+                for name in names:
+                    self.assertIn(name, test_to_exes, f"未注册 Fast 用例: {name}")
+                    exes = test_to_exes[name]
+                    if name in command_only_cases:
+                        self.assertFalse(exes, f"命令型 Fast 用例 {name} 不应伪造可执行目标")
+                        continue
+                    self.assertTrue(exes, f"Fast 用例 {name} 未解析出 CMake 可执行目标")
+                    self.assertLessEqual(exes, built_targets, f"Fast 用例 {name} 缺构建目标")
+                    expected_targets.update(exes)
+                self.assertCountEqual(targets, expected_targets)
+
+    def test_rejects_mismatched_stable_build_closure(self):
+        from changed_files import plan_stable_impact
+        from fast_gate import selection
+
+        impact = plan_stable_impact(["bbt/infra/net/Connection.cc"], "ok")
+        for build in (["net"], impact["build"] + ["config"]):
+            with self.subTest(build=build):
+                with self.assertRaisesRegex(ValueError, "incomplete or unexpected Stable build closure"):
+                    selection(dict(impact, build=build))
 
 
 # --------------------------------------------------------------------------- #

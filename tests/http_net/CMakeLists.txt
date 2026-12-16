@@ -66,6 +66,14 @@ foreach(_case stream_wire stream_variant_buffered stream_disallowed stream_commi
     set_tests_properties(http.net.${_case} PROPERTIES TIMEOUT 30 LABELS "unit")
 endforeach()
 
+option(BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY "Enable the opt-in Linux HTTP streaming backpressure test" OFF)
+if(BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(Test_http_net_streaming PRIVATE BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY)
+    target_link_options(Test_http_net_streaming PRIVATE -Wl,--wrap=sendmsg)
+    add_test(NAME http.net.stream_slow_reader_recovery COMMAND Test_http_net_streaming stream_slow_reader_recovery)
+    set_tests_properties(http.net.stream_slow_reader_recovery PROPERTIES TIMEOUT 25 LABELS "perf")
+endif()
+
 # 停止封口回归：任务登记窗口与 Stop/WaitStopped 竞争（detail 私有注入
 # SetRegistrationBarrierOnce），迟到 Start 不得预约任务或复活。
 add_executable(Test_http_net_stop_regressions Test_http_net_stop_regressions.cc)
