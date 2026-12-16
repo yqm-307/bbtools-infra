@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "b77eba66c727eebb34de83b367cc96acd9ab13da",
+  "base": "6865cbc428c7efc21914d445f47c31b2635f64b1",
+  "result": "pass",
+  "reviewer": "独立 reviewer / deleg_e6876026",
+  "summary": "条件编译与 CMake 一致，完整构建保留原断言。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "条件编译与 CMake 一致，完整构建保留原断言。",
+      "evidence": {
+        "reviewer": "独立 reviewer / deleg_e6876026",
+        "scope": "6865cbc428c7efc21914d445f47c31b2635f64b1..b77eba66c727eebb34de83b367cc96acd9ab13da；b4ee226 对应文件完整差异"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
