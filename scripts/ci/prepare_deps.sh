@@ -10,6 +10,8 @@
 #       --core-dir <dir> --boost-prefix <dir> --deps-prefix <dir> \
 #       --protobuf-prefix <dir> --protobuf-recipe-url <url> \
 #       --protobuf-recipe-sha256 <64hex> --coroutine-pin-sha <40hex> --jobs N
+#       [--dependency-scope all|boost|boost-resources|boost-protobuf]
+#       [--resource-components all|hiredis|mongo]
 set -euo pipefail
 
 REPO_DIR=""
@@ -22,6 +24,8 @@ PROTOBUF_RECIPE_URL=""
 PROTOBUF_RECIPE_SHA256=""
 COROUTINE_PIN_SHA=""
 JOBS="3"
+DEPENDENCY_SCOPE=all
+RESOURCE_COMPONENTS=all
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -35,13 +39,28 @@ while [ $# -gt 0 ]; do
         --protobuf-recipe-sha256) PROTOBUF_RECIPE_SHA256="$2"; shift 2 ;;
         --coroutine-pin-sha) COROUTINE_PIN_SHA="$2"; shift 2 ;;
         --jobs) JOBS="$2"; shift 2 ;;
+        --dependency-scope) DEPENDENCY_SCOPE="$2"; shift 2 ;;
+        --resource-components) RESOURCE_COMPONENTS="$2"; shift 2 ;;
         *) echo "[prepare-deps] FATAL: 未知参数 $1" >&2; exit 2 ;;
     esac
 done
 
-for var in REPO_DIR COROUTINE_DIR CORE_DIR BOOST_PREFIX DEPS_PREFIX \
-           PROTOBUF_PREFIX PROTOBUF_RECIPE_URL PROTOBUF_RECIPE_SHA256 \
-           COROUTINE_PIN_SHA JOBS; do
+required=(REPO_DIR COROUTINE_DIR CORE_DIR BOOST_PREFIX COROUTINE_PIN_SHA JOBS)
+case "$DEPENDENCY_SCOPE" in
+    all) resources=true; protobuf=true ;;
+    boost) resources=false; protobuf=false ;;
+    boost-resources) resources=true; protobuf=false ;;
+    boost-protobuf) resources=false; protobuf=true ;;
+    *) echo "[prepare-deps] FATAL: 无效依赖范围: $DEPENDENCY_SCOPE" >&2; exit 2 ;;
+esac
+case "$RESOURCE_COMPONENTS" in
+    all) ;;
+    hiredis|mongo) "$resources" || { echo "[prepare-deps] FATAL: 当前范围不准备资源驱动" >&2; exit 2; } ;;
+    *) echo "[prepare-deps] FATAL: 无效资源组件: $RESOURCE_COMPONENTS" >&2; exit 2 ;;
+esac
+if "$resources"; then required+=(DEPS_PREFIX); fi
+if "$protobuf"; then required+=(PROTOBUF_PREFIX PROTOBUF_RECIPE_URL PROTOBUF_RECIPE_SHA256); fi
+for var in "${required[@]}"; do
     [ -n "${!var}" ] || { echo "[prepare-deps] FATAL: 缺 --$(echo "$var" | tr 'A-Z_' 'a-z-')" >&2; exit 2; }
 done
 
@@ -71,7 +90,11 @@ bash "${REPO_DIR}/scripts/ci/prepare_boost.sh" "$BOOST_PREFIX" --jobs "$JOBS"
 # 复用本仓唯一 recipe，以固定 tag+SHA 源码构建 hiredis/mongoc/mongocxx
 # 私有前缀，钉死 decisions/0003+0004 固定版本；前缀落在 workspace 内，经
 # deps_bundle.sh 打成 tar 复用。不写 /usr/local、不装系统包。
-bash "${REPO_DIR}/scripts/prepare_resource_deps.sh" "$DEPS_PREFIX" --jobs "$JOBS"
+if "$resources"; then
+    bash "${REPO_DIR}/scripts/prepare_resource_deps.sh" "$DEPS_PREFIX" \
+        --jobs "$JOBS" --components "$RESOURCE_COMPONENTS"
+fi
+if ! "$protobuf"; then exit 0; fi
 
 # RPC wire 模块所需锁定 protobuf 3.21.12 私有前缀。配方复用 framework
 # 已发布、经独立审查的 `scripts/prepare_protobuf.sh`（固定完整 40 位 commit SHA）；
