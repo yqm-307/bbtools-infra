@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "c73dc734cd5d6b964a7eb142cfead1dc4f4d58bc",
+  "base": "1203a5ca26c7c8bc6d3ccc197dd4b048a9d970cf",
+  "result": "pass",
+  "reviewer": "独立 reviewer / deleg_e6876026",
+  "summary": "读忙阶段有界重试仍验证首读完整和后续 WouldBlock。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "读忙阶段有界重试仍验证首读完整和后续 WouldBlock。",
+      "evidence": {
+        "reviewer": "独立 reviewer / deleg_e6876026",
+        "scope": "1203a5ca26c7c8bc6d3ccc197dd4b048a9d970cf..c73dc734cd5d6b964a7eb142cfead1dc4f4d58bc；b4ee226 对应文件完整差异"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
