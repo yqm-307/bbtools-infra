@@ -7,10 +7,13 @@ PROJECT_NUMBER         = "$(DOCS_VERSION)"
 OUTPUT_DIRECTORY       = $(DOCS_OUT)
 
 # 只导出公开头文件；detail/ 与 debug 是实现细节，不进文档。
-INPUT                  = bbt/infra
+INPUT                  = bbt/infra $(DOCS_MAINPAGE)
+USE_MDFILE_AS_MAINPAGE = $(DOCS_MAINPAGE)
 STRIP_FROM_PATH        = .
 FILE_PATTERNS          = *.hpp *.h
 RECURSIVE              = YES
+# stable 导出只排除模块配置中显式标记 Experimental 的目录。
+EXCLUDE                = $(DOCS_EXCLUDE)
 # Udp.hpp 是显式 #include 即 #error 的编译期拒绝入口，不声明任何 API，不能被文档当作接口。
 # impl/ 与 __T*.hpp 是实现头（模板/内联实现），只由父头末尾包含，不是公共入口，不进文档。
 EXCLUDE_PATTERNS       = */detail/* */debug/* */impl/* */net/Udp.hpp */__T*.hpp

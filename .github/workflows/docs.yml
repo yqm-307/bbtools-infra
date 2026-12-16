@@ -87,12 +87,19 @@ jobs:
           set -euo pipefail
           git clone -q --depth 1 --branch "$DOXYGEN_AWESOME_TAG" https://github.com/jothepro/doxygen-awesome-css.git "$RUNNER_TEMP/awesome"
           test "$(git -C "$RUNNER_TEMP/awesome" rev-parse HEAD)" = "$DOXYGEN_AWESOME_SHA"
-      - name: "导出人类版 HTML + AI 版 Markdown（零告警门禁）"
+      - name: "导出完整 HTML + AI Markdown（零告警及 Experimental 警示）"
         env:
           DOCS_OUT: ${{ github.workspace }}/build-docs
+          DOCS_SCOPE: full
           DOXYGEN_AWESOME_CSS: ${{ runner.temp }}/awesome/doxygen-awesome.css
           DOCS_WERROR: "1"
-        run: bash scripts/docs/build_docs.sh
+        run: |
+          set -euo pipefail
+          bash scripts/docs/build_docs.sh
+          for page in classbbt_1_1infra_1_1mcp_1_1McpServer.html classbbt_1_1infra_1_1consul_1_1Client.html; do
+            grep -q "Experimental" "$DOCS_OUT/html/$page" \
+              || { echo "FAIL: HTML 页面 $page 缺少 Experimental 警示" >&2; exit 1; }
+          done
       - name: "写入覆盖率与分级摘要"
         env:
           DOCS_OUT: ${{ github.workspace }}/build-docs

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Doxygen XML -> 分层 Markdown（给 AI 渐进式阅读）。
 
-用法: python3 -I export_ai_docs.py <xml_dir> <out_dir> <modules.json>
+用法: python3 -I export_ai_docs.py <xml_dir> <out_dir> <modules.json> [scope_page.md]
 
 分层（读到够用就停）:
   index.md            L0  仓库入口：模块表 + 阅读方式 + 说明覆盖率
@@ -263,7 +263,7 @@ def coverage(syms):
     return doc, total
 
 
-def write_index(project, by_mod, desc, stability, start_here, out_dir):
+def write_index(project, by_mod, desc, stability, start_here, out_dir, scope_note):
     rows, doc_all, total_all = [], 0, 0
     for mod, syms in sorted(by_mod.items()):
         d, t = coverage(syms)
@@ -271,6 +271,7 @@ def write_index(project, by_mod, desc, stability, start_here, out_dir):
         tier = STABILITY_LABEL.get(stability.get(mod, "stable"), stability.get(mod, "stable"))
         rows.append(f"| [{mod}](modules/{mod}.md) | {tier} | {desc.get(mod, '')} | {len(syms)} | {d} / {t} |")
     L = [f"# {project} · AI 文档入口（L0）", "",
+         *scope_note,
          "读法：先读本页选模块 → 读 `modules/<模块>.md` 看符号清单与一句话 → 需要细节再读 "
          "`symbols/<符号>.md`。每个符号页末尾给出 `文件:行号`，要看实现再去读源码，不要一上来读源码。", "",
          "## 模块", "", "| 模块 | 稳定分级 | 说明 | 符号页数 | 有说明的条目 / 总条目 |", "|---|---|---|---|---|", *rows, "",
@@ -307,6 +308,10 @@ def self_check(out_dir, symbols):
 
 def main():
     xml_dir, out_dir, cfg_path = (pathlib.Path(a) for a in sys.argv[1:4])
+    scope_note = []
+    if len(sys.argv) == 5:
+        title, _, text = pathlib.Path(sys.argv[4]).read_text(encoding="utf-8").partition("\n")
+        scope_note = ["#" + title, "", text.strip(), ""]
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not any(xml_dir.glob("*.xml")):
         sys.exit(f"没有 Doxygen XML: {xml_dir}")
@@ -327,7 +332,7 @@ def main():
     desc = cfg.get("modules", {})
     for mod, syms in sorted(by_mod.items()):
         write_module(mod, syms, desc, stability, out_dir)
-    doc, total = write_index(cfg["project"], by_mod, desc, stability, cfg.get("start_here", []), out_dir)
+    doc, total = write_index(cfg["project"], by_mod, desc, stability, cfg.get("start_here", []), out_dir, scope_note)
     (out_dir / "manifest.json").write_text(json.dumps(
         {"project": cfg["project"],
          "stability": {m: stability.get(m, "stable") for m in sorted(by_mod)},
