@@ -3,7 +3,7 @@
  * infra-perf 闭环：纯 POSIX TCP 负载发生器（独立进程，与 server 分离）。
  *
  * 进程契约（与 scripts/bench/driver.py 对齐）：
- * argv --mode=pingpong|transfer|conns --port=PORT [--clients=N]
+ * argv --mode=pingpong|transfer|conns|open-loop --port=PORT [--clients=N]
  * [--payload-bytes=N] [--duration-ms=N] [--warmup-ms=N] [--sample-cap=N]
  * 工作 连接 127.0.0.1:port，按模式发确定性帧，校验 echo 内容/序号，记录每
  * 次 completed 往返时延（有界样本）。非阻塞 socket + poll 驱动；每客户
@@ -12,6 +12,7 @@
  * 关闭全部 socket。退出码非零当 errors/校验失败/未完成超时>0。
  * 协议 与服务端同一 perf_common.hpp 帧；pingpong=一问一答，transfer=单向大
  * 块发送并以 echo 字节数吞吐计，conns=多连接建连+单帧往返。
+ * open-loop 用 --rate=每秒总到达数，独立预热进程；计划时刻不随响应挪动。
  *
  * 统一测量窗（三负载一致，冻结口径）：
  * wall_start → [warmup_ms 预热窗：建立连接并跑真实流量，但不计任何业务指标]
@@ -41,12 +42,15 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <string>
@@ -120,6 +124,29 @@ private:
     std::mutex m_mu;
 };
 
+enum class IoStatus { Ok, Timeout, Error, Eof, BadFrame };
+
+IoStatus WaitReady(int fd, short events, std::chrono::steady_clock::time_point deadline)
+{
+    for (;;) {
+        const auto remaining =
+            std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining <= 0ms)
+            return IoStatus::Timeout;
+        pollfd p{fd, events, 0};
+        const int ready = ::poll(&p, 1, static_cast<int>(remaining.count()));
+        if (ready == 0 || (ready < 0 && errno == EINTR))
+            continue;
+        if (ready < 0 || (p.revents & POLLNVAL))
+            return IoStatus::Error;
+
+        /**
+         * HUP/ERR also wake the syscall, which distinguishes EOF from I/O error.
+         */
+        return IoStatus::Ok;
+    }
+}
+
 /**
  * 非阻塞 socket 包装：poll 驱动的 send/recv 全量循环（带 deadline）。
  */
@@ -144,8 +171,11 @@ struct Pipe {
         fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0)
             return false;
-        int flags = ::fcntl(fd, F_GETFL, 0);
-        ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+            Close();
+            return false;
+        }
         int one = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         sockaddr_in addr{};
@@ -168,8 +198,7 @@ struct Pipe {
         }
         int so_err = 0;
         socklen_t sl = sizeof(so_err);
-        ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl);
-        if (so_err != 0) {
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0 || so_err != 0) {
             ::close(fd);
             fd = -1;
             return false;
@@ -188,12 +217,14 @@ struct Pipe {
     ~Pipe() { (void)Close(); }
 
     /**
-     * 把 outbuf 推给内核直到空或超时；返回 false=写错/超时。
+     * 把 outbuf 推给内核直到空，分别报告写错误和截止时间。
      */
-    bool Flush(int timeout_ms)
+    IoStatus Flush(int timeout_ms)
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         while (out_off < outbuf.size()) {
+            if (std::chrono::steady_clock::now() >= deadline)
+                return IoStatus::Timeout;
             const ssize_t n = ::send(fd, outbuf.data() + out_off, outbuf.size() - out_off, MSG_NOSIGNAL);
             if (n > 0) {
                 out_off += static_cast<std::size_t>(n);
@@ -202,24 +233,20 @@ struct Pipe {
             if (n < 0 && errno == EINTR)
                 continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                const auto remain =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-                if (remain.count() <= 0)
-                    return false;
-                pollfd p{fd, POLLOUT, 0};
-                if (::poll(&p, 1, static_cast<int>(remain.count())) <= 0)
-                    return false;
+                const auto status = WaitReady(fd, POLLOUT, deadline);
+                if (status != IoStatus::Ok)
+                    return status;
                 continue;
             }
 
             /**
              * EPIPE/ECONNRESET 等真实错误
              */
-            return false;
+            return IoStatus::Error;
         }
         outbuf.clear();
         out_off = 0;
-        return true;
+        return IoStatus::Ok;
     }
 
     /**
@@ -297,17 +324,20 @@ struct Pipe {
 };
 
 /**
- * 从 inbuf 拆一个完整帧（需要时再读）；false=协议错/IO错/超时。
+ * 从 socket 拆一个完整帧；区分截止时间、EOF、I/O 错与坏帧。
  */
-bool RecvFrame(Pipe& p, FrameParser& parser, std::string& frame, int timeout_ms)
+IoStatus RecvFrame(Pipe& p, FrameParser& parser, std::string& frame, int timeout_ms)
 {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
-        if (parser.bad())
-            return false;
         if (parser.HasFrame()) {
             frame = parser.TakeFrame();
-            return true;
+            return IoStatus::Ok;
         }
+        if (parser.bad())
+            return IoStatus::BadFrame;
+        if (std::chrono::steady_clock::now() >= deadline)
+            return IoStatus::Timeout;
 
         /**
          * 还需要更多字节：先读一次尝试，不够再 wait。
@@ -315,16 +345,184 @@ bool RecvFrame(Pipe& p, FrameParser& parser, std::string& frame, int timeout_ms)
         char buf[65536];
         const int n = p.ReadSome(buf, sizeof(buf));
         if (n < 0)
-            return false;
+            return IoStatus::Error;
         if (n > 0) {
             if (!parser.Feed(buf, n))
-                return false;
+                return IoStatus::BadFrame;
             continue;
         }
         if (p.eof)
-            return false;
-        if (!p.WaitReadable(timeout_ms))
-            return false;
+            return IoStatus::Eof;
+        const auto status = WaitReady(p.fd, POLLIN | POLLRDHUP, deadline);
+        if (status != IoStatus::Ok)
+            return status;
+    }
+}
+
+/**
+ * Exact from 0 to 127 ns, then 64 buckets per power of two up to 2^33 - 1 ns.
+ * Bucket width is at most 1/64 of its lower bound; percentiles return upper edges.
+ */
+class ArrivalHistogram {
+public:
+    void Add(std::uint64_t ns)
+    {
+        ++samples;
+        if (ns > kMaxNs) {
+            ++overflow;
+        } else if (ns < 128) {
+            ++counts[ns];
+        } else {
+            const unsigned shift = 63 - __builtin_clzll(ns) - 6;
+            ++counts[128 + (shift - 1) * 64 + ((ns >> shift) - 64)];
+        }
+    }
+
+    void Merge(const ArrivalHistogram& other)
+    {
+        samples += other.samples;
+        overflow += other.overflow;
+        for (std::size_t i = 0; i < counts.size(); ++i)
+            counts[i] += other.counts[i];
+    }
+
+    double Percentile(unsigned percent) const
+    {
+        if (!samples || (percent == 99 && samples < 10000))
+            return std::numeric_limits<double>::quiet_NaN();
+        auto rank = (samples * percent + 99) / 100;
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            if (rank <= counts[i]) {
+                if (i < 128)
+                    return static_cast<double>(i);
+                const auto bin = i - 128;
+                return static_cast<double>(((std::uint64_t{65} + bin % 64) << (1 + bin / 64)) - 1);
+            }
+            rank -= counts[i];
+        }
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    void Emit(Json& json) const
+    {
+        json.K("latency_histogram_layout").V("binary-6-ns-v1").K("latency_histogram_max_ns").V(kMaxNs);
+        json.K("latency_histogram_overflow").V(overflow).K("latency_histogram_counts");
+        json.out += '[';
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            if (i != 0)
+                json.out += ',';
+            json.out += std::to_string(counts[i]);
+        }
+        json.out += ']';
+    }
+
+    std::uint64_t Samples() const { return samples; }
+
+private:
+    static constexpr std::uint64_t kMaxNs = (std::uint64_t{1} << 33) - 1;
+    std::array<std::uint64_t, 128 + 26 * 64> counts{};
+    std::uint64_t samples{0};
+    std::uint64_t overflow{0};
+};
+
+struct ArrivalSchedule {
+    std::chrono::steady_clock::time_point start;
+    std::uint64_t rate;
+    std::uint64_t slots;
+    std::uint64_t clients;
+};
+
+struct ArrivalResult {
+    ArrivalHistogram latency;
+    std::uint64_t attempted{0};
+    std::uint64_t sent{0};
+    std::uint64_t send_timeouts{0};
+    std::uint64_t recv_timeouts{0};
+    std::uint64_t recv_eof{0};
+    std::uint64_t recv_io_errors{0};
+    std::uint64_t late{0};
+    std::uint64_t max_dispatch_lag_ns{0};
+};
+
+void OpenLoopWorker(
+    std::uint64_t worker,
+    std::uint16_t port,
+    std::uint32_t payload,
+    const ArrivalSchedule& schedule,
+    ClientMetrics& metrics,
+    ArrivalResult& result)
+{
+    Pipe pipe;
+    if (!pipe.ConnectLoopback(port, 3000)) {
+        metrics.errors.fetch_add(1);
+        return;
+    }
+    metrics.conns_ok.fetch_add(1);
+    FrameParser parser;
+    std::uint64_t seq = 0;
+    const auto conn_id = worker + 1;
+
+    /**
+     * Interleave workers on one process-wide arrival grid. Expired slots are
+     * counted, not rescheduled; slots near the end may dispatch during drain.
+     */
+    for (auto slot = worker; slot < schedule.slots && !g_stop.load(); slot += schedule.clients) {
+        const auto planned = schedule.start + std::chrono::nanoseconds(slot * 1000000000 / schedule.rate);
+        std::this_thread::sleep_until(planned);
+        if (g_stop.load())
+            break;
+        const auto stamp = std::chrono::duration_cast<std::chrono::nanoseconds>(planned.time_since_epoch()).count();
+        auto request = MakeFrame(conn_id, seq, stamp, payload);
+        const auto dispatch = std::chrono::steady_clock::now();
+        const auto lag = dispatch - planned;
+        if (lag > 10ms)
+            continue;
+
+        ++result.attempted;
+        if (lag > 1ms)
+            ++result.late;
+        const auto lag_ns =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(lag).count());
+        result.max_dispatch_lag_ns = std::max(result.max_dispatch_lag_ns, lag_ns);
+        pipe.outbuf = std::move(request);
+        const auto write = pipe.Flush(3000);
+        if (write != IoStatus::Ok) {
+            if (write == IoStatus::Timeout) {
+                ++result.send_timeouts;
+                metrics.timeouts.fetch_add(1);
+            } else {
+                metrics.errors.fetch_add(1);
+            }
+            break;
+        }
+        ++result.sent;
+        metrics.bytes_out.fetch_add(kHeaderBytes + payload);
+        std::string frame;
+        const auto read = RecvFrame(pipe, parser, frame, 3000);
+        if (read != IoStatus::Ok) {
+            if (read == IoStatus::Timeout) {
+                ++result.recv_timeouts;
+                metrics.timeouts.fetch_add(1);
+            } else if (read == IoStatus::BadFrame) {
+                metrics.seq_bad.fetch_add(1);
+            } else {
+                if (read == IoStatus::Eof)
+                    ++result.recv_eof;
+                else
+                    ++result.recv_io_errors;
+                metrics.errors.fetch_add(1);
+            }
+            break;
+        }
+        if (!parser.VerifyCurrent(frame) || parser.seq() != seq || parser.conn() != conn_id
+            || parser.stamp_ns() != stamp || parser.kind() != kKindData || frame.size() != kHeaderBytes + payload) {
+            metrics.seq_bad.fetch_add(1);
+            break;
+        }
+        result.latency.Add(static_cast<std::uint64_t>(NowNs() - stamp));
+        metrics.bytes_in.fetch_add(frame.size());
+        metrics.completed.fetch_add(1);
+        ++seq;
     }
 }
 
@@ -363,7 +561,7 @@ void PingPongWorker(
         const bool measuring = std::chrono::steady_clock::now() >= warm_end;
         const auto stamp = NowNs();
         p.outbuf += MakeFrame(conn_id, seq, stamp, payload);
-        if (!p.Flush(3000)) {
+        if (p.Flush(3000) != IoStatus::Ok) {
             m.errors.fetch_add(1);
             break;
         }
@@ -372,7 +570,7 @@ void PingPongWorker(
         if (measuring)
             m.bytes_out.fetch_add(kHeaderBytes + payload);
         std::string frame;
-        if (!RecvFrame(p, parser, frame, 3000)) {
+        if (RecvFrame(p, parser, frame, 3000) != IoStatus::Ok) {
             m.timeouts.fetch_add(1);
             break;
         }
@@ -396,7 +594,7 @@ void PingPongWorker(
      */
     if (outstanding) {
         std::string extra;
-        if (!RecvFrame(p, parser, extra, 1500)) {
+        if (RecvFrame(p, parser, extra, 1500) != IoStatus::Ok) {
             m.timeouts.fetch_add(1);
         } else if (!parser.VerifyCurrent(extra) || parser.seq() != seq || parser.conn() != conn_id) {
             m.seq_bad.fetch_add(1);
@@ -529,7 +727,7 @@ void TransferWorker(
      * 外但收的是窗内已发出的工作，合法 echo 仍计 bytes_in/completed）。
      */
     p.outbuf += MakeFrame(conn_id, seq, NowNs(), 0, kKindFin);
-    if (!p.Flush(3000)) {
+    if (p.Flush(3000) != IoStatus::Ok) {
         m.errors.fetch_add(1);
     }
     const auto drain_deadline = std::chrono::steady_clock::now() + 3000ms;
@@ -640,14 +838,14 @@ void ConnsWorker(
          * conns 每连接只有一个 data 帧（seq=0）+ fin 收尾（seq=1）。
          */
         p.outbuf += MakeFrame(conn_id, 0, NowNs(), payload);
-        if (!p.Flush(3000)) {
+        if (p.Flush(3000) != IoStatus::Ok) {
             m.errors.fetch_add(1);
             break;
         }
         if (measuring)
             m.bytes_out.fetch_add(kHeaderBytes + payload);
         std::string frame;
-        if (!RecvFrame(p, parser, frame, 3000)) {
+        if (RecvFrame(p, parser, frame, 3000) != IoStatus::Ok) {
             m.timeouts.fetch_add(1);
             break;
         }
@@ -667,7 +865,7 @@ void ConnsWorker(
          * RST 把服务端的回声/收尾打成真实错误。
          */
         p.outbuf += MakeFrame(conn_id, 1, NowNs(), 0, kKindFin);
-        if (p.Flush(1000)) {
+        if (p.Flush(1000) == IoStatus::Ok) {
             ::shutdown(p.fd, SHUT_WR);
             std::string fin_frame;
 
@@ -700,7 +898,7 @@ int main(int argc, char** argv)
         /**
          * optional
          */
-        {"clients", "payload-bytes", "duration-ms", "warmup-ms", "sample-cap", "io-timeout-ms"});
+        {"clients", "payload-bytes", "duration-ms", "warmup-ms", "sample-cap", "io-timeout-ms", "rate"});
     if (!args.ok) {
         std::cerr << "args error: " << args.error << '\n';
         return 2;
@@ -712,16 +910,30 @@ int main(int argc, char** argv)
     const std::uint64_t duration_ms = ArgU64(args, "duration-ms", 1000);
     const std::uint64_t warmup_ms = ArgU64(args, "warmup-ms", 0);
     const std::uint64_t sample_cap = ArgU64(args, "sample-cap", 8192);
+    const bool open_loop = mode == "open-loop";
+    const std::uint64_t rate = ArgU64(args, "rate", 0);
     if (port == 0 || port > 65535) {
         std::cerr << "args error: --port 必须是 1..65535\n";
         return 2;
     }
-    if (mode != "pingpong" && mode != "transfer" && mode != "conns") {
-        std::cerr << "args error: --mode 必须是 pingpong|transfer|conns\n";
+    if (mode != "pingpong" && mode != "transfer" && mode != "conns" && !open_loop) {
+        std::cerr << "args error: --mode 必须是 pingpong|transfer|conns|open-loop\n";
         return 2;
     }
     if (clients == 0 || clients > 4096) {
         std::cerr << "args error: --clients 必须在 1..4096\n";
+        return 2;
+    }
+
+    if (open_loop
+        && (!rate || rate > 100000 || clients > 64 || !duration_ms || duration_ms > 300000 || payload > 4096
+            || rate * (kHeaderBytes + payload) > 16 * 1024 * 1024 || warmup_ms != 0)) {
+        std::cerr << "args error: open-loop requires rate 1..100000, clients 1..64, duration 1..300000 ms, "
+                     "payload <=4096, one-way rate <=16 MiB/s and separate warmup\n";
+        return 2;
+    }
+    if (!open_loop && args.kv.count("rate")) {
+        std::cerr << "args error: --rate requires open-loop\n";
         return 2;
     }
 
@@ -740,7 +952,10 @@ int main(int argc, char** argv)
     const auto wall_start = NowNs();
 
     ClientMetrics m;
-    LatencySink latency(static_cast<std::size_t>(sample_cap));
+    LatencySink latency(open_loop ? 0 : static_cast<std::size_t>(sample_cap));
+    std::vector<ArrivalResult> arrivals(open_loop ? clients : 0);
+    const auto start = std::chrono::steady_clock::now() + 50ms;
+    const ArrivalSchedule schedule{start, rate, open_loop ? (rate * duration_ms + 999) / 1000 : 0, clients};
 
     /**
      * 测量窗真实墙钟：所有 worker 用同一 [start+ warmup, start+warmup+duration]
@@ -751,7 +966,16 @@ int main(int argc, char** argv)
     std::vector<std::thread> workers;
     workers.reserve(clients);
     for (std::uint64_t i = 0; i < clients; ++i) {
-        if (mode == "pingpong") {
+        if (open_loop) {
+            workers.emplace_back(
+                OpenLoopWorker,
+                i,
+                static_cast<std::uint16_t>(port),
+                static_cast<std::uint32_t>(payload),
+                std::cref(schedule),
+                std::ref(m),
+                std::ref(arrivals[i]));
+        } else if (mode == "pingpong") {
             workers.emplace_back(
                 PingPongWorker,
                 i + 1,
@@ -792,6 +1016,18 @@ int main(int argc, char** argv)
     const auto sorted = latency.Sorted();
     const std::uint64_t completed = m.completed.load();
     const double cpu_s = observer.CpuSeconds();
+    ArrivalResult arrival;
+    for (const auto& worker : arrivals) {
+        arrival.latency.Merge(worker.latency);
+        arrival.attempted += worker.attempted;
+        arrival.sent += worker.sent;
+        arrival.send_timeouts += worker.send_timeouts;
+        arrival.recv_timeouts += worker.recv_timeouts;
+        arrival.recv_eof += worker.recv_eof;
+        arrival.recv_io_errors += worker.recv_io_errors;
+        arrival.late += worker.late;
+        arrival.max_dispatch_lag_ns = std::max(arrival.max_dispatch_lag_ns, worker.max_dispatch_lag_ns);
+    }
 
     Json j;
     j.K("role")
@@ -829,15 +1065,20 @@ int main(int argc, char** argv)
         .K("throughput_bytes_per_sec")
         .V(measured_wall_s > 0 ? m.bytes_in.load() / measured_wall_s : 0.0)
         .K("latency_p50_ns")
-        .V(Quantile(sorted, 0.50))
+        .V(open_loop ? arrival.latency.Percentile(50) : Quantile(sorted, 0.50))
         .K("latency_p95_ns")
-        .V(Quantile(sorted, 0.95))
-        .K("latency_p99_ns")
-        .V(Quantile(sorted, 0.99))
-        .K("latency_samples")
-        .V(latency.Seen())
+        .V(open_loop ? arrival.latency.Percentile(95) : Quantile(sorted, 0.95))
+        .K("latency_p99_ns");
+    const double p99 = open_loop ? arrival.latency.Percentile(99) : Quantile(sorted, 0.99);
+    if (open_loop && std::isfinite(p99))
+        j.V(static_cast<std::uint64_t>(p99));
+    else
+        j.V(p99);
+
+    j.K("latency_samples")
+        .V(open_loop ? arrival.latency.Samples() : latency.Seen())
         .K("latency_sample_cap")
-        .V(sample_cap)
+        .V(open_loop ? 0 : sample_cap)
         .K("cpu_seconds")
         .V(cpu_s)
         .K("cpu_per_op")
@@ -848,6 +1089,31 @@ int main(int argc, char** argv)
         .V(observer.RssMaxBytes())
         .K("rss_end_bytes")
         .V(observer.RssEndBytes());
+    if (open_loop) {
+        j.K("rate")
+            .V(rate)
+            .K("scheduled")
+            .V(schedule.slots)
+            .K("missed")
+            .V(schedule.slots - arrival.attempted)
+            .K("sent")
+            .V(arrival.sent)
+            .K("send_failed")
+            .V(arrival.attempted - arrival.sent)
+            .K("send_timeouts")
+            .V(arrival.send_timeouts)
+            .K("recv_timeouts")
+            .V(arrival.recv_timeouts)
+            .K("recv_eof")
+            .V(arrival.recv_eof)
+            .K("recv_io_errors")
+            .V(arrival.recv_io_errors)
+            .K("late")
+            .V(arrival.late)
+            .K("max_dispatch_lag_ns")
+            .V(arrival.max_dispatch_lag_ns);
+        arrival.latency.Emit(j);
+    }
     std::cout << j.Done() << '\n';
     std::cout.flush();
 
