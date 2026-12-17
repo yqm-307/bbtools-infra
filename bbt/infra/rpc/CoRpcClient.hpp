@@ -69,7 +69,7 @@ public:
     bbt_co_async result<void> Send(std::string_view target, Request message, const SendOptions& options) const;
 
     /**
-     * @brief 底层 CoRpcClient 是否已释放。
+     * @brief 底层会话 owner 状态是否已全部销毁（只观测弱引用失效，不代表 CoRpcClient 门面或封口状态）。
      */
     bool Expired() const noexcept;
 
