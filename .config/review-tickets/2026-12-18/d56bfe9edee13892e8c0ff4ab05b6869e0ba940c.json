@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-18",
+  "commit": "d56bfe9edee13892e8c0ff4ab05b6869e0ba940c",
+  "base": "a89fc554fb56af6b162e78375f5de277ba8128c1",
+  "result": "pass",
+  "reviewer": "acpx reviewer",
+  "summary": "仅升级 third-party/bbtools-pub 8fb648c → 0958e0d，递归 toolkit d5daba0 一致，lint/docs/format/hooks 契约兼容，无 P0-P3 问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读审查上游主干版本、递归依赖、layout 契约、async-implementation-style/await-in-non-async/coroutine-sugar/nested-struct-in-class 兼容性、403 文件格式检查及 lint 覆盖策略（64/403 partial 按 CI 策略放行），无阻断项。",
+      "evidence": {
+        "reviewer": "acpx reviewer",
+        "scope": "a89fc554fb56af6b162e78375f5de277ba8128c1..d56bfe9edee13892e8c0ff4ab05b6869e0ba940c: third-party/bbtools-pub"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
