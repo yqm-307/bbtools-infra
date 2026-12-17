@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "7b1951b5544815f860a4aca5a6a300896fa0ceda",
+  "base": "3976517051c36c901b0aabd6882195733ae26545",
+  "result": "pass",
+  "reviewer": "Hermes reviewer / deleg_07f616f3",
+  "summary": "两套手动混测、构建、驱动与文档全范围独立审查通过，无 P0/P1。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "两套手动混测、构建、驱动与文档全范围审查通过；四文件增量无新增阻断，最终构建对应六次运行；保留 R-604 P2 一项。",
+      "evidence": {
+        "reviewer": "Hermes reviewer / deleg_88938912 + deleg_07f616f3",
+        "scope": "3976517051c36c901b0aabd6882195733ae26545..7b1951b5544815f860a4aca5a6a300896fa0ceda，树 2eda48ac8ab3ee5cdec626742fb07c3b3e243c11，根及 tests 的 CMakeLists.txt 和 tests/mixed_soak 下全部八个文件"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-604",
+        "priority": "P2",
+        "path": "tests/mixed_soak/Ecommerce.hpp",
+        "line": 377,
+        "summary": "库存反例验证注入后的精确偏差，但不复用正常守恒判断，无法单独检出该判断被删除。"
+      }
+    ]
+  }
+}

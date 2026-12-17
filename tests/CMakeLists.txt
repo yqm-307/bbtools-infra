@@ -4,6 +4,10 @@
 #   ctest  <module>.<行为>
 #   label  smoke（快速冒烟）/ unit（模块内行为与边界）/
 #          integration（真实组件协作，无外部服务）/ live（外部服务）/ perf
+
+if(BBT_INFRA_MIXED_SOAK)
+    add_subdirectory(mixed_soak)
+endif()
 #
 # smoke 分配口径：每模块/每覆盖轴至少 1 项秒级-亚秒级代表用例（实测见
 # build-baseline CTestCostData；mongo.unit 129s、config.watch 等重项刻意
