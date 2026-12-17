@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "aa4973bd11e0a445a45584de5d75b771207001be",
+  "base": "8d47a5b743ae449162090ff1a8ddfbbacfa4a222",
+  "result": "pass",
+  "reviewer": "reviewer",
+  "summary": "独立复审最终文档改动通过，确认 CI 指南与已合入实现一致，修复后的调用规范、上游路径、构建目标和证据边界均无阻断问题。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读复审通过，未发现阻断问题或新的非阻断建议。",
+      "evidence": {
+        "reviewer": "reviewer",
+        "scope": "8d47a5b743ae449162090ff1a8ddfbbacfa4a222..aa4973bd11e0a445a45584de5d75b771207001be，7 个文档文件，重点复核调用规范、链接、构建目标、live 命令与证据边界"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "7fe18fcd08d9e79c09c07e356740900aca6128c8",
+  "base": "dbdaafc530cd74af8f548bbf2f8642f3b3d2b379",
+  "result": "pass",
+  "reviewer": "reviewer",
+  "summary": "独立复审修复后的发布资格计划通过，当前 coroutine pin、模块构建目标、Mongo live 入口与 sanitizer 覆盖边界均与实现和证据一致。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读复审通过，未发现阻断问题或新的非阻断建议。",
+      "evidence": {
+        "reviewer": "reviewer",
+        "scope": "8d47a5b743ae449162090ff1a8ddfbbacfa4a222..7fe18fcd08d9e79c09c07e356740900aca6128c8，发布资格计划和决策记录及其与脚本契约的对应关系"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
