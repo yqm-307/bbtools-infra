@@ -4,11 +4,24 @@
 
 ## 触发与结果
 
-`changes` 判定变更分类；`docs-check`（链接/命名/README）与 `api-contract`（三段版本同源、`DOCS_WERROR=1` 非变量公开接口零告警、HTML/AI 零 `detail::` 泄漏与双基线 Stable 公开 API 守门）恒执行且与构建并行；`build-and-gates` 与 `live` 按分类与 `test-depth` 执行或按计划跳过；`result` 汇总判定，是唯一 required check。触发矩阵见 [测试策略](testing.md) §4。docs-only 才能跳过构建；未知分类保守执行。`result.py` 只容许显式声明的计划跳过，结果键缺失、失败、取消或意外跳过一律失败。
+`changes` 判定变更分类；`docs-check`（链接/命名/README）与 `api-contract`（三段版本同源、Stable 与根公共头的非变量接口零告警、Stable HTML 不泄漏内部源码或 `detail::` 符号、双基线 Stable 公开 API 守门）恒执行且与构建并行；`build-and-gates` 与 `live` 按分类与 `test-depth` 执行或按计划跳过；`result` 汇总判定，是唯一 required check。完整文档和 Experimental 页面警示由独立 `Docs` workflow 检查，不进入 `result`。触发矩阵见 [测试策略](testing.md) §4。docs-only 才能跳过构建；未知分类保守执行。`result.py` 只容许显式声明的计划跳过，结果键缺失、失败、取消或意外跳过一律失败。
 
 日常 PR / `main` push 的 `smoke` 路径下，`build-and-gates` 跳过仅供 `live` 使用的 `deps-bundle` 打包与 artifact 上传，保持平时开发快速反馈；仅在 `workflow_dispatch` 且 `test-depth=full|live` 时才打包上传供 `live` 作业解包复用。
 
-`changed_files.py` 从真实 diff 归一受限变更集。CMake、Python、workflow、`scripts/ci/`（包括必选清单）与 `scripts/docs/` 一律是 code；空集、未知 revision 或超预算是 unknown。PR focused 的路径到测试名映射见 [测试策略](testing.md) §4；真实服务项由 live 门禁覆盖。
+`changed_files.py` 从真实 diff 归一受限变更集。CMake、Python、workflow、`scripts/ci/`（包括必选清单）与 `scripts/docs/` 一律是 code；空集、未知 revision、路径不能按 UTF-8 解码或超预算是 unknown。PR focused 的路径到测试名映射见 [测试策略](testing.md) §4；真实服务项由 live 门禁覆盖。
+
+`docs/performance.md` 只有在提交差异证明原文未动、且仅在文末追加完整历史表行时才算文档改动。改动生效基线、口径或旧记录，以及文件新增、删除、改类型或无法证明纯追加时，仍按代码改动验证。
+
+普通 PR 或 main push 的 `stable_impact` 只直接命中一个 Stable 模块（`config`、`net`、`http`、`rpc`、`redis` 或 `mongo`），且未混入 Experimental 时，使用 `scripts/ci/fast_gate.py`。
+
+- `config` 只准备 Boost，实跑 config 用例、Watcher 公开关闭契约、公开消费示例和根契约。
+- `net` 准备 Boost、hiredis 和 protobuf，实跑 net 用例、HTTP/RPC/Redis 的六项直接下游冒烟与 TLS 用例，以及 `net.mixed_workload_fast`。TCP 混合负载用 8 秒窗口检验背压、恢复和关闭回收。
+- `http` 只准备 Boost，实跑 HTTP 契约、关闭排空、TLS 和根契约；不因消费 net 而准备 RPC 或 Redis 依赖。
+- `rpc` 准备 Boost 和锁定 protobuf，实跑 payload、V2 会话、TLS 和根契约。
+- `redis` 准备 Boost 和 hiredis，实跑分帧、关闭 pending command、TLS 和根契约；真实 Redis 仍留给 live 门禁。
+- `mongo` 准备 Boost 和 Mongo 驱动，实跑 `mongo.unit`、独立 worker 关闭用例、`mongo.async_compile` 正负编译契约及根契约；真实 Mongo 后端仍留给 live 门禁。
+
+所有路径都以 `junit-fast.xml` 对账，缺项、跳过或失败会挡住 `result`。其他模块、混合、未知及手动触发仍走原 smoke/focused 或深度路径。性能配对尚未接入。
 
 ## 依赖
 
@@ -18,7 +31,7 @@
 - `prepare_deps.sh`：核验 coroutine 检出 SHA 与 pin 相等；调用 `scripts/prepare_resource_deps.sh` 构建 hiredis/mongoc/mongocxx；protobuf 由 framework 发布的配方安装（按固定 SHA 取回，sha256 校验后执行）。
 - `deps_bundle.sh`：同 run pack/unpack，expected SHA 与归档 sha256 双校验，保留 symlink。
 - `verify_coroutine_pin.sh`：`cmake/coroutine.sha` 的 40hex 格式校验；精确检出由 workflow 完成。
-- 模块开启但缺 hiredis/protobuf 前缀时 configure 必须失败；HTTP-only 不拉 protobuf，也不注册 RPC 测试。
+- 模块开启但缺 hiredis、Mongo 驱动或 protobuf 前缀时 configure 必须失败；HTTP-only 不拉 protobuf，也不注册 RPC 测试。
 
 跨 run 只复用两类内容，均在 `build-and-gates` 内、装在 `runner.temp`：
 
@@ -35,7 +48,7 @@
 |---|---|
 | `release_gate.sh RELEASE_GATE_MODE=smoke` | 显式启用 HTTP/Redis/RPC、锁定依赖，完整构建；新 Redis、Mongo、payload 注册存在；按 `required_smoke.txt` 运行 smoke，注册集=实跑集且零跳过 |
 | `run_test_profile.sh` | smoke/focused/full 选集非空；注册集、JUnit 精确一致；失败/error/skipped 不得降级通过 |
-| `release_gate.sh RELEASE_GATE_MODE=full` | 非 live/perf 完整回归、新 Redis 独占容器全注册集、新 HTTP/RPC 契约、Experimental（`CONSUL` 与 `MCP_HTTP`）编译与核心协议/loopback 测试、HTTP-only 与 RPC 缺前缀拒绝；Release 归档零 debug 观测符号及依赖来源核查 |
+| `release_gate.sh RELEASE_GATE_MODE=full` | Stable 非 live/perf 完整回归、新 Redis 独占容器全注册集、新 HTTP/RPC 契约、HTTP-only 与 RPC 缺前缀拒绝；Release 归档零 debug 观测符号及依赖来源核查 |
 | `debug_gate.sh` | `required_debug.txt` 的 8 项（contract/payload、新 HTTP 请求与关闭、新 Redis 分帧与关闭、Mongo worker）；Mongo Debug 归档含统一观测符号；另跑新 HTTP/RPC 完整契约集 |
 | `network_gate.sh` | net 严格闭包完整注册集与 JUnit 一致、零跳过；既有必选清单和 pingpong 复跑不放宽 |
 | `redis_net_gate.sh` | 新 Redis 独立构建，复用 `tests/redis-live/run.sh` 的独占后端门禁 |
@@ -52,6 +65,9 @@ live workflow 显式开启新 Redis，只构建 `Test_redis_net_contract`、`red
 
 ## 文档自动发布与受控发版 CI
 
+Release 的 `sanitizer` 矩阵与功能 gate 并行。ASan+UBSan 和 TSan 各在独立 runner 上使用受信任的门禁脚本，按同一个 `source_sha` 构建并核验 coroutine pin。两档都必须成功，RC 和 Stable 才能进入发布审批。`dry_run` 也跑两档。测试和预置故障诊断随各档结果上传，本地复现见[网络插桩对照](testing.md#网络插桩对照)。
+
+- **Experimental（`.github/workflows/experimental.yml`）**：PR、main push 和手动触发均在独立 runner 上以锁定 Boost.Context、coroutine 构建 MCP core/stdio/HTTP 和 Consul，实跑协议与 loopback 契约并上传 JUnit。该 workflow 结果独立于主 CI 和发布作业。入口 `scripts/ci/experimental_gate.sh` 可用 `BUILD_DIR`、`COROUTINE_DIR`、`BOOST_PREFIX` 指向独立构建树和锁定依赖在本地复现。
 - **文档站（`.github/workflows/docs.yml`）**：固定 Doxygen 1.15.0（SHA256 校验）与 Doxygen Awesome v2.4.2，启用 `DOCS_WERROR=1`。相关 PR 与手动触发（独立并发组）仅构建并上传 `ai-docs` artifact；`main` 上 `CI` 成功完成后先核验目标 SHA 仍为最新 `origin/main` HEAD（防旧 CI 回写新文档），再将 HTML 站点与 `/ai/` 分层 Markdown 部署至 GitHub Pages。仓库前置设置：`Settings -> Pages -> Source` 选择 `GitHub Actions`。
 - **受控发版（`.github/workflows/release.yml` + `scripts/ci/release_gate.py`）**：全 hosted `ubuntu-24.04`，`workflow_dispatch` 输入 `release_kind (rc|stable)`、`version`、`source_sha`、`rc_tag`、`dry_run` 与预留压测开关 `run_stress_gate`。`gate` 阶段执行三段版本同源/资格/main CI 校验、全套功能与真实 Redis/Mongo live 门禁、`DOCS_WERROR=1`（非变量公开接口零告警）文档与 `api-surface.json` 校验及资产打包（通过 `gate` outputs 传递产物名支持失败重试）；`publish` 阶段运行在独立 runner 并受 GitHub Environment（`release-rc` / `release-stable`）人工审批保护，经 4 项资产与 `SHA256SUMS.txt` 完整准入校验后，先建不可移动 tag 与草稿 Release、上传全部资产并核验状态/大小/digest 后再正式公开并回读。若资产上传中途失败，对外不暴露残缺 Release（仅留草稿）；因不可移动 tag 已存在，不得覆盖或移动既有 tag，维护者应先在 GitHub Releases 人工核查/删除未公开草稿，确认失败根因后改为推进下一个版本号（如 `-rc.<N+1>`）重新触发发版。仓库前置设置：创建 `release-rc` 与 `release-stable` Environment 并配置审核人；若开启 `v*` tag ruleset，配置专用 deploy key secret `RELEASE_TAG_SSH_KEY`（未配置时回落至受 Environment 保护的 `GITHUB_TOKEN`）。
 

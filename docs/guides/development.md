@@ -61,7 +61,7 @@ RPC 的现行面见 [ADR 0022](../decisions/0022-rpc-single-protocol.md)与 [RPC
 - `cmake/coroutine.sha` 保留为 CI/发布现有锁版入口，不自动约束本地默认构建；复现该版本时将其内容显式传给 `BBT_COROUTINE_PINNED_SHA`。从指定版本切回最新模式时显式清空该 CMake cache 值。GitHub Actions（`GITHUB_ACTIONS=true`）始终从该文件选择版本并严格核验，空 cache 不放宽 CI，非空指定与该文件冲突时拒绝。
 - 验证记录实际 HEAD 和未提交差异；有差异时，HEAD 只是基线，不是完整候选指纹。最新源码验证不能冒充固定版本、发布或 CI 证据；发布所需的锁定与已有 CI 门禁不因此取消。
 
-使用上游时核对源码 SHA、实际模块、链接路径及对应验证；tag 解析到 SHA，不能把 `/usr/local` 已安装当作版本已固定。协程依据以实际消费 SHA 对应的 [bbtools-coroutine](https://github.com/yqm-307/bbtools-coroutine) README 链接的调用手册和核心运行时契约为准。`BBT_CORE_SOURCE_DIR` 只是 coroutine 拆分完成前的过渡兼容开关；core 基础模块迁入本仓后同样遵守 infra → coroutine 方向，不新增 core 依赖。
+- 使用上游时核对源码 SHA、实际模块、链接路径及对应验证；tag 解析到 SHA，不能把 `/usr/local` 已安装当作版本已固定。协程依据从实际消费 SHA 对应的 [核心运行时契约](https://github.com/yqm-307/bbtools-coroutine/blob/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7/docs/architecture/core-runtime-contract.md)、[调用手册](https://github.com/yqm-307/bbtools-coroutine/blob/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7/docs/guides/api-reference.md) 和[用户指南](https://github.com/yqm-307/bbtools-coroutine/blob/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7/docs/guides/user-guide.md) 查起，不把本地 `.sdd` 或旧 README 当唯一真源。`BBT_CORE_SOURCE_DIR` 只是 coroutine 拆分完成前的过渡兼容开关；core 基础模块迁入本仓后同样遵守 infra → coroutine 方向，不新增 core 依赖。
 
 公共 API 默认使用自有或标准库类型，不传播第三方对象、异常、线程模型；无法隔离须明确说明并评审兼容影响。模块依赖显式、公开、可测试且无环，同仓不意味着能引用兄弟内部目录或必须一起构建/部署；回调与控制反转不改变依赖方向。
 
@@ -107,6 +107,7 @@ ctest --test-dir <private-build> -j1 -R '<affected-tests>' --output-on-failure -
 模块稳定分级（Stable / Experimental）、公开面与排除面、弃用过渡窗口及版本号晋级规则以 [稳定契约与发布策略](../stability.md) 为唯一真源：
 
 - 修改 Stable 公开头文件后，必须通过 `DOCS_WERROR=1 bash scripts/docs/build_docs.sh` 与 `python3 -I scripts/ci/api_surface.py --check --xml-dir build-docs/xml --modules scripts/docs/modules.json --baseline docs/api-surface.json`。兼容新增须同步刷新 `docs/api-surface.json`；正式 `v0.1.0` 后严禁无声明删除或破坏性修改 Stable 符号。
+- 要单独核对 Stable 与根公共头，可运行 `DOCS_SCOPE=stable DOCS_WERROR=1 bash scripts/docs/build_docs.sh`。它只排除模块表显式标记的 Experimental 目录。完整文档和刷新基线仍用默认 `DOCS_SCOPE=full`。
 - 发版须先在 PR 中同步更新 `CMakeLists.txt`、`bbt/infra/Version.hpp` 与 `CHANGELOG.md`（经 `scripts/ci/check_version_sync.py` 校验）并合入 `main`，待 `main` 集成 `CI` 的 `result` 作业绿灯后，再手动触发 `.github/workflows/release.yml`（可先跑 `dry_run=true` 演练），经 `release-rc` 或 `release-stable` Environment 审批完成发布。
 
 ## 审查与交付
