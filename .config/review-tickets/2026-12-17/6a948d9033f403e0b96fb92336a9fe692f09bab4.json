@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "commit": "6a948d9033f403e0b96fb92336a9fe692f09bab4",
+  "base": "2aabf86e916a44a5da07569f99ecf23d9df47219",
+  "result": "pass",
+  "reviewer": "reviewer (GPT-6.3 Astra)",
+  "summary": "仅升级 bbtools-pub 7c4a6fd → 8fb648c，递归指针与上游主干一致，无阻断项。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立核对文档、格式及提交和推送入口。lint 返回 2（64/403 文件覆盖不完整），按现有 CI 规则属告警，未发现入口失配。",
+      "evidence": {
+        "reviewer": "reviewer (GPT-6.3 Astra)",
+        "scope": "2aabf86e916a44a5da07569f99ecf23d9df47219..6a948d9033f403e0b96fb92336a9fe692f09bab4: third-party/bbtools-pub"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
