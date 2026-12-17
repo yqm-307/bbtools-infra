@@ -46,6 +46,40 @@ class LinkReleaseProbe;
 class SessionOwnerState;
 
 /**
+ * @brief 非拥有、可跨域保存的 RPC 出站调用转发句柄。
+ *
+ * 只弱引用底层会话 owner，不延长 CoRpcClient、Engine 或连接寿命，也不能创建、
+ * 关闭或销毁 CoRpcClient。仅提供受管协程内的 Call/Send 转发；底层 owner
+ * 释放后返回 Closed。
+ */
+class RpcInvoker {
+public:
+    RpcInvoker() noexcept = default;
+
+    /**
+     * @brief 通过底层 CoRpcClient 发起受管协程出站 Call；owner 已释放时返回 Closed。
+     * @throws std::logic_error 在受管协程外调用。
+     */
+    bbt_co_async result<Response> Call(std::string_view target, Request request, const CallOptions& options) const;
+
+    /**
+     * @brief 通过底层 CoRpcClient 发起受管协程出站 Send；owner 已释放时返回 Closed。
+     * @throws std::logic_error 在受管协程外调用。
+     */
+    bbt_co_async result<void> Send(std::string_view target, Request message, const SendOptions& options) const;
+
+    /**
+     * @brief 底层 CoRpcClient 是否已释放。
+     */
+    bool Expired() const noexcept;
+
+private:
+    friend class CoRpcClient;
+    explicit RpcInvoker(std::weak_ptr<SessionOwnerState> owner) noexcept;
+    std::weak_ptr<SessionOwnerState> m_owner;
+};
+
+/**
  * @brief 双向 RPC 会话客户端。
  *
  * 校验 options 并持有出站连接来源，不在装配时联网。
@@ -98,6 +132,11 @@ public:
      * 注册、注销、快照与故障动作的语义见 bbt/infra/rpc/Hooks.hpp。
      */
     std::shared_ptr<SessionHooks> Hooks() const noexcept;
+
+    /**
+     * @brief 获取非拥有出站转发句柄，供原生宿主与协程业务间传递调用能力而不延长 owner 寿命。
+     */
+    RpcInvoker Invoker() const noexcept;
 
     /**
      * @brief 会话 owner 观测快照（owner 汇总）。

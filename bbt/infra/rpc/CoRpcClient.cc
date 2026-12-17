@@ -10,6 +10,41 @@
 
 namespace bbt::infra::rpc {
 
+RpcInvoker::RpcInvoker(std::weak_ptr<SessionOwnerState> owner) noexcept :
+    m_owner(std::move(owner))
+{
+}
+
+bbt_co_async result<Response> RpcInvoker::Call(
+    std::string_view target,
+    Request request,
+    const CallOptions& options) const
+{
+    bbt::coroutine::RequireCoroutineContext();
+    auto owner = m_owner.lock();
+    if (!owner) {
+        return result<Response>::err(Err(ErrorCode::Closed, "rpc invoker: client owner released"));
+    }
+    const auto call_options = options;
+    return detail::SessionOwnerCall(owner, std::string(target), std::move(request), call_options);
+}
+
+bbt_co_async result<void> RpcInvoker::Send(std::string_view target, Request message, const SendOptions& options) const
+{
+    bbt::coroutine::RequireCoroutineContext();
+    auto owner = m_owner.lock();
+    if (!owner) {
+        return ErrV(ErrorCode::Closed, "rpc invoker: client owner released");
+    }
+    const auto call_options = options;
+    return detail::SessionOwnerSend(owner, std::string(target), std::move(message), call_options);
+}
+
+bool RpcInvoker::Expired() const noexcept
+{
+    return m_owner.expired();
+}
+
 CoRpcClient::CoRpcClient(std::shared_ptr<SessionOwnerState> owner) noexcept :
     m_owner(std::move(owner))
 {
@@ -58,6 +93,11 @@ bbt_co_async result<void> CoRpcClient::Send(std::string_view target, Request mes
 std::shared_ptr<SessionHooks> CoRpcClient::Hooks() const noexcept
 {
     return m_owner->hooks;
+}
+
+RpcInvoker CoRpcClient::Invoker() const noexcept
+{
+    return RpcInvoker(m_owner);
 }
 
 ClientStats CoRpcClient::Stats() const noexcept

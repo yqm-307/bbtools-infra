@@ -8999,6 +8999,15 @@
           ],
           "deprecated": false
         },
+        "class:bbt::infra::rpc::RpcInvoker": {
+          "id": "bbt::infra::rpc::RpcInvoker",
+          "kind": "class",
+          "header": "bbt/infra/rpc/CoRpcClient.hpp",
+          "signatures": [
+            "class bbt::infra::rpc::RpcInvoker"
+          ],
+          "deprecated": false
+        },
         "class:bbt::infra::rpc::SendOptions": {
           "id": "bbt::infra::rpc::SendOptions",
           "kind": "class",
@@ -9358,6 +9367,15 @@
           "header": "bbt/infra/rpc/CoRpcClient.hpp",
           "signatures": [
             "std::shared_ptr<SessionHooks>Hooks() const noexcept"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::rpc::CoRpcClient::Invoker": {
+          "id": "bbt::infra::rpc::CoRpcClient::Invoker",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcClient.hpp",
+          "signatures": [
+            "RpcInvoker Invoker() const noexcept"
           ],
           "deprecated": false
         },
@@ -9937,6 +9955,42 @@
           "header": "bbt/infra/rpc/Response.hpp",
           "signatures": [
             "Response&SetService(std::string)"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::rpc::RpcInvoker::Call": {
+          "id": "bbt::infra::rpc::RpcInvoker::Call",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcClient.hpp",
+          "signatures": [
+            "result<Response>Call(std::string_view, Request, const CallOptions&) const"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::rpc::RpcInvoker::Expired": {
+          "id": "bbt::infra::rpc::RpcInvoker::Expired",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcClient.hpp",
+          "signatures": [
+            "bool Expired() const noexcept"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::rpc::RpcInvoker::RpcInvoker": {
+          "id": "bbt::infra::rpc::RpcInvoker::RpcInvoker",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcClient.hpp",
+          "signatures": [
+            "RpcInvoker() noexcept"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::rpc::RpcInvoker::Send": {
+          "id": "bbt::infra::rpc::RpcInvoker::Send",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcClient.hpp",
+          "signatures": [
+            "result<void>Send(std::string_view, Request, const SendOptions&) const"
           ],
           "deprecated": false
         },

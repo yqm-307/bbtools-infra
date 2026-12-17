@@ -365,4 +365,59 @@ BOOST_AUTO_TEST_CASE(native_lifecycle_is_rejected_and_co_close_keeps_first_reaso
     Take(done);
 }
 
+/**
+ * RpcInvoker 可跨域保存、不延长 CoRpcClient 寿命；owner 在协程内释放后返回 Closed，
+ * 原生域调用 Call/Send 仍被拒绝。
+ */
+BOOST_AUTO_TEST_CASE(rpc_invoker_is_non_owning_and_enforces_coroutine_domain)
+{
+    static_assert(!co::HasCoDomainRestriction_v<rpc::RpcInvoker>);
+    static_assert(co::IsCrossDomainSafe_v<rpc::RpcInvoker>);
+
+    auto engine = bbt::infra::net::Engine::Create(nullptr);
+    auto source = std::make_shared<bbt::infra::net::TcpClient>(engine);
+    rpc::ClientOptions options;
+    options.SetLocalIdentity("invoker-owner").SetTrustedNetworkPlaintext(true);
+
+    rpc::RpcInvoker invoker;
+    BOOST_CHECK(invoker.Expired());
+
+    co::sync::CoSignal release;
+    std::promise<rpc::RpcInvoker> published;
+    auto got = published.get_future();
+    auto owner_done = SubmitCo([&] {
+        auto made = rpc::CoRpcClient::Create(source, options);
+        BOOST_REQUIRE(made);
+        auto client = std::move(made).value();
+        auto handle = client->Invoker();
+        BOOST_CHECK(!handle.Expired());
+        published.set_value(handle);
+        if (bbt_co_await release.Wait({co::Deadline::max()}) != co::WaitStatus::Completed)
+            std::terminate();
+        BOOST_CHECK(client->Close());
+        client.reset();
+        BOOST_CHECK(handle.Expired());
+    });
+
+    invoker = Take(got);
+    BOOST_CHECK(!invoker.Expired());
+
+    rpc::Request call_req("svc", "Echo");
+    call_req.SetReply(rpc::ReplyMode::Required).SetTraffic(rpc::TrafficClass::Service);
+    rpc::Request send_req("svc", "Tell");
+    send_req.SetReply(rpc::ReplyMode::None).SetTraffic(rpc::TrafficClass::Service);
+    BOOST_CHECK_THROW((void)invoker.Call("tcp://127.0.0.1:1", call_req, bbt::infra::CallOptions{}), std::logic_error);
+    BOOST_CHECK_THROW((void)invoker.Send("tcp://127.0.0.1:1", send_req, rpc::SendOptions{}), std::logic_error);
+
+    release.Notify();
+    Take(owner_done);
+    BOOST_CHECK(invoker.Expired());
+
+    OnCo([&] {
+        ExpectCode(
+            bbt_co_await invoker.Call("tcp://127.0.0.1:1", call_req, bbt::infra::CallOptions{}), ErrorCode::Closed);
+        ExpectCode(bbt_co_await invoker.Send("tcp://127.0.0.1:1", send_req, rpc::SendOptions{}), ErrorCode::Closed);
+    });
+}
+
 BOOST_AUTO_TEST_SUITE_END()
