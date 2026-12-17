@@ -3811,4 +3811,57 @@ BOOST_AUTO_TEST_CASE(t_watch_lifecycle_no_server)
     BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
 }
 
+/**
+ * 协程域调用 MongoClient::Start() 等待 worker 登记时必须让出，不得阻塞无关协程推进。
+ */
+BOOST_AUTO_TEST_CASE(coroutine_start_does_not_block_unrelated_coroutine_during_delayed_worker_registration)
+{
+    auto options = MakeRtCfg(1, 4, 2000);
+    auto created = mongo::MongoClient::Create(options);
+    BOOST_REQUIRE(created);
+    auto client = created.value();
+    RuntimeOf(client)->SetWorkerRegisterDelayForTest(std::chrono::milliseconds{250});
+
+    std::atomic<bool> start_entered{false};
+    std::atomic<bool> start_finished{false};
+    std::atomic<int> sibling_ticks{0};
+    std::promise<result<void>> start_promise;
+    auto start_future = start_promise.get_future();
+    std::promise<bool> sibling_promise;
+    auto sibling_future = sibling_promise.get_future();
+
+    bool reg1 = false;
+    bbtco_noexcept(&reg1) [client, &start_entered, &start_finished, &start_promise]() {
+        start_entered.store(true, std::memory_order_release);
+        auto res = client->Start();
+        start_finished.store(true, std::memory_order_release);
+        start_promise.set_value(std::move(res));
+    };
+    BOOST_REQUIRE(reg1);
+
+    bool reg2 = false;
+    bbtco_noexcept(&reg2) [&start_entered, &start_finished, &sibling_ticks, &sibling_promise]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        while (!start_entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+            bbt_co_await bbtco_sleep(5);
+        bool progressed_while_starting = false;
+        while (!start_finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            if (sibling_ticks.fetch_add(1, std::memory_order_acq_rel) >= 2)
+                progressed_while_starting = true;
+            bbt_co_await bbtco_sleep(10);
+        }
+        sibling_promise.set_value(progressed_while_starting);
+    };
+    BOOST_REQUIRE(reg2);
+
+    BOOST_REQUIRE(start_future.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+    BOOST_REQUIRE(sibling_future.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+    BOOST_CHECK(start_future.get());
+    BOOST_CHECK(sibling_future.get());
+    BOOST_CHECK_GE(sibling_ticks.load(std::memory_order_acquire), 3);
+
+    BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
+    BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

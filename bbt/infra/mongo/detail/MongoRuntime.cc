@@ -148,7 +148,13 @@ result<void> WaitCloseProgress(
     const char* timeout_message,
     Pred&& pred)
 {
-    if (bbt::infra::detail::CurrentCloseWaitDomain() != bbt::infra::detail::CloseWaitDomain::Co) {
+    using bbt::infra::detail::CloseWaitDomain;
+    const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
+    if (domain == CloseWaitDomain::Invalid) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "mongo: close wait requires coroutine or native host"));
+    }
+    if (domain == CloseWaitDomain::NativeHost) {
         std::unique_lock<std::mutex> lock(mtx);
         if (!cv.wait_until(lock, deadline, pred))
             return result<void>::err(MakeError(ErrorCode::TimedOut, timeout_message));
@@ -238,6 +244,10 @@ MongoRuntime::~MongoRuntime()
 
 result<void> MongoRuntime::Start()
 {
+    if (bbt::infra::detail::CurrentCloseWaitDomain() == bbt::infra::detail::CloseWaitDomain::Invalid) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "mongo: start requires coroutine or native host"));
+    }
     bool spawn_failed = false;
     {
         std::lock_guard<std::mutex> lifecycle(m_lifecycle_mtx);
@@ -296,11 +306,21 @@ result<void> MongoRuntime::Start()
 
     /**
      * 每个已创建的 worker 即使遇到并发 Close 也先登记再退出。等登记时不持有
-     * 生命周期锁，让 Close 可先封口；发布 Running 时再与 Close 竞争一次。
+     * 生命周期锁，让 Close 可先封口；协程域按 CoWaiter 让出，不阻塞 worker 线程。
      */
-    {
-        std::unique_lock<std::mutex> workers(m_workers_mtx);
-        m_workers_cv.wait(workers, [this] { return m_started_workers == static_cast<int>(m_config.worker_threads); });
+    auto started = WaitCloseProgress(
+        m_workers_mtx,
+        m_workers_cv,
+        m_workers_waiters,
+        bbt::coroutine::Deadline::max(),
+        "mongo: worker startup timed out",
+        [this] {
+            return m_started_workers.load(std::memory_order_acquire) == static_cast<int>(m_config.worker_threads);
+        });
+    if (!started) {
+        BeginClose(MakeError(ErrorCode::Closed, "mongo runtime closed during start"));
+        RequestFinalization();
+        return started;
     }
     std::lock_guard<std::mutex> lifecycle(m_lifecycle_mtx);
     if (m_state.load() != kStarting)
@@ -479,12 +499,25 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
      * 起跑登记：在触碰任何 owner 状态之前完成，使 Start 的起跑闩可确定性
      * 判定「全部线程已起跑」。仅此一处取 m_workers_mtx，之后不再需要。
      */
+    const auto register_delay = m_worker_register_delay_ms.load(std::memory_order_relaxed);
+    if (register_delay > 0) {
+        std::unique_lock<std::mutex> delay_lk(m_workers_mtx);
+        m_workers_cv.wait_for(delay_lk, std::chrono::milliseconds(register_delay), [this] {
+            const int state = m_state.load();
+            return state == kClosing || state == kClosed;
+        });
+    }
+
+    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
     {
         std::lock_guard<std::mutex> lk(m_workers_mtx);
         m_live_workers.fetch_add(1);
-        ++m_started_workers;
+        m_started_workers.fetch_add(1, std::memory_order_release);
+        woken.swap(m_workers_waiters);
     }
     m_workers_cv.notify_all();
+    for (auto& waiter : woken)
+        waiter->Notify();
     WorkerCursors cursors;
     WorkerSessions sessions;
     WorkerStreams streams;

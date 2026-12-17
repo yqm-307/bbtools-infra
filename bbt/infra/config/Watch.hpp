@@ -14,7 +14,9 @@
 #include <memory>
 #include <optional>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
+#include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/ICoObject.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/config/Snapshot.hpp>
@@ -64,6 +66,7 @@ using WatchCallback = std::function<void(const WatchEvent&)>;
  *
  * Close 立即封口，不等正在执行的回调；Shutdown 限时等待已获准的回调。
  * IsClosed 只表示逻辑封口，CloseReason 首次发布后固定。
+ * 创建、使用及最后一次释放均须在受管协程内。
  * 轮询任务仅弱持有实现，析构只请求封口，不等待轮询任务退出。
  *
  * 回调与源约束（前置条件，违反即超出本契约）：
@@ -71,7 +74,7 @@ using WatchCallback = std::function<void(const WatchEvent&)>;
  *   - 回调不得阻塞。
  *   - poll_interval 必须大于零，且不超过 std::numeric_limits<int>::max() 毫秒（协程定时器的 int 毫秒口径），否则 Create 返回 InvalidArgument。
  */
-class Watcher final : public std::enable_shared_from_this<Watcher> {
+class Watcher final : public std::enable_shared_from_this<Watcher>, public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief Watcher 的共享句柄类型。
@@ -81,8 +84,8 @@ public:
     /**
      * @brief 创建 watcher 并注册轮询协程。
      *
-     * 协程运行时未初始化返回 RuntimeUnavailable；poll_interval 非法返回 InvalidArgument；
-     * 协程注册失败返回 RuntimeUnavailable。
+     * 域外返回 InvalidContext，不启动轮询；poll_interval 非法返回 InvalidArgument；
+     * 运行时不可用或协程注册失败返回 RuntimeUnavailable。
      * @param source 配置源。
      * @param callback 消费者回调。
      * @param options 选项。
@@ -92,7 +95,7 @@ public:
     /**
      * @brief 请求封口（不等待），见类说明。
      */
-    ~Watcher();
+    ~Watcher() noexcept;
 
     /**
      * @brief 返回对象标识，用于运行时诊断。
@@ -100,15 +103,16 @@ public:
     bbt::coroutine::CoObjectInfo GetObjectInfo() const;
 
     /**
-     * 任意线程立即封口，不等待 callback。
+     * @brief 在受管协程内立即封口，不等待 callback。域外返回 InvalidContext，不封口。
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
-     * 限时等待已获准的 callback，不等待轮询任务退出；回调自等待在副作用前拒绝。
+     * @brief 在受管协程内限时等待已获准的 callback，不等待轮询任务退出。
+     * 域外调用与回调自等待均在封口前返回 InvalidContext。
      * 正在排空时被 Close 打断则返回首因。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。

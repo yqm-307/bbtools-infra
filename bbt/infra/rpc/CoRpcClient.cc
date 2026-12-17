@@ -18,6 +18,9 @@ CoRpcClient::CoRpcClient(std::shared_ptr<SessionOwnerState> owner) noexcept :
 result<std::shared_ptr<CoRpcClient>> CoRpcClient::Create(std::shared_ptr<net::ISource> source, ClientOptions options)
 {
     using R = result<std::shared_ptr<CoRpcClient>>;
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return R::err(Err(ErrorCode::InvalidContext, "rpc client: Create requires coroutine context"));
+    }
     if (!source) {
         return R::err(Err(ErrorCode::InvalidArgument, "source required"));
     }
@@ -75,6 +78,9 @@ bbt_co_async result<void> CoRpcClient::Shutdown(bbt::coroutine::Deadline deadlin
 
 result<void> CoRpcClient::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return ErrV(ErrorCode::InvalidContext, "rpc client: Close requires coroutine context");
+    }
     detail::SessionOwnerSeal(m_owner, SettleCloseReason(reason, "rpc client: closed by owner"));
     return result<void>::ok();
 }

@@ -228,6 +228,14 @@ public:
     void SetWorkerSpawnFailForTest(std::size_t at) noexcept { m_spawn_fail_at.store(at, std::memory_order_relaxed); }
 
     /**
+     * 测试注入点：延迟 worker 登记前的时间，用于验证协程域 Start 不阻塞 worker 线程。
+     */
+    void SetWorkerRegisterDelayForTest(std::chrono::milliseconds delay) noexcept
+    {
+        m_worker_register_delay_ms.store(delay.count() > 0 ? delay.count() : 0, std::memory_order_relaxed);
+    }
+
+    /**
      * 测试注入点：让下一次 Start 的前置 finalizer 创建失败（等价线程资源耗尽）。
      * 失败发生在任何 worker 创建之前，生产路径默认 false。
      */
@@ -408,6 +416,7 @@ private:
      * 测试注入点的当前状态；生产默认 kSpawnFailNone。
      */
     std::atomic<std::size_t> m_spawn_fail_at{kSpawnFailNone};
+    std::atomic<std::int64_t> m_worker_register_delay_ms{0};
 
     /*
      * Finalizer 原生排空等待（m_ops_mtx + 谓词「op 清空且 worker 全退」）。
@@ -459,7 +468,8 @@ private:
      */
     std::mutex m_workers_mtx;
     std::condition_variable m_workers_cv;
-    int m_started_workers{0};
+    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> m_workers_waiters;
+    std::atomic<int> m_started_workers{0};
     std::mutex m_join_mtx;
 
     /**

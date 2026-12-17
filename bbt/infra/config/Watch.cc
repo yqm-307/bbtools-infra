@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -61,9 +60,6 @@ private:
     /* 协程等待回调结算或中止；多个等待者通过同一谓词分片复查。 */
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> callback_signal = bbt::coroutine::sync::CoWaiter::Create();
 
-    /* native 宿主的在途回调归零通知，gate 保护。 */
-    std::condition_variable callback_done;
-
     /*
      * 关闭是一次性事实，轮询任务持有信号，在 Impl 释放后仍能安全完成等待。
      */
@@ -77,7 +73,7 @@ private:
             immediate |= interrupted;
         }
         close_signal->Notify();
-        NotifyCallback();
+        callback_signal->Notify();
     }
 
     void SealLocked(Error close_reason) noexcept
@@ -169,12 +165,6 @@ private:
             std::lock_guard<std::mutex> lk(gate);
             callback_inflight = false;
         }
-        NotifyCallback();
-    }
-
-    void NotifyCallback() noexcept
-    {
-        callback_done.notify_all();
         callback_signal->Notify();
     }
 
@@ -240,14 +230,14 @@ Watcher::Watcher(std::shared_ptr<Impl> impl) :
 {
 }
 
-Watcher::~Watcher()
+Watcher::~Watcher() noexcept
 {
 
     /**
      * 句柄析构只请求封口；若轮询仍在执行本拍，Impl 由该拍暂时保活。
      */
     if (m_impl)
-        (void)Close();
+        m_impl->BeginClose(MakeError(ErrorCode::Closed, "config watcher: closed by owner"), true);
 }
 
 bbt::coroutine::CoObjectInfo Watcher::GetObjectInfo() const
@@ -257,6 +247,10 @@ bbt::coroutine::CoObjectInfo Watcher::GetObjectInfo() const
 
 result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, WatchOptions options)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<SPtr>::err(
+            MakeError(ErrorCode::InvalidContext, "config watcher: Create requires coroutine context"));
+    }
     if (!source)
         return result<SPtr>::err(MakeError(ErrorCode::InvalidArgument, "config watcher: null source"));
     if (!callback)
@@ -321,6 +315,10 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
 
 result<void> Watcher::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "config watcher: Close requires coroutine context"));
+    }
     m_impl->BeginClose(detail::SettleCloseError(reason, "config watcher: closed by owner"), true);
     return result<void>::ok();
 }
@@ -334,17 +332,16 @@ std::optional<Error> Watcher::CloseReason() const noexcept
     return impl->reason;
 }
 
-result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "config watcher: Shutdown requires coroutine context"));
+    }
     if (auto valid = bbt::infra::detail::ValidateShutdownDeadline(
             deadline, "config watcher: Shutdown requires a finite deadline");
         !valid) {
         return valid;
-    }
-    const auto domain = detail::CurrentCloseWaitDomain();
-    if (domain == detail::CloseWaitDomain::Invalid) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "config watcher: Shutdown requires coroutine or native host"));
     }
     const auto impl = m_impl;
     std::unique_lock<std::mutex> lk(impl->gate);
@@ -365,16 +362,12 @@ result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<
         if (std::chrono::steady_clock::now() >= deadline) {
             return result<void>::err(MakeError(ErrorCode::TimedOut, "config watcher: Shutdown deadline expired"));
         }
-        if (domain == detail::CloseWaitDomain::NativeHost) {
-            impl->callback_done.wait_until(lk, deadline);
-        } else {
-            lk.unlock();
-            auto waited = detail::WaitCloseSlice(impl->callback_signal, detail::NextCloseSlice(deadline));
-            if (!waited) {
-                return result<void>::err(std::move(waited).error());
-            }
-            lk.lock();
+        lk.unlock();
+        auto waited = detail::WaitCloseSlice(impl->callback_signal, detail::NextCloseSlice(deadline));
+        if (!waited) {
+            return result<void>::err(std::move(waited).error());
         }
+        lk.lock();
     }
 }
 

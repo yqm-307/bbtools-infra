@@ -24,6 +24,9 @@ result<std::shared_ptr<CoRpcServer>> CoRpcServer::Create(
     ServerOptions options)
 {
     using R = result<std::shared_ptr<CoRpcServer>>;
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return R::err(Err(ErrorCode::InvalidContext, "rpc server: Create requires coroutine context"));
+    }
     if (!session_owner) {
         return R::err(Err(ErrorCode::InvalidArgument, "session_owner required"));
     }
@@ -84,6 +87,9 @@ result<void> CoRpcServer::UnregisterRpc(std::string_view rpc_name)
 
 result<void> CoRpcServer::Start()
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return ErrV(ErrorCode::InvalidContext, "rpc server: Start requires coroutine context");
+    }
     return detail::ServerStart(m_state);
 }
 
@@ -95,6 +101,9 @@ bbt_co_async result<void> CoRpcServer::Shutdown(bbt::coroutine::Deadline deadlin
 
 result<void> CoRpcServer::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return ErrV(ErrorCode::InvalidContext, "rpc server: Close requires coroutine context");
+    }
     detail::ServerSeal(m_state, SettleCloseReason(reason, "rpc server: closed by owner"));
     return result<void>::ok();
 }

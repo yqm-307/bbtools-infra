@@ -1,5 +1,6 @@
 #include "TlsTestSupport.hpp"
 
+#include <bbt/coroutine/sync/CoSignal.hpp>
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 #include <bbt/infra/rpc/CoRpcServer.hpp>
 
@@ -73,58 +74,84 @@ int main()
             std::make_shared<net::TlsSource>(dialer.client, identity.Client());
         std::shared_ptr<net::IAcceptor> acceptor =
             std::make_shared<net::TlsAcceptor>(listener.server, identity.Server());
-        rpc::ClientOptions options;
-        options.SetLocalIdentity("tls-client").SetTrustedNetworkPlaintext(true);
-        auto client = rpc::CoRpcClient::Create(dialer_source, options);
-        options.SetLocalIdentity("tls-server");
-        auto owner = rpc::CoRpcClient::Create(listener_source, options);
-        TLS_CHECK(client && owner);
-        std::promise<rpc::AdmissionItem> admission;
-        rpc::ServerOptions server_options;
-        server_options.SetListenAddress(listener.Address());
-        auto server = rpc::CoRpcServer::Create(
-            acceptor,
-            owner.value(),
-            [&](rpc::AdmissionItem&& item) {
-                admission.set_value(std::move(item));
-                return bbt::infra::result<void>::ok();
-            },
-            server_options);
-        TLS_CHECK(server && server.value()->Start());
-        CheckHandshakePeer(listener.Address(), identity, false);
-        CheckHandshakePeer(listener.Address(), identity, true);
-        rpc::Request request("echo", "tls");
-        request.SetRequestId("tls-1")
-            .SetReply(rpc::ReplyMode::Required)
-            .SetOrderingKey("tls")
-            .SetSequence(1)
-            .SetRequestSchema("req")
-            .SetResponseSchema("resp");
-        request.SetPayload({'t', 0, 's'});
-        const auto target = "tcp://127.0.0.1:" + std::to_string(listener.Address().Port());
-        auto pending = StartCo([&] {
+        const auto address = listener.Address();
+        auto started = std::make_shared<std::promise<void>>();
+        auto ready = started->get_future();
+        auto admission = std::make_shared<std::promise<rpc::AdmissionItem>>();
+        auto received = admission->get_future();
+        co::sync::CoSignal peer_done;
+        co::sync::CoSignal reply_done;
+
+        /* 先写对端结果，再用 peer_done 发布给 RPC 所有者。 */
+        bool peer_ok = false;
+        auto rpc_done = StartCo([&, started = std::move(started), admission] {
+            rpc::ClientOptions options;
+            options.SetLocalIdentity("tls-client").SetTrustedNetworkPlaintext(true);
+            auto client = rpc::CoRpcClient::Create(dialer_source, options);
+            options.SetLocalIdentity("tls-server");
+            auto owner = rpc::CoRpcClient::Create(listener_source, options);
+            TLS_CHECK(client && owner);
+            rpc::ServerOptions server_options;
+            server_options.SetListenAddress(address);
+            auto server = rpc::CoRpcServer::Create(
+                acceptor,
+                owner.value(),
+                [admission](rpc::AdmissionItem&& item) {
+                    admission->set_value(std::move(item));
+                    return bbt::infra::result<void>::ok();
+                },
+                server_options);
+            TLS_CHECK(server && server.value()->Start());
+            started->set_value();
+            TLS_CHECK(bbt_co_await peer_done.Wait(Until(10s)) == co::WaitStatus::Completed);
+            if (!peer_ok)
+                return;
+            rpc::Request request("echo", "tls");
+            request.SetRequestId("tls-1")
+                .SetReply(rpc::ReplyMode::Required)
+                .SetOrderingKey("tls")
+                .SetSequence(1)
+                .SetRequestSchema("req")
+                .SetResponseSchema("resp");
+            request.SetPayload({'t', 0, 's'});
+            const auto target = "tcp://127.0.0.1:" + std::to_string(address.Port());
             bbt::infra::CallOptions call;
             call.deadline = Until().deadline;
-            return bbt_co_await client.value()->Call(target, request, call);
+            const auto response = bbt_co_await client.value()->Call(target, request, call);
+            if (!response)
+                throw std::runtime_error(response.error().message);
+            TLS_CHECK(response.value().Payload() == request.Payload());
+            TLS_CHECK(bbt_co_await reply_done.Wait(Until()) == co::WaitStatus::Completed);
+            TLS_CHECK(server.value()->Close());
+            TLS_CHECK(client.value()->Close());
+            TLS_CHECK(owner.value()->Close());
         });
-        auto received = admission.get_future();
-        if (received.wait_for(2s) != std::future_status::ready) {
-            auto outcome = Take(std::move(pending));
-            throw std::runtime_error(outcome ? "RPC response without admission" : outcome.error().message);
+
+        /**
+         * OpenSSL 对端的阻塞操作、future 等待和 Host 线程回收都留在原生侧。
+         */
+        try {
+            Take(std::move(ready));
+            CheckHandshakePeer(address, identity, false);
+            CheckHandshakePeer(address, identity, true);
+            peer_ok = true;
+            peer_done.Notify();
+            TLS_CHECK(received.wait_for(2s) == std::future_status::ready);
+            Take(StartCo([item = received.get()]() mutable {
+                TLS_CHECK(item.reply);
+                auto response = rpc::Response::FromRequest(item.request);
+                response.SetPayload(item.request.Payload());
+                TLS_CHECK(bbt_co_await item.reply->Complete(std::move(response)));
+                if (item.lease)
+                    (void)item.lease->Release();
+            }));
+        } catch (...) {
+            peer_done.Notify();
+            reply_done.Notify();
+            Take(std::move(rpc_done));
+            throw;
         }
-        auto item = received.get();
-        TLS_CHECK(item.reply && item.request.Payload() == request.Payload());
-        Take(StartCo([&] {
-            auto response = rpc::Response::FromRequest(item.request);
-            response.SetPayload(item.request.Payload());
-            TLS_CHECK(bbt_co_await item.reply->Complete(std::move(response)));
-        }));
-        auto response = Take(std::move(pending));
-        TLS_CHECK(response && response.value().Payload() == request.Payload());
-        if (item.lease)
-            (void)item.lease->Release();
-        (void)server.value()->Close();
-        (void)client.value()->Close();
-        (void)owner.value()->Close();
+        reply_done.Notify();
+        Take(std::move(rpc_done));
     });
 }

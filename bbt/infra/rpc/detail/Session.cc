@@ -613,11 +613,11 @@ result<void> detail::SessionOwnerShutdown(
     bbt::coroutine::Deadline deadline,
     const std::optional<Error>& requested_reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
-        return ErrV(ErrorCode::InvalidArgument, "rpc client: Shutdown requires a finite deadline");
-    }
     if (!bbt::coroutine::IsInCoroutineContext()) {
         return ErrV(ErrorCode::InvalidContext, "rpc client: Shutdown requires coroutine context");
+    }
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return ErrV(ErrorCode::InvalidArgument, "rpc client: Shutdown requires a finite deadline");
     }
     const auto self = bbt::coroutine::GetLocalCoroutineId();
     {
@@ -627,7 +627,7 @@ result<void> detail::SessionOwnerShutdown(
          * 自等待拒绝先于任何封口副作用：已接纳调用的协程不能等自己归还。
          */
         if (self != 0 && owner->operation_tasks.find(self) != owner->operation_tasks.end()) {
-            return ErrV(ErrorCode::InvalidContext, "rpc client: Close rejected from an admitted call");
+            return ErrV(ErrorCode::InvalidContext, "rpc client: Shutdown rejected from an admitted call");
         }
     }
     const auto reason = SettleCloseReason(requested_reason, "rpc client: closed by owner");
@@ -665,17 +665,17 @@ result<void> detail::ServerShutdown(
     bbt::coroutine::Deadline deadline,
     const std::optional<Error>& requested_reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
-        return ErrV(ErrorCode::InvalidArgument, "rpc server: Shutdown requires a finite deadline");
-    }
     if (!bbt::coroutine::IsInCoroutineContext()) {
         return ErrV(ErrorCode::InvalidContext, "rpc server: Shutdown requires coroutine context");
+    }
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return ErrV(ErrorCode::InvalidArgument, "rpc server: Shutdown requires a finite deadline");
     }
     const auto self = bbt::coroutine::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(state->mu);
         if (self != 0 && state->responsibility_tasks.find(self) != state->responsibility_tasks.end()) {
-            return ErrV(ErrorCode::InvalidContext, "rpc server: Close rejected from an admitted handler task");
+            return ErrV(ErrorCode::InvalidContext, "rpc server: Shutdown rejected from an admitted handler task");
         }
     }
     const auto reason = SettleCloseReason(requested_reason, "rpc server: closed by owner");

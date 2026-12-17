@@ -36,23 +36,30 @@ cmake --build <私有 build 目录> --parallel 2 --target \
 
 ## 最小消费
 
+- 生命周期对象 `consul::Client` 是 `CoRuntimeOnly`；`Options`、`ServiceRegistration`、`Instance`、`ServiceSnapshot` 是普通配置和数据类型。
+- 以下片段在受管协程中执行。`source` 由应用装配，HTTP Client 专用于 Consul；`base_url` 可留空，本模块使用绝对 URL。`agent_url` 只接受 `http://` 数值 loopback。
+
 ```cpp
-#include <bbt/coroutine/syntax/Async.hpp>
+#include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/consul/Client.hpp>
+```
 
-// HTTP Client 由应用装配专属 source，Consul Client 负责关闭它。
-bbt::infra::http::ClientOptions http_options;   // base_url 可空：本模块用绝对 URL
-auto http = bbt::infra::http::Client::Create(source, http_options);
-
+```cpp
+auto http = bbt::infra::http::Client::Create(source, {});
+if (!http)
+    return http.error();
 bbt::infra::consul::Options options;
-options.agent_url = "http://127.0.0.1:8500";    // 仅 http + 数值 loopback
+options.agent_url = "http://127.0.0.1:8500";
 auto created = bbt::infra::consul::Client::Create(std::move(http).value(), options);
+if (!created)
+    return created.error();
 auto client = std::move(created).value();
 
-// 以下调用只在协程上下文 await。
-auto registered = bbt_co_await client->Register(registration);       // PUT /v1/agent/service/register
-auto snapshot   = bbt_co_await client->HealthyInstances("catalog", 0); // GET /v1/health/service/...
-auto removed    = bbt_co_await client->Deregister(registration.id);  // PUT .../deregister/<id>
+auto registered = bbt_co_await client->Register(registration);
+auto snapshot = bbt_co_await client->HealthyInstances("catalog", 0);
+auto removed = bbt_co_await client->Deregister(registration.id);
+auto stopped = bbt_co_await client->Shutdown(deadline);
+client.reset();
 ```
 
 注册载荷固定为 `{ID,Name,Address,Port,Tags,Check:{TCP:"<addr>:<port>",Interval:"1s",
@@ -72,7 +79,7 @@ incarnation（不能用可复用地址充当），崩溃进程的登记由 `Dere
 | 缺失/非数字 `X-Consul-Index`、非法 JSON、非数组响应、空 ID、非法地址、0/越界端口 | `ProtocolError` |
 | 参数非法（agent 地址、注册字段、空服务名/ID、非正期限） | `InvalidArgument` |
 | 受管协程中，封口后调用 `Register`、`Deregister` 或 `HealthyInstances` | `Closed` |
-| 从受管协程外调用上述三个入口 | `InvalidContext`（先于封口和参数校验，不登记在途操作） |
+| 从受管协程外调用 `Create`、上述三个操作或 `Close` / `Shutdown` | `InvalidContext`（不登记在途操作，不封口；`Shutdown` 使用有限期限） |
 
 查询附加 `passing=true`，并额外核对每条 `Checks[].Status`：agent 忽略该参数时也不会
 把 critical 实例当成可用目标。地址取值优先 `Service.Address`，为空才回落
@@ -91,10 +98,11 @@ header 直接返回 `ProtocolError`。
 
 ## 关闭语义
 
-- `Close(reason)` 在任意合法线程立即封口，固定首因，关闭专属 HTTP Client 并中断在途交换。迟到结果不再交给上层。
-- `Shutdown(deadline, reason)` 在有限期限内排空已登记的操作，并在同一期限内等待专属 HTTP Client 的逻辑结算。支持受管协程及 native 宿主；非法期限、执行域或自等待在任何副作用前返回。
+- `Close(reason)` 在受管协程中立即封口，固定首因，关闭专属 HTTP Client 并中断在途交换。迟到结果不再交给上层。
+- `bbt_co_await client->Shutdown(deadline, reason)` 在受管协程中限时排空已登记的操作，并在同一期限内等待专属 HTTP Client 的逻辑结算。非法期限、执行域或自等待在任何副作用前返回。
 - 到期只返回 `TimedOut`，取消等待也不撤回封口。排空中遇到 `Close` 则及时返回首因；在 `Close` 之后新发起的 `Shutdown` 可继续等待未结算责任。
-- 关闭应在网络执行域仍可推进时发起。物理回收由宿主关闭 Engine 并等待 `Run()` 返回、确认 `Stopped`。[关闭控制面契约](../architecture/close-options-contract.md)区分逻辑排空和物理回收。
+- 正例：在网络执行域仍可推进时由协程所有者关闭并释放最后一个 `consul::Client` 引用，由它关闭并释放专属 HTTP Client。原生宿主关闭 Engine 并等待 `Run()` 返回、确认 `Stopped`。[关闭控制面契约](../architecture/close-options-contract.md)区分逻辑排空和物理回收。
+- 反例：原生宿主直接 `client->Close()` 或 `client->Shutdown(deadline)`，均返回 `InvalidContext`；宿主不能持有任一 Client 的最后一个引用。
 
 ## 真实后端与 pin
 
@@ -134,10 +142,7 @@ agent 停止后的有限失败：
    JSON 字段 + TCP check）、500 → `TransportError`+`backend_code=500`、缺 index/坏 JSON/
    端口 0/空 ID/非数组 → `ProtocolError`、critical 过滤、注销路径百分号编码、404 幂等、
    封口后 `Closed`；
-4. 关闭契约（真实在飞交换：对端完整读出请求后 hold，触发 `Close` 之后才回包）：在途
-   请求关闭、三个并发 `Close` 等同一终态、协程上下文两个并发 `Close` 不占 Processer
-   （ticker 持续推进）、两个**预取消**协程 `Close` 仍不提前返回且 ticker/在飞操作继续
-   推进；四例都断言 `Close` 返回不早于回包与操作离开，前三例还断言不早于 1.2s；
+4. 执行域与关闭契约：原生入口在触碰准入或封口状态前拒绝；受管协程内覆盖在途交换的立即封口、有限排空、关闭打断与首因固定；
 5. 真后端：注册三实例（两端口可达、一端口不可达）→ passing 视图为 2 →
    同 index 阻塞查询约 1s 返回同一视图 → 扩容到 3（index 前进）→ 注销一个降为 2 →
    全部注销得空视图（合法空列表）→ 幂等注销与未知服务查询 → `Close` 后 `Closed` →

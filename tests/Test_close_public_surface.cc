@@ -1,5 +1,7 @@
 #include <bbt/infra/config/Watch.hpp>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+
 #ifdef BBT_CLOSE_FULL_SURFACE
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
@@ -30,6 +32,7 @@
 #endif
 #endif
 
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -78,6 +81,8 @@ template <class T, bool SupportsShutdown> constexpr bool SplitClose()
 }
 
 static_assert(SplitClose<bbt::infra::config::Watcher, true>());
+static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::config::Watcher>);
+static_assert(bbt::coroutine::HasCoDomainRestriction_v<std::shared_ptr<bbt::infra::config::Watcher>>);
 
 #ifdef BBT_CLOSE_FULL_SURFACE
 template <class T, class = void> struct HasClose : std::false_type {};
@@ -113,6 +118,10 @@ static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::http::Server>);
 static_assert(!bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::http::ResponseBody>);
 static_assert(SplitClose<bbt::infra::rpc::CoRpcClient, true>());
 static_assert(SplitClose<bbt::infra::rpc::CoRpcServer, true>());
+static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::rpc::CoRpcClient>);
+static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::rpc::CoRpcServer>);
+static_assert(bbt::coroutine::HasCoDomainRestriction_v<std::shared_ptr<bbt::infra::rpc::CoRpcClient>>);
+static_assert(bbt::coroutine::HasCoDomainRestriction_v<std::shared_ptr<bbt::infra::rpc::CoRpcServer>>);
 static_assert(SplitClose<bbt::infra::redis::IRedisCli, false>());
 static_assert(SplitClose<bbt::infra::redis::CoRedisCli, false>());
 static_assert(SplitClose<bbt::infra::redis::CoRedisPool, true>());

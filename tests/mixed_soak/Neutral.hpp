@@ -155,7 +155,7 @@ public:
     {
         tcp_link_.Close();
         tls_link_.Close();
-        Take(watcher_->Shutdown(Until().deadline), "neutral_watch_shutdown");
+        Take(bbt_co_await watcher_->Shutdown(Until().deadline), "neutral_watch_shutdown");
         auto weak = std::weak_ptr(source_);
         watcher_.reset();
         source_.reset();

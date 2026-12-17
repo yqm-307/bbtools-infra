@@ -17,6 +17,7 @@
 
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/coroutine/object/CoObject.hpp>
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
@@ -51,7 +52,7 @@ struct ServerLedger;
 /**
  * 测试接缝：读取会话入站台账快照（仅测试使用）。
  */
-ServerLedger ServerLedgerForTest(const CoRpcServer& server) noexcept;
+bbt_co_domain_only ServerLedger ServerLedgerForTest(const CoRpcServer& server) noexcept;
 // clang-format off
 }
 // clang-format on
@@ -60,9 +61,9 @@ ServerLedger ServerLedgerForTest(const CoRpcServer& server) noexcept;
  * @brief 双向 RPC 会话入站服务端。
  *
  * 装配时校验接纳角色与出站来源同域、CoRpcClient owner、admission handler 与 options，
- * 不监听、不建线程；由应用启动并最终收口。
+ * 不监听、不建线程。受管协程负责创建、启动和最后一次释放，原生宿主负责回收 Engine。
  */
-class CoRpcServer : public bbt::coroutine::CoObject {
+class CoRpcServer : public bbt::coroutine::CoObject, public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 路由处理器：接收一个 owning Request，返回可挂起的 Response。
@@ -88,7 +89,7 @@ public:
      * acceptor 必须与 session_owner 的出站来源具有相同且有效的执行域身份，
      * 否则返回 InvalidArgument。session_owner 必须启用 trusted-network 明文模式；
      * handler 非空，options.Validate() 通过。监听配置、交付队列与执行设施归宿主；
-     * Create 只装配，不启动监听、不建线程。
+     * Create 只装配，不启动监听、不建线程。域外返回 InvalidContext，不登记对象。
      * Server 不另建 session registry——完成握手的入站 link 交给同一
      * session_owner（CoRpcClient owner），实现一条双向 link 的 Call/Send 复用。
      */
@@ -129,7 +130,7 @@ public:
     /**
      * @brief 启动 RPC 接纳任务。
      *
-     * native 线程与受管协程都可直接调用。admission worker 创建与 accept
+     * 仅限受管协程，域外返回 InvalidContext。admission worker 创建与 accept
      * 任务登记都在 server 状态锁外完成——Co 域栈池未命中会挂起注册，持锁
      * 会阻塞 Close/Stats/收口观察。下层 acceptor 的启动与连接交付由宿主
      * Engine 控制；接纳执行错误由 AcceptLoop 按服务端生命周期处理。
@@ -140,7 +141,8 @@ public:
     result<void> Start();
 
     /**
-     * @brief 任意线程立即停止接纳并封口在途连接，不等待物理回收。
+     * @brief 在受管协程内立即停止接纳并封口在途连接，不等待物理回收。
+     * 域外返回 InvalidContext，不改变状态。
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 

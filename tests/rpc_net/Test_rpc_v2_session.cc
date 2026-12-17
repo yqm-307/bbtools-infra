@@ -43,7 +43,7 @@ template <class F> auto SubmitCo(F fn) -> std::future<decltype(fn())>
     auto future = promise->get_future();
     std::function<T()> callback = std::move(fn);
     bool registered = false;
-    // bbt-lint: ignore-next-line coroutine-sugar -- explicit 256 KiB stack; bbtco has no stack-size form
+    // NOLINTNEXTLINE(coroutine-sugar) -- explicit 256 KiB stack
     g_scheduler->RegistCoroutineTask(
         256 * 1024,
         [promise, callback = std::move(callback)]() mutable {
@@ -67,13 +67,17 @@ template <class F> auto SubmitCo(F fn) -> std::future<decltype(fn())>
 
 template <class F> auto CallCo(F fn) -> decltype(fn())
 {
+    if (bbt::coroutine::IsInCoroutineContext())
+        return fn();
     auto future = SubmitCo(std::move(fn));
-    return Get(future);
+    if (future.wait_for(5s) != std::future_status::ready)
+        std::terminate();
+    return future.get();
 }
 
 template <class Handle> result<void> ShutdownOnCo(const Handle& handle, bbt::coroutine::Deadline deadline)
 {
-    return CallCo([&] { return bbt_co_await handle->Shutdown(deadline); });
+    return CallCo([&] { return bbt_co_await handle.Shutdown(deadline); });
 }
 
 /**
@@ -83,34 +87,242 @@ template <class Handle>
 result<void> CloseTimeoutFor(const Handle& handle, std::int64_t timeout_ms, bbt::infra::Error reason = {})
 {
     return CallCo([&] {
-        auto closed = handle->Close(std::move(reason));
+        auto closed = handle.Close(std::move(reason));
         if (!closed) {
             return closed;
         }
-        return bbt_co_await handle->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
+        return bbt_co_await handle.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
     });
 }
 
 /**
- * 进程装配（ADR §3.1）：自有 Engine(listener+handoff) + Client(owner)
- * + Server(同 owner)。admission handler 默认记录并转移 owning item。
- * Start 域由用例选择：Native 覆盖既有宿主入口，Co 覆盖受管协程直接起服，
- * Deferred 留给启动/关闭竞争用例自行触发。
+ * RPC owner 留在服务协程栈内。宿主只保存控制面；邮箱只接收尚未填充的借用请求，
+ * 出队后才把强引用交给受管协程。调用方得到的副本在自己的协程栈上释放。
  */
+class RpcOwner {
+    struct Handles {
+        std::shared_ptr<rpc::CoRpcClient> client;
+        std::shared_ptr<rpc::CoRpcServer> server;
+    };
+
+    struct Borrow {
+        Handles handles;
+        bbt::coroutine::sync::CoSignal ready;
+    };
+
+    using Inbox = bbt::coroutine::sync::Chan<std::shared_ptr<Borrow>, 32>;
+
+public:
+    void Start(
+        std::shared_ptr<net::ISource> source,
+        std::shared_ptr<net::IAcceptor> acceptor,
+        rpc::ClientOptions client_options,
+        rpc::ServerOptions server_options,
+        rpc::AdmissionHandler handler)
+    {
+        auto prepared = std::make_shared<std::promise<void>>();
+        auto ready = prepared->get_future();
+        m_done = SubmitCo([queue = m_inbox,
+                           prepared,
+                           source = std::move(source),
+                           acceptor = std::move(acceptor),
+                           client_options = std::move(client_options),
+                           server_options = std::move(server_options),
+                           handler = std::move(handler)]() mutable {
+            Handles owners;
+            try {
+                auto client = rpc::CoRpcClient::Create(std::move(source), std::move(client_options));
+                CHECK(client);
+                owners.client = std::move(client).value();
+                auto server = rpc::CoRpcServer::Create(
+                    std::move(acceptor), owners.client, std::move(handler), std::move(server_options));
+                CHECK(server);
+                owners.server = std::move(server).value();
+                prepared->set_value();
+            } catch (...) {
+                owners = {};
+                prepared->set_exception(std::current_exception());
+                return;
+            }
+
+            for (std::shared_ptr<Borrow> request; queue->Read(request) == 0; request.reset()) {
+                request->handles = owners;
+                request->ready.Notify();
+            }
+            (void)owners.server->Close();
+            (void)owners.client->Close();
+        });
+        if (!WaitUntil(
+                [&] {
+                    return ready.wait_for(0s) == std::future_status::ready
+                           || m_done.wait_for(0s) == std::future_status::ready;
+                },
+                5s))
+            std::terminate();
+        if (ready.wait_for(0s) != std::future_status::ready)
+            m_done.get();
+        ready.get();
+    }
+
+    void Stop()
+    {
+        if (!m_done.valid())
+            return;
+        m_inbox->Close();
+        if (m_done.wait_for(5s) != std::future_status::ready)
+            std::terminate();
+        m_done.get();
+    }
+
+    ~RpcOwner() { Stop(); }
+
+    template <class T, class F> auto With(F action) const
+    {
+        return CallCo([&] {
+            CHECK(bbt::coroutine::IsInCoroutineContext());
+            auto request = std::make_shared<Borrow>();
+            CHECK(m_inbox->Write(request) == 0);
+            CHECK(request->ready.Wait({Clock::now() + 3s}) == bbt::coroutine::WaitStatus::Completed);
+            if constexpr (std::is_same_v<T, rpc::CoRpcClient>)
+                return action(*request->handles.client);
+            else
+                return action(*request->handles.server);
+        });
+    }
+
+private:
+    const std::shared_ptr<Inbox> m_inbox = std::make_shared<Inbox>();
+    std::future<void> m_done;
+};
+
+template <class T> class RpcControl {
+public:
+    explicit RpcControl(const RpcOwner& owner) :
+        m_owner(owner)
+    {
+    }
+
+    template <class F> auto With(F action) const
+    {
+        using R = std::invoke_result_t<F, T&>;
+        static_assert(!bbt::coroutine::HasCoDomainRestriction_v<R>);
+        return m_owner.With<T>(std::move(action));
+    }
+
+    auto Stats() const
+    {
+        return With([](T& service) { return service.Stats(); });
+    }
+
+    bool IsClosed() const
+    {
+        return With([](T& service) { return service.IsClosed(); });
+    }
+
+    auto CloseReason() const
+    {
+        return With([](T& service) { return service.CloseReason(); });
+    }
+
+    result<void> Close(std::optional<Error> reason = {}) const
+    {
+        return With([&](T& service) { return service.Close(std::move(reason)); });
+    }
+
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = {}) const
+    {
+        return With([&](T& service) { return bbt_co_await service.Shutdown(deadline, std::move(reason)); });
+    }
+
+private:
+    const RpcOwner& m_owner;
+};
+
+struct ClientControl : RpcControl<rpc::CoRpcClient> {
+    using RpcControl::RpcControl;
+
+    bbt_co_async result<rpc::Response> Call(
+        std::string_view target,
+        rpc::Request request,
+        const CallOptions& options) const
+    {
+        return With([&](auto& service) { return bbt_co_await service.Call(target, std::move(request), options); });
+    }
+
+    bbt_co_async result<void> Send(std::string_view target, rpc::Request request, const rpc::SendOptions& options) const
+    {
+        return With([&](auto& service) { return bbt_co_await service.Send(target, std::move(request), options); });
+    }
+
+    auto Hooks() const
+    {
+        return With([](auto& service) { return service.Hooks(); });
+    }
+
+    auto ForPeer(const std::string& peer) const
+    {
+        return With([&](auto& service) { return rpc::detail::LinkReleaseProbe::ForPeer(service, peer); });
+    }
+
+    auto ForEstablishing(const std::string& endpoint) const
+    {
+        return With([&](auto& service) { return rpc::detail::LinkReleaseProbe::ForEstablishing(service, endpoint); });
+    }
+
+    auto ForHandshakes() const
+    {
+        return With([](auto& service) { return rpc::detail::LinkReleaseProbe::ForHandshakes(service); });
+    }
+};
+
+struct ServerControl : RpcControl<rpc::CoRpcServer> {
+    using RpcControl::RpcControl;
+
+    auto Start() const
+    {
+        return With([](auto& service) { return service.Start(); });
+    }
+
+    auto LocalAddress() const
+    {
+        return With([](auto& service) { return service.LocalAddress(); });
+    }
+
+    auto Ledger() const
+    {
+        return With([](auto& service) { return rpc::detail::ServerLedgerForTest(service); });
+    }
+
+    auto RegisterRpc(
+        std::string name,
+        rpc::CoRpcServer::RpcHandler handler,
+        rpc::CoRpcServer::RouteOptions opts = {}) const
+    {
+        return With([&](auto& service) { return service.RegisterRpc(std::move(name), std::move(handler), opts); });
+    }
+
+    auto UnregisterRpc(std::string_view name) const
+    {
+        return With([&](auto& service) { return service.UnregisterRpc(name); });
+    }
+};
+
 enum class StartMode {
-    Native,
     Co,
     Deferred,
     DeferredWithoutHandoff,
 };
 
+/**
+ * 原生测试夹具负责 Engine/Run 线程；RPC 的创建与释放通过独立受管任务完成。
+ */
 struct AppHost {
     std::shared_ptr<net::Engine> engine;
-    std::shared_ptr<rpc::CoRpcClient> client;
-    std::shared_ptr<rpc::CoRpcServer> server;
+    RpcOwner rpc_owner;
+    ClientControl client{rpc_owner};
+    ServerControl server{rpc_owner};
     net::Address address;
     std::thread runner;
-    std::error_code run_error;
 
     /**
      * framework 侧：默认 admission handler（记录+转移）；on_item 可替换以
@@ -126,7 +338,7 @@ struct AppHost {
         const std::string& identity,
         const rpc::ClientOptions& client_options = {},
         const rpc::ServerOptions& server_options = {},
-        StartMode start_mode = StartMode::Native,
+        StartMode start_mode = StartMode::Co,
         std::function<void(net::Engine&)> before_run = {})
     {
         const bool enable_handoff = start_mode != StartMode::DeferredWithoutHandoff;
@@ -137,10 +349,6 @@ struct AppHost {
         engine = net::Engine::Create(enable_handoff ? nullptr : std::make_shared<net::RawHandler>());
         rpc::ClientOptions co = client_options;
         co.SetLocalIdentity(identity).SetTrustedNetworkPlaintext(true);
-        auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(engine), co);
-        CHECK(made_client);
-        client = std::move(made_client).value();
-
         on_item = [this](rpc::AdmissionItem&& item) -> bbt::infra::result<void> {
             std::lock_guard<std::mutex> lock(mu);
             auto& key = item.request.OrderingKey();
@@ -166,65 +374,36 @@ struct AppHost {
         if (enable_handoff) {
             CHECK(!acceptor->EnableAcceptHandoff(std::min<std::size_t>(so.MaxConnections(), 64)));
         }
-        auto made = rpc::CoRpcServer::Create(acceptor, client, handler, so);
-        CHECK(made);
-        server = std::move(made).value();
+        rpc_owner.Start(std::make_shared<net::TcpClient>(engine), acceptor, co, so, std::move(handler));
 
         net::EngineConfig config;
         config.runtime_progress = net::RuntimeProgress::Independent;
         config.options.num_event_loop = 1;
         config.listen_addresses = {so.ListenAddress()};
         if (before_run) {
-            before_run(*engine); // Idle 相位：首次装测试钩子须在 Run 前完成
+            before_run(*engine);
         }
-        runner = std::thread([this, config] { run_error = engine->Run(config); });
         try {
-            CHECK(WaitUntil(
-                [&] { return engine->Phase() == net::EnginePhase::Running || run_error != std::error_code{}; }));
-            if (run_error) {
-                throw std::runtime_error("engine run failed: " + run_error.message());
-            }
-            if (start_mode == StartMode::Native || start_mode == StartMode::Co) {
-
-                /**
-                 * Co 模式的 Start 不建任何 native 桥：受管协程直接调用产品
-                 * 入口；Native 模式覆盖既有宿主兼容路径。
-                 */
-                auto started = start_mode == StartMode::Co ? CallCo([&] { return server->Start(); }) : server->Start();
-                if (!started) {
+            runner = std::thread([engine = engine, config] { (void)engine->Run(config); });
+            CHECK(CallCo([&] { return engine->CoWaitRunning({Clock::now() + 3s}); }));
+            if (start_mode == StartMode::Co) {
+                auto started = server.Start();
+                if (!started)
                     throw std::runtime_error("server start failed: " + started.error().message);
-                }
-                auto local = server->LocalAddress();
+                auto local = server.LocalAddress();
                 CHECK(local);
                 address = local.value();
             }
         } catch (...) {
-
-            /**
-             * ctor 失败必须收口 runner——否则 std::thread 成员析构
-             * joinable → terminate 掩盖真实错误。
-             */
-            (void)engine->Close();
-            if (runner.joinable()) {
-                runner.join();
-            }
+            rpc_owner.Stop();
+            StopEngine();
             throw;
         }
     }
 
     ~AppHost()
     {
-        if (server) {
-
-            /**
-             * Close 是宿主侧同步立即封口（不挂起、幂等），析构不再等
-             * 物理回收——Engine 收口是物理释放的唯一责任方。
-             */
-            (void)server->Close();
-        }
-        if (client) {
-            (void)client->Close();
-        }
+        rpc_owner.Stop();
         StopEngine();
     }
 
@@ -354,20 +533,20 @@ void RegisteredRoute()
     rpc::CoRpcServer::RouteOptions limit;
     limit.burst_tokens = 1;
     limit.refill_per_second = 0.1;
-    CHECK(server.server->RegisterRpc("svc/M", std::move(handler), limit));
+    CHECK(server.server.RegisterRpc("svc/M", std::move(handler), limit));
 
     const auto first = CallCo(
-        [&] { return bbt_co_await client.client->Call(server.Target(), MakeCall("route-1", 1, "route"), UntilMs()); });
+        [&] { return bbt_co_await client.client.Call(server.Target(), MakeCall("route-1", 1, "route"), UntilMs()); });
     CHECK(first);
     CHECK(first.value().Payload() == MakeCall("route-1", 1, "route").Payload());
     CHECK(entered.load());
 
     const auto limited = CallCo(
-        [&] { return bbt_co_await client.client->Call(server.Target(), MakeCall("route-2", 2, "route"), UntilMs()); });
+        [&] { return bbt_co_await client.client.Call(server.Target(), MakeCall("route-2", 2, "route"), UntilMs()); });
     ExpectCode(limited, ErrorCode::Overloaded);
 
-    CHECK(server.server->UnregisterRpc("svc/M"));
-    CHECK(server.server->UnregisterRpc("svc/M").error().code == ErrorCode::NotFound);
+    CHECK(server.server.UnregisterRpc("svc/M"));
+    CHECK(server.server.UnregisterRpc("svc/M").error().code == ErrorCode::NotFound);
     std::cout << "registered route: handler=ok rate_limit=overloaded unregister=ok\n";
 }
 
@@ -377,7 +556,7 @@ void RegisteredRoute()
 void Roundtrip()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k1"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k1"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     {
         std::lock_guard<std::mutex> lock(b.mu);
@@ -388,14 +567,14 @@ void Roundtrip()
     }
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
-    auto second = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("c2", 2, "k1"), UntilMs()); });
+    auto second = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("c2", 2, "k1"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }));
     b.ProcessAdmitted(Echo);
     const auto result = Get(second);
     CHECK(result && result.value().RequestId() == "c2");
-    const auto stats = a.client->Stats();
+    const auto stats = a.client.Stats();
     CHECK(stats.sessions == 1 && stats.links == 1);
-    const auto server_stats = b.server->Stats();
+    const auto server_stats = b.server.Stats();
     CHECK(server_stats.accepted_connections >= 1);
     CHECK(server_stats.callbacks >= 1);
     std::cout << "roundtrip call ok sessions=1 links=1\n";
@@ -407,7 +586,7 @@ void Roundtrip()
 void Bidirectional()
 {
     AppHost a("app-a"), b("app-b");
-    auto first = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("a2b", 1, "k"), UntilMs()); });
+    auto first = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("a2b", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(first));
@@ -417,19 +596,19 @@ void Bidirectional()
      * fencing——ADR §3.3：identity 较小者留本地发起 link，较大者留入站 link。
      * "app-a" < "app-b" → 保留 A→B 这条 wire；B 的新拨号被 fencing。
      */
-    auto second = SubmitCo([&] { return bbt_co_await b.client->Call(a.Target(), MakeCall("b2a", 2, "k"), UntilMs()); });
+    auto second = SubmitCo([&] { return bbt_co_await b.client.Call(a.Target(), MakeCall("b2a", 2, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return a.calls.load() == 1; }));
     a.ProcessAdmitted(Echo);
     CHECK(Get(second));
-    CHECK(WaitUntil([&] { return a.client->Stats().links == 1 && b.client->Stats().links == 1; }, 3s));
-    CHECK(a.client->Stats().links == 1);
-    CHECK(b.client->Stats().links == 1);
+    CHECK(WaitUntil([&] { return a.client.Stats().links == 1 && b.client.Stats().links == 1; }, 3s));
+    CHECK(a.client.Stats().links == 1);
+    CHECK(b.client.Stats().links == 1);
 
     /**
      * A14: 入站请求不得污染出向 inflight 计数。
      */
-    CHECK(a.client->Stats().service.inflight == 0);
-    CHECK(b.client->Stats().service.inflight == 0);
+    CHECK(a.client.Stats().service.inflight == 0);
+    CHECK(b.client.Stats().service.inflight == 0);
     std::cout << "bidirectional one shared link a=1 b=1\n";
 }
 
@@ -439,13 +618,13 @@ void Bidirectional()
 void SendAcceptance()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
     auto send_ok =
-        CallCo([&] { return bbt_co_await a.client->Send(b.Target(), MakeSend("m1", 2, "k"), SendUntil(3s, true)); });
+        CallCo([&] { return bbt_co_await a.client.Send(b.Target(), MakeSend("m1", 2, "k"), SendUntil(3s, true)); });
     CHECK(send_ok);
     CHECK(WaitUntil([&] { return b.sends.load() == 1; }));
 
@@ -453,7 +632,7 @@ void SendAcceptance()
      * AR=true 的 Send 已返回 → 远端 mailbox 接纳已发生（worker 已转移）。
      */
     auto send_local =
-        CallCo([&] { return bbt_co_await a.client->Send(b.Target(), MakeSend("m2", 3, "k"), SendUntil(3s, false)); });
+        CallCo([&] { return bbt_co_await a.client.Send(b.Target(), MakeSend("m2", 3, "k"), SendUntil(3s, false)); });
     CHECK(send_local);
     CHECK(WaitUntil([&] { return b.sends.load() == 2; }));
     std::cout << "send remote-acceptance + local-acceptance ok\n";
@@ -465,7 +644,7 @@ void SendAcceptance()
 void Ordering()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -498,17 +677,17 @@ void Ordering()
         }
     });
     auto c1 =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("call1", 1, "same-key"), UntilMs()); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("call1", 1, "same-key"), UntilMs()); });
     CHECK(WaitUntil([&] {
         std::lock_guard<std::mutex> lock(b.mu);
         return b.by_key["same-key"].size() >= 1;
     }));
     auto s2 = SubmitCo([&] {
-        return bbt_co_await a.client->Send(b.Target(), MakeSend("send2", 2, "same-key"), SendUntil(3s, false));
+        return bbt_co_await a.client.Send(b.Target(), MakeSend("send2", 2, "same-key"), SendUntil(3s, false));
     });
     (void)Get(s2);
     auto c3 =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("call3", 3, "same-key"), UntilMs()); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("call3", 3, "same-key"), UntilMs()); });
     const auto r1 = Get(c1);
     const auto r3 = Get(c3);
     CHECK(r1 && r1.value().RequestId() == "call1");
@@ -532,7 +711,7 @@ void Ordering()
 void OrderingLedger()
 {
     AppHost a("app-a"), b("app-b");
-    auto g1 = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("g1", 1, "gap"), UntilMs()); });
+    auto g1 = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("g1", 1, "gap"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(g1));
@@ -540,9 +719,9 @@ void OrderingLedger()
     /**
      * 缺口：同 key seq=3 跳过 seq=2——按协议违规退役 link，不进入 admission。
      */
-    const auto accepted_before = b.server->Stats().accepted_connections;
+    const auto accepted_before = b.server.Stats().accepted_connections;
     const auto gap =
-        CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("g3", 3, "gap"), UntilMs()); });
+        CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("g3", 3, "gap"), UntilMs()); });
     CHECK(!gap);
     CHECK(gap.error().code == ErrorCode::OutcomeUnknown);
 
@@ -556,9 +735,9 @@ void OrderingLedger()
             .SetTraffic(rpc::TrafficClass::Service)
             .SetRequestSchema("req")
             .SetResponseSchema("resp");
-        return bbt_co_await a.client->Call(b.Target(), std::move(plain), UntilMs());
+        return bbt_co_await a.client.Call(b.Target(), std::move(plain), UntilMs());
     });
-    CHECK(WaitUntil([&] { return b.server->Stats().accepted_connections > accepted_before; }));
+    CHECK(WaitUntil([&] { return b.server.Stats().accepted_connections > accepted_before; }));
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(probe));
@@ -569,7 +748,7 @@ void OrderingLedger()
             .SetTraffic(rpc::TrafficClass::Service)
             .SetRequestSchema("req")
             .SetResponseSchema("resp");
-        return bbt_co_await a.client->Call(b.Target(), std::move(plain), UntilMs());
+        return bbt_co_await a.client.Call(b.Target(), std::move(plain), UntilMs());
     });
     CHECK(WaitUntil([&] { return b.calls.load() == 3; }));
     b.ProcessAdmitted(Echo);
@@ -583,24 +762,24 @@ void OrderingLedger()
     /**
      * 重复：同 key 同一 sequence 第二帧按协议违规退役 link。
      */
-    auto d1 = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("d1", 1, "dup"), UntilMs()); });
+    auto d1 = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("d1", 1, "dup"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 4; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(d1));
     const auto dup =
-        CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("d2", 1, "dup"), UntilMs()); });
+        CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("d2", 1, "dup"), UntilMs()); });
     CHECK(!dup);
     CHECK(dup.error().code == ErrorCode::OutcomeUnknown);
 
     /**
      * 逆序：同 key seq=2 后到达的 seq=1 按违规退役（新 session 先收进 2）。
      */
-    auto r2 = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("r2", 2, "rev"), UntilMs()); });
+    auto r2 = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("r2", 2, "rev"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 5; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(r2));
     const auto rev =
-        CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("r1", 1, "rev"), UntilMs()); });
+        CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("r1", 1, "rev"), UntilMs()); });
     CHECK(!rev);
     {
         std::lock_guard<std::mutex> lock(b.mu);
@@ -616,19 +795,19 @@ void OrderingLedger()
 void CloseNegativeTimeout()
 {
     AppHost a("app-a");
-    auto r = CallCo([&] { return bbt_co_await a.client->Shutdown(bbt::coroutine::Deadline::max()); });
+    auto r = CallCo([&] { return bbt_co_await a.client.Shutdown(bbt::coroutine::Deadline::max()); });
     CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
-    r = CallCo([&] { return bbt_co_await a.server->Shutdown(bbt::coroutine::Deadline::max()); });
+    r = CallCo([&] { return bbt_co_await a.server.Shutdown(bbt::coroutine::Deadline::max()); });
     CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
-    CHECK(!a.client->IsClosed());
-    CHECK(!a.client->CloseReason().has_value());
-    CHECK(!a.server->IsClosed());
-    CHECK(!a.server->CloseReason().has_value());
+    CHECK(!a.client.IsClosed());
+    CHECK(!a.client.CloseReason().has_value());
+    CHECK(!a.server.IsClosed());
+    CHECK(!a.server.CloseReason().has_value());
 
-    CHECK(a.client->Close());
-    CHECK(a.client->IsClosed());
-    CHECK(a.server->Close());
-    CHECK(a.server->IsClosed());
+    CHECK(a.client.Close());
+    CHECK(a.client.IsClosed());
+    CHECK(a.server.Close());
+    CHECK(a.server.IsClosed());
     std::cout << "shutdown validation has no side effects; immediate close seals\n";
 }
 
@@ -639,31 +818,33 @@ void ServerCrossEngine()
 {
     auto engine_a = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
     auto engine_b = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
-    rpc::ClientOptions co;
-    co.SetLocalIdentity("cross-a").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(engine_a), co);
-    CHECK(made_client);
-    auto client = std::move(made_client).value();
-    rpc::AdmissionHandler handler = [](rpc::AdmissionItem&&) {
-        return bbt::infra::result<void>::ok();
-    };
+    CallCo([&] {
+        rpc::ClientOptions co;
+        co.SetLocalIdentity("cross-a").SetTrustedNetworkPlaintext(true);
+        auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(engine_a), co);
+        CHECK(made_client);
+        auto client = std::move(made_client).value();
+        rpc::AdmissionHandler handler = [](rpc::AdmissionItem&&) {
+            return bbt::infra::result<void>::ok();
+        };
 
-    std::error_code error;
-    rpc::ServerOptions so;
-    so.SetListenAddress(net::Address::Ip("127.0.0.1", 0, error));
-    CHECK(!error);
-    auto wrong = rpc::CoRpcServer::Create(std::make_shared<net::TcpServer>(engine_b), client, handler, so);
-    CHECK(!wrong);
-    CHECK(wrong.error().code == ErrorCode::InvalidArgument);
+        std::error_code error;
+        rpc::ServerOptions so;
+        so.SetListenAddress(net::Address::Ip("127.0.0.1", 0, error));
+        CHECK(!error);
+        auto wrong = rpc::CoRpcServer::Create(std::make_shared<net::TcpServer>(engine_b), client, handler, so);
+        CHECK(!wrong);
+        CHECK(wrong.error().code == ErrorCode::InvalidArgument);
 
-    auto same = rpc::CoRpcServer::Create(std::make_shared<net::TcpServer>(engine_a), client, handler, so);
-    CHECK(same);
+        auto same = rpc::CoRpcServer::Create(std::make_shared<net::TcpServer>(engine_a), client, handler, so);
+        CHECK(same);
 
-    /**
+        /**
      * Engine 未 Run：显式收口对象，engine 由本用例归应用侧 RequestClose。
      */
-    (void)same.value()->Close();
-    (void)client->Close();
+        (void)same.value()->Close();
+        (void)client->Close();
+    });
     (void)engine_a->Close();
     (void)engine_b->Close();
     std::cout << "server cross-engine create rejected ok\n";
@@ -677,7 +858,7 @@ void Overload()
     rpc::ClientOptions tiny;
     tiny.SetActorQueueBytes(1024).SetServiceQueueBytes(64 * 1024).SetSystemQueueBytes(64 * 1024);
     AppHost a("app-a", tiny), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -697,7 +878,7 @@ void Overload()
                 .SetSequence(i + 2);
             std::string payload(4096, 'x');
             message.SetPayload({payload.begin(), payload.end()});
-            out.push_back(bbt_co_await a.client->Send(b.Target(), std::move(message), SendUntil(3s, false)));
+            out.push_back(bbt_co_await a.client.Send(b.Target(), std::move(message), SendUntil(3s, false)));
         }
         return out;
     });
@@ -716,13 +897,13 @@ void Overload()
      * 顺序台账对缺口按协议违规退役 link，测试须遵守递增契约。
      */
     auto svc = SubmitCo([&] {
-        return bbt_co_await a.client->Call(
+        return bbt_co_await a.client.Call(
             b.Target(), MakeCall("svc-ok", 2, "k", rpc::TrafficClass::Service), UntilMs());
     });
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(svc));
-    const auto stats = a.client->Stats();
+    const auto stats = a.client.Stats();
     CHECK(stats.actor.dropped >= 4);
     std::cout << "overload actor=4-overloaded service-isolated ok\n";
 }
@@ -738,7 +919,7 @@ void LaneFairness()
     rpc::ClientOptions weights;
     weights.SetServiceWeight(4).SetActorWeight(1);
     AppHost a("app-a", weights), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -760,7 +941,7 @@ void LaneFairness()
                 .SetSequence(i + 1)
                 .SetRequestSchema("req")
                 .SetResponseSchema("resp");
-            auto sent = bbt_co_await a.client->Send(b.Target(), std::move(svc_msg), SendUntil(3s, false));
+            auto sent = bbt_co_await a.client.Send(b.Target(), std::move(svc_msg), SendUntil(3s, false));
             (void)sent;
         }
         for (unsigned i = 0; i != 2; ++i) {
@@ -772,7 +953,7 @@ void LaneFairness()
                 .SetSequence(i + 1)
                 .SetRequestSchema("req")
                 .SetResponseSchema("resp");
-            auto sent = bbt_co_await a.client->Send(b.Target(), std::move(act_msg), SendUntil(3s, false));
+            auto sent = bbt_co_await a.client.Send(b.Target(), std::move(act_msg), SendUntil(3s, false));
             (void)sent;
         }
     });
@@ -782,11 +963,11 @@ void LaneFairness()
      */
     CHECK(WaitUntil(
         [&] {
-            const auto s = a.client->Stats();
+            const auto s = a.client.Stats();
             return s.actor.dequeued >= 2;
         },
         3s));
-    const auto stats = a.client->Stats();
+    const auto stats = a.client.Stats();
     CHECK(stats.service.dequeued >= 6);
     CHECK(stats.actor.dequeued >= 2);
     CHECK(WaitUntil([&] { return b.sends.load() >= 8; }, 3s));
@@ -800,7 +981,7 @@ void LaneFairness()
 void Disconnect()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -822,7 +1003,7 @@ void Disconnect()
         return bbt::infra::result<void>::ok();
     };
     auto late =
-        CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("hang", 2, "k"), UntilMs(300ms)); });
+        CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("hang", 2, "k"), UntilMs(300ms)); });
     CHECK(!late);
     CHECK(late.error().code == ErrorCode::OutcomeUnknown || late.error().code == ErrorCode::TimedOut);
 
@@ -840,10 +1021,10 @@ void Disconnect()
 void Deadline()
 {
     AppHost a("app-a"), b("app-b");
-    auto expired = CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("x", 1, "k"), UntilMs(-1s)); });
+    auto expired = CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("x", 1, "k"), UntilMs(-1s)); });
     CHECK(!expired && expired.error().code == ErrorCode::TimedOut);
     rpc::SendOptions no_deadline;
-    auto rejected = CallCo([&] { return bbt_co_await a.client->Send(b.Target(), MakeSend("x", 1, "k"), no_deadline); });
+    auto rejected = CallCo([&] { return bbt_co_await a.client.Send(b.Target(), MakeSend("x", 1, "k"), no_deadline); });
     CHECK(!rejected && rejected.error().code == ErrorCode::InvalidArgument);
 
     /**
@@ -852,7 +1033,7 @@ void Deadline()
      * 不是远端绝对时间也不是无限期。
      */
     auto short_budget =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("budget", 2, "k"), UntilMs(80ms)); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("budget", 2, "k"), UntilMs(80ms)); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     const auto entered = Clock::now();
     {
@@ -1129,10 +1310,8 @@ public:
      */
     std::mutex mu;
 
-    /**
-     * 有新剧本/关闭时通知
-     */
-    std::condition_variable cv;
+    /* 有新剧本/关闭时唤醒等待中的协程，不阻塞协程 worker 线程。 */
+    std::vector<std::shared_ptr<bbt::coroutine::sync::CoSignal>> waiters;
     std::deque<net::Buffer> script;
 
     /**
@@ -1145,20 +1324,28 @@ public:
 
     void Enqueue(net::Buffer outcome)
     {
+        std::vector<std::shared_ptr<bbt::coroutine::sync::CoSignal>> wake;
         {
             std::lock_guard<std::mutex> lock(mu);
             script.push_back(std::move(outcome));
+            wake.swap(waiters);
         }
-        cv.notify_all();
+        for (auto& w : wake) {
+            w->Notify();
+        }
     }
 
     void CloseScript()
     {
+        std::vector<std::shared_ptr<bbt::coroutine::sync::CoSignal>> wake;
         {
             std::lock_guard<std::mutex> lock(mu);
             closed = true;
+            wake.swap(waiters);
         }
-        cv.notify_all();
+        for (auto& w : wake) {
+            w->Notify();
+        }
     }
 
     std::string Written()
@@ -1184,20 +1371,38 @@ public:
     std::error_code CoRead(net::Buffer& buffer, const bbt::coroutine::WaitOptions&) override
     {
         ++reads;
-        std::unique_lock<std::mutex> lock(mu);
-
-        /**
-         * 脚本未备好时等测试线程投递（有界 8s；不裸等——避免协程线程
-         * 永久占住 scheduler 槽位）。超时返回 Eof 让握手按期限结算。
-         */
-        cv.wait_for(lock, 8s, [&] { return !script.empty() || closed; });
-        if (script.empty()) {
-            return net::make_error_code(net::NetErrc::Eof);
+        const auto deadline = Clock::now() + 8s;
+        for (;;) {
+            std::shared_ptr<bbt::coroutine::sync::CoSignal> sig;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (!script.empty()) {
+                    auto out = std::move(script.front());
+                    script.pop_front();
+                    buffer = std::move(out);
+                    return {};
+                }
+                if (closed) {
+                    return net::make_error_code(net::NetErrc::Eof);
+                }
+                if (Clock::now() >= deadline) {
+                    return net::make_error_code(net::NetErrc::Eof);
+                }
+                sig = std::make_shared<bbt::coroutine::sync::CoSignal>();
+                waiters.push_back(sig);
+            }
+            const auto status = bbt_co_await sig->Wait({deadline});
+            if (status != bbt::coroutine::WaitStatus::Completed) {
+                std::lock_guard<std::mutex> lock(mu);
+                if (!script.empty()) {
+                    auto out = std::move(script.front());
+                    script.pop_front();
+                    buffer = std::move(out);
+                    return {};
+                }
+                return net::make_error_code(net::NetErrc::Eof);
+            }
         }
-        auto out = std::move(script.front());
-        script.pop_front();
-        buffer = std::move(out);
-        return {};
     }
 
     std::error_code AsyncWrite(std::string) override { return {}; }
@@ -1460,7 +1665,7 @@ void HandshakePrefixReject()
     /**
      * 该 link 拒绝不计 handshake 成功；server 本体仍存活可观。
      */
-    CHECK(b.server->Stats().accepted_connections == 0);
+    CHECK(b.server.Stats().accepted_connections == 0);
     std::cout << "handshake oversized prefix link retired\n";
 }
 
@@ -1468,8 +1673,7 @@ void CloseDrain()
 {
     auto a = std::make_unique<AppHost>("app-a");
     auto b = std::make_unique<AppHost>("app-b");
-    auto boot =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
     b->ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -1478,10 +1682,10 @@ void CloseDrain()
      * 留一条已接纳未归还的调用：Graceful 必须拒新并等它真实归还后才封口。
      */
     auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 2; }));
     auto graceful = SubmitCo([&] {
-        return bbt_co_await b->server->Shutdown(std::chrono::steady_clock::now() + 5s);
+        return bbt_co_await b->server.Shutdown(std::chrono::steady_clock::now() + 5s);
     });
 
     /**
@@ -1493,14 +1697,14 @@ void CloseDrain()
      * Draining 期间新调用立即收终态，而非等本地 deadline。
      */
     const auto rejected =
-        CallCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("late", 3, "k"), UntilMs(800ms)); });
+        CallCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("late", 3, "k"), UntilMs(800ms)); });
     CHECK(!rejected);
     CHECK(rejected.error().code != ErrorCode::TimedOut);
     b->ProcessAdmitted(Echo);
     CHECK(Get(held));
     CHECK(Get(graceful));
-    CHECK(b->server->IsClosed());
-    CHECK(b->server->CloseReason().has_value());
+    CHECK(b->server.IsClosed());
+    CHECK(b->server.CloseReason().has_value());
 
     /**
      * Timeout：封口后有界等待 listener/握手/session/写责任物理收口。
@@ -1509,7 +1713,7 @@ void CloseDrain()
     CHECK(WaitUntil([&] { return b->engine->CountConnections() == 0; }, 3s));
 
     auto after =
-        CallCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("after", 4, "k"), UntilMs(800ms)); });
+        CallCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("after", 4, "k"), UntilMs(800ms)); });
     CHECK(!after);
     std::cout << "close graceful drain + timeout physical release ok\n";
 }
@@ -1522,14 +1726,13 @@ void CloseReason()
 {
     auto a = std::make_unique<AppHost>("app-a");
     auto b = std::make_unique<AppHost>("app-b");
-    auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("hold", 1, "k"), UntilMs()); });
+    auto held = SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("hold", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
 
     const auto reason = MakeError(ErrorCode::Unavailable, "owner close");
-    CHECK(b->server->Close(reason));
-    CHECK(b->server->IsClosed());
-    auto observed = b->server->CloseReason();
+    CHECK(b->server.Close(reason));
+    CHECK(b->server.IsClosed());
+    auto observed = b->server.CloseReason();
     CHECK(observed.has_value());
     if (observed) {
         CHECK(observed->code == ErrorCode::Unavailable);
@@ -1539,9 +1742,9 @@ void CloseReason()
     /**
      * 重复 Close/Shutdown 不覆盖首个原因。
      */
-    CHECK(b->server->Close(MakeError(ErrorCode::TimedOut, "later")));
-    (void)b->server->Close(MakeError(ErrorCode::Unavailable, "shutdown later"));
-    auto again = b->server->CloseReason();
+    CHECK(b->server.Close(MakeError(ErrorCode::TimedOut, "later")));
+    (void)b->server.Close(MakeError(ErrorCode::Unavailable, "shutdown later"));
+    auto again = b->server.CloseReason();
     CHECK(again.has_value() && again->message == "owner close");
 
     /**
@@ -1555,7 +1758,7 @@ void CloseReason()
      * 封口后新调用立即终态。
      */
     const auto late =
-        CallCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("late", 2, "k"), UntilMs(800ms)); });
+        CallCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("late", 2, "k"), UntilMs(800ms)); });
     CHECK(!late);
     CHECK(late.error().code != ErrorCode::TimedOut);
 
@@ -1578,14 +1781,14 @@ void CloseReasonPending()
     auto a = std::make_unique<AppHost>("app-a");
     auto b = std::make_unique<AppHost>("app-b");
     auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("hold", 1, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("hold", 1, "k"), UntilMs(5s)); });
 
     /**
      * 请求已被对端接纳 = 请求字节已完整写出，属于已提交。
      */
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
 
-    CHECK(a->client->Close(MakeError(ErrorCode::Unavailable, "owner close")));
+    CHECK(a->client.Close(MakeError(ErrorCode::Unavailable, "owner close")));
     const auto result = Get(held);
     CHECK(!result);
     CHECK(result.error().code == ErrorCode::OutcomeUnknown);
@@ -1608,7 +1811,7 @@ void CloseReasonPending()
      * 封口后新调用按同一原因拒绝，已有终态不被追改。
      */
     const auto late =
-        CallCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("late", 2, "k"), UntilMs(3s)); });
+        CallCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("late", 2, "k"), UntilMs(3s)); });
     CHECK(!late);
     CHECK(late.error().code == ErrorCode::Unavailable);
     CHECK(late.error().message == "owner close");
@@ -1633,14 +1836,14 @@ void AdmissionInflight()
     one.SetMaxInflight(1);
     AppHost a("app-a"), b("app-b", {}, one);
 
-    auto first = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("held", 1, "k"), UntilMs()); });
+    auto first = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("held", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
 
     /**
      * Call1 已移交 framework、lease 未 Release——此时 server inflight=1 满。
      */
     auto second =
-        CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("reject", 2, "k"), UntilMs(3s)); });
+        CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("reject", 2, "k"), UntilMs(3s)); });
     CHECK(!second);
     CHECK(second.error().code == ErrorCode::Overloaded);
 
@@ -1650,8 +1853,7 @@ void AdmissionInflight()
      */
     b.ProcessAdmitted(Echo);
     CHECK(Get(first));
-    auto third =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("after", 3, "k"), UntilMs()); });
+    auto third = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("after", 3, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(third));
@@ -1675,13 +1877,13 @@ void AdmissionReject()
         b.admitted.push_back(std::move(item));
         return bbt::infra::result<void>::ok();
     };
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
     auto rejected =
-        CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("bad", 2, "k"), UntilMs(3s)); });
+        CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("bad", 2, "k"), UntilMs(3s)); });
     CHECK(!rejected);
 
     /**
@@ -1689,7 +1891,7 @@ void AdmissionReject()
      */
     CHECK(rejected.error().code == ErrorCode::Unavailable);
     CHECK(WaitUntil([&] {
-        const auto stats = b.server->Stats();
+        const auto stats = b.server.Stats();
         return stats.service.inflight == 0 && stats.service.dropped >= 1 && stats.service.finished >= 2;
     }));
 
@@ -1722,19 +1924,19 @@ void AdmissionBytes()
     std::string payload(400, 'x');
     heavy.SetPayload({payload.begin(), payload.end()});
     heavy.SetMetadata({{"trace.id", std::string(200, 't')}});
-    auto rejected = CallCo([&] { return bbt_co_await a.client->Call(b.Target(), heavy, UntilMs(3s)); });
+    auto rejected = CallCo([&] { return bbt_co_await a.client.Call(b.Target(), heavy, UntilMs(3s)); });
     CHECK(!rejected);
     CHECK(rejected.error().code == ErrorCode::Overloaded);
 
     /**
      * A19: 队列超限拒绝只计一次 dropped，不得在 Admit 与 AdmitInbound 双计。
      */
-    CHECK(b.server->Stats().service.dropped == 1);
+    CHECK(b.server.Stats().service.dropped == 1);
 
     /**
      * 小请求（无 metadata、小 payload）仍被接纳——字节计费精确而非粗拒。
      */
-    auto ok = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("thin", 2, "k"), UntilMs()); });
+    auto ok = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("thin", 2, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(ok));
@@ -1747,7 +1949,7 @@ void AdmissionBytes()
 void AdmissionSealed()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -1755,10 +1957,10 @@ void AdmissionSealed()
     /**
      * Close 是宿主侧同步立即封口：立即停止接纳并封口 admission。
      */
-    (void)b.server->Close();
-    CHECK(WaitUntil([&] { return b.server->Stats().accepted_connections >= 1; }));
+    (void)b.server.Close();
+    CHECK(WaitUntil([&] { return b.server.Stats().accepted_connections >= 1; }));
     auto sealed =
-        CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("sealed", 2, "k"), UntilMs(3s)); });
+        CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("sealed", 2, "k"), UntilMs(3s)); });
     CHECK(!sealed);
 
     /**
@@ -1794,7 +1996,7 @@ struct HookGate {
 
     void Arm(AppHost& host, HookPoint point)
     {
-        auto hooks = host.client->Hooks();
+        auto hooks = host.client.Hooks();
         CHECK(hooks);
         const auto armed = hooks->Arm(point, HookAction::Pause, Clock::now() + 10s);
         CHECK(armed);
@@ -1856,7 +2058,7 @@ std::shared_ptr<HookGate> MakeWriterGate(AppHost& first, AppHost& second)
 void ReplyWriteDeferred()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -1865,7 +2067,7 @@ void ReplyWriteDeferred()
      * 阶段一：真实写终态后 Complete 才成功。
      */
     auto held1 =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("held1", 2, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("held1", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }));
     auto gate1 = MakeWriterGate(a, b);
     rpc::Request request;
@@ -1884,7 +2086,7 @@ void ReplyWriteDeferred()
      * 已排队/写入中的直接证据：writer 取走条目停在闸门，计数 >0。
      */
     CHECK(WaitUntil([&] { return gate1->Entered(HookPoint::BeforeWrite); }, 3s));
-    CHECK(rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding >= 1);
+    CHECK(b.server.Ledger().writes_outstanding >= 1);
 
     /**
      * Complete 不得入队即返成功。
@@ -1901,14 +2103,14 @@ void ReplyWriteDeferred()
      * 调用方收到 Response
      */
     CHECK(Get(held1));
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding == 0; }, 2s));
+    CHECK(WaitUntil([&] { return b.server.Ledger().writes_outstanding == 0; }, 2s));
 
     /**
      * 阶段二：Graceful Close 不早成功——已接纳写责任未结算时关闭必须挂起，
      * 在写项的真实终态随后唯一结算。
      */
     auto held2 =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("held2", 3, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("held2", 3, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b.calls.load() == 3; }));
     auto gate2 = MakeWriterGate(a, b);
     {
@@ -1921,7 +2123,7 @@ void ReplyWriteDeferred()
     }
     auto done2 = SubmitCo([&] { return bbt_co_await reply->Complete(Echo(request)); });
     CHECK(WaitUntil([&] { return gate2->Entered(HookPoint::BeforeWrite); }, 3s));
-    CHECK(rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding >= 1);
+    CHECK(b.server.Ledger().writes_outstanding >= 1);
     CHECK(done2.wait_for(0ms) != std::future_status::ready);
 
     /**
@@ -1929,7 +2131,7 @@ void ReplyWriteDeferred()
      * 在已接纳责任上，不靠杀 link 提前收口。
      */
     auto graceful = SubmitCo([&] {
-        return bbt_co_await b.server->Shutdown(std::chrono::steady_clock::now() + 5s);
+        return bbt_co_await b.server.Shutdown(std::chrono::steady_clock::now() + 5s);
     });
     CHECK(graceful.wait_for(200ms) != std::future_status::ready);
 
@@ -1939,9 +2141,9 @@ void ReplyWriteDeferred()
     gate2->Release();
     CHECK(Get(done2));
     CHECK(Get(held2));
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding == 0; }, 2s));
+    CHECK(WaitUntil([&] { return b.server.Ledger().writes_outstanding == 0; }, 2s));
     CHECK(Get(graceful));
-    CHECK(b.server->IsClosed());
+    CHECK(b.server.IsClosed());
     std::cout << "reply write deferred: no early complete/graceful close ok\n";
 }
 
@@ -1952,14 +2154,13 @@ void ReplyWriteFailClose()
 {
     auto b = std::make_unique<AppHost>("app-b");
     auto a = std::make_unique<AppHost>("app-a");
-    auto boot =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
     b->ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
     auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 2; }));
     auto gate = MakeWriterGate(*a, *b);
 
@@ -1975,13 +2176,13 @@ void ReplyWriteFailClose()
     }
     auto done = SubmitCo([&] { return bbt_co_await reply->Complete(Echo(request)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite); }, 3s));
-    CHECK(rpc::detail::ServerLedgerForTest(*b->server).writes_outstanding >= 1);
+    CHECK(b->server.Ledger().writes_outstanding >= 1);
 
     /**
      * 在写未终态时立即封口：Kill 对在写项保留责任（不属排队丢弃），
      * 真实终态由 WriterLoop 的失败路径唯一结算。
      */
-    (void)b->server->Close();
+    (void)b->server.Close();
     CHECK(WaitUntil([&] { return gate->InFlight() == 0; }));
     const auto result = Get(done);
 
@@ -1994,7 +2195,7 @@ void ReplyWriteFailClose()
     /**
      * 写终态唯一结算：凭据发布后计数恰好归零（发布先于计数递减，须等待）。
      */
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b->server).writes_outstanding == 0; }, 2s));
+    CHECK(WaitUntil([&] { return b->server.Ledger().writes_outstanding == 0; }, 2s));
     const auto held_result = Get(held);
 
     /**
@@ -2015,14 +2216,14 @@ void ReplyWriteFailClose()
 void SendWithoutAcceptanceDrains()
 {
     AppHost a("send-a"), b("send-b");
-    auto sent = SubmitCo([&] { return bbt_co_await a.client->Send(b.Target(), MakeSend("m-1", 1, "k"), SendUntil()); });
+    auto sent = SubmitCo([&] { return bbt_co_await a.client.Send(b.Target(), MakeSend("m-1", 1, "k"), SendUntil()); });
     CHECK(WaitUntil([&] { return b.sends.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(sent));
 
     const auto closed = ShutdownOnCo(b.server, std::chrono::steady_clock::now() + std::chrono::seconds(2));
     CHECK(closed);
-    CHECK(b.server->IsClosed());
+    CHECK(b.server.IsClosed());
     CHECK(CloseTimeoutFor(b.server, 3000));
     CHECK(WaitUntil([&] { return b.engine->CountConnections() == 0; }, 3s));
     std::cout << "send without remote acceptance drains without leaked open reply\n";
@@ -2031,11 +2232,11 @@ void SendWithoutAcceptanceDrains()
 void WriteTerminalOnce()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding == 0; }));
+    CHECK(WaitUntil([&] { return b.server.Ledger().writes_outstanding == 0; }));
 
     std::vector<std::future<bbt::infra::result<rpc::Response>>> calls;
     for (unsigned i = 0; i != 3; ++i) {
@@ -2047,7 +2248,7 @@ void WriteTerminalOnce()
              * 这里改用每个请求独立的 key，避免调度顺序触发 inbound 顺序台账。
              */
             // clang-format on
-            return bbt_co_await a.client->Call(
+            return bbt_co_await a.client.Call(
                 b.Target(), MakeCall("held" + std::to_string(i), i + 2, "k-held-" + std::to_string(i)), UntilMs(10s));
         }));
     }
@@ -2083,20 +2284,19 @@ void WriteTerminalOnce()
      * writer 被检查点扣留期间队列静止：三份责任中恰有两条仍排队。
      */
     CHECK(WaitUntil([&] {
-        const auto stats = b.client->Stats().service;
-        return stats.queued == 2 && stats.bytes_queued > 0
-               && rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding == 3;
+        const auto stats = b.client.Stats().service;
+        return stats.queued == 2 && stats.bytes_queued > 0 && b.server.Ledger().writes_outstanding == 3;
     }));
     CHECK(completed.load() == 0);
     for (auto& write : writes) {
         CHECK(write.wait_for(0ms) != std::future_status::ready);
     }
-    (void)b.server->Close();
+    (void)b.server.Close();
 
     /**
      * 重复封口不再拥有任何队列/写结算责任。
      */
-    (void)b.server->Close();
+    (void)b.server.Close();
     for (auto& write : writes) {
         const auto result = Get(write);
         CHECK(!result);
@@ -2115,13 +2315,13 @@ void WriteTerminalOnce()
         CHECK(!duplicate && duplicate.error().code == ErrorCode::InvalidArgument);
     }
     CHECK(CloseTimeoutFor(b.server, 3000));
-    const auto ledger = rpc::detail::ServerLedgerForTest(*b.server);
+    const auto ledger = b.server.Ledger();
     CHECK(ledger.writes_outstanding == 0);
     CHECK(ledger.links == 0 && ledger.handshakes == 0);
-    CHECK(b.client->Stats().service.queued == 0);
-    CHECK(b.client->Stats().service.bytes_queued == 0);
-    CHECK(b.server->Stats().service.inflight == 0);
-    (void)a.server->Close();
+    CHECK(b.client.Stats().service.queued == 0);
+    CHECK(b.client.Stats().service.bytes_queued == 0);
+    CHECK(b.server.Stats().service.inflight == 0);
+    (void)a.server.Close();
     CHECK(CloseTimeoutFor(a.server, 3000));
     CHECK(WaitUntil([&] { return a.engine->CountConnections() == 0 && b.engine->CountConnections() == 0; }));
     CHECK(completed.load() == 3);
@@ -2138,14 +2338,13 @@ void ReplyWriteBudget()
     tight.SetIncomingTimeout(400ms);
     auto b = std::make_unique<AppHost>("app-b", rpc::ClientOptions{}, tight);
     auto a = std::make_unique<AppHost>("app-a");
-    auto boot =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
     b->ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
     auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 2; }));
     auto gate = MakeWriterGate(*a, *b);
 
@@ -2174,7 +2373,7 @@ void ReplyWriteBudget()
     /**
      * 写责任在 writer 终态路径唯一结算（在写项 deadline 已过 → 写失败）。
      */
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b->server).writes_outstanding == 0; }, 3s));
+    CHECK(WaitUntil([&] { return b->server.Ledger().writes_outstanding == 0; }, 3s));
     const auto held_result = Get(held);
     CHECK(!held_result);
     CHECK(held_result.error().code == ErrorCode::OutcomeUnknown);
@@ -2188,13 +2387,12 @@ void ReplyWriteBudget()
 void ReplyCorrelationMismatch()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
-    auto held =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
+    auto held = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }));
     auto gate = MakeWriterGate(a, b);
 
@@ -2216,7 +2414,7 @@ void ReplyCorrelationMismatch()
     bad.SetService("other-service");
     auto done = SubmitCo([&] { return bbt_co_await reply->Complete(std::move(bad)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite); }, 3s));
-    CHECK(rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding >= 1);
+    CHECK(b.server.Ledger().writes_outstanding >= 1);
 
     /**
      * 等写终态
@@ -2233,7 +2431,7 @@ void ReplyCorrelationMismatch()
     const auto held_result = Get(held);
     CHECK(!held_result);
     CHECK(held_result.error().code == ErrorCode::ProtocolError);
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding == 0; }, 2s));
+    CHECK(WaitUntil([&] { return b.server.Ledger().writes_outstanding == 0; }, 2s));
     CHECK(ShutdownOnCo(b.server, std::chrono::steady_clock::now() + std::chrono::milliseconds(2000)));
     std::cout << "reply correlation mismatch: ProtocolError + write accounted\n";
 }
@@ -2269,14 +2467,13 @@ void CloseReleased()
 {
     auto b = std::make_unique<AppHost>("app-b");
     auto a = std::make_unique<AppHost>("app-a");
-    auto boot =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
     b->ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
     auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 2; }));
     auto gate = MakeWriterGate(*a, *b);
     rpc::Request request;
@@ -2300,9 +2497,9 @@ void CloseReleased()
      * Timeout：封口 + 有界等待物理收口（listener/握手/session/写责任）。
      */
     CHECK(CloseTimeoutFor(b->server, 3000));
-    CHECK(b->server->IsClosed());
+    CHECK(b->server.IsClosed());
     CHECK(WaitUntil([&] { return b->engine->CountConnections() == 0; }, 3s));
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b->server).writes_outstanding == 0; }, 2s));
+    CHECK(WaitUntil([&] { return b->server.Ledger().writes_outstanding == 0; }, 2s));
     std::cout << "close reply + responsibility smoke ok\n";
 }
 
@@ -2315,20 +2512,20 @@ void CloseHandshake()
     auto gate = MakeDialGate(*b);
     RawTcpPeer peer(b->address);
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::InboundBeforeHandshake) == 1; }, 3s));
-    CHECK(rpc::detail::ServerLedgerForTest(*b->server).handshakes >= 1);
+    CHECK(b->server.Ledger().handshakes >= 1);
     CHECK(gate->InFlight() == 1);
 
     /**
      * 立即封口：取消握手 Pause，不等待物理收口
      */
-    (void)b->server->Close();
-    CHECK(b->server->IsClosed());
+    (void)b->server.Close();
+    CHECK(b->server.IsClosed());
     CHECK(CloseTimeoutFor(b->server, 3000));
     CHECK(WaitUntil([&] { return gate->InFlight() == 0; }));
-    CHECK(!HookState(b->client->Hooks(), HookPoint::InboundBeforeHandshake).closed);
+    CHECK(!HookState(b->client.Hooks(), HookPoint::InboundBeforeHandshake).closed);
     CHECK(WaitUntil(
         [&] {
-            const auto ledger = rpc::detail::ServerLedgerForTest(*b->server);
+            const auto ledger = b->server.Ledger();
             return ledger.links == 0 && ledger.handshakes == 0;
         },
         3s));
@@ -2388,16 +2585,16 @@ void CloseSealedNoPublish()
     /**
      * 立即封口（不等待）
      */
-    (void)b->server->Close();
+    (void)b->server.Close();
     CHECK(WaitUntil([&] { return gate->InFlight() == 0; }));
     CHECK(WaitUntil(
         [&] {
-            const auto ledger = rpc::detail::ServerLedgerForTest(*b->server);
+            const auto ledger = b->server.Ledger();
             return ledger.links == 0 && ledger.handshakes == 0;
         },
         3s));
     CHECK(CloseTimeoutFor(b->server, 3000));
-    CHECK(b->server->Stats().accepted_connections == 0);
+    CHECK(b->server.Stats().accepted_connections == 0);
     CHECK(WaitUntil([&] { return b->engine->CountConnections() == 0; }));
     CHECK(WaitUntil([&] { return peer.Eof(); }));
     std::cout << "sealed post-close handshake not published ok\n";
@@ -2421,12 +2618,11 @@ void QuotaPeers()
     /**
      * b→a 建立唯一 link（占用 a 的全部 1 额度）。
      */
-    auto boot =
-        SubmitCo([&] { return bbt_co_await b->client->Call(a->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await b->client.Call(a->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return a->calls.load() == 1; }));
     a->ProcessAdmitted(Echo);
     CHECK(Get(boot));
-    CHECK(a->client->Stats().sessions == 1);
+    CHECK(a->client.Stats().sessions == 1);
 
     /**
      * 不同 peer（raw socket）完整握手入站：a 的 InstallSession 超额
@@ -2496,7 +2692,7 @@ void QuotaPeers()
         /**
          * 无第二份长期 session
          */
-        CHECK(a->client->Stats().sessions == 1);
+        CHECK(a->client.Stats().sessions == 1);
     }
 
     /**
@@ -2521,7 +2717,7 @@ void QuotaPeers()
     const auto lport = ntohs(bind_addr.sin_port);
     auto gate = MakeDialGate(*b);
     auto outbound = SubmitCo([&] {
-        return bbt_co_await b->client->Call(
+        return bbt_co_await b->client.Call(
             "tcp://127.0.0.1:" + std::to_string(lport), MakeCall("blocked", 1, "k"), UntilMs(5s));
     });
 
@@ -2567,7 +2763,7 @@ void QuotaPeers()
             }
         },
         5s));
-    CHECK(b->client->Stats().sessions == 1);
+    CHECK(b->client.Stats().sessions == 1);
 
     /**
      * 建立中握手最终也失败（裸 listener 不回应）——真实终态即可，
@@ -2592,7 +2788,7 @@ void SimultaneousDial()
     auto gate = MakeDialGate(*a);
     ArmDialGate(*b, gate);
     auto call_ab =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("a2b", 1, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("a2b", 1, "k"), UntilMs(10s)); });
 
     /**
      * 等 a 的出站握手被闸门钉住，再发 b→a：两侧同刻都有「拨号已发起、
@@ -2600,7 +2796,7 @@ void SimultaneousDial()
      */
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::OutboundBeforeHandshake) == 1; }, 3s));
     auto call_ba =
-        SubmitCo([&] { return bbt_co_await b->client->Call(a->Target(), MakeCall("b2a", 2, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await b->client.Call(a->Target(), MakeCall("b2a", 2, "k"), UntilMs(10s)); });
 
     /**
      * 4 路到达：a-outbound + a-inbound + b-outbound + b-inbound。
@@ -2652,13 +2848,13 @@ void SimultaneousDial()
     if (!r_ba) {
         std::fprintf(stderr, "[dial] r_ba first err=%d retry\n", static_cast<int>(r_ba.error().code));
         auto retry =
-            SubmitCo([&] { return bbt_co_await b->client->Call(a->Target(), MakeCall("b2a", 2, "k"), UntilMs(10s)); });
+            SubmitCo([&] { return bbt_co_await b->client.Call(a->Target(), MakeCall("b2a", 2, "k"), UntilMs(10s)); });
         r_ba = Get(retry);
     }
     if (!r_ab) {
         std::fprintf(stderr, "[dial] r_ab first err=%d retry\n", static_cast<int>(r_ab.error().code));
         auto retry =
-            SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("a2b", 1, "k"), UntilMs(10s)); });
+            SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("a2b", 1, "k"), UntilMs(10s)); });
         r_ab = Get(retry);
     }
     CHECK(r_ab && r_ab.value().RequestId() == "a2b");
@@ -2667,15 +2863,15 @@ void SimultaneousDial()
     /**
      * 最终 links=1 是 4 条建立中物理连接 fencing 收敛的结果。
      */
-    CHECK(WaitUntil([&] { return a->client->Stats().links == 1 && b->client->Stats().links == 1; }, 5s));
-    CHECK(a->client->Stats().links == 1);
-    CHECK(b->client->Stats().links == 1);
+    CHECK(WaitUntil([&] { return a->client.Stats().links == 1 && b->client.Stats().links == 1; }, 5s));
+    CHECK(a->client.Stats().links == 1);
+    CHECK(b->client.Stats().links == 1);
     gate->Release();
 
     /**
      * 入站 link 曾被接受再 fencing 的证据：至少一端 accepted≥1。
      */
-    CHECK(b->server->Stats().accepted_connections + a->server->Stats().accepted_connections >= 1);
+    CHECK(b->server.Stats().accepted_connections + a->server.Stats().accepted_connections >= 1);
 
     /**
      * pump 按引用持有 a/b：用例结束前必须等它真正退出，否则它在 AppHost
@@ -2808,7 +3004,7 @@ void QuotaEstablishDial()
      * 快速收场。
      */
     auto pending =
-        SubmitCo([&] { return bbt_co_await a->client->Call(first.Target(), MakeCall("p1", 1, "k"), UntilMs(3s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(first.Target(), MakeCall("p1", 1, "k"), UntilMs(3s)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::OutboundBeforeHandshake) == 1; }, 3s));
 
     /**
@@ -2822,7 +3018,7 @@ void QuotaEstablishDial()
      * 第二条连接——区分点。
      */
     auto rejected =
-        SubmitCo([&] { return bbt_co_await a->client->Call(second.Target(), MakeCall("p2", 2, "k"), UntilMs(3s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(second.Target(), MakeCall("p2", 2, "k"), UntilMs(3s)); });
     const auto rejected_result = Get(rejected);
     CHECK(!rejected_result);
     CHECK(rejected_result.error().code == ErrorCode::Overloaded);
@@ -2838,7 +3034,7 @@ void QuotaEstablishDial()
     /**
      * 无安装、无第二占位
      */
-    CHECK(a->client->Stats().sessions == 0);
+    CHECK(a->client.Stats().sessions == 0);
 
     /**
      * 放行第一条（对端不回应 → 握手随 deadline/close 失败）；不依赖
@@ -2874,12 +3070,12 @@ void QuotaReleaseRetry()
      */
     auto gate = MakeDialGate(*a);
     auto c1 =
-        SubmitCo([&] { return bbt_co_await a->client->Call(dead.Target(), MakeCall("d1", 1, "k"), UntilMs(1500ms)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(dead.Target(), MakeCall("d1", 1, "k"), UntilMs(1500ms)); });
     auto c2 =
-        SubmitCo([&] { return bbt_co_await a->client->Call(dead.Target(), MakeCall("d2", 2, "k"), UntilMs(1500ms)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(dead.Target(), MakeCall("d2", 2, "k"), UntilMs(1500ms)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::OutboundBeforeHandshake) == 1; }, 3s));
     const auto short_wait = CallCo(
-        [&] { return bbt_co_await a->client->Call(dead.Target(), MakeCall("short", 1, "short"), UntilMs(50ms)); });
+        [&] { return bbt_co_await a->client.Call(dead.Target(), MakeCall("short", 1, "short"), UntilMs(50ms)); });
     CHECK(!short_wait && short_wait.error().code == ErrorCode::TimedOut);
     CHECK(c1.wait_for(0ms) != std::future_status::ready);
     CHECK(c2.wait_for(0ms) != std::future_status::ready);
@@ -2900,12 +3096,11 @@ void QuotaReleaseRetry()
      * 建立唯一 link——「真实释放后可接纳」而非永久占用。
      */
     CHECK(WaitUntil([&] { return a->engine->CountConnections() == 0; }, 3s));
-    auto boot =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("boot", 3, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("boot", 3, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
     b->ProcessAdmitted(Echo);
     CHECK(Get(boot));
-    CHECK(a->client->Stats().sessions == 1);
+    CHECK(a->client.Stats().sessions == 1);
     std::cout << "quota release then admit: shared record + retry ok\n";
 }
 
@@ -2914,7 +3109,7 @@ void QuotaSameEndpointAfterTimeout()
     BareListen peer;
     rpc::ClientOptions options;
     options.SetMaxSessions(1);
-    AppHost host("app-a", options, {}, StartMode::Native, [](net::Engine& engine) {
+    AppHost host("app-a", options, {}, StartMode::Co, [](net::Engine& engine) {
         net::EngineTestAccess::SetConnectDeliveryDelay(engine, 2s);
     });
     const auto target = peer.Target();
@@ -2923,7 +3118,7 @@ void QuotaSameEndpointAfterTimeout()
         CHECK(WaitUntil([&] { return bbt_net_test::CaptureEstablishedLoopbackClientSocket(port, *original); }, 1s));
     });
     const auto first =
-        CallCo([&] { return bbt_co_await host.client->Call(target, MakeCall("first", 1, "key"), UntilMs(200ms)); });
+        CallCo([&] { return bbt_co_await host.client.Call(target, MakeCall("first", 1, "key"), UntilMs(200ms)); });
     net::CoTestAccess::SetDialBarrier(*host.engine, {});
     CHECK(!first && first.error().code == ErrorCode::TimedOut);
 
@@ -2933,7 +3128,7 @@ void QuotaSameEndpointAfterTimeout()
     std::atomic<bool> retry_dialed{false};
     net::CoTestAccess::SetDialBarrier(*host.engine, [&] { retry_dialed = true; });
     auto retry =
-        SubmitCo([&] { return bbt_co_await host.client->Call(target, MakeCall("retry", 2, "key"), UntilMs(200ms)); });
+        SubmitCo([&] { return bbt_co_await host.client.Call(target, MakeCall("retry", 2, "key"), UntilMs(200ms)); });
     const auto retried = Get(retry);
     net::CoTestAccess::SetDialBarrier(*host.engine, {});
     CHECK(!retried && retried.error().code == ErrorCode::TimedOut);
@@ -2959,24 +3154,23 @@ void NeverStartedDrainClose()
     auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
     rpc::ClientOptions co;
     co.SetLocalIdentity("never-started").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(engine), co);
-    CHECK(made_client);
-    auto client = std::move(made_client).value();
     std::error_code addr_error;
-    auto made_server = rpc::CoRpcServer::Create(
-        std::make_shared<net::TcpServer>(engine),
-        client,
-        [](rpc::AdmissionItem&&) { return bbt::infra::result<void>::ok(); },
-        rpc::ServerOptions{}.SetListenAddress(net::Address::Ip("127.0.0.1", 0, addr_error)));
+    auto options = rpc::ServerOptions{}.SetListenAddress(net::Address::Ip("127.0.0.1", 0, addr_error));
     CHECK(!addr_error);
-    CHECK(made_server);
-    auto server = std::move(made_server).value();
+    RpcOwner owner;
+    owner.Start(
+        std::make_shared<net::TcpClient>(engine),
+        std::make_shared<net::TcpServer>(engine),
+        co,
+        options,
+        [](rpc::AdmissionItem&&) { return result<void>::ok(); });
+    const ServerControl server(owner);
 
     /**
      * 未 Start 的 Graceful 立即完成（DrainedLocked 无 queue 也为真）并封口。
      */
     CHECK(ShutdownOnCo(server, std::chrono::steady_clock::now() + std::chrono::milliseconds(1500)));
-    CHECK(server->IsClosed());
+    CHECK(server.IsClosed());
 
     /**
      * Timeout 对已封口对象幂等：不得等 accept_loop_exited（无 accept
@@ -2987,11 +3181,11 @@ void NeverStartedDrainClose()
     /**
      * 已封口：重复 Close 幂等 ok（已排空即成功，不被追改），首因不覆盖。
      */
-    CHECK(server->Close());
+    CHECK(server.Close());
     CHECK(ShutdownOnCo(server, std::chrono::steady_clock::now() + std::chrono::milliseconds(500)));
-    const auto first_reason = server->CloseReason();
+    const auto first_reason = server.CloseReason();
     CHECK(first_reason.has_value() && first_reason->code == ErrorCode::Closed);
-    (void)server->Close(MakeError(ErrorCode::TimedOut, "later"));
+    (void)server.Close(MakeError(ErrorCode::TimedOut, "later"));
 
     /**
      * 并发 IsClosed/LocalAddress 与 Close（Start 未发生）同锁读取——
@@ -3003,15 +3197,15 @@ void NeverStartedDrainClose()
     std::atomic<unsigned> reads{0};
     std::thread reader([&] {
         while (!stop.load(std::memory_order_acquire)) {
-            (void)server->IsClosed();
-            (void)server->LocalAddress();
+            (void)server.IsClosed();
+            (void)server.LocalAddress();
             ++reads;
         }
     });
-    (void)server->Close();
-    CHECK(server->IsClosed());
-    CHECK(server->CloseReason().has_value());
-    if (const auto observed = server->CloseReason(); observed) {
+    (void)server.Close();
+    CHECK(server.IsClosed());
+    CHECK(server.CloseReason().has_value());
+    if (const auto observed = server.CloseReason(); observed) {
 
         /**
          * 首个原因不被覆盖
@@ -3060,7 +3254,7 @@ void QueueFullDrainStatsConcurrent()
     /**
      * 先用一条 Call 建立 link（boot 不经 gate）；建立后再并发灌水。
      */
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -3076,7 +3270,7 @@ void QueueFullDrainStatsConcurrent()
     std::vector<std::future<bbt::infra::result<rpc::Response>>> flood;
     for (unsigned i = 0; i != 8; ++i) {
         flood.push_back(SubmitCo([&a, &b, i] {
-            return bbt_co_await a.client->Call(b.Target(), MakeCall("f" + std::to_string(i), 0, ""), UntilMs(6s));
+            return bbt_co_await a.client.Call(b.Target(), MakeCall("f" + std::to_string(i), 0, ""), UntilMs(6s));
         }));
     }
 
@@ -3089,7 +3283,7 @@ void QueueFullDrainStatsConcurrent()
     std::atomic<bool> stop{false};
     std::thread stats_reader([&] {
         while (!stop.load(std::memory_order_acquire)) {
-            const auto s = b.server->Stats();
+            const auto s = b.server.Stats();
             (void)s;
         }
     });
@@ -3099,7 +3293,7 @@ void QueueFullDrainStatsConcurrent()
      */
     const bool dropped_seen = WaitUntil(
         [&] {
-            const auto s = b.server->Stats();
+            const auto s = b.server.Stats();
             return s.service.dropped >= 1;
         },
         3s);
@@ -3110,7 +3304,7 @@ void QueueFullDrainStatsConcurrent()
      */
     auto close_result =
         SubmitCo([&] {
-        return bbt_co_await b.server->Shutdown(std::chrono::steady_clock::now() + 1200ms);
+        return bbt_co_await b.server.Shutdown(std::chrono::steady_clock::now() + 1200ms);
     });
     const bool close_done = close_result.wait_for(std::chrono::seconds(4)) == std::future_status::ready;
 
@@ -3147,8 +3341,8 @@ void QueueFullDrainStatsConcurrent()
             b.ProcessAdmitted(Echo, pending);
             return false;
         }
-        const auto s = b.server->Stats();
-        const auto writes = rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding;
+        const auto s = b.server.Stats();
+        const auto writes = b.server.Ledger().writes_outstanding;
         return s.service.inflight == 0 && s.service.queued == 0 && s.service.bytes_queued == 0 && writes == 0;
     };
     CHECK(WaitUntil(responsibility_clear, 10s));
@@ -3180,7 +3374,7 @@ void QueueFullDrainStatsConcurrent()
      * 不以 TimedOut 作为本用例可接受的终点。
      */
     CHECK(CloseTimeoutFor(b.server, 10000));
-    CHECK(b.server->IsClosed());
+    CHECK(b.server.IsClosed());
     CHECK(WaitUntil([&] { return b.engine->CountConnections() == 0; }, 5s));
 
     /**
@@ -3188,14 +3382,14 @@ void QueueFullDrainStatsConcurrent()
      */
     CHECK(WaitUntil(
         [&] {
-            const auto s = b.server->Stats();
-            const auto ledger = rpc::detail::ServerLedgerForTest(*b.server);
+            const auto s = b.server.Stats();
+            const auto ledger = b.server.Ledger();
             return s.service.inflight == 0 && s.service.queued == 0 && s.service.bytes_queued == 0
                    && s.active_connections == 0 && ledger.links == 0 && ledger.handshakes == 0
-                   && rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding == 0;
+                   && b.server.Ledger().writes_outstanding == 0;
         },
         5s));
-    const auto final_stats = b.server->Stats();
+    const auto final_stats = b.server.Stats();
     CHECK(final_stats.service.finished >= final_stats.service.dropped);
     std::cout << "queue-full close/stats concurrent no deadlock"
               << " ok=" << ok << " overloaded=" << overloaded << " finished=" << final_stats.service.finished << "\n";
@@ -3209,8 +3403,8 @@ void HookStateContract()
 {
     auto a = std::make_unique<AppHost>("app-a");
     auto b = std::make_unique<AppHost>("app-b");
-    auto hooks_a = a->client->Hooks();
-    auto hooks_b = b->client->Hooks();
+    auto hooks_a = a->client.Hooks();
+    auto hooks_b = b->client.Hooks();
     CHECK(hooks_a && hooks_b);
     CHECK(hooks_a.get() != hooks_b.get());
     CHECK(!HookState(hooks_a, HookPoint::BeforeWrite).armed);
@@ -3249,7 +3443,7 @@ void HookStateContract()
     std::shared_ptr<rpc::SessionHooks> closed;
     {
         auto owner = std::make_unique<AppHost>("closed-owner");
-        closed = owner->client->Hooks();
+        closed = owner->client.Hooks();
         owner.reset();
     }
     CHECK(WaitUntil([&] { return HookState(closed, HookPoint::BeforeWrite).closed; }));
@@ -3261,11 +3455,11 @@ void HookStateContract()
 void HookWriterGeneration()
 {
     AppHost a("writer-a"), b("writer-b");
-    auto hooks = a.client->Hooks();
+    auto hooks = a.client.Hooks();
     constexpr auto point = HookPoint::BeforeWrite;
     const auto send = [&](const char* id, unsigned seq) {
         CHECK(CallCo([&] {
-            return bbt_co_await a.client->Send(b.Target(), MakeSend(id, seq, "writer"), SendUntil(5s, false));
+            return bbt_co_await a.client.Send(b.Target(), MakeSend(id, seq, "writer"), SendUntil(5s, false));
         }));
     };
     const auto paused = [&] {
@@ -3299,7 +3493,7 @@ void HookWriterGeneration()
     CHECK(last);
     send("peer-close", 4);
     CHECK(paused());
-    CHECK(b.server->Close());
+    CHECK(b.server.Close());
     CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 0; }, 2s));
     CHECK(HookState(hooks, point).armed);
     CHECK(b.sends.load() == 3);
@@ -3313,11 +3507,11 @@ void HookWriterGeneration()
 void HookPauseDeadline()
 {
     AppHost a("app-a"), b("app-b");
-    auto hooks = a.client->Hooks();
+    auto hooks = a.client.Hooks();
     const auto armed = hooks->Arm(HookPoint::OutboundBeforeHandshake, HookAction::Pause, Clock::now() + 5s);
     CHECK(armed);
     auto pending = SubmitCo(
-        [&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("pause-deadline", 1, "k"), UntilMs(250ms)); });
+        [&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("pause-deadline", 1, "k"), UntilMs(250ms)); });
     CHECK(WaitUntil([&] {
         return HookState(hooks, HookPoint::OutboundBeforeHandshake).entered == 1
                && HookState(hooks, HookPoint::OutboundBeforeHandshake).in_flight == 1;
@@ -3337,14 +3531,14 @@ void HookPauseCancelClose()
 {
     {
         AppHost a("cancel-a"), b("cancel-b");
-        auto hooks = a.client->Hooks();
+        auto hooks = a.client.Hooks();
         const auto armed = hooks->Arm(HookPoint::OutboundBeforeHandshake, HookAction::Pause, Clock::now() + 5s);
         CHECK(armed);
         std::promise<bbt::coroutine::detail::Coroutine*> promise;
         auto current = promise.get_future();
         auto pending = SubmitCo([&] {
             promise.set_value(g_bbt_tls_coroutine_co);
-            return bbt_co_await a.client->Call(b.Target(), MakeCall("pause-cancel", 1, "k"), UntilMs(5s));
+            return bbt_co_await a.client.Call(b.Target(), MakeCall("pause-cancel", 1, "k"), UntilMs(5s));
         });
         auto* coroutine = Get(current);
         CHECK(coroutine != nullptr);
@@ -3361,11 +3555,11 @@ void HookPauseCancelClose()
     {
         auto a = std::make_unique<AppHost>("close-a");
         auto b = std::make_unique<AppHost>("close-b");
-        auto hooks = a->client->Hooks();
+        auto hooks = a->client.Hooks();
         const auto armed = hooks->Arm(HookPoint::OutboundBeforeHandshake, HookAction::Pause, Clock::now() + 5s);
         CHECK(armed);
         auto pending = SubmitCo(
-            [&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("pause-close", 1, "k"), UntilMs(5s)); });
+            [&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("pause-close", 1, "k"), UntilMs(5s)); });
         CHECK(WaitUntil([&] {
             return HookState(hooks, HookPoint::OutboundBeforeHandshake).entered == 1
                    && HookState(hooks, HookPoint::OutboundBeforeHandshake).in_flight == 1;
@@ -3374,7 +3568,7 @@ void HookPauseCancelClose()
         /**
          * 宿主侧同步强制关闭：不等、不挂起，封口即取消出站握手 Pause。
          */
-        (void)a->client->Close();
+        (void)a->client.Close();
         const auto result = Get(pending);
         CHECK(!result && result.error().code == ErrorCode::Closed);
         CHECK(WaitUntil([&] {
@@ -3384,11 +3578,11 @@ void HookPauseCancelClose()
     }
     {
         AppHost a("draining-a"), b("draining-b");
-        auto hooks = a.client->Hooks();
+        auto hooks = a.client.Hooks();
         constexpr auto point = HookPoint::OutboundBeforeHandshake;
         CHECK(hooks->Arm(point, HookAction::Pause, Clock::now() + 8s));
         auto pending = SubmitCo(
-            [&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("owner-draining", 1, "k"), UntilMs(5s)); });
+            [&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("owner-draining", 1, "k"), UntilMs(5s)); });
         CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 1; }));
         CHECK(ShutdownOnCo(a.client, Clock::now() + 2s));
         const auto result = Get(pending);
@@ -3397,7 +3591,7 @@ void HookPauseCancelClose()
     }
     {
         AppHost b("server-draining");
-        auto hooks = b.client->Hooks();
+        auto hooks = b.client.Hooks();
         constexpr auto point = HookPoint::InboundBeforeHandshake;
         CHECK(hooks->Arm(point, HookAction::Pause, Clock::now() + 8s));
         RawTcpPeer peer(b.address);
@@ -3419,24 +3613,24 @@ void HookOutboundThrow()
     rpc::ClientOptions one;
     one.SetMaxSessions(1);
     AppHost a("app-a", one), b("app-b");
-    auto hooks = a.client->Hooks();
+    auto hooks = a.client.Hooks();
     const auto armed = hooks->Arm(HookPoint::OutboundBeforeHandshake, HookAction::ThrowOnce, Clock::now() + 5s);
     CHECK(armed);
     const auto failed =
-        CallCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boom", 1, "k"), UntilMs(5s)); });
+        CallCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boom", 1, "k"), UntilMs(5s)); });
     CHECK(!failed && failed.error().code == ErrorCode::InternalError);
     CHECK(failed.error().message.find("outbound_handshake") != std::string::npos);
     const auto state = HookState(hooks, HookPoint::OutboundBeforeHandshake);
     CHECK(state.entered == 1 && state.in_flight == 0 && !state.armed);
-    CHECK(a.client->Stats().sessions == 0);
+    CHECK(a.client.Stats().sessions == 0);
     CHECK(WaitUntil([&] { return a.engine->CountConnections() == 0; }, 3s));
 
     auto retried =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("retry", 2, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("retry", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }, 3s));
     b.ProcessAdmitted(Echo);
     CHECK(Get(retried));
-    CHECK(a.client->Stats().sessions == 1);
+    CHECK(a.client.Stats().sessions == 1);
     std::cout << "outbound ThrowOnce: visible failure + quota retry ok\n";
 }
 
@@ -3447,13 +3641,12 @@ void HookOutboundThrow()
 void HookWriteThrow()
 {
     AppHost a("app-a"), b("app-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
-    auto held =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
+    auto held = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }));
     rpc::Request request;
     std::shared_ptr<rpc::ReplyCompletion> reply;
@@ -3465,7 +3658,7 @@ void HookWriteThrow()
         b.admitted.front().lease->Release();
         b.admitted.pop_front();
     }
-    auto hooks = b.client->Hooks();
+    auto hooks = b.client.Hooks();
     const auto armed = hooks->Arm(HookPoint::BeforeWrite, HookAction::ThrowOnce, Clock::now() + 5s);
     CHECK(armed);
     auto done = SubmitCo([&] { return bbt_co_await reply->Complete(Echo(request)); });
@@ -3474,7 +3667,7 @@ void HookWriteThrow()
     CHECK(HookState(hooks, HookPoint::BeforeWrite).entered == 1);
     CHECK(HookState(hooks, HookPoint::BeforeWrite).in_flight == 0);
     CHECK(!HookState(hooks, HookPoint::BeforeWrite).armed);
-    CHECK(WaitUntil([&] { return rpc::detail::ServerLedgerForTest(*b.server).writes_outstanding == 0; }, 2s));
+    CHECK(WaitUntil([&] { return b.server.Ledger().writes_outstanding == 0; }, 2s));
     const auto held_result = Get(held);
 
     /**
@@ -3497,16 +3690,16 @@ void ShutdownTimeoutStaysDraining()
     auto a = std::make_unique<AppHost>("app-a");
     auto b = std::make_unique<AppHost>("app-b");
     auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 1, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held", 1, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
 
-    (void)a->client->Close();
-    CHECK(a->client->IsClosed());
+    (void)a->client.Close();
+    CHECK(a->client.IsClosed());
 
     /**
      * Shutdown 发布默认关闭原因（不是「无原因」）。
      */
-    auto published = a->client->CloseReason();
+    auto published = a->client.CloseReason();
     CHECK(published.has_value() && published->code == ErrorCode::Closed);
 
     /**
@@ -3517,7 +3710,7 @@ void ShutdownTimeoutStaysDraining()
     CHECK(held_result.error().code == ErrorCode::OutcomeUnknown);
 
     const auto rejected =
-        CallCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("late", 2, "k"), UntilMs()); });
+        CallCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("late", 2, "k"), UntilMs()); });
     CHECK(!rejected);
     CHECK(rejected.error().code == ErrorCode::Closed);
 
@@ -3529,9 +3722,9 @@ void ShutdownTimeoutStaysDraining()
     /**
      * 幂等且不覆盖首个原因。
      */
-    (void)a->client->Close(MakeError(ErrorCode::Unavailable, "later"));
-    CHECK(a->client->Close());
-    auto again = a->client->CloseReason();
+    (void)a->client.Close(MakeError(ErrorCode::Unavailable, "later"));
+    CHECK(a->client.Close());
+    auto again = a->client.CloseReason();
     CHECK(again.has_value() && again->code == ErrorCode::Closed);
     std::cout << "shutdown sync seal + rejects new\n";
 }
@@ -3546,21 +3739,21 @@ void ShutdownInterruptedByClose()
     auto a = std::make_unique<AppHost>("app-a");
     auto b = std::make_unique<AppHost>("app-b");
     auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 1, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held", 1, "k"), UntilMs(10s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }, 3s));
 
     auto graceful = SubmitCo([&] {
-        return bbt_co_await b->server->Shutdown(std::chrono::steady_clock::now() + 10s);
+        return bbt_co_await b->server.Shutdown(std::chrono::steady_clock::now() + 10s);
     });
 
     /**
      * 屏障：Graceful 已封口并发布首因，但仍在等已接纳责任归还。
      */
     CHECK(graceful.wait_for(200ms) != std::future_status::ready);
-    auto first = b->server->CloseReason();
+    auto first = b->server.CloseReason();
     CHECK(first.has_value() && first->code == ErrorCode::Closed);
 
-    (void)b->server->Close(MakeError(ErrorCode::Unavailable, "owner abort"));
+    (void)b->server.Close(MakeError(ErrorCode::Unavailable, "owner abort"));
     const auto closed = Get(graceful);
     CHECK(!closed);
 
@@ -3572,9 +3765,9 @@ void ShutdownInterruptedByClose()
     /**
      * 首个原因固定：二次 Close/Shutdown 不覆盖。
      */
-    CHECK(b->server->Close(MakeError(ErrorCode::TimedOut, "later")));
-    (void)b->server->Close(MakeError(ErrorCode::Unavailable, "shutdown later"));
-    auto observed = b->server->CloseReason();
+    CHECK(b->server.Close(MakeError(ErrorCode::TimedOut, "later")));
+    (void)b->server.Close(MakeError(ErrorCode::Unavailable, "shutdown later"));
+    auto observed = b->server.CloseReason();
     CHECK(observed.has_value() && observed->code == ErrorCode::Closed);
 
     const auto held_result = Get(held);
@@ -3601,7 +3794,7 @@ void CloseInflightReason()
     auto a = std::make_unique<AppHost>("app-a");
     auto b = std::make_unique<AppHost>("app-b");
     auto held1 =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held1", 1, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held1", 1, "k"), UntilMs(10s)); });
 
     /**
      * committed
@@ -3611,10 +3804,10 @@ void CloseInflightReason()
     auto gate = std::make_shared<HookGate>();
     gate->Arm(*a, HookPoint::BeforeWrite);
     auto held2 =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held2", 2, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held2", 2, "k"), UntilMs(10s)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite) >= 1; }, 3s));
 
-    CHECK(a->client->Close(MakeError(ErrorCode::Unavailable, "owner close")));
+    CHECK(a->client.Close(MakeError(ErrorCode::Unavailable, "owner close")));
 
     const auto r1 = Get(held1);
     CHECK(!r1);
@@ -3663,7 +3856,7 @@ void ClientInput()
           "tcp://127.0.0.1:9 ",
           "tcp://"}) {
         const auto bad =
-            CallCo([&] { return bbt_co_await a.client->Call(target, MakeCall("in-1", 1, "k"), UntilMs()); });
+            CallCo([&] { return bbt_co_await a.client.Call(target, MakeCall("in-1", 1, "k"), UntilMs()); });
         ExpectCode(bad, ErrorCode::InvalidArgument);
     }
 
@@ -3672,7 +3865,7 @@ void ClientInput()
      */
     {
         const auto bad = CallCo(
-            [&] { return bbt_co_await a.client->Call("tcp://127.0.0.1:9", MakeSend("in-2", 2, "k"), UntilMs()); });
+            [&] { return bbt_co_await a.client.Call("tcp://127.0.0.1:9", MakeSend("in-2", 2, "k"), UntilMs()); });
         ExpectCode(bad, ErrorCode::InvalidArgument);
     }
 
@@ -3681,7 +3874,7 @@ void ClientInput()
      */
     {
         const auto bad = CallCo([&] {
-            return bbt_co_await a.client->Call(
+            return bbt_co_await a.client.Call(
                 "tcp://127.0.0.1:9", MakeCall("in-3", 3, "k", rpc::TrafficClass::System), UntilMs());
         });
         ExpectCode(bad, ErrorCode::InvalidArgument);
@@ -3692,7 +3885,7 @@ void ClientInput()
      */
     {
         const auto bad = CallCo(
-            [&] { return bbt_co_await a.client->Call("tcp://127.0.0.1:9", MakeCall("in-4", 4, "k"), CallOptions{}); });
+            [&] { return bbt_co_await a.client.Call("tcp://127.0.0.1:9", MakeCall("in-4", 4, "k"), CallOptions{}); });
         ExpectCode(bad, ErrorCode::TimedOut);
     }
 
@@ -3701,7 +3894,7 @@ void ClientInput()
      */
     {
         const auto bad = CallCo(
-            [&] { return bbt_co_await a.client->Send("tcp://127.0.0.1:9", MakeCall("in-5", 5, "k"), SendUntil()); });
+            [&] { return bbt_co_await a.client.Send("tcp://127.0.0.1:9", MakeCall("in-5", 5, "k"), SendUntil()); });
         ExpectCode(bad, ErrorCode::InvalidArgument);
     }
 
@@ -3711,14 +3904,14 @@ void ClientInput()
     {
         rpc::SendOptions no_deadline;
         const auto bad = CallCo(
-            [&] { return bbt_co_await a.client->Send("tcp://127.0.0.1:9", MakeSend("in-6", 6, "k"), no_deadline); });
+            [&] { return bbt_co_await a.client.Send("tcp://127.0.0.1:9", MakeSend("in-6", 6, "k"), no_deadline); });
         ExpectCode(bad, ErrorCode::InvalidArgument);
     }
 
     /**
      * 拒绝全部发生在拨号前：没有 session/link/连接产生。
      */
-    const auto stats = a.client->Stats();
+    const auto stats = a.client.Stats();
     CHECK(stats.sessions == 0 && stats.links == 0);
     CHECK(a.engine->CountConnections() == 0);
     std::cout << "client input: target/request/send boundaries rejected before dial\n";
@@ -3736,7 +3929,7 @@ void CancelPostCommit()
     auto current = promise.get_future();
     auto inflight = SubmitCo([&] {
         promise.set_value(g_bbt_tls_coroutine_co);
-        return bbt_co_await a.client->Call(b.Target(), MakeCall("pc-1", 1, "k"), UntilMs(10s));
+        return bbt_co_await a.client.Call(b.Target(), MakeCall("pc-1", 1, "k"), UntilMs(10s));
     });
     auto* coroutine = Get(current);
     CHECK(coroutine != nullptr);
@@ -3756,7 +3949,7 @@ void CancelPostCommit()
      */
     b.ProcessAdmitted(Echo);
     CHECK(outcome.error().code == ErrorCode::Cancelled);
-    CHECK(a.client->Stats().links == 1);
+    CHECK(a.client.Stats().links == 1);
     std::cout << "cancel post-commit: Cancelled + RequestCommitted, late reply dropped\n";
 }
 
@@ -3772,7 +3965,7 @@ void MalformedReply()
         RawTcpListener listener("zz-raw");
         AppHost a("app-a");
         auto pending = SubmitCo(
-            [&] { return bbt_co_await a.client->Call(listener.Target(), MakeCall("mr-1", 1, "k"), UntilMs(5s)); });
+            [&] { return bbt_co_await a.client.Call(listener.Target(), MakeCall("mr-1", 1, "k"), UntilMs(5s)); });
         listener.Accept();
         const auto epoch = listener.Handshake();
         const auto call = listener.ReadFrame();
@@ -3800,13 +3993,13 @@ void MalformedReply()
         CHECK(outcome.error().code == ErrorCode::ProtocolError);
         CHECK(outcome.error().message == "rpc session: response correlation mismatch");
         CHECK(outcome.error().request_phase == bbt::infra::RequestPhase::ReplyTerminal);
-        CHECK(a.client->Stats().links == 1);
+        CHECK(a.client.Stats().links == 1);
     }
     {
         RawTcpListener listener("zz-raw");
         AppHost a("app-a");
         auto pending = SubmitCo(
-            [&] { return bbt_co_await a.client->Call(listener.Target(), MakeCall("mr-2", 2, "k"), UntilMs(5s)); });
+            [&] { return bbt_co_await a.client.Call(listener.Target(), MakeCall("mr-2", 2, "k"), UntilMs(5s)); });
         listener.Accept();
         (void)listener.Handshake();
         const auto call = listener.ReadFrame();
@@ -3842,18 +4035,17 @@ void CloseGracefulTimeout()
 {
     auto a = std::make_unique<AppHost>("app-a");
     auto b = std::make_unique<AppHost>("app-b");
-    auto boot =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b->calls.load() == 1; }));
     b->ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
     auto held =
-        SubmitCo([&] { return bbt_co_await a->client->Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
+        SubmitCo([&] { return bbt_co_await a->client.Call(b->Target(), MakeCall("held", 2, "k"), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b->calls.load() == 2; }));
 
     auto graceful = SubmitCo([&] {
-        return bbt_co_await b->server->Shutdown(std::chrono::steady_clock::now() + 50ms);
+        return bbt_co_await b->server.Shutdown(std::chrono::steady_clock::now() + 50ms);
     });
     auto timed = Get(graceful);
     CHECK(!timed && timed.error().code == ErrorCode::TimedOut);
@@ -3861,8 +4053,8 @@ void CloseGracefulTimeout()
     /**
      * 优雅排空期间已逻辑封口
      */
-    CHECK(b->server->IsClosed());
-    CHECK(b->server->CloseReason().has_value());
+    CHECK(b->server.IsClosed());
+    CHECK(b->server.CloseReason().has_value());
 
     b->ProcessAdmitted(Echo);
     CHECK(Get(held));
@@ -3878,26 +4070,25 @@ void CloseGracefulTimeout()
 void CloseSelfWait()
 {
     AppHost client("self-client"), server("self-server");
-    auto* server_ptr = server.server.get();
     std::atomic<bool> entered{false};
     std::atomic<bool> close_rejected{false};
 
     rpc::CoRpcServer::RpcHandler handler = [&](rpc::Request request) -> result<rpc::Response> {
         entered.store(true);
-        auto closed = bbt_co_await server_ptr->Shutdown(std::chrono::steady_clock::now() + 200ms);
+        auto closed = bbt_co_await server.server.Shutdown(std::chrono::steady_clock::now() + 200ms);
         close_rejected.store(!closed && closed.error().code == ErrorCode::InvalidContext);
 
         return result<rpc::Response>::ok(Echo(request));
     };
-    CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
+    CHECK(server.server.RegisterRpc("svc/M", std::move(handler)));
 
     auto reply =
-        CallCo([&] { return bbt_co_await client.client->Call(server.Target(), MakeCall("self", 1, "k"), UntilMs()); });
+        CallCo([&] { return bbt_co_await client.client.Call(server.Target(), MakeCall("self", 1, "k"), UntilMs()); });
     CHECK(reply);
     CHECK(entered.load());
     CHECK(close_rejected.load());
 
-    CHECK(!server.server->IsClosed());
+    CHECK(!server.server.IsClosed());
     std::cout << "close self-wait rejected from admitted handler\n";
 }
 
@@ -3911,9 +4102,9 @@ void StartWithoutAcceptHandoff()
     AppHost host("no-handoff", {}, {}, StartMode::DeferredWithoutHandoff);
     std::vector<net::Address> addresses;
     CHECK(!host.engine->LocalAddresses(addresses) && addresses.size() == 1 && addresses.front().Port() != 0);
-    const auto started = CallCo([&] { return host.server->Start(); });
+    const auto started = CallCo([&] { return host.server.Start(); });
     CHECK(started);
-    CHECK(WaitUntil([&] { return host.server->IsClosed(); }));
+    CHECK(WaitUntil([&] { return host.server.IsClosed(); }));
 }
 
 /**
@@ -3927,23 +4118,23 @@ void CoStartRoundtrip()
     rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> result<rpc::Response> {
         return result<rpc::Response>::ok(Echo(request));
     };
-    CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
+    CHECK(server.server.RegisterRpc("svc/M", std::move(handler)));
 
     const auto reply = CallCo(
-        [&] { return bbt_co_await client.client->Call(server.Target(), MakeCall("co-start", 1, "k"), UntilMs()); });
+        [&] { return bbt_co_await client.client.Call(server.Target(), MakeCall("co-start", 1, "k"), UntilMs()); });
     CHECK(reply);
     CHECK(reply.value().RequestId() == "co-start");
 
     /**
      * 顺序重复 Start 幂等：不重复登记 accept/admission 任务。
      */
-    CHECK(CallCo([&] { return server.server->Start(); }));
+    CHECK(CallCo([&] { return server.server.Start(); }));
 
-    CHECK(server.server->Close());
+    CHECK(server.server.Close());
     CHECK(CloseTimeoutFor(server.server, 3000));
     CHECK(WaitUntil([&] { return server.engine->CountConnections() == 0; }, 3s));
 
-    const auto late = CallCo([&] { return server.server->Start(); });
+    const auto late = CallCo([&] { return server.server.Start(); });
     CHECK(!late && late.error().code == ErrorCode::Closed);
     std::cout << "co-domain start: loopback ok; repeat start idempotent; start after close closed\n";
 }
@@ -3957,38 +4148,37 @@ void CoStartCloseRace()
 {
     AppHost server("co-race-server", {}, {}, StartMode::Deferred);
     std::promise<void> entered;
-    std::promise<void> release;
+    bbt::coroutine::sync::CoSignal release;
     auto entered_future = entered.get_future();
-    auto release_future = release.get_future();
     rpc::detail::ServerTestAccess::SetStartRegistrationBarrierOnce([&] {
         entered.set_value();
-        release_future.wait();
+        CHECK(release.Wait({Clock::now() + 5s}) == bbt::coroutine::WaitStatus::Completed);
     });
 
-    auto start = SubmitCo([&] { return server.server->Start(); });
+    auto start = SubmitCo([&] { return server.server.Start(); });
     CHECK(entered_future.wait_for(3s) == std::future_status::ready);
 
     /**
      * 若 Start 持有服务端状态锁，下面的 Close 只能等 Start 走完。
      */
-    auto closer = std::async(std::launch::async, [&] { (void)server.server->Close(); });
+    auto closer = SubmitCo([&] { (void)server.server.Close(); });
     const bool closed_while_registering = closer.wait_for(2s) == std::future_status::ready;
 
     /**
      * 启动责任未落账（starting）时不得按「无 accept 任务」判定已收口。
      */
     const auto early = CallCo([&] {
-        return bbt_co_await server.server->Shutdown(Clock::now() + 150ms);
+        return bbt_co_await server.server.Shutdown(Clock::now() + 150ms);
     });
     CHECK(!early && early.error().code == ErrorCode::TimedOut);
 
-    release.set_value();
+    release.Notify();
     closer.get();
     CHECK(closed_while_registering);
 
     const auto started = Get(start);
     CHECK(!started && started.error().code == ErrorCode::Closed);
-    CHECK(server.server->Close());
+    CHECK(server.server.Close());
     CHECK(CloseTimeoutFor(server.server, 3000));
     CHECK(WaitUntil([&] { return server.engine->CountConnections() == 0; }, 1s));
     std::cout << "co start/close race: close not blocked; start closed; physical stop gated\n";
@@ -4002,27 +4192,27 @@ void CoStartRegistrationFailureRollback()
 {
     AppHost server("co-rollback-server", {}, {}, StartMode::Deferred);
     rpc::detail::ServerTestAccess::FailNextStartRegistration();
-    const auto failed = CallCo([&] { return server.server->Start(); });
+    const auto failed = CallCo([&] { return server.server.Start(); });
     CHECK(!failed && failed.error().code == ErrorCode::RuntimeUnavailable);
-    CHECK(!server.server->IsClosed());
+    CHECK(!server.server.IsClosed());
 
     AppHost client("co-rollback-client");
     rpc::CoRpcServer::RpcHandler handler = [](rpc::Request request) -> result<rpc::Response> {
         return result<rpc::Response>::ok(Echo(request));
     };
-    CHECK(server.server->RegisterRpc("svc/M", std::move(handler)));
-    const auto retried = CallCo([&] { return server.server->Start(); });
+    CHECK(server.server.RegisterRpc("svc/M", std::move(handler)));
+    const auto retried = CallCo([&] { return server.server.Start(); });
     CHECK(retried);
-    auto local = server.server->LocalAddress();
+    auto local = server.server.LocalAddress();
     CHECK(local);
     server.address = local.value();
 
     const auto reply = CallCo(
-        [&] { return bbt_co_await client.client->Call(server.Target(), MakeCall("rollback", 1, "k"), UntilMs()); });
+        [&] { return bbt_co_await client.client.Call(server.Target(), MakeCall("rollback", 1, "k"), UntilMs()); });
     CHECK(reply);
     CHECK(reply.value().RequestId() == "rollback");
 
-    CHECK(server.server->Close());
+    CHECK(server.server.Close());
     CHECK(CloseTimeoutFor(server.server, 3000));
     CHECK(WaitUntil([&] { return server.engine->CountConnections() == 0; }, 3s));
     std::cout << "co start registration failure: rolled back; retry serves loopback\n";
@@ -4113,33 +4303,55 @@ static void SendSendRejected(
  * 旧正常终态被处理时新等待仍在，新等待最后由自身终态完成。不睡眠、不依赖不具区分力的顺序发送。 */
 void AttemptSameConnOldEndCall()
 {
-    AppHost a("attempt-call-a"); // 真实客户端
+
+    /**
+     * 真实客户端
+     */
+    AppHost a("attempt-call-a");
     RawTcpListener b(
-        "attempt-call-b"); // 脚本化 server 侧对端（“attempt-call-b” > “attempt-call-a”，listener 为握手 epoch owner）
+
+        /**
+         * 脚本化 server 侧对端（“attempt-call-b” > “attempt-call-a”，listener 为握手 epoch owner）
+         */
+        "attempt-call-b");
 
     /** 1. boot：建立正向链路，后续尝试复用同一连接。先登记协程让拨号在调度器上推进，再 Accept。 */
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
-    b.Accept();                                // 阻塞等拨方连接（boot Call 的协程发起拨号）
-    const std::uint64_t epoch = b.Handshake(); // 完成 Hello/HelloAck（server 侧脚本化）
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+
+    /**
+     * 阻塞等拨方连接（boot Call 的协程发起拨号）
+     */
+    b.Accept();
+
+    /* 完成 Hello/HelloAck（server 侧脚本化） */
+    const std::uint64_t epoch = b.Handshake();
     auto boot_frame = b.ReadFrame();
     CHECK(boot_frame.kind == rpc::FrameKind::Call);
     CHECK(boot_frame.request_id == "boot");
     SendReplyFrame(b, boot_frame, epoch);
     CHECK(Get(boot));
-    CHECK(a.client->Stats().links == 1); // 单连接
+
+    /**
+     * 单连接
+     */
+    CHECK(a.client.Stats().links == 1);
 
     /** 2. 旧调用：显式 ~bbt-rpc:100，key "k"；逻辑提交后取消，旧等待以 Cancelled + RequestCommitted 结束。 */
     std::promise<bbt::coroutine::detail::Coroutine*> handle1;
     auto handle1_future = handle1.get_future();
     auto old_call = SubmitCo([&] {
         handle1.set_value(g_bbt_tls_coroutine_co);
-        return bbt_co_await a.client->Call(b.Target(), MakeCall("~bbt-rpc:100", 2, "k"), UntilMs(10s));
+        return bbt_co_await a.client.Call(b.Target(), MakeCall("~bbt-rpc:100", 2, "k"), UntilMs(10s));
     });
     auto* co1 = Get(handle1_future);
     CHECK(co1 != nullptr);
     auto old_frame = b.ReadFrame();
     CHECK(old_frame.kind == rpc::FrameKind::Call);
-    CHECK(old_frame.request_id == "~bbt-rpc:100"); // 收到旧操作
+
+    /**
+     * 收到旧操作
+     */
+    CHECK(old_frame.request_id == "~bbt-rpc:100");
     co1->RequestCancel();
     const auto old_outcome = Get(old_call);
     CHECK(!old_outcome);
@@ -4151,14 +4363,22 @@ void AttemptSameConnOldEndCall()
     auto handle2_future = handle2.get_future();
     auto new_call = SubmitCo([&] {
         handle2.set_value(g_bbt_tls_coroutine_co);
-        return bbt_co_await a.client->Call(b.Target(), MakeCall("~bbt-rpc:200", 3, "k"), UntilMs(10s));
+        return bbt_co_await a.client.Call(b.Target(), MakeCall("~bbt-rpc:200", 3, "k"), UntilMs(10s));
     });
     auto* co2 = Get(handle2_future);
     CHECK(co2 != nullptr);
     auto new_frame = b.ReadFrame();
     CHECK(new_frame.kind == rpc::FrameKind::Call);
-    CHECK(new_frame.request_id == "~bbt-rpc:200"); // 同一连接读出新的显式 ID
-    CHECK(a.client->Stats().links == 1);           // 同一连接，未新建 link
+
+    /**
+     * 同一连接读出新的显式 ID
+     */
+    CHECK(new_frame.request_id == "~bbt-rpc:200");
+
+    /**
+     * 同一连接，未新建 link
+     */
+    CHECK(a.client.Stats().links == 1);
 
     /** 4. 回发旧正常终态（迟到的 ~bbt-rpc:100 回复；旧等待已取消，此回复应被丢弃）。 */
     SendReplyFrame(b, old_frame, epoch);
@@ -4167,15 +4387,18 @@ void AttemptSameConnOldEndCall()
     CHECK(new_call.wait_for(0s) != std::future_status::ready);
 
     /** 6. 完成一项独立 Call 作为有序接收证据（同字节流后续帧仍可达且按序送达）。 */
-    auto extra =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("extra", 4, "k"), UntilMs()); });
+    auto extra = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("extra", 4, "k"), UntilMs()); });
     auto extra_frame = b.ReadFrame();
     CHECK(extra_frame.kind == rpc::FrameKind::Call);
     CHECK(extra_frame.request_id == "extra");
     SendReplyFrame(b, extra_frame, epoch);
     const auto extra_outcome = Get(extra);
     CHECK(extra_outcome);
-    CHECK(extra_outcome.value().RequestId() == "extra"); // 检查身份
+
+    /**
+     * 检查身份
+     */
+    CHECK(extra_outcome.value().RequestId() == "extra");
 
     /** 独立 Call 未翻转新等待。 */
     CHECK(new_call.wait_for(0s) != std::future_status::ready);
@@ -4184,7 +4407,11 @@ void AttemptSameConnOldEndCall()
     SendReplyFrame(b, new_frame, epoch);
     const auto new_outcome = Get(new_call);
     CHECK(new_outcome);
-    CHECK(new_outcome.value().RequestId() == "~bbt-rpc:200"); // 检查身份：新等待由自身终态完成
+
+    /**
+     * 检查身份：新等待由自身终态完成
+     */
+    CHECK(new_outcome.value().RequestId() == "~bbt-rpc:200");
     std::cout << "attempt same conn old end call: late ~bbt-rpc:100 reply does not settle ~bbt-rpc:200 wait\n";
 }
 
@@ -4198,7 +4425,7 @@ void AttemptSameConnOldEndSend()
     RawTcpListener b("attempt-send-b");
 
     /** boot：建立正向链路，后续尝试复用同一连接。 */
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     b.Accept();
     const std::uint64_t epoch = b.Handshake();
     auto boot_frame = b.ReadFrame();
@@ -4206,18 +4433,22 @@ void AttemptSameConnOldEndSend()
     CHECK(boot_frame.request_id == "boot");
     SendReplyFrame(b, boot_frame, epoch);
     CHECK(Get(boot));
-    CHECK(a.client->Stats().links == 1);
+    CHECK(a.client.Stats().links == 1);
 
     /** 旧发送：显式 ~bbt-rpc:100，key "k"，要求远端确认；旧帧先到达对端。 */
     std::promise<bbt::coroutine::detail::Coroutine*> handle1;
     auto handle1_future = handle1.get_future();
     auto old_send = SubmitCo([&] {
         handle1.set_value(g_bbt_tls_coroutine_co);
-        return bbt_co_await a.client->Send(b.Target(), MakeSend("~bbt-rpc:100", 2, "k"), SendUntil(10s, true));
+        return bbt_co_await a.client.Send(b.Target(), MakeSend("~bbt-rpc:100", 2, "k"), SendUntil(10s, true));
     });
     auto old_frame = b.ReadFrame();
     CHECK(old_frame.kind == rpc::FrameKind::Send);
-    CHECK(old_frame.message_id == "~bbt-rpc:100"); // 收到旧操作
+
+    /**
+     * 收到旧操作
+     */
+    CHECK(old_frame.message_id == "~bbt-rpc:100");
 
     /** 显式取消旧确认等待：旧帧已提交，等待以 Cancelled + RequestCommitted 结束。 */
     auto* co1 = Get(handle1_future);
@@ -4230,26 +4461,37 @@ void AttemptSameConnOldEndSend()
 
     /** 新发送：同业务键 "k"，新 message_id ~bbt-rpc:200；同一连接被对端读出新的显式 ID。 */
     auto new_send = SubmitCo([&] {
-        return bbt_co_await a.client->Send(b.Target(), MakeSend("~bbt-rpc:200", 3, "k"), SendUntil(10s, true));
+        return bbt_co_await a.client.Send(b.Target(), MakeSend("~bbt-rpc:200", 3, "k"), SendUntil(10s, true));
     });
     auto new_frame = b.ReadFrame();
     CHECK(new_frame.kind == rpc::FrameKind::Send);
-    CHECK(new_frame.message_id == "~bbt-rpc:200"); // 同一连接读出新的显式 ID
-    CHECK(a.client->Stats().links == 1);           // 同一连接，未新建 link
+
+    /**
+     * 同一连接读出新的显式 ID
+     */
+    CHECK(new_frame.message_id == "~bbt-rpc:200");
+
+    /**
+     * 同一连接，未新建 link
+     */
+    CHECK(a.client.Stats().links == 1);
 
     /** 回发旧成功确认（迟到的 ~bbt-rpc:100 SendAccepted；旧等待已取消，不得翻转新等待）。 */
     SendSendAccepted(b, old_frame.message_id, epoch);
 
     /** 完成一项独立 Call 作为有序接收证据（迟到旧终态处理后，同字节流后续帧仍可达且按序送达）。 */
-    auto extra =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("extra", 4, "k"), UntilMs()); });
+    auto extra = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("extra", 4, "k"), UntilMs()); });
     auto extra_frame = b.ReadFrame();
     CHECK(extra_frame.kind == rpc::FrameKind::Call);
     CHECK(extra_frame.request_id == "extra");
     SendReplyFrame(b, extra_frame, epoch);
     const auto extra_outcome = Get(extra);
     CHECK(extra_outcome);
-    CHECK(extra_outcome.value().RequestId() == "extra"); // 检查身份
+
+    /**
+     * 检查身份
+     */
+    CHECK(extra_outcome.value().RequestId() == "extra");
 
     /** 迟到旧成功确认与独立 Call 均未翻转新等待。 */
     CHECK(new_send.wait_for(0s) != std::future_status::ready);
@@ -4258,8 +4500,16 @@ void AttemptSameConnOldEndSend()
     SendSendRejected(b, new_frame.message_id, epoch, ErrorCode::Unavailable, "peer rejected");
     const auto new_outcome = Get(new_send);
     CHECK(!new_outcome);
-    CHECK(new_outcome.error().code == ErrorCode::Unavailable); // 新等待由自身不同合法错误结束
-    CHECK(!new_outcome.error().request_phase.has_value());     // 确认帧错误原样交付，无本地阶段标注
+
+    /**
+     * 新等待由自身不同合法错误结束
+     */
+    CHECK(new_outcome.error().code == ErrorCode::Unavailable);
+
+    /**
+     * 确认帧错误原样交付，无本地阶段标注
+     */
+    CHECK(!new_outcome.error().request_phase.has_value());
     std::cout << "attempt same conn old end send: cancelled ~bbt-rpc:100 wait + late success confirm dropped, "
                  "~bbt-rpc:200 wait settled only by its own Unavailable confirm\n";
 }
@@ -4271,20 +4521,27 @@ void HeldReleaseOutboundOldLink()
 {
     std::atomic<bool> barrier_entered{false};
     std::atomic<bool> release_barrier{false};
-    AppHost a("host-a"); // 远端：正常双端
-    AppHost b("host-b", {}, {}, StartMode::Native, [&](net::Engine& eng) {
-        // Idle 相位首次装测试钩子（创建 test_hooks）；真实屏障在 fixture 运行后装。
+
+    /**
+     * 远端：正常双端
+     */
+    AppHost a("host-a");
+    AppHost b("host-b", {}, {}, StartMode::Co, [&](net::Engine& eng) {
         net::EngineTestAccess::SetShutdownBarrierOnce(eng, [] {});
-    }); // 被置换方：client 与 server 共享 engine_b；AppHost 析构自行收口 runner，无 joinable-thread terminate
+
+        /**
+     * 被置换方：client 与 server 共享 engine_b；AppHost 析构自行收口 runner，无 joinable-thread terminate
+     */
+    });
 
     /** 1. 出站旧 link 已安装：b→a 正常调用。 */
-    auto boot = SubmitCo([&] { return bbt_co_await b.client->Call(a.Target(), MakeCall("old", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await b.client.Call(a.Target(), MakeCall("old", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return a.calls.load() == 1; }));
     a.ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
     /** 旧探针：正常成功往返后，同一本地 client/peer 可取到非零 id 的旧连接探针。 */
-    auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*b.client, "host-a");
+    auto old_probe = b.client.ForPeer("host-a");
     CHECK(old_probe.has_value());
     CHECK(old_probe->Identity() != nullptr);
 
@@ -4312,14 +4569,18 @@ void HeldReleaseOutboundOldLink()
     /** 新赢家直接由 probe 断言：非零且与旧探针不同；不保留副本、不重复检查。 */
     CHECK(WaitUntil(
         [&] {
-            const auto p = rpc::detail::LinkReleaseProbe::ForPeer(*b.client, "host-a");
+            const auto p = b.client.ForPeer("host-a");
             return p.has_value() && p->Identity() != nullptr && p->Identity() != old_probe->Identity();
         },
         5s));
-    CHECK(!old_probe->Released()); // 屏障扣住期：探针锚定的旧连接未释放
 
-    CHECK(b.client->Close());
-    CHECK(b.client->CloseReason().has_value());
+    /**
+     * 屏障扣住期：探针锚定的旧连接未释放
+     */
+    CHECK(!old_probe->Released());
+
+    CHECK(b.client.Close());
+    CHECK(b.client.CloseReason().has_value());
     CHECK(!old_probe->Released());
     release_barrier.store(true, std::memory_order_release);
     b.StopEngine();
@@ -4334,14 +4595,21 @@ void HeldReleaseInboundOldLink()
 {
     std::atomic<bool> barrier_entered{false};
     std::atomic<bool> release_barrier{false};
-    AppHost a("host-a"); // 远端发起旧调用
-    AppHost b("host-b", {}, {}, StartMode::Native, [&](net::Engine& eng) {
-        // Idle 相位首次装测试钩子（创建 test_hooks）；真实屏障在 fixture 运行后装。
+
+    /**
+     * 远端发起旧调用
+     */
+    AppHost a("host-a");
+    AppHost b("host-b", {}, {}, StartMode::Co, [&](net::Engine& eng) {
         net::EngineTestAccess::SetShutdownBarrierOnce(eng, [] {});
-    }); // 置换方：server 侧持有入站旧 link，client+server 共享 engine_b
+
+        /**
+     * 置换方：server 侧持有入站旧 link，client+server 共享 engine_b
+     */
+    });
 
     /** 1. 入站旧 link 已安装：a→b 正常调用被 b 接纳。 */
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("old", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("old", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -4366,8 +4634,8 @@ void HeldReleaseInboundOldLink()
     PeerHelloHandshake(peer, "host-a");
     CHECK(WaitUntil([&] { return barrier_entered.load(); }, 5s));
 
-    CHECK(b.server->Close());
-    CHECK(b.server->CloseReason().has_value());
+    CHECK(b.server.Close());
+    CHECK(b.server.CloseReason().has_value());
 
     /** 4. 释放旧连接屏障。 */
     release_barrier.store(true, std::memory_order_release);
@@ -4383,10 +4651,14 @@ void HeldReleaseInboundOldLink()
 void AutoIdRedialAfterRetirement()
 {
     AppHost a("rechain-a");
-    RawTcpListener b("rechain-b"); // identity 更大 → 对端为 epoch owner
+
+    /**
+     * identity 更大 → 对端为 epoch owner
+     */
+    RawTcpListener b("rechain-b");
 
     /** 1. boot：显式 ID 建立正向链路（自动 attempt ID 计数不受显式 ID 影响）。 */
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     b.Accept();
     const std::uint64_t epoch = b.Handshake();
     auto boot_frame = b.ReadFrame();
@@ -4394,17 +4666,21 @@ void AutoIdRedialAfterRetirement()
     CHECK(boot_frame.request_id == "boot");
     SendReplyFrame(b, boot_frame, epoch);
     CHECK(Get(boot));
-    CHECK(a.client->Stats().links == 1);
-    auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "rechain-b");
+    CHECK(a.client.Stats().links == 1);
+    auto old_probe = a.client.ForPeer("rechain-b");
     CHECK(old_probe.has_value());
     CHECK(old_probe->Identity() != nullptr);
 
     /** 2. 旧链自动 Send（空 message_id = 自动取号）：对端读到 attempt ID 前缀与显式 AR 标志。 */
     auto first =
-        SubmitCo([&] { return bbt_co_await a.client->Send(b.Target(), MakeSend("", 2, "k"), SendUntil(10s, true)); });
+        SubmitCo([&] { return bbt_co_await a.client.Send(b.Target(), MakeSend("", 2, "k"), SendUntil(10s, true)); });
     auto first_frame = b.ReadFrame();
     CHECK(first_frame.kind == rpc::FrameKind::Send);
-    CHECK(first_frame.message_id.rfind("~bbt-rpc:", 0) == 0); // 自动 ID 前缀
+
+    /**
+     * 自动 ID 前缀
+     */
+    CHECK(first_frame.message_id.rfind("~bbt-rpc:", 0) == 0);
     CHECK(first_frame.acceptance_requested.has_value() && *first_frame.acceptance_requested == true);
     const auto old_auto_id = first_frame.message_id;
     SendSendAccepted(b, old_auto_id, epoch);
@@ -4420,16 +4696,24 @@ void AutoIdRedialAfterRetirement()
 
     /** 4. 换链重拨：第二个自动 Send 必须落到新连接，且取到与旧链不同的新 attempt ID。 */
     auto second =
-        SubmitCo([&] { return bbt_co_await a.client->Send(b.Target(), MakeSend("", 3, "k"), SendUntil(10s, true)); });
-    b.Accept(); // 第二条物理连接（新链）
+        SubmitCo([&] { return bbt_co_await a.client.Send(b.Target(), MakeSend("", 3, "k"), SendUntil(10s, true)); });
+
+    /**
+     * 第二条物理连接（新链）
+     */
+    b.Accept();
     const std::uint64_t epoch2 = b.Handshake();
     auto second_frame = b.ReadFrame();
     CHECK(second_frame.kind == rpc::FrameKind::Send);
     CHECK(second_frame.message_id.rfind("~bbt-rpc:", 0) == 0);
-    CHECK(second_frame.message_id != old_auto_id); // 新链新号：换链后不重用旧 ID
+
+    /**
+     * 新链新号：换链后不重用旧 ID
+     */
+    CHECK(second_frame.message_id != old_auto_id);
     CHECK(WaitUntil(
         [&] {
-            const auto p = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "rechain-b");
+            const auto p = a.client.ForPeer("rechain-b");
 
             /**
              * 路由赢家已切到新链。
@@ -4439,7 +4723,7 @@ void AutoIdRedialAfterRetirement()
         3s));
     SendSendAccepted(b, second_frame.message_id, epoch2);
     CHECK(Get(second));
-    CHECK(a.client->Stats().links == 1);
+    CHECK(a.client.Stats().links == 1);
     std::cout << "attempt auto id rechain: old " << old_auto_id << " -> new " << second_frame.message_id
               << " on new link\n";
 }
@@ -4451,20 +4735,25 @@ void UninstalledOutboundReclaim()
 {
     std::atomic<bool> barrier_entered{false};
     std::atomic<bool> release_barrier{false};
-    AppHost a("estab-a", {}, {}, StartMode::Native, [&](net::Engine& eng) {
-        // Idle 相位首次装测试钩子（创建 test_hooks）；真实屏障在 fixture 运行后装。
+    AppHost a("estab-a", {}, {}, StartMode::Co, [&](net::Engine& eng) {
         net::EngineTestAccess::SetShutdownBarrierOnce(eng, [] {});
     });
-    BareListen dead; // 只作拨号目标，永不回应
+
+    /* 只作拨号目标，永不回应 */
+    BareListen dead;
 
     auto gate = MakeDialGate(a);
     auto pending =
-        SubmitCo([&] { return bbt_co_await a.client->Call(dead.Target(), MakeCall("p1", 1, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(dead.Target(), MakeCall("p1", 1, "k"), UntilMs(10s)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::OutboundBeforeHandshake) == 1; }, 3s));
-    CHECK(a.client->Stats().sessions == 0); // 从未安装
+
+    /**
+     * 从未安装
+     */
+    CHECK(a.client.Stats().sessions == 0);
 
     /* 握手前从 establishing 台账取得已交付但尚未安装的连接探针。 */
-    auto receipt = rpc::detail::LinkReleaseProbe::ForEstablishing(*a.client, dead.Target());
+    auto receipt = a.client.ForEstablishing(dead.Target());
     CHECK(receipt.has_value());
     CHECK(!receipt->Released());
 
@@ -4483,7 +4772,7 @@ void UninstalledOutboundReclaim()
         ~ReleaseGuard() { flag.store(true, std::memory_order_release); }
     } release_guard{release_barrier};
 
-    CHECK(a.client->Close());
+    CHECK(a.client.Close());
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }));
     CHECK(!receipt->Released());
     release_barrier.store(true, std::memory_order_release);
@@ -4502,8 +4791,7 @@ void UninstalledInboundReclaim()
 {
     std::atomic<bool> barrier_entered{false};
     std::atomic<bool> release_barrier{false};
-    AppHost b("handshake-b", {}, {}, StartMode::Native, [&](net::Engine& eng) {
-        // Idle 相位首次装测试钩子（创建 test_hooks）；真实屏障在 fixture 运行后装。
+    AppHost b("handshake-b", {}, {}, StartMode::Co, [&](net::Engine& eng) {
         net::EngineTestAccess::SetShutdownBarrierOnce(eng, [] {});
     });
     auto gate = MakeDialGate(b);
@@ -4511,11 +4799,11 @@ void UninstalledInboundReclaim()
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::InboundBeforeHandshake) == 1; }, 3s));
 
     /** 未安装凭据：尚未移交 link 的握手连接逐条探针（本用例恰好一条）。 */
-    auto handshakes = rpc::detail::LinkReleaseProbe::ForHandshakes(*b.client);
+    auto handshakes = b.client.ForHandshakes();
     CHECK(handshakes.size() == 1);
     CHECK(handshakes[0].Identity() != nullptr);
     CHECK(!handshakes[0].Released());
-    CHECK(rpc::detail::ServerLedgerForTest(*b.server).handshakes == 1);
+    CHECK(b.server.Ledger().handshakes == 1);
 
     /** engine 一次性屏障：fixture 已运行后安装。 */
     net::EngineTestAccess::SetShutdownBarrierOnce(*b.engine, [&] {
@@ -4531,15 +4819,15 @@ void UninstalledInboundReclaim()
         ~ReleaseGuard() { flag.store(true, std::memory_order_release); }
     } release_guard{release_barrier};
 
-    CHECK(b.server->Close());
+    CHECK(b.server.Close());
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }));
     CHECK(!handshakes[0].Released());
     release_barrier.store(true, std::memory_order_release);
-    CHECK(CallCo([&] { return bbt_co_await b.server->Shutdown(Clock::now() + 5s); }));
+    CHECK(CallCo([&] { return bbt_co_await b.server.Shutdown(Clock::now() + 5s); }));
     b.StopEngine();
     CHECK(b.engine->Phase() == net::EnginePhase::Stopped && b.engine->CountConnections() == 0);
     CHECK(handshakes[0].Released());
-    const auto ledger = rpc::detail::ServerLedgerForTest(*b.server);
+    const auto ledger = b.server.Ledger();
     CHECK(ledger.links == 0 && ledger.handshakes == 0);
     CHECK(peer.Eof());
 }
@@ -4551,8 +4839,7 @@ void UninstalledInboundPublishReclaim()
 {
     std::atomic<bool> barrier_entered{false};
     std::atomic<bool> release_barrier{false};
-    AppHost b("handshake-b", {}, {}, StartMode::Native, [&](net::Engine& eng) {
-        // Idle 相位首次装测试钩子（创建 test_hooks）；真实屏障在 fixture 运行后装。
+    AppHost b("handshake-b", {}, {}, StartMode::Co, [&](net::Engine& eng) {
         net::EngineTestAccess::SetShutdownBarrierOnce(eng, [] {});
     });
     auto gate = std::make_shared<HookGate>();
@@ -4597,9 +4884,9 @@ void UninstalledInboundPublishReclaim()
      */
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::InboundBeforePublish) == 1; }, 3s));
     CHECK(gate->InFlight() == 1);
-    CHECK(rpc::detail::ServerLedgerForTest(*b.server).links == 0);
-    CHECK(rpc::detail::ServerLedgerForTest(*b.server).handshakes == 1);
-    auto handshakes = rpc::detail::LinkReleaseProbe::ForHandshakes(*b.client);
+    CHECK(b.server.Ledger().links == 0);
+    CHECK(b.server.Ledger().handshakes == 1);
+    auto handshakes = b.client.ForHandshakes();
     CHECK(handshakes.size() == 1);
     CHECK(handshakes[0].Identity() != nullptr);
     CHECK(!handshakes[0].Released());
@@ -4618,15 +4905,15 @@ void UninstalledInboundPublishReclaim()
         ~ReleaseGuard() { flag.store(true, std::memory_order_release); }
     } release_guard{release_barrier};
 
-    CHECK(b.server->Close());
+    CHECK(b.server.Close());
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }));
     CHECK(!handshakes[0].Released());
     release_barrier.store(true, std::memory_order_release);
-    CHECK(CallCo([&] { return bbt_co_await b.server->Shutdown(Clock::now() + 5s); }));
+    CHECK(CallCo([&] { return bbt_co_await b.server.Shutdown(Clock::now() + 5s); }));
     b.StopEngine();
     CHECK(b.engine->Phase() == net::EnginePhase::Stopped && b.engine->CountConnections() == 0);
     CHECK(handshakes[0].Released());
-    const auto ledger = rpc::detail::ServerLedgerForTest(*b.server);
+    const auto ledger = b.server.Ledger();
     CHECK(ledger.links == 0 && ledger.handshakes == 0);
     CHECK(peer.Eof());
 }
@@ -4639,18 +4926,17 @@ void OutboundElectionLoserReclaim()
     std::atomic<bool> barrier_entered{false};
     std::atomic<bool> release_barrier{false};
     AppHost b("app-b");
-    AppHost a("zz-loser-host", {}, {}, StartMode::Native, [&](net::Engine& eng) {
-        // Idle 相位首次装测试钩子（创建 test_hooks）；真实屏障在 fixture 运行后装。
+    AppHost a("zz-loser-host", {}, {}, StartMode::Co, [&](net::Engine& eng) {
         net::EngineTestAccess::SetShutdownBarrierOnce(eng, [] {});
     });
 
     /** 1. boot：对端拨入建立入站赢家（a 侧 by_identity 持有该入站 link）。 */
-    auto boot = SubmitCo([&] { return bbt_co_await b.client->Call(a.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await b.client.Call(a.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return a.calls.load() == 1; }));
     a.ProcessAdmitted(Echo);
     CHECK(Get(boot));
-    CHECK(a.client->Stats().links == 1);
-    auto winner = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "app-b");
+    CHECK(a.client.Stats().links == 1);
+    auto winner = a.client.ForPeer("app-b");
     CHECK(winner.has_value());
     CHECK(winner->Identity() != nullptr);
     CHECK(!winner->Released());
@@ -4675,7 +4961,7 @@ void OutboundElectionLoserReclaim()
 
     /** 4. 触发新 endpoint 出站拨号：完整握手在两侧完成，随后 a 侧选举落败。 */
     auto pending =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("loser", 2, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("loser", 2, "k"), UntilMs(10s)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::InboundBeforePublish) == 1; }, 3s));
     CHECK(gate->InFlight() == 1);
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }, 3s));
@@ -4684,13 +4970,13 @@ void OutboundElectionLoserReclaim()
     bbt_net_test::SocketIdentity loser;
     CHECK(bbt_net_test::CaptureEstablishedLoopbackClientSocket(b.address.Port(), loser));
     CHECK(loser.IsOpen());
-    CHECK(a.client->Stats().links == 1);
-    auto winner_still = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "app-b");
+    CHECK(a.client.Stats().links == 1);
+    auto winner_still = a.client.ForPeer("app-b");
     CHECK(winner_still.has_value());
     CHECK(winner_still->Identity() == winner->Identity());
     CHECK(!winner_still->Released());
 
-    CHECK(a.client->Close());
+    CHECK(a.client.Close());
     CHECK(loser.IsOpen());
     release_barrier.store(true, std::memory_order_release);
     a.StopEngine();
@@ -4722,13 +5008,13 @@ void OwnerLifetimeAfterDefaultClose()
      * 不能依赖任何辅助析构在见证过期前清账。
      */
     auto a_engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
-    // Idle 相位首次装测试钩子（创建 test_hooks）；真实屏障在拨号前装。
+
+    /**
+     * Idle 相位首次装测试钩子（创建 test_hooks）；真实屏障在拨号前装。
+     */
     net::EngineTestAccess::SetShutdownBarrierOnce(*a_engine, [] {});
     rpc::ClientOptions a_client_options;
     a_client_options.SetLocalIdentity("zz-owner-life").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(std::make_shared<net::TcpClient>(a_engine), a_client_options);
-    CHECK(made_client);
-    auto a_client = std::move(made_client).value();
     rpc::AdmissionHandler a_handler = [](rpc::AdmissionItem&& item) -> bbt::infra::result<void> {
         if (item.reply) {
             auto response = Echo(item.request);
@@ -4747,9 +5033,10 @@ void OwnerLifetimeAfterDefaultClose()
     CHECK(!address_error);
     auto acceptor = std::make_shared<net::TcpServer>(a_engine);
     CHECK(!acceptor->EnableAcceptHandoff(std::min<std::size_t>(a_server_options.MaxConnections(), 64)));
-    auto made_server = rpc::CoRpcServer::Create(acceptor, a_client, a_handler, a_server_options);
-    CHECK(made_server);
-    auto a_server = std::move(made_server).value();
+    RpcOwner a_rpc;
+    a_rpc.Start(std::make_shared<net::TcpClient>(a_engine), acceptor, a_client_options, a_server_options, a_handler);
+    const ClientControl a_client(a_rpc);
+    const ServerControl a_server(a_rpc);
 
     std::atomic<bool> barrier_entered{false};
     std::atomic<bool> release_barrier{false};
@@ -4761,7 +5048,7 @@ void OwnerLifetimeAfterDefaultClose()
      */
     std::weak_ptr<rpc::SessionHooks> owner_hooks_witness;
     {
-        auto handle = a_client->Hooks();
+        auto handle = a_client.Hooks();
         CHECK(handle);
         owner_hooks_witness = handle;
     }
@@ -4804,17 +5091,17 @@ void OwnerLifetimeAfterDefaultClose()
     a_config.listen_addresses = {a_server_options.ListenAddress()};
     a_guard.runner = std::thread([a_engine, a_config] { (void)a_engine->Run(a_config); });
     CHECK(WaitUntil([&] { return a_engine->Phase() == net::EnginePhase::Running; }));
-    auto started = a_server->Start();
+    auto started = a_server.Start();
     CHECK(started);
-    const auto a_local = a_server->LocalAddress();
+    const auto a_local = a_server.LocalAddress();
     CHECK(a_local);
     const auto a_target = "tcp://127.0.0.1:" + std::to_string(a_local.value().Port());
 
     /** boot：对端拨入建立入站赢家（a 侧 by_identity 持有该入站 link）。 */
-    auto boot = SubmitCo([&] { return bbt_co_await b.client->Call(a_target, MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await b.client.Call(a_target, MakeCall("boot", 1, "k"), UntilMs()); });
     std::optional<rpc::detail::LinkReleaseProbe> winner;
     CHECK(WaitUntil([&] {
-        winner = rpc::detail::LinkReleaseProbe::ForPeer(*a_client, "app-b");
+        winner = a_client.ForPeer("app-b");
         return winner.has_value();
     }));
     CHECK(winner->Identity() != nullptr);
@@ -4831,7 +5118,7 @@ void OwnerLifetimeAfterDefaultClose()
 
     /** 触发新 endpoint 出站拨号：完整握手在两侧完成，随后 a 侧选举落败。 */
     auto pending =
-        SubmitCo([&] { return bbt_co_await a_client->Call(b.Target(), MakeCall("loser", 2, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await a_client.Call(b.Target(), MakeCall("loser", 2, "k"), UntilMs(10s)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::InboundBeforePublish) == 1; }, 3s));
     CHECK(gate->InFlight() == 1);
     CHECK(WaitUntil([&] { return barrier_entered.load(std::memory_order_acquire); }, 3s));
@@ -4840,12 +5127,12 @@ void OwnerLifetimeAfterDefaultClose()
     bbt_net_test::SocketIdentity loser;
     CHECK(bbt_net_test::CaptureEstablishedLoopbackClientSocket(b.address.Port(), loser));
     CHECK(loser.IsOpen());
-    auto winner_still = rpc::detail::LinkReleaseProbe::ForPeer(*a_client, "app-b");
+    auto winner_still = a_client.ForPeer("app-b");
     CHECK(winner_still.has_value());
     CHECK(winner_still->Identity() == winner->Identity());
 
-    CHECK(a_client->Close());
-    CHECK(a_server->Close());
+    CHECK(a_client.Close());
+    CHECK(a_server.Close());
 
     /** 触发拨号的调用拿到共享建立结果（赢家会话）后被 owner 关闭结算：未提交
      *  Closed、已提交 OutcomeUnknown——两者都排除拨号/握手失败早退。 */
@@ -4856,8 +5143,7 @@ void OwnerLifetimeAfterDefaultClose()
     /**
      * 释放全部业务句柄与临时强引用；此时落败连接仍待宿主回收。
      */
-    a_client.reset();
-    a_server.reset();
+    a_rpc.Stop();
     winner.reset();
     winner_still.reset();
     CHECK(loser.IsOpen());
@@ -5019,7 +5305,7 @@ void BootOldChainWithOwnerHandshake(
     const std::string& dialer_identity)
 {
     auto boot =
-        SubmitCo([&] { return bbt_co_await a.client->Call(listener.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(listener.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     listener.Accept();
     const auto dialer_hello = listener.ReadFrame();
     CHECK(dialer_hello.kind == rpc::FrameKind::Hello);
@@ -5050,7 +5336,7 @@ void BootOldChainWithOwnerHandshake(
     CHECK(boot_frame.session_epoch == own.session_epoch);
     SendReplyFrame(listener, boot_frame, own.session_epoch);
     CHECK(Get(boot));
-    CHECK(a.client->Stats().links == 1);
+    CHECK(a.client.Stats().links == 1);
 }
 
 /** 真实换链（帧层观测形态）：测试自有 raw 对端以同身份真实拨入 a（拨入身份
@@ -5090,7 +5376,7 @@ std::shared_ptr<RawTcpPeer> SwapWinnerByRealDialIn(
 
     CHECK(WaitUntil(
         [&] {
-            const auto winner = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, peer_identity);
+            const auto winner = a.client.ForPeer(peer_identity);
             return winner.has_value() && winner->Identity() != nullptr && winner->Identity() != old_probe.Identity();
         },
         5s));
@@ -5104,12 +5390,20 @@ std::shared_ptr<RawTcpPeer> SwapWinnerByRealDialIn(
  *  干净收口无补发——新旧两物理连接合计恰好一帧目标业务帧。 */
 void PrivateAttemptCallAutoSwap()
 {
-    AppHost a("zz-op-a");          // 本端身份大于对端：入站安装可覆盖出站路由
-    RawTcpListener peer("peer-b"); // listener 身份更小 → listener 为握手 epoch owner
+
+    /**
+     * 本端身份大于对端：入站安装可覆盖出站路由
+     */
+    AppHost a("zz-op-a");
+
+    /**
+     * listener 身份更小 → listener 为握手 epoch owner
+     */
+    RawTcpListener peer("peer-b");
 
     /** 1. boot：旧链建立并完成一次真实往返（旧连接上恰一帧 boot 业务帧）。 */
     BootOldChainWithOwnerHandshake(a, peer, "peer-b", "zz-op-a");
-    const auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "peer-b");
+    const auto old_probe = a.client.ForPeer("peer-b");
     CHECK(old_probe.has_value());
     CHECK(old_probe->Identity() != nullptr);
 
@@ -5117,10 +5411,14 @@ void PrivateAttemptCallAutoSwap()
     const auto barrier = ArmAttemptIdBarrierOnce();
     std::future<result<rpc::Response>> op;
     AttemptBarrierGuard guard{barrier, [&] { return op.valid() && op.wait_for(2s) == std::future_status::ready; }};
-    op = SubmitCo([&] { return bbt_co_await a.client->Call(peer.Target(), MakeCall("", 2, "k"), UntilMs(10s)); });
+    op = SubmitCo([&] { return bbt_co_await a.client.Call(peer.Target(), MakeCall("", 2, "k"), UntilMs(10s)); });
     CHECK(WaitUntil([&] { return barrier->arrived.load(std::memory_order_acquire); }, 5s));
     const auto first_id = barrier->TakeFirstId();
-    CHECK(first_id.rfind("~bbt-rpc:", 0) == 0); // 自动 ID 前缀
+
+    /**
+     * 自动 ID 前缀
+     */
+    CHECK(first_id.rfind("~bbt-rpc:", 0) == 0);
 
     /** 3. 首次入队前真实换链：换链驱动拨入（帧层新物理连接）+ 胜者变更 + 旧连接物理释放。 */
     const auto dialer = SwapWinnerByRealDialIn(a, "peer-b", "zz-op-a", old_probe.value());
@@ -5132,10 +5430,16 @@ void PrivateAttemptCallAutoSwap()
     /** 5. 放行：同一次调用在死链 fencing 点重取号并落到换链拨入连接。 */
     barrier->released.store(true, std::memory_order_release);
     barrier->release_waiter->Notify();
-    const auto target_frame = ReadFrameOnPeer(*dialer); // 握手完成后第一帧即目标帧
+
+    /* 握手完成后第一帧即目标帧 */
+    const auto target_frame = ReadFrameOnPeer(*dialer);
     CHECK(target_frame.kind == rpc::FrameKind::Call);
     CHECK(target_frame.request_id.rfind("~bbt-rpc:", 0) == 0);
-    CHECK(target_frame.request_id != first_id); // 同一次调用换链取得不同 ID
+
+    /**
+     * 同一次调用换链取得不同 ID
+     */
+    CHECK(target_frame.request_id != first_id);
     CHECK(target_frame.session_epoch == 2);
     SendReplyOnPeer(*dialer, target_frame, 2);
     const auto outcome = Get(op);
@@ -5146,7 +5450,7 @@ void PrivateAttemptCallAutoSwap()
 
     /** 6. 独立有序 marker：同链同车道后续帧恰一帧且按序可达（无重复、无首号补发）。 */
     auto marker =
-        SubmitCo([&] { return bbt_co_await a.client->Call(peer.Target(), MakeCall("marker", 3, "k"), UntilMs(10s)); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(peer.Target(), MakeCall("marker", 3, "k"), UntilMs(10s)); });
     const auto marker_frame = ReadFrameOnPeer(*dialer);
     CHECK(marker_frame.kind == rpc::FrameKind::Call);
     CHECK(marker_frame.request_id == "marker");
@@ -5155,7 +5459,7 @@ void PrivateAttemptCallAutoSwap()
     CHECK(Get(marker));
 
     /** 7. 新连接干净收口：marker 之后无任何补发/重复帧。 */
-    (void)a.client->Close();
+    (void)a.client.Close();
     CHECK(WaitUntil([&] { return a.engine->CountConnections() == 0; }, 5s));
     const bool new_link_closed_without_traffic = dialer->Eof();
     CHECK(new_link_closed_without_traffic);
@@ -5173,7 +5477,7 @@ void PrivateAttemptSendAutoSwap()
     RawTcpListener peer("peer-b");
 
     BootOldChainWithOwnerHandshake(a, peer, "peer-b", "zz-op-a");
-    const auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "peer-b");
+    const auto old_probe = a.client.ForPeer("peer-b");
     CHECK(old_probe.has_value());
     CHECK(old_probe->Identity() != nullptr);
 
@@ -5181,7 +5485,7 @@ void PrivateAttemptSendAutoSwap()
     std::future<result<void>> op;
     AttemptBarrierGuard guard{barrier, [&] { return op.valid() && op.wait_for(2s) == std::future_status::ready; }};
     op = SubmitCo(
-        [&] { return bbt_co_await a.client->Send(peer.Target(), MakeSend("", 2, "k"), SendUntil(10s, false)); });
+        [&] { return bbt_co_await a.client.Send(peer.Target(), MakeSend("", 2, "k"), SendUntil(10s, false)); });
     CHECK(WaitUntil([&] { return barrier->arrived.load(std::memory_order_acquire); }, 5s));
     const auto first_id = barrier->TakeFirstId();
     CHECK(first_id.rfind("~bbt-rpc:", 0) == 0);
@@ -5199,11 +5503,15 @@ void PrivateAttemptSendAutoSwap()
     CHECK(target_frame.message_id != first_id);
     CHECK(target_frame.session_epoch == 2);
     CHECK(!target_frame.acceptance_requested.has_value() || *target_frame.acceptance_requested == false);
-    CHECK(Get(op)); // 无确认 Send：入队即成功
+
+    /**
+     * 无确认 Send：入队即成功
+     */
+    CHECK(Get(op));
     CHECK(!barrier->timed_out.load(std::memory_order_acquire));
 
     auto marker = SubmitCo([&] {
-        return bbt_co_await a.client->Call(
+        return bbt_co_await a.client.Call(
             peer.Target(), MakeCall("marker", 3, "k", rpc::TrafficClass::Actor), UntilMs(10s));
     });
     const auto marker_frame = ReadFrameOnPeer(*dialer);
@@ -5213,7 +5521,7 @@ void PrivateAttemptSendAutoSwap()
     SendReplyOnPeer(*dialer, marker_frame, 2);
     CHECK(Get(marker));
 
-    (void)a.client->Close();
+    (void)a.client.Close();
     a.StopEngine();
     CHECK(a.engine->Phase() == net::EnginePhase::Stopped && a.engine->CountConnections() == 0);
     const bool new_link_closed_without_traffic = dialer->Eof();
@@ -5234,7 +5542,7 @@ void PrivateAttemptExplicitTicketSwap()
     RawTcpListener peer("peer-b");
 
     BootOldChainWithOwnerHandshake(a, peer, "peer-b", "zz-op-a");
-    const auto old_probe = rpc::detail::LinkReleaseProbe::ForPeer(*a.client, "peer-b");
+    const auto old_probe = a.client.ForPeer("peer-b");
     CHECK(old_probe.has_value());
     CHECK(old_probe->Identity() != nullptr);
 
@@ -5243,9 +5551,13 @@ void PrivateAttemptExplicitTicketSwap()
     std::future<result<void>> op;
     AttemptBarrierGuard guard{barrier, [&] { return op.valid() && op.wait_for(2s) == std::future_status::ready; }};
     op = SubmitCo(
-        [&] { return bbt_co_await a.client->Send(peer.Target(), MakeSend(ticket, 2, "k"), SendUntil(10s, true)); });
+        [&] { return bbt_co_await a.client.Send(peer.Target(), MakeSend(ticket, 2, "k"), SendUntil(10s, true)); });
     CHECK(WaitUntil([&] { return barrier->arrived.load(std::memory_order_acquire); }, 5s));
-    CHECK(barrier->TakeFirstId() == ticket); // 显式票据原样经过暂停点
+
+    /**
+     * 显式票据原样经过暂停点
+     */
+    CHECK(barrier->TakeFirstId() == ticket);
 
     const auto dialer = SwapWinnerByRealDialIn(a, "peer-b", "zz-op-a", old_probe.value());
 
@@ -5256,15 +5568,23 @@ void PrivateAttemptExplicitTicketSwap()
     barrier->release_waiter->Notify();
     const auto target_frame = ReadFrameOnPeer(*dialer);
     CHECK(target_frame.kind == rpc::FrameKind::Send);
-    CHECK(target_frame.message_id == ticket); // 票据未被重写（重写会产生自动号）
+
+    /**
+     * 票据未被重写（重写会产生自动号）
+     */
+    CHECK(target_frame.message_id == ticket);
     CHECK(target_frame.acceptance_requested.has_value() && *target_frame.acceptance_requested == true);
     CHECK(target_frame.session_epoch == 2);
     SendSendAcceptedOnPeer(*dialer, ticket, 2);
-    CHECK(Get(op)); // 同一票据的 SendAccepted 控制帧关联返回
+
+    /**
+     * 同一票据的 SendAccepted 控制帧关联返回
+     */
+    CHECK(Get(op));
     CHECK(!barrier->timed_out.load(std::memory_order_acquire));
 
     auto marker = SubmitCo([&] {
-        return bbt_co_await a.client->Call(
+        return bbt_co_await a.client.Call(
             peer.Target(), MakeCall("marker", 3, "k", rpc::TrafficClass::Actor), UntilMs(10s));
     });
     const auto marker_frame = ReadFrameOnPeer(*dialer);
@@ -5274,7 +5594,7 @@ void PrivateAttemptExplicitTicketSwap()
     SendReplyOnPeer(*dialer, marker_frame, 2);
     CHECK(Get(marker));
 
-    (void)a.client->Close();
+    (void)a.client.Close();
     a.StopEngine();
     CHECK(a.engine->Phase() == net::EnginePhase::Stopped && a.engine->CountConnections() == 0);
     const bool new_link_closed_without_traffic = dialer->Eof();
@@ -5381,7 +5701,7 @@ void SettleFirstPublishWins()
 void OrderedCallCancelMiddle()
 {
     AppHost a("order-a"), b("order-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -5391,20 +5711,20 @@ void OrderedCallCancelMiddle()
     auto gate = std::make_shared<HookGate>();
     gate->Arm(a, HookPoint::BeforeWrite);
     /** call1 提交并卡于出站（gate 未释放）。 */
-    auto c1 = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("call1", 1, "ord"), UntilMs()); });
+    auto c1 = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("call1", 1, "ord"), UntilMs()); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite) == 1; }));
 
     /** call2 提交并排队于出站。 */
     auto c2 = SubmitCo([&] {
         handle2.set_value(g_bbt_tls_coroutine_co);
-        return bbt_co_await a.client->Call(b.Target(), MakeCall("call2", 2, "ord"), UntilMs(10s));
+        return bbt_co_await a.client.Call(b.Target(), MakeCall("call2", 2, "ord"), UntilMs(10s));
     });
-    CHECK(WaitUntil([&] { return a.client->Stats().service.queued == 1; }));
+    CHECK(WaitUntil([&] { return a.client.Stats().service.queued == 1; }));
 
     /** call3 提交并排队于出站。 */
     auto c3 =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("call3", 3, "ord"), UntilMs(10s)); });
-    CHECK(WaitUntil([&] { return a.client->Stats().service.queued == 2; }));
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("call3", 3, "ord"), UntilMs(10s)); });
+    CHECK(WaitUntil([&] { return a.client.Stats().service.queued == 2; }));
 
     /** gate 未释放：取消排队中的 call2。调用方等待以 Cancelled 结束，且尚未 committed（无 phase）。 */
     auto* co2 = Get(handle2_future);
@@ -5449,7 +5769,7 @@ void OrderedCallCancelMiddle()
 void SendTrueCancelOnlyEndsWait()
 {
     AppHost a("sendtrue-a"), b("sendtrue-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
@@ -5459,7 +5779,7 @@ void SendTrueCancelOnlyEndsWait()
 
     /** 先发 blocker（独立 ordering key），确认其已进入 gate。 */
     auto blocker = SubmitCo([&] {
-        return bbt_co_await a.client->Send(b.Target(), MakeSend("blocker", 1, "blocker-key"), SendUntil(5s, false));
+        return bbt_co_await a.client.Send(b.Target(), MakeSend("blocker", 1, "blocker-key"), SendUntil(5s, false));
     });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite) >= 1; }, 3s));
 
@@ -5468,9 +5788,9 @@ void SendTrueCancelOnlyEndsWait()
     auto handle_future = handle.get_future();
     auto sent = SubmitCo([&] {
         handle.set_value(g_bbt_tls_coroutine_co);
-        return bbt_co_await a.client->Send(b.Target(), MakeSend("s-true", 2, "k"), SendUntil(5s, true));
+        return bbt_co_await a.client.Send(b.Target(), MakeSend("s-true", 2, "k"), SendUntil(5s, true));
     });
-    CHECK(WaitUntil([&] { return a.client->Stats().actor.queued >= 1; }, 3s));
+    CHECK(WaitUntil([&] { return a.client.Stats().actor.queued >= 1; }, 3s));
 
     /** 在 writer 放行前取得取消结果，确认调用方可以先结束等待。 */
     auto* co = Get(handle_future);
@@ -5484,7 +5804,7 @@ void SendTrueCancelOnlyEndsWait()
     /** 释放闸门：blocker 与目标帧顺序送达，对端实际收到目标帧。 */
     gate->Release();
     CHECK(WaitUntil([&] { return b.sends.load() == 2; }, 5s));
-    CHECK(a.client->Stats().links == 1);
+    CHECK(a.client.Stats().links == 1);
     {
         std::lock_guard<std::mutex> lock(b.mu);
         const auto& k = b.by_key["k"];
@@ -5565,18 +5885,18 @@ void SettleWaitThenCancelAndTimeout()
 void UnorderedQueuedTimeoutPreservesLink()
 {
     AppHost a("unord-a"), b("unord-b");
-    auto boot = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
+    auto boot = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("boot", 1, "k"), UntilMs()); });
     CHECK(WaitUntil([&] { return b.calls.load() == 1; }));
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
     auto gate = std::make_shared<HookGate>();
     gate->Arm(a, HookPoint::BeforeWrite);
-    auto c1 = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("c1", 0, ""), UntilMs(5s)); });
+    auto c1 = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("c1", 0, ""), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite) == 1; }));
 
     auto timed_out =
-        SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("u2", 0, ""), UntilMs(100ms)); });
+        SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("u2", 0, ""), UntilMs(100ms)); });
     const auto r_timeout = Get(timed_out);
     CHECK(!r_timeout);
     CHECK(r_timeout.error().code == ErrorCode::TimedOut);
@@ -5587,13 +5907,13 @@ void UnorderedQueuedTimeoutPreservesLink()
     const auto r1 = Get(c1);
     CHECK(r1 && r1.value().RequestId() == "c1");
 
-    auto after = SubmitCo([&] { return bbt_co_await a.client->Call(b.Target(), MakeCall("c3", 0, ""), UntilMs(5s)); });
+    auto after = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("c3", 0, ""), UntilMs(5s)); });
     CHECK(WaitUntil([&] { return b.calls.load() == 3; }, 5s));
     b.ProcessAdmitted(Echo);
     const auto r3 = Get(after);
     CHECK(r3 && r3.value().RequestId() == "c3");
-    CHECK(a.client->Stats().links == 1);
-    CHECK(b.server->Stats().accepted_connections == 1);
+    CHECK(a.client.Stats().links == 1);
+    CHECK(b.server.Stats().accepted_connections == 1);
     std::cout << "unordered queued timeout withdrew item and preserved shared link\n";
 }
 

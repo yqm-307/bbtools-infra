@@ -63,7 +63,7 @@
           "kind": "class",
           "header": "bbt/infra/config/Watch.hpp",
           "signatures": [
-            "class bbt::infra::config::Watcher:std::enable_shared_from_this<Watcher>"
+            "class bbt::infra::config::Watcher:bbt::coroutine::CoRuntimeOnly, std::enable_shared_from_this<Watcher>"
           ],
           "deprecated": false
         },
@@ -8959,7 +8959,7 @@
           "kind": "class",
           "header": "bbt/infra/rpc/CoRpcClient.hpp",
           "signatures": [
-            "class bbt::infra::rpc::CoRpcClient:bbt::coroutine::CoObject"
+            "class bbt::infra::rpc::CoRpcClient:bbt::coroutine::CoObject, bbt::coroutine::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -8968,7 +8968,7 @@
           "kind": "class",
           "header": "bbt/infra/rpc/CoRpcServer.hpp",
           "signatures": [
-            "class bbt::infra::rpc::CoRpcServer:bbt::coroutine::CoObject"
+            "class bbt::infra::rpc::CoRpcServer:bbt::coroutine::CoObject, bbt::coroutine::CoRuntimeOnly"
           ],
           "deprecated": false
         },

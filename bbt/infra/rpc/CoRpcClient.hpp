@@ -15,6 +15,7 @@
 
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/coroutine/object/CoObject.hpp>
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
@@ -48,15 +49,16 @@ class SessionOwnerState;
  * @brief 双向 RPC 会话客户端。
  *
  * 校验 options 并持有出站连接来源，不在装配时联网。
+ * 创建、使用及最后一次释放均须在受管协程内；宿主只持有网络底座或控制请求。
  */
-class CoRpcClient : public bbt::coroutine::CoObject {
+class CoRpcClient : public bbt::coroutine::CoObject, public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 会话 owner 装配：校验 options 并持有出站连接来源。
      *
      * 只装配：不启动 Engine、不建线程、不监听、不拨号。未显式
      * SetTrustedNetworkPlaintext(true) 且当前没有 verifier API 时返回
-     * UnsupportedRoute。
+     * UnsupportedRoute。域外调用直接返回 InvalidContext，不登记对象。
      */
     static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
 
@@ -109,7 +111,8 @@ public:
     CoRpcClient& operator=(const CoRpcClient&) = delete;
 
     /**
-     * @brief 任意线程立即封口并失败在途调用；保留首因，不等待物理回收。
+     * @brief 在受管协程内立即封口并失败在途调用；保留首因，不等待物理回收。
+     * 域外返回 InvalidContext，不改变状态。
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
