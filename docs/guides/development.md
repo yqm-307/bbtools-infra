@@ -61,7 +61,7 @@ RPC 的现行面见 [ADR 0022](../decisions/0022-rpc-single-protocol.md)与 [RPC
 - `cmake/coroutine.sha` 保留为 CI/发布现有锁版入口，不自动约束本地默认构建；复现该版本时将其内容显式传给 `BBT_COROUTINE_PINNED_SHA`。从指定版本切回最新模式时显式清空该 CMake cache 值。GitHub Actions（`GITHUB_ACTIONS=true`）始终从该文件选择版本并严格核验，空 cache 不放宽 CI，非空指定与该文件冲突时拒绝。
 - 验证记录实际 HEAD 和未提交差异；有差异时，HEAD 只是基线，不是完整候选指纹。最新源码验证不能冒充固定版本、发布或 CI 证据；发布所需的锁定与已有 CI 门禁不因此取消。
 
-- 使用上游时核对源码 SHA、实际模块、链接路径及对应验证；tag 解析到 SHA，不能把 `/usr/local` 已安装当作版本已固定。协程依据从实际消费 SHA 对应的 [核心运行时契约](https://github.com/yqm-307/bbtools-coroutine/blob/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7/docs/architecture/core-runtime-contract.md)、[调用手册](https://github.com/yqm-307/bbtools-coroutine/blob/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7/docs/guides/api-reference.md) 和[用户指南](https://github.com/yqm-307/bbtools-coroutine/blob/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7/docs/guides/user-guide.md) 查起，不把本地 `.sdd` 或旧 README 当唯一真源。`BBT_CORE_SOURCE_DIR` 只是 coroutine 拆分完成前的过渡兼容开关；core 基础模块迁入本仓后同样遵守 infra → coroutine 方向，不新增 core 依赖。
+- 使用上游时核对源码 SHA、实际模块、链接路径及对应验证；tag 解析到 SHA，不能把 `/usr/local` 已安装当作版本已固定。协程依据从实际消费 SHA 对应的 [核心运行时契约](https://github.com/yqm-307/bbtools-coroutine/blob/bf327234b9389cece654739a986240aac2132a1d/docs/architecture/core-runtime-contract.md)、[调用手册](https://github.com/yqm-307/bbtools-coroutine/blob/bf327234b9389cece654739a986240aac2132a1d/docs/guides/api-reference.md) 和[用户指南](https://github.com/yqm-307/bbtools-coroutine/blob/bf327234b9389cece654739a986240aac2132a1d/docs/guides/user-guide.md) 查起，不把本地 `.sdd` 或旧 README 当唯一真源。`BBT_CORE_SOURCE_DIR` 只是 coroutine 拆分完成前的过渡兼容开关；core 基础模块迁入本仓后同样遵守 infra → coroutine 方向，不新增 core 依赖。
 
 公共 API 默认使用自有或标准库类型，不传播第三方对象、异常、线程模型；无法隔离须明确说明并评审兼容影响。模块依赖显式、公开、可测试且无环，同仓不意味着能引用兄弟内部目录或必须一起构建/部署；回调与控制反转不改变依赖方向。
 
