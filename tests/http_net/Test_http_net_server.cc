@@ -9,35 +9,27 @@ namespace http = bbt::infra::http;
 namespace wire = boost::beast::http;
 
 namespace {
-struct ServerHost {
-    std::shared_ptr<net::Engine> engine;
+struct ServerFixture {
+    EngineHost& native;
+    const std::shared_ptr<net::Engine>& engine;
+    const net::Address& address;
     std::shared_ptr<http::Server> server;
-    std::thread runner;
-    std::error_code run_error;
-    net::Address address;
 
-    ServerHost(
+    ServerFixture(
+        EngineHosts& hosts,
         http::ServerHandler handler,
         http::ServerOptions options = {},
         bool start = true,
         std::int64_t outbound = 1024 * 1024,
         unsigned loops = 1,
-        std::size_t handoff_capacity = 16)
+        std::size_t handoff_capacity = 16) :
+        native(*hosts.emplace_back(std::make_unique<EngineHost>(handoff_capacity))),
+        engine(native.engine),
+        address(native.address)
     {
-
-        /**
-         * 无 handoff 时用 raw handler 保证 Engine 仍能绑定 listener。
-         */
-        engine = net::Engine::Create(handoff_capacity == 0 ? std::make_shared<net::RawHandler>() : nullptr);
-        Access::ClearConnectInjection(*engine);
-        auto acceptor = std::make_shared<net::TcpServer>(engine);
-        if (handoff_capacity != 0) {
-            CHECK(!acceptor->EnableAcceptHandoff(handoff_capacity));
-        }
-        auto made = http::Server::Create(acceptor, std::move(handler), options);
+        auto made = http::Server::Create(native.acceptor, std::move(handler), options);
         CHECK(made);
         server = std::move(made).value();
-        CHECK(engine->Phase() == net::EnginePhase::Idle);
         net::EngineConfig config;
         config.runtime_progress = net::RuntimeProgress::Independent;
         config.options.num_event_loop = loops;
@@ -46,45 +38,25 @@ struct ServerHost {
         std::error_code error;
         config.listen_addresses = {net::Address::Ip("127.0.0.1", 0, error)};
         CHECK(!error);
-        runner = std::thread([this, config] { run_error = engine->Run(config); });
-        CHECK(WaitUntil([&] { return engine->Phase() == net::EnginePhase::Running; }));
-        std::vector<net::Address> addresses;
-        CHECK(!engine->LocalAddresses(addresses) && addresses.size() == 1);
-        address = addresses[0];
+        native.Start(std::move(config));
         if (start) {
             CHECK(server->Start());
         }
     }
 
-    ~ServerHost()
-    {
-        (void)server->Close();
-        (void)engine->Close();
-        if (runner.joinable()) {
-            runner.join();
-        }
-    }
-
     std::string Url() const { return "http://127.0.0.1:" + std::to_string(address.Port()); }
 
-    void Finish()
+    bbt_co_async void Finish()
     {
-
-        /**
-         * 收口序列：Shutdown 在有限期限内等本服务任务结算（Close 之后再调用同样
-         * 合法），随后显式 Close 封口；物理回收只由 Engine Run 返回 + Stopped 证明。
-         */
-        CHECK(server->Shutdown(std::chrono::steady_clock::now() + 3s));
-        (void)server->Close();
+        CHECK(bbt_co_await server->Shutdown(std::chrono::steady_clock::now() + 3s));
+        CHECK(server->Close());
         auto stats = server->Stats();
         CHECK(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
         CHECK(engine->Phase() == net::EnginePhase::Running);
-        (void)engine->Close();
-        runner.join();
-        CHECK(!run_error && engine->Phase() == net::EnginePhase::Stopped);
-        CHECK(engine->CountConnections() == 0 && Access::FirstConnectionFd(*engine) == -1);
-        std::cout
-            << "server receipt http_tasks=0 sessions=0 inflight=0 listener_stopped=1 run_joined=1 connections=0\n";
+        server.reset();
+        native.RequestClose();
+        CHECK(WaitUntil([&] { return native.Returned(); }));
+        std::cout << "server receipt http_tasks=0 sessions=0 inflight=0\n";
     }
 };
 
@@ -139,7 +111,8 @@ struct Peer {
                 }
             }
             char bytes[32768];
-            auto size = ::recv(fd, bytes, sizeof(bytes), 0);
+            CHECK(PollPeer(fd, POLLIN, 5s) == 1);
+            auto size = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
             CHECK(size > 0);
             pending.append(bytes, static_cast<std::size_t>(size));
         }
@@ -154,18 +127,15 @@ struct Peer {
     bool Eof()
     {
         char bytes[64];
-        const auto n = ::recv(fd, bytes, sizeof(bytes), 0);
+        CHECK(PollPeer(fd, POLLIN, 5s) == 1);
+        const auto n = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
         return n == 0 || (n < 0 && errno == ECONNRESET);
     }
 
     /**
      * 在 patience 内既无数据也未 EOF（用于证明背压期间连接保持打开）。
      */
-    bool Quiet(std::chrono::milliseconds patience)
-    {
-        pollfd pfd{fd, POLLIN, 0};
-        return ::poll(&pfd, 1, static_cast<int>(patience.count())) == 0;
-    }
+    bool Quiet(std::chrono::milliseconds patience) { return PollPeer(fd, POLLIN, patience) == 0; }
 };
 
 struct NativeGate {
@@ -209,10 +179,10 @@ http::ServerHandler Echo()
     };
 }
 
-void WireCases()
+void WireCases(EngineHosts& hosts)
 {
     std::atomic<unsigned> calls{0};
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest request) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest request) {
         ++calls;
         int status = request.target == "/204" ? 204 : request.target == "/304" ? 304 : 200;
         return result<http::Response>::ok({status, {}, request.method == "POST" ? request.body : request.target});
@@ -245,25 +215,25 @@ void WireCases()
      */
     CHECK(peer.Eof() && peer.pending.empty());
     CHECK(calls == 5 && host.server->Stats().accepted == 1);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
-void StopAuthorization()
+void StopAuthorization(EngineHosts& hosts)
 {
     Gate gate;
     std::atomic<unsigned> calls{0};
-    std::shared_ptr<http::Server> server;
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest) {
+    http::Server* server = nullptr;
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest) {
         ++calls;
-        ExpectCode(server->Shutdown(std::chrono::steady_clock::now() + 1s), ErrorCode::InvalidContext);
+        ExpectCode(bbt_co_await server->Shutdown(std::chrono::steady_clock::now() + 1s), ErrorCode::InvalidContext);
         gate.Pause();
         return result<http::Response>::ok({200, {}, "authorized-reply"});
     });
-    server = host.server;
+    server = host.server.get();
     Peer peer(host.address);
     peer.Send("GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
-    CHECK(server->Stats().inflight == 1);
+    CHECK(server->Stats().inflight == 1 && !server->CloseReason());
     Peer idle(host.address);
     Peer partial(host.address);
     partial.Send("POST /partial HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\npart");
@@ -275,7 +245,7 @@ void StopAuthorization()
      */
     peer.Send("GET /two HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(idle.Eof() && partial.Eof());
-    ExpectCode(server->Shutdown(std::chrono::steady_clock::now() + 20ms), ErrorCode::TimedOut);
+    ExpectCode(bbt_co_await server->Shutdown(std::chrono::steady_clock::now() + 20ms), ErrorCode::TimedOut);
     CHECK(calls == 1);
     gate.Release();
     CHECK(peer.Read().body == "authorized-reply");
@@ -285,10 +255,10 @@ void StopAuthorization()
      * 同连接第二请求在停止门后不得授权
      */
     CHECK(calls == 1);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
-void ReplyDrain()
+void ReplyDrain(EngineHosts& hosts)
 {
     const std::string large(2 * 1024 * 1024, 'R');
     std::atomic<bool> returned{false};
@@ -297,7 +267,8 @@ void ReplyDrain()
     /**
      * 大响应显式超过 net 单次接纳上限，必须分块
      */
-    ServerHost host(
+    ServerFixture host(
+        hosts,
         [&](IncomingCallContext, http::IncomingRequest) {
             returned = true;
             return result<http::Response>::ok({200, {}, large});
@@ -309,10 +280,10 @@ void ReplyDrain()
     Access::SetWriteReadyBarrierOnce(*host.engine, [&] { gate.PauseOnce(); });
     Peer peer(host.address);
     peer.Send("GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    CHECK(gate.arrival.wait_for(3s) == std::future_status::ready);
+    CHECK(Ready(gate.arrival, 3s));
     CHECK(returned && host.server->Stats().inflight == 1);
     host.server->StopAccepting();
-    auto drain = host.server->Shutdown(std::chrono::steady_clock::now() + 20ms);
+    auto drain = bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 20ms);
     const bool held = !drain && drain.error().code == ErrorCode::TimedOut;
 
     /**
@@ -322,14 +293,14 @@ void ReplyDrain()
     CHECK(held);
     CHECK(peer.Read().body == large);
     CHECK(peer.Eof());
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
-void CloseTimeout()
+void CloseTimeout(EngineHosts& hosts)
 {
     Gate gate;
     std::atomic<bool> handler_done{false};
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest) {
         gate.Pause();
         handler_done = true;
         return result<http::Response>::ok({200, {}, "must-not-write"});
@@ -344,7 +315,7 @@ void CloseTimeout()
      * handler 仍阻塞时 Shutdown 不得谎报排空：到期如实 TimedOut，封口与首因
      * 保持 Close 已发布的 Closed，不隐式升级、不把在途责任清零。
      */
-    ExpectCode(host.server->Shutdown(std::chrono::steady_clock::now() + 20ms), ErrorCode::TimedOut);
+    ExpectCode(bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 20ms), ErrorCode::TimedOut);
     auto reason = host.server->CloseReason();
     CHECK(reason.has_value() && reason->code == ErrorCode::Closed);
 
@@ -356,18 +327,18 @@ void CloseTimeout()
     CHECK(!handler_done.load());
     CHECK(peer.Eof());
     gate.Release();
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * Shutdown：封口 + 等已授权 handler/reply 真实排空。有限预算内 inflight>0
- * 诚实 TimedOut 且保持封口（不隐式转 Close、不发布关闭原因）；handler 放行后
- * 再等待即成功。
+ * 诚实 TimedOut 且保持封口（首因已发布为 Closed、到期不回滚、不隐式转 Close）；
+ * handler 放行后再等待即成功。
  */
-void ShutdownDrain()
+void ShutdownDrain(EngineHosts& hosts)
 {
     Gate gate;
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest) {
         gate.Pause();
         return result<http::Response>::ok({200, {}, "drained"});
     });
@@ -376,7 +347,7 @@ void ShutdownDrain()
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
     CHECK(host.server->Stats().inflight == 1);
 
-    ExpectCode(host.server->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
+    ExpectCode(bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
     auto first = host.server->CloseReason();
 
     /**
@@ -387,7 +358,7 @@ void ShutdownDrain()
     gate.Release();
     CHECK(peer.Read().body == "drained");
     CHECK(peer.Eof());
-    CHECK(host.server->Shutdown(std::chrono::steady_clock::now() + 2s));
+    CHECK(bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 2s));
     (void)host.server->Close(MakeError(ErrorCode::Unavailable, "owner shutdown complete"));
     auto reason = host.server->CloseReason();
 
@@ -395,17 +366,17 @@ void ShutdownDrain()
      * 首因固定，升级不覆盖
      */
     CHECK(reason.has_value() && reason->code == ErrorCode::Closed);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * Shutdown 超时后仍拒新：同连接后续请求不再授权，且服务保持封口直到显式 Close。
  */
-void ShutdownTimeout()
+void ShutdownTimeout(EngineHosts& hosts)
 {
     Gate gate;
     std::atomic<unsigned> calls{0};
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest) {
         ++calls;
         gate.Pause();
         return result<http::Response>::ok({200, {}, "late"});
@@ -413,7 +384,7 @@ void ShutdownTimeout()
     Peer peer(host.address);
     peer.Send("GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
-    ExpectCode(host.server->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
+    ExpectCode(bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
     CHECK(host.server->CloseReason().has_value());
     CHECK(calls == 1);
     gate.Release();
@@ -423,17 +394,17 @@ void ShutdownTimeout()
      * 封口后回复 keep_alive=false
      */
     CHECK(peer.Eof());
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * Close 打断正在等待的 Shutdown，返回首次发布的原因，不等仍在运行的 handler。
  */
-void ShutdownInterruptedByClose()
+void ShutdownInterruptedByClose(EngineHosts& hosts)
 {
     Gate gate;
     std::atomic<bool> handler_done{false};
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest) {
         gate.Pause();
         handler_done = true;
         return result<http::Response>::ok({200, {}, "must-not-write"});
@@ -442,8 +413,8 @@ void ShutdownInterruptedByClose()
     peer.Send("GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
 
-    auto waiter =
-        std::async(std::launch::async, [&] { return host.server->Shutdown(std::chrono::steady_clock::now() + 5s); });
+    auto waiter = SubmitCo(
+        [server = host.server.get()] { return bbt_co_await server->Shutdown(std::chrono::steady_clock::now() + 5s); });
 
     /**
      * 屏障：优雅关闭已封口并发布首因（只读观察，不重复触发封口）。
@@ -455,7 +426,7 @@ void ShutdownInterruptedByClose()
      */
     CHECK(waiter.wait_for(0ms) == std::future_status::timeout);
     (void)host.server->Close(MakeError(ErrorCode::Unavailable, "owner abort"));
-    CHECK(waiter.wait_for(2s) == std::future_status::ready);
+    CHECK(Ready(waiter, 2s));
     const auto interrupted = waiter.get();
     CHECK(!interrupted && interrupted.error().code == ErrorCode::Closed);
     CHECK(interrupted.error().message == "http server: closed by owner");
@@ -477,13 +448,13 @@ void ShutdownInterruptedByClose()
      * handler 仍阻塞：确为 Close 打断
      */
     CHECK(!handler_done.load());
-    const auto settling = host.server->Shutdown(std::chrono::steady_clock::now() + 30ms);
+    const auto settling = bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 30ms);
     CHECK(!settling && settling.error().code == ErrorCode::TimedOut);
     gate.Release();
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
-void Security()
+void Security(EngineHosts& hosts)
 {
     std::atomic<unsigned> calls{0};
     http::ServerOptions options;
@@ -491,7 +462,8 @@ void Security()
     options.max_target_bytes = 64;
     options.limits.max_body_bytes = 32;
     options.limits.incoming_timeout = 300ms;
-    ServerHost host(
+    ServerFixture host(
+        hosts,
         [&](IncomingCallContext, http::IncomingRequest request) -> result<http::Response> {
             ++calls;
             unsigned hosts = 0;
@@ -566,17 +538,18 @@ void Security()
         CHECK(peer.Eof());
     }
     CHECK(calls == 5);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
-void IncomingDeadline()
+void IncomingDeadline(EngineHosts& hosts)
 {
     Gate gate;
     std::promise<bbt::coroutine::Deadline> deadline;
     auto future = deadline.get_future();
     http::ServerOptions options;
     options.limits.incoming_timeout = 80ms;
-    ServerHost host(
+    ServerFixture host(
+        hosts,
         [&](IncomingCallContext ctx, http::IncomingRequest) {
             deadline.set_value(ctx.deadline);
             gate.Pause();
@@ -593,23 +566,23 @@ void IncomingDeadline()
     peer.Send("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     const auto end = Get(future);
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
-    std::this_thread::sleep_until(end + 5ms);
+    CHECK(WaitUntil([&] { return std::chrono::steady_clock::now() >= end + 5ms; }));
     gate.Release();
     CHECK(peer.Eof());
     CHECK(host.server->Stats().requests == 1);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
-void StartWithoutAcceptHandoff()
+void StartWithoutAcceptHandoff(EngineHosts& hosts)
 {
-    ServerHost host(Echo(), {}, false, 1024 * 1024, 1, 0);
+    ServerFixture host(hosts, Echo(), {}, false, 1024 * 1024, 1, 0);
     CHECK(host.address.Port() != 0);
     CHECK(host.server->Start());
     CHECK(WaitUntil([&] { return host.server->Stats().tasks == 0; }));
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
-void StartAndCapacity()
+void StartAndCapacity(EngineHosts& hosts)
 {
     {
         auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
@@ -618,12 +591,27 @@ void StartAndCapacity()
         ExpectCode(made.value()->Start(), ErrorCode::InvalidContext);
         CHECK(made.value()->Stats().tasks == 0);
         (void)made.value()->Close();
-        CHECK(made.value()->Shutdown(std::chrono::steady_clock::now() + 1s));
+        CHECK(bbt_co_await made.value()->Shutdown(std::chrono::steady_clock::now() + 1s));
     }
     http::ServerOptions options;
     options.limits.max_connections = 1;
     options.limits.incoming_timeout = 200ms;
-    ServerHost host(Echo(), options, false, 1024 * 1024, 1, 1);
+    ServerFixture host(hosts, Echo(), options, false, 1024 * 1024, 1, 1);
+
+    /**
+     * 原生反例只借用指针，不接管协议对象；探针结束后协程仍能操作未封口的 Server。
+     */
+    auto native_probe = std::async(std::launch::async, [acceptor = host.native.acceptor, server = host.server.get()] {
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        ExpectCode(http::Server::Create(acceptor, Echo()), ErrorCode::InvalidContext);
+        ExpectCode(server->Start(), ErrorCode::InvalidContext);
+        ExpectCode(server->Close(), ErrorCode::InvalidContext);
+        ExpectCode(bbt_co_await server->Shutdown(deadline), ErrorCode::InvalidContext);
+        ExpectCode(bbt_co_await server->Shutdown(bbt::coroutine::Deadline::max()), ErrorCode::InvalidArgument);
+    });
+    Get(native_probe);
+    CHECK(!host.server->CloseReason() && host.server->Stats().tasks == 0);
+
     http::ServerTestAccess::FailNextTask(*host.server);
     ExpectCode(host.server->Start(), ErrorCode::RuntimeUnavailable);
     CHECK(host.server->Stats().tasks == 0);
@@ -631,12 +619,12 @@ void StartAndCapacity()
     /**
      * 未 Start 的 Shutdown 没有在途责任：封口即完成（不再要求先 StopAccepting）。
      */
-    CHECK(host.server->Shutdown(std::chrono::steady_clock::now() + 1s));
+    CHECK(bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 1s));
     CHECK(host.server->CloseReason().has_value());
     ExpectCode(host.server->Start(), ErrorCode::Closed);
-    host.Finish();
+    bbt_co_await host.Finish();
     {
-        ServerHost next(Echo(), options, true, 1024 * 1024, 1, 1);
+        ServerFixture next(hosts, Echo(), options, true, 1024 * 1024, 1, 1);
         ExpectCode(next.server->Start(), ErrorCode::Closed);
         http::ServerTestAccess::FailNextTask(*next.server);
         Peer first(next.address);
@@ -648,23 +636,23 @@ void StartAndCapacity()
         CHECK(second.Read().body == "/good");
         CHECK(second.Eof());
         CHECK(next.server->Stats().accepted == 2 && next.server->Stats().requests == 1);
-        next.Finish();
+        bbt_co_await next.Finish();
     }
 }
 
-void LogicalCapacity()
+void LogicalCapacity(EngineHosts& hosts)
 {
     NativeGate gate;
     http::ServerOptions options;
     options.limits.max_connections = 1;
     options.limits.incoming_timeout = 3s;
-    ServerHost host(Echo(), options, true, 1024 * 1024, 2, 1);
+    ServerFixture host(hosts, Echo(), options, true, 1024 * 1024, 2, 1);
     OpenOnExit cleanup{gate};
     Access::SetShutdownBarrierOnce(*host.engine, [&] { gate.PauseOnce(); });
     Peer first(host.address);
     first.Send("GET /first HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     CHECK(first.Read().body == "/first");
-    CHECK(gate.arrival.wait_for(3s) == std::future_status::ready);
+    CHECK(Ready(gate.arrival, 3s));
     CHECK(WaitUntil([&] { return host.server->Stats().tasks == 1; }));
     const auto held = host.server->Stats();
     CHECK(held.sessions == 0 && held.retiring == 0 && held.inflight == 0);
@@ -679,20 +667,21 @@ void LogicalCapacity()
     gate.Open();
     CHECK(first.Eof() && second.Eof());
     CHECK(host.server->Stats().accepted == 2 && host.server->Stats().requests == 2);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * 全局 inflight 是硬背压：额度满时 reader 暂停读/解析，连接保持打开、已读字节
  * 不丢；名额释放后继续按请求顺序服务。不是「超限即断开」。
  */
-void InflightLimit()
+void InflightLimit(EngineHosts& hosts)
 {
     Gate gate;
     std::atomic<unsigned> calls{0};
     http::ServerOptions options;
     options.limits.max_inflight = 1;
-    ServerHost host(
+    ServerFixture host(
+        hosts,
         [&](IncomingCallContext, http::IncomingRequest request) {
             if (calls.fetch_add(1) == 0) {
                 gate.Pause();
@@ -716,23 +705,23 @@ void InflightLimit()
     CHECK(second.Read().body == "/overload" && second.Eof());
     CHECK(calls == 2 && host.server->Stats().requests == 2);
     CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0 && host.server->Stats().sessions == 0; }));
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * 请求级派发：同连接 pipeline 中 B 的 handler 先完成，线上仍按 A→B 回复。
  * 执行顺序（副作用）与响应顺序分开断言；A 未完成时 writer 不得抢写 B。
  */
-void OversizedLaterResponse();
+void OversizedLaterResponse(EngineHosts& hosts);
 
-void PipelineOrder()
+void PipelineOrder(EngineHosts& hosts)
 {
     Gate gate_a;
     std::atomic<unsigned> side{0};
     std::atomic<unsigned> a_side{0};
     std::atomic<unsigned> b_side{0};
     std::atomic<bool> b_done{false};
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest request) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest request) {
         const auto current = ++side;
         if (request.target == "/a") {
             a_side = current;
@@ -763,7 +752,7 @@ void PipelineOrder()
      * 前序未完成：B 的响应不得抢写
      */
     CHECK(peer.Quiet(150ms));
-    auto draining = host.server->Shutdown(std::chrono::steady_clock::now() + 30ms);
+    auto draining = bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 30ms);
     CHECK(!draining && draining.error().code == ErrorCode::TimedOut);
 
     /**
@@ -774,9 +763,9 @@ void PipelineOrder()
     CHECK(peer.Read().body == "A");
     CHECK(peer.Read().body == "B");
     CHECK(peer.Read().body == "/c");
-    CHECK(host.server->Shutdown(std::chrono::steady_clock::now() + 2s));
-    host.Finish();
-    OversizedLaterResponse();
+    CHECK(bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 2s));
+    bbt_co_await host.Finish();
+    OversizedLaterResponse(hosts);
 }
 
 /**
@@ -788,14 +777,15 @@ void PipelineOrder()
  * 受管任务数落到只剩 accept（1）才说明 A 的 handler 任务已退出——发布点
  * Publish 在该任务体内同步执行，任务退出即证明迟到结果确实到达并被丢弃。
  */
-void OversizedLaterResponse()
+void OversizedLaterResponse(EngineHosts& hosts)
 {
     Gate gate_a;
     std::atomic<bool> a_produced{false};
     std::atomic<bool> b_produced{false};
     http::ServerOptions options;
     options.limits.max_body_bytes = 64;
-    ServerHost host(
+    ServerFixture host(
+        hosts,
         [&](IncomingCallContext, http::IncomingRequest request) {
             if (request.target == "/a") {
                 gate_a.Pause();
@@ -831,7 +821,7 @@ void OversizedLaterResponse()
     CHECK(host.server->Stats().inflight == 0);
     CHECK(peer.Eof());
     CHECK(!host.server->CloseReason().has_value());
-    host.Finish();
+    bbt_co_await host.Finish();
     std::cout
         << "server oversized later response rejected before enqueue; late result reached publish and was dropped\n";
 }
@@ -840,11 +830,11 @@ void OversizedLaterResponse()
  * Immediate：封口时 A 仍挂起、B 已完成；两条都明确放弃且 inflight 只结算一次。
  * A 的迟到结果不得复活连接或补写响应。
  */
-void PipelineCloseImmediate()
+void PipelineCloseImmediate(EngineHosts& hosts)
 {
     Gate gate_a;
     std::atomic<bool> b_done{false};
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest request) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest request) {
         if (request.target == "/a") {
             gate_a.Pause();
             return result<http::Response>::ok({200, {}, "A"});
@@ -876,17 +866,17 @@ void PipelineCloseImmediate()
     gate_a.Release();
     CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0; }));
     CHECK(peer.Eof());
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * 连级解析失败：A 已接纳并挂起，后序请求帧非法；整条连接明确失败，A 不补写，
  * 后续序号不永久等待。
  */
-void PipelineParseFailure()
+void PipelineParseFailure(EngineHosts& hosts)
 {
     Gate gate_a;
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest) {
         gate_a.Pause();
         return result<http::Response>::ok({200, {}, "A"});
     });
@@ -903,16 +893,16 @@ void PipelineParseFailure()
     gate_a.Release();
     CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0; }));
     CHECK(peer.Eof());
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * 对端断开（RST）：已接纳请求明确放弃并结算；writer 不再写残连接。
  */
-void PipelineDisconnect()
+void PipelineDisconnect(EngineHosts& hosts)
 {
     Gate gate_a;
-    ServerHost host([&](IncomingCallContext, http::IncomingRequest) {
+    ServerFixture host(hosts, [&](IncomingCallContext, http::IncomingRequest) {
         gate_a.Pause();
         return result<http::Response>::ok({200, {}, "A"});
     });
@@ -930,9 +920,9 @@ void PipelineDisconnect()
      */
     gate_a.Release();
     CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0 && host.server->Stats().sessions == 0; }));
-    std::this_thread::sleep_for(50ms);
+    TestPause(50ms);
     CHECK(host.server->Stats().inflight == 0);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 int Run(int argc, char** argv)
@@ -946,42 +936,48 @@ int Run(int argc, char** argv)
         g_scheduler->Start();
         const auto baseline = SocketCount();
         const std::string name = argv[1];
-        if (name == "server_wire") {
-            WireCases();
-        } else if (name == "server_stop_authorization") {
-            StopAuthorization();
-        } else if (name == "server_reply_drain") {
-            ReplyDrain();
-        } else if (name == "server_close_timeout") {
-            CloseTimeout();
-        } else if (name == "server_shutdown_drain") {
-            ShutdownDrain();
-        } else if (name == "server_shutdown_timeout") {
-            ShutdownTimeout();
-        } else if (name == "server_shutdown_interrupted_by_close") {
-            ShutdownInterruptedByClose();
-        } else if (name == "server_security") {
-            Security();
-        } else if (name == "server_incoming_deadline") {
-            IncomingDeadline();
-        } else if (name == "server_start_capacity") {
-            StartAndCapacity();
-        } else if (name == "server_start_without_accept_handoff") {
-            StartWithoutAcceptHandoff();
-        } else if (name == "server_logical_capacity") {
-            LogicalCapacity();
-        } else if (name == "server_inflight_limit") {
-            InflightLimit();
-        } else if (name == "server_pipeline_order") {
-            PipelineOrder();
-        } else if (name == "server_pipeline_close_immediate") {
-            PipelineCloseImmediate();
-        } else if (name == "server_pipeline_parse_failure") {
-            PipelineParseFailure();
-        } else if (name == "server_pipeline_disconnect") {
-            PipelineDisconnect();
-        } else {
-            CHECK(false);
+        EngineHosts hosts;
+        RunCo([&] {
+            if (name == "server_wire") {
+                WireCases(hosts);
+            } else if (name == "server_stop_authorization") {
+                StopAuthorization(hosts);
+            } else if (name == "server_reply_drain") {
+                ReplyDrain(hosts);
+            } else if (name == "server_close_timeout") {
+                CloseTimeout(hosts);
+            } else if (name == "server_shutdown_drain") {
+                ShutdownDrain(hosts);
+            } else if (name == "server_shutdown_timeout") {
+                ShutdownTimeout(hosts);
+            } else if (name == "server_shutdown_interrupted_by_close") {
+                ShutdownInterruptedByClose(hosts);
+            } else if (name == "server_security") {
+                Security(hosts);
+            } else if (name == "server_incoming_deadline") {
+                IncomingDeadline(hosts);
+            } else if (name == "server_start_capacity") {
+                StartAndCapacity(hosts);
+            } else if (name == "server_start_without_accept_handoff") {
+                StartWithoutAcceptHandoff(hosts);
+            } else if (name == "server_logical_capacity") {
+                LogicalCapacity(hosts);
+            } else if (name == "server_inflight_limit") {
+                InflightLimit(hosts);
+            } else if (name == "server_pipeline_order") {
+                PipelineOrder(hosts);
+            } else if (name == "server_pipeline_close_immediate") {
+                PipelineCloseImmediate(hosts);
+            } else if (name == "server_pipeline_parse_failure") {
+                PipelineParseFailure(hosts);
+            } else if (name == "server_pipeline_disconnect") {
+                PipelineDisconnect(hosts);
+            } else {
+                CHECK(false);
+            }
+        });
+        for (const auto& host : hosts) {
+            host->FinishNative();
         }
         CHECK(WaitUntil([&] { return SocketCount() == baseline; }));
         std::cout << "PASS " << name << " socket_baseline=" << baseline << " restored=1\n";

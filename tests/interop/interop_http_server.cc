@@ -309,7 +309,7 @@ int bbtco_main()
     /* 等到 SIGINT/SIGTERM；每 2s 发一次资源变更，给 SSE 订阅流一个真实事件源。 */
     auto next_publish = std::chrono::steady_clock::now() + 2s;
     while (g_stop == 0) {
-        bbtco_sleep(20);
+        bbt_co_await bbtco_sleep(20);
         if (std::chrono::steady_clock::now() >= next_publish) {
             server->PublishResourceChanged("memo://echo");
             next_publish += 2s;
@@ -317,7 +317,7 @@ int bbtco_main()
     }
 
     const auto shutdown_deadline = std::chrono::steady_clock::now() + 5s;
-    const auto drained = transport->Shutdown(shutdown_deadline);
+    const auto drained = bbt_co_await transport->Shutdown(shutdown_deadline);
     std::fprintf(stderr, "mcp-interop: http drained=%d\n", static_cast<bool>(drained));
     (void)server->Close();
     return static_cast<bool>(drained) ? 0 : 1;

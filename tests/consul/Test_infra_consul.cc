@@ -57,7 +57,7 @@ using namespace http_net_test; // NOLINT
 namespace consul = bbt::infra::consul;
 namespace http = bbt::infra::http;
 
-std::unique_lock<std::mutex> consul::ClientTestAccess::LockOperationAdmission(const Client& client)
+bbt_co_domain_only std::unique_lock<std::mutex> consul::ClientTestAccess::LockOperationAdmission(const Client& client)
 {
     return std::unique_lock<std::mutex>(client.m_state->mutex);
 }
@@ -256,8 +256,12 @@ public:
      */
     bool WaitFirstRequest(milliseconds timeout = 5s)
     {
-        std::unique_lock<std::mutex> lock(m_mutex);
-        return m_cv.wait_for(lock, timeout, [this] { return m_received; });
+        return WaitUntil(
+            [this] {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                return m_received;
+            },
+            timeout);
     }
 
     /**
@@ -278,7 +282,7 @@ public:
         return m_response_sent_at;
     }
 
-    void Stop()
+    void RequestStop() noexcept
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -297,8 +301,17 @@ public:
         }
         m_cv.notify_all();
         ::shutdown(m_listener, SHUT_RDWR);
+    }
+
+    bbt_co_native_only void Stop() noexcept
+    {
+        RequestStop();
         if (m_thread.joinable()) {
             m_thread.join();
+        }
+        if (m_listener >= 0) {
+            ::close(m_listener);
+            m_listener = -1;
         }
     }
 
@@ -536,7 +549,7 @@ public:
                 m_pid = -1;
                 return;
             }
-            std::this_thread::sleep_for(50ms);
+            TestPause(50ms);
         }
         ::kill(m_pid, SIGKILL);
         ::waitpid(m_pid, &status, 0);
@@ -569,11 +582,17 @@ private:
     int m_server{0};
 };
 
+template <class F> bbt_co_native_only void WithCannedPeer(std::string response, bool hold, F fn)
+{
+    CannedPeer peer(std::move(response), hold);
+    RunCo([&] { fn(peer); });
+}
+
 struct Fixture {
     std::shared_ptr<consul::Client> client;
 };
 
-Fixture MakeClient(
+bbt_co_domain_only Fixture MakeClient(
     Host& host,
     const std::string& agent_url,
     milliseconds request_timeout = 3s,
@@ -740,8 +759,7 @@ void CaseWireAndErrors(Host& host)
     /**
      * 1) 注册请求的真实 wire 形态：PUT 目标 + JSON 字段（含 TCP check）。
      */
-    {
-        CannedPeer peer(RawResponse(200, "OK", ""));
+    WithCannedPeer(RawResponse(200, "OK", ""), false, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url());
         auto registered =
             Await(host, [&] { return bbt_co_await fixture.client->Register(Catalog("catalog-1-pid-a", 18001)); });
@@ -756,13 +774,12 @@ void CaseWireAndErrors(Host& host)
         CHECK(requests[0].body.find("\"TCP\":\"127.0.0.1:18001\"") != std::string::npos);
         CHECK(requests[0].body.find("\"DeregisterCriticalServiceAfter\":\"1m\"") != std::string::npos);
         (void)fixture.client->Close();
-    }
+    });
 
     /**
      * 2) 非 2xx：TransportError + 保留状态码。
      */
-    {
-        CannedPeer peer(RawResponse(500, "Internal Server Error", "boom"));
+    WithCannedPeer(RawResponse(500, "Internal Server Error", "boom"), false, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url());
         auto registered =
             Await(host, [&] { return bbt_co_await fixture.client->Register(Catalog("catalog-1", 18002)); });
@@ -771,7 +788,7 @@ void CaseWireAndErrors(Host& host)
         CHECK(registered.error().backend_code == 500);
         CHECK(registered.error().message.find("500") != std::string::npos);
         (void)fixture.client->Close();
-    }
+    });
 
     /**
      * 3) 合法健康响应：Service.Address 为空时回落 Node.Address；index 透传。
@@ -781,7 +798,7 @@ void CaseWireAndErrors(Host& host)
                                  "\"Service\":{\"ID\":\"catalog-1\",\"Service\":\"ecommerce-catalog\","
                                  "\"Address\":\"\",\"Port\":19001},"
                                  "\"Checks\":[{\"Status\":\"passing\"}]}]";
-        CannedPeer peer(RawResponse(200, "OK", body, {{"X-Consul-Index", "42"}}));
+        WithCannedPeer(RawResponse(200, "OK", body, {{"X-Consul-Index", "42"}}), false, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url());
         auto snapshot = Await(host, [&] { return bbt_co_await fixture.client->HealthyInstances("ecommerce-catalog"); });
         CHECK(snapshot);
@@ -811,6 +828,7 @@ void CaseWireAndErrors(Host& host)
         CHECK(requests[0].target == "/v1/health/service/ecommerce-catalog?passing=true");
         CHECK(requests[1].target == "/v1/health/service/ecommerce-catalog?passing=true&index=42&wait=1000ms");
         (void)fixture.client->Close();
+        });
     }
 
     /**
@@ -837,12 +855,13 @@ void CaseWireAndErrors(Host& host)
             RawResponse(200, "OK", "{}", {{"X-Consul-Index", "7"}}),
         };
         for (const auto& response : bad_responses) {
-            CannedPeer peer(response);
+            WithCannedPeer(response, false, [&](CannedPeer& peer) {
             auto fixture = MakeClient(host, peer.base_url());
             auto snapshot = Await(host, [&] { return bbt_co_await fixture.client->HealthyInstances("s"); });
             CHECK(!snapshot);
             CHECK(snapshot.error().code == ErrorCode::ProtocolError);
             (void)fixture.client->Close();
+            });
         }
     }
 
@@ -854,19 +873,19 @@ void CaseWireAndErrors(Host& host)
                                  "\"Service\":{\"ID\":\"critical-1\",\"Service\":\"ecommerce-catalog\","
                                  "\"Address\":\"127.0.0.1\",\"Port\":19003},"
                                  "\"Checks\":[{\"Status\":\"critical\"}]}]";
-        CannedPeer peer(RawResponse(200, "OK", body, {{"X-Consul-Index", "9"}}));
+        WithCannedPeer(RawResponse(200, "OK", body, {{"X-Consul-Index", "9"}}), false, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url());
         auto snapshot = Await(host, [&] { return bbt_co_await fixture.client->HealthyInstances("ecommerce-catalog"); });
         CHECK(snapshot);
         CHECK(snapshot.value().instances.empty());
         (void)fixture.client->Close();
+        });
     }
 
     /**
      * 6) 注销路径：id 必须百分号编码，不能被当成多级路径。
      */
-    {
-        CannedPeer peer(RawResponse(200, "OK", ""));
+    WithCannedPeer(RawResponse(200, "OK", ""), false, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url());
         auto deregistered = Await(host, [&] { return bbt_co_await fixture.client->Deregister("catalog/1 a+b"); });
         CHECK(deregistered);
@@ -875,35 +894,34 @@ void CaseWireAndErrors(Host& host)
         CHECK(requests[0].method == "PUT");
         CHECK(requests[0].target == "/v1/agent/service/deregister/catalog%2F1%20a%2Bb");
         (void)fixture.client->Close();
-    }
+    });
 
     /**
      * 6b) 注销幂等：agent 对已不存在的 ID 返回 404，也算已注销。
      */
-    {
-        CannedPeer peer(RawResponse(404, "Not Found", "Unknown service ID"));
+    WithCannedPeer(RawResponse(404, "Not Found", "Unknown service ID"), false, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url());
         auto deregistered = Await(host, [&] { return bbt_co_await fixture.client->Deregister("gone"); });
         CHECK(deregistered);
         (void)fixture.client->Close();
-    }
+    });
 
     /**
      * 6c) 非 Consul 的 404 不能被误判为幂等注销成功。
      */
-    {
-        CannedPeer peer(RawResponse(404, "Not Found", "proxy route missing"));
+    WithCannedPeer(RawResponse(404, "Not Found", "proxy route missing"), false, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url());
         auto deregistered = Await(host, [&] { return bbt_co_await fixture.client->Deregister("gone"); });
         CHECK(!deregistered);
         CHECK(deregistered.error().code == ErrorCode::TransportError);
         (void)fixture.client->Close();
-    }
+    });
 }
 
 void CaseOperationContext(Host& host)
 {
     CannedPeer peer(RawResponse(200, "OK", "[]", {{"X-Consul-Index", "1"}}));
+    NativeProbe::Run([&](NativeProbe& probe) {
     auto fixture = MakeClient(host, peer.base_url());
     auto& client = *fixture.client;
 
@@ -918,6 +936,9 @@ void CaseOperationContext(Host& host)
         }
     };
     auto expect_native_rejection = [&] {
+        probe.Call([&] {
+        ExpectCode(client.Close(), ErrorCode::InvalidContext);
+        ExpectCode(bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + 1s), ErrorCode::InvalidContext);
         std::future<void> caller;
         bool finished_before_unlock;
         {
@@ -933,28 +954,30 @@ void CaseOperationContext(Host& host)
          */
         CHECK(finished_before_unlock);
         caller.get();
+        });
         CHECK(!peer.WaitFirstRequest(200ms));
     };
 
     CHECK(!client.IsClosed());
     expect_native_rejection();
-    (void)client.Close();
+    CHECK(client.Close());
     CHECK(client.IsClosed());
 
     /**
      * 重复 Close 后仍按原执行域返回 InvalidContext 或 Closed。
      */
-    (void)client.Close();
+    CHECK(client.Close());
     expect_native_rejection();
     host.Call([&] { expect_rejection(ErrorCode::Closed); });
     CHECK(!peer.WaitFirstRequest(200ms));
+    });
 }
 
 /**
- * Graceful 的责任排空契约：首个/并发/协程域调用都等待已登记操作离开；
- * Shutdown 也等专属 HTTP Client 的逻辑结算。每个子用例先让真实
- * HTTP 交换停在对端「已完整读出请求、尚未回包」的阶段，再触发 Close：这样
- * 「Close 返回时在飞操作是否已离开」可直接观测，不靠 sleep 猜时序。
+ * 有限排空契约（Shutdown 与立即封口 Close 区分）：首个/并发/协程域 Shutdown 都等待已登记操作离开，
+ * 并等专属 HTTP Client 的逻辑结算；Close 仅做立即封口不等待排空。每个子用例先让真实
+ * HTTP 交换停在对端「已完整读出请求、尚未回包」的阶段，再触发 Shutdown：这样
+ * 「Shutdown 返回时在飞操作是否已离开」可直接观测，不靠 sleep 猜时序。
  * 子用例各自记录结论、最后统一断言，便于一次运行同时暴露三类缺陷。
  */
 void CaseCloseContract(Host& host)
@@ -971,10 +994,9 @@ void CaseCloseContract(Host& host)
     const auto response = RawResponse(200, "OK", "[]", {{"X-Consul-Index", "7"}});
 
     /**
-     * 1) 在途请求关闭：Close 必须等在飞查询离开后才返回。
+     * 1) 在途请求关闭：Shutdown 必须等在飞查询离开后才返回且返回成功。
      */
-    {
-        CannedPeer peer(response, true);
+    WithCannedPeer(response, true, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url(), 3s, 0ms);
         auto& client = *fixture.client;
         std::atomic<long long> op_left_at{0};
@@ -987,37 +1009,38 @@ void CaseCloseContract(Host& host)
         std::cout << "close_contract inflight request_received\n";
 
         std::atomic<long long> close_returned_at{0};
-        std::thread closer([&] {
-            (void)client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+        auto closer = host.Submit([&] {
+            auto res = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
             close_returned_at.store(NowMs());
+            return res;
         });
-        std::this_thread::sleep_for(300ms);
-        expect(close_returned_at.load() == 0, "inflight: 300ms 时 Close 未返回");
+        TestPause(300ms);
+        expect(close_returned_at.load() == 0, "inflight: 300ms 时 Shutdown 未返回");
 
         /**
          * 累计 1.2s：越过旧实现 min(request_timeout, 1s) 的提前返回点。
          */
-        std::this_thread::sleep_for(900ms);
+        TestPause(900ms);
         expect(close_returned_at.load() == 0, "inflight: 1.2s 时仍在等（旧实现此处已提前返回）");
         peer.Release();
-        closer.join();
+        auto close_result = Get(closer);
+        expect(static_cast<bool>(close_result), "inflight: Shutdown 排空成功返回");
         auto snapshot = Get(op);
         expect(static_cast<bool>(snapshot), "inflight: 在飞操作正常完成");
         const auto sent_at = peer.response_sent_at();
         expect(sent_at != 0, "inflight: 对端确实回过包");
-        expect(close_returned_at.load() >= sent_at, "inflight: Close 不早于回包");
+        expect(close_returned_at.load() >= sent_at, "inflight: Shutdown 不早于回包");
 
         /**
          * 允许调度交接的毫秒级顺序差；旧实现的差距是 1s 等待上限与回包时刻之差。
          */
-        expect(close_returned_at.load() + 50 >= op_left_at.load(), "inflight: Close 不早于操作离开");
-    }
+        expect(close_returned_at.load() + 50 >= op_left_at.load(), "inflight: Shutdown 不早于操作离开");
+    });
 
     /**
-     * 2) 并发 Close：所有调用者等同一终态，第二个起不能提前返回。
+     * 2) 并发 Shutdown：所有调用者等同一终态且均返回成功，第二个起不能提前返回。
      */
-    {
-        CannedPeer peer(response, true);
+    WithCannedPeer(response, true, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url(), 3s, 0ms);
         auto& client = *fixture.client;
         auto op = host.Submit([&] { return bbt_co_await client.HealthyInstances("ecommerce-catalog"); });
@@ -1028,13 +1051,14 @@ void CaseCloseContract(Host& host)
         for (auto& value : returned) {
             value.store(0);
         }
-        std::vector<std::thread> closers;
+        std::vector<std::future<bbt::infra::result<void>>> closers;
         closers.reserve(3);
         for (int i = 0; i < 3; ++i) {
-            closers.emplace_back([&client, &returned, i] {
-                (void)client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+            closers.emplace_back(host.Submit([&client, &returned, i] {
+                auto res = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
                 returned[i].store(NowMs());
-            });
+                return res;
+            }));
         }
         auto none_returned = [&returned] {
             for (const auto& value : returned) {
@@ -1044,14 +1068,17 @@ void CaseCloseContract(Host& host)
             }
             return true;
         };
-        std::this_thread::sleep_for(300ms);
-        expect(none_returned(), "concurrent: 300ms 时无人返回（旧实现第二个 Close 立即返回）");
-        std::this_thread::sleep_for(900ms);
+        TestPause(300ms);
+        expect(none_returned(), "concurrent: 300ms 时无人返回（旧实现第二个调用立即返回）");
+        TestPause(900ms);
         expect(none_returned(), "concurrent: 1.2s 时无人返回");
         peer.Release();
+        bool all_ok = true;
         for (auto& closer : closers) {
-            closer.join();
+            auto res = Get(closer);
+            all_ok = all_ok && static_cast<bool>(res);
         }
+        expect(all_ok, "concurrent: 三个并发 Shutdown 均返回成功");
         auto snapshot = Get(op);
         expect(static_cast<bool>(snapshot), "concurrent: 在飞操作正常完成");
         const auto sent_at = peer.response_sent_at();
@@ -1059,16 +1086,15 @@ void CaseCloseContract(Host& host)
         for (const auto& value : returned) {
             all_after_response = all_after_response && value.load() >= sent_at;
         }
-        expect(all_after_response, "concurrent: 三个 Close 都不早于回包");
+        expect(all_after_response, "concurrent: 三个 Shutdown 都不早于回包");
         expect(client.IsClosed(), "concurrent: 收口后 IsClosed");
-    }
+    });
 
     /**
-     * 3) 协程中 Close：必须协作挂起而不是占住 Processer 线程，否则在飞操作没有
-     * worker 可恢复（两个并发 Close 足以占满本套件的 2 个 Processer）。
+     * 3) 协程中 Shutdown：必须协作挂起而不是占住 Processer 线程，否则在飞操作没有
+     * worker 可恢复（两个并发 Shutdown 足以占满本套件的 2 个 Processer）。
      */
-    {
-        CannedPeer peer(response, true);
+    WithCannedPeer(response, true, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url(), 3s, 0ms);
         auto& client = *fixture.client;
         std::atomic<long long> op_left_at{0};
@@ -1094,46 +1120,45 @@ void CaseCloseContract(Host& host)
         std::atomic<bool> close_in_coroutine{false};
         auto first = host.Submit([&] {
             close_in_coroutine.store(bbt::coroutine::IsInCoroutineContext());
-            (void)client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+            auto res = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
             first_close_at.store(NowMs());
-            return true;
+            return static_cast<bool>(res);
         });
         auto second = host.Submit([&] {
-            (void)client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+            auto res = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
             second_close_at.store(NowMs());
-            return true;
+            return static_cast<bool>(res);
         });
         const auto tick_deadline = std::chrono::steady_clock::now() + 2s;
         while (ticks.load() < 20 && std::chrono::steady_clock::now() < tick_deadline) {
-            std::this_thread::sleep_for(5ms);
+            TestPause(5ms);
         }
-        expect(ticks.load() >= 20, "coroutine: Close 等待期间调度器继续推进其它协程");
-        expect(first_close_at.load() == 0 && second_close_at.load() == 0, "coroutine: 两个 Close 均未提前返回");
+        expect(ticks.load() >= 20, "coroutine: Shutdown 等待期间调度器继续推进其它协程");
+        expect(first_close_at.load() == 0 && second_close_at.load() == 0, "coroutine: 两个 Shutdown 均未提前返回");
         peer.Release();
 
         /**
-         * Get 有 5s 界：若 Close 在协程里阻塞等待，两个 worker 会被占满，这里
+         * Get 有 5s 界：若 Shutdown 在协程里阻塞等待，两个 worker 会被占满，这里
          * 有界失败而不是挂住整个测试进程。
          */
         CHECK(Get(first));
         CHECK(Get(second));
         auto snapshot = Get(op);
         expect(static_cast<bool>(snapshot), "coroutine: 在飞操作正常完成");
-        expect(close_in_coroutine.load(), "coroutine: Close 确实在协程上下文内调用");
+        expect(close_in_coroutine.load(), "coroutine: Shutdown 确实在协程上下文内调用");
         const auto sent_at = peer.response_sent_at();
         expect(
             first_close_at.load() >= sent_at && second_close_at.load() >= sent_at,
-            "coroutine: 两个 Close 都不早于回包");
-        expect(first_close_at.load() + 50 >= op_left_at.load(), "coroutine: Close 不早于操作离开");
+            "coroutine: 两个 Shutdown 都不早于回包");
+        expect(first_close_at.load() + 50 >= op_left_at.load(), "coroutine: Shutdown 不早于操作离开");
         stop_ticker.store(true);
         CHECK(Get(ticker));
-    }
+    });
 
     /**
-     * 预取消的 Close 返回 Cancelled，不占住 worker，也不替在途操作结算。
+     * 预取消的 Shutdown 返回 Cancelled，不占住 worker，也不替在途操作结算。
      */
-    {
-        CannedPeer peer(response, true);
+    WithCannedPeer(response, true, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url(), 3s, 0ms);
         auto& client = *fixture.client;
         std::atomic<long long> op_left_at{0};
@@ -1163,22 +1188,24 @@ void CaseCloseContract(Host& host)
         std::optional<bbt::infra::result<void>> second_result;
         auto first = host.Submit([&] {
             g_bbt_tls_coroutine_co->RequestCancel();
-            first_result.emplace(client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{3}));
+            first_result.emplace(
+                bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{3}));
             return true;
         });
         auto second = host.Submit([&] {
             g_bbt_tls_coroutine_co->RequestCancel();
-            second_result.emplace(client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{3}));
+            second_result.emplace(
+                bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{3}));
             return true;
         });
         const auto tick_deadline = std::chrono::steady_clock::now() + 2s;
         while (ticks.load() < 20 && std::chrono::steady_clock::now() < tick_deadline) {
-            std::this_thread::sleep_for(5ms);
+            TestPause(5ms);
         }
         expect(ticks.load() >= 20, "cancel: 关闭等待期间调度器继续推进其它协程");
         CHECK(Get(first));
         CHECK(Get(second));
-        expect(first_result.has_value() && second_result.has_value(), "cancel: 两个预取消 Close 都返回");
+        expect(first_result.has_value() && second_result.has_value(), "cancel: 两个预取消 Shutdown 都返回");
         expect(
             first_result && !*first_result && first_result->error().code == ErrorCode::Cancelled,
             "cancel: 预取消如实返回 Cancelled");
@@ -1186,24 +1213,23 @@ void CaseCloseContract(Host& host)
             second_result && !*second_result && second_result->error().code == ErrorCode::Cancelled,
             "cancel: 第二个预取消同样返回 Cancelled");
         expect(client.IsClosed(), "cancel: 封口已生效");
-        auto still = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
+        auto still = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
         expect(!still && still.error().code == ErrorCode::TimedOut, "cancel: 在途未归零时 Shutdown TimedOut");
 
         peer.Release();
         auto snapshot = Get(op);
         expect(static_cast<bool>(snapshot), "cancel: 在飞操作正常完成");
-        auto stopped = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+        auto stopped = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
         expect(static_cast<bool>(stopped), "cancel: 归零后逻辑收尾");
         stop_ticker.store(true);
         CHECK(Get(ticker));
-    }
+    });
 
     /**
-     * 4) native 宿主域 Shutdown 到期只报 TimedOut 并保留在途责任；
+     * 4) 受管协程内 Shutdown 到期只报 TimedOut 并保留在途责任；
      * 放行后同对象 Shutdown 成功，首因固定。
      */
-    {
-        CannedPeer peer(response, true);
+    WithCannedPeer(response, true, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url(), 3s, 0ms);
         auto& client = *fixture.client;
         auto op = host.Submit([&] { return bbt_co_await client.HealthyInstances("ecommerce-catalog"); });
@@ -1213,20 +1239,20 @@ void CaseCloseContract(Host& host)
          * 需要等待却没有有限绝对期限的两种组合都在副作用前拒绝——不封口、
          * 无首因；随后的合法关闭仍能工作。
          */
-        auto unbounded = client.Shutdown(bbt::coroutine::Deadline::max());
+        auto unbounded = bbt_co_await client.Shutdown(bbt::coroutine::Deadline::max());
         expect(
             !unbounded && unbounded.error().code == ErrorCode::InvalidArgument,
             "options: 无期限 Graceful → InvalidArgument");
         expect(!client.IsClosed() && !client.CloseReason().has_value(), "options: 校验失败不封口");
 
         const auto begin = NowMs();
-        auto graceful = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{300});
+        auto graceful = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{300});
         const auto elapsed = NowMs() - begin;
         expect(!graceful && graceful.error().code == ErrorCode::TimedOut, "options: Graceful 到期 TimedOut");
         expect(elapsed >= 250, "options: Graceful 确实等满期限");
         expect(client.IsClosed(), "options: 到期仍封口");
         expect(client.CloseReason().has_value(), "options: 首因可读");
-        auto still = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
+        auto still = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
         expect(!still && still.error().code == ErrorCode::TimedOut, "options: 在途未归零时 Shutdown TimedOut");
 
         peer.Release();
@@ -1235,23 +1261,23 @@ void CaseCloseContract(Host& host)
 
         /* Shutdown 只等本层与专属 HTTP Client 的逻辑责任结算。 */
         auto settled_options = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-        auto settled = client.Shutdown(settled_options);
+        auto settled = bbt_co_await client.Shutdown(settled_options);
         expect(static_cast<bool>(settled), "options: 归零后 Shutdown 成功");
-        auto stopped = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+        auto stopped = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
         expect(static_cast<bool>(stopped), "options: 专属 HTTP Client 逻辑结算");
         const auto reason = client.CloseReason();
         expect(reason.has_value(), "options: 收口后首因仍可读");
         auto again = client.Close();
         expect(static_cast<bool>(again), "options: 幂等再关闭");
         expect(client.CloseReason().value().message == reason.value().message, "options: 首因不被覆盖");
-    }
+    });
 
     /**
      * 5) 所有操作的完整请求到达 peer 后才 Immediate：强制关闭专属 HTTP，
      * 上层只收到关闭终态，迟到的成功不再交付。含 Graceful 超时后的显式升级。
      */
     for (int operation = 0; operation != 3; ++operation) {
-        CannedPeer peer(response, true);
+        WithCannedPeer(response, true, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url(), 3s, 0ms);
         auto& client = *fixture.client;
         auto op = host.Submit([&]() -> result<void> {
@@ -1265,7 +1291,7 @@ void CaseCloseContract(Host& host)
         CHECK(peer.WaitFirstRequest(5s));
 
         if (operation == 1) {
-            auto timed = client.Shutdown(std::chrono::steady_clock::now());
+            auto timed = bbt_co_await client.Shutdown(std::chrono::steady_clock::now());
             expect(!timed && timed.error().code == ErrorCode::TimedOut, "options: upgrade retains pending operation");
         }
         const auto begin = NowMs();
@@ -1291,8 +1317,9 @@ void CaseCloseContract(Host& host)
         CHECK(client.Close(MakeError(ErrorCode::Unavailable, "later close")));
         expect(first_reason && client.CloseReason()->message == first_reason->message, "options: first cause retained");
         peer.Release();
-        auto stopped = client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+        auto stopped = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
         expect(static_cast<bool>(stopped), "options: Immediate 后逻辑收尾可达");
+        });
     }
 
     /**
@@ -1310,7 +1337,7 @@ void CaseCloseContract(Host& host)
         RawResponse(200, "OK", "[]", {{"X-Consul-Index", "7"}}),
     };
     for (const auto& wire_response : delivery_responses) {
-        CannedPeer peer(wire_response);
+        WithCannedPeer(wire_response, false, [&](CannedPeer& peer) {
         auto fixture = MakeClient(host, peer.base_url(), 3s, 0ms);
         auto& client = *fixture.client;
         auto pause = consul::ClientTestAccess::PauseHealthDelivery(client);
@@ -1319,10 +1346,11 @@ void CaseCloseContract(Host& host)
         CHECK(op.wait_for(0ms) != std::future_status::ready);
 
         const auto first = MakeError(ErrorCode::Unavailable, "health delivery first close");
-        auto graceful = host.Submit([&] { return client.Shutdown(std::chrono::steady_clock::now() + 5s, first); });
+        auto graceful =
+            host.Submit([&] { return bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + 5s, first); });
         CHECK(WaitUntil([&] { return client.IsClosed(); }, 2s));
         CHECK(client.Close(MakeError(ErrorCode::Closed, "later immediate")));
-        CHECK(graceful.wait_for(1s) == std::future_status::ready);
+        CHECK(Ready(graceful, 1s));
         auto interrupted = Get(graceful);
         CHECK(!interrupted && interrupted.error().code == first.code);
         CHECK(!interrupted && interrupted.error().message == first.message);
@@ -1330,9 +1358,10 @@ void CaseCloseContract(Host& host)
         CHECK(client.CloseReason()->message == first.message);
         CHECK(op.wait_for(0ms) != std::future_status::ready);
         auto release = std::chrono::steady_clock::now();
-        auto pending = client.Shutdown(release);
+        auto pending = Await(host, [&] { return bbt_co_await client.Shutdown(release); });
         CHECK(!pending && pending.error().code == ErrorCode::TimedOut);
-        auto co_pending = Await(host, [&] { return client.Shutdown(std::chrono::steady_clock::now() + 20ms); });
+        auto co_pending =
+            Await(host, [&] { return bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + 20ms); });
         CHECK(!co_pending && co_pending.error().code == ErrorCode::TimedOut);
 
         pause->resume->Notify();
@@ -1341,9 +1370,10 @@ void CaseCloseContract(Host& host)
         CHECK(snapshot.error().code == first.code);
         CHECK(snapshot.error().message == first.message);
         release = std::chrono::steady_clock::now() + 5s;
-        CHECK(client.Shutdown(release));
-        CHECK(Await(host, [&] { return client.Shutdown(release); }));
+        CHECK(Await(host, [&] { return bbt_co_await client.Shutdown(release); }));
+        CHECK(Await(host, [&] { return bbt_co_await client.Shutdown(release); }));
         std::cout << "health delivery: response parsed, Immediate retained first cause, logical close complete\n";
+        });
     }
 
     CHECK(all_ok);
@@ -1425,7 +1455,7 @@ void CaseLive(Host& host, const std::string& binary)
      */
     const int dead_port = FreeTcpPort();
 
-    {
+    RunCo([&] {
         auto fixture = MakeClient(host, "http://127.0.0.1:" + std::to_string(agent.http_port()), 3s, 1s);
         auto& client = *fixture.client;
         const bool ready = WaitReady(host, client);
@@ -1540,14 +1570,14 @@ void CaseLive(Host& host, const std::string& binary)
         auto after_close = Await(host, [&] { return bbt_co_await client.Register(Catalog("after-close-live", 1234)); });
         CHECK(!after_close);
         CHECK(after_close.error().code == ErrorCode::Closed);
-    }
+    });
 
     /**
      * 真实后端退出：有限期限内明确失败，不无限重试。
      */
     agent.Stop();
     CHECK(!agent.Alive());
-    {
+    RunCo([&] {
         auto fixture = MakeClient(host, "http://127.0.0.1:" + std::to_string(agent.http_port()), 1s, 0ms);
         long long elapsed = 0;
         auto query =
@@ -1558,7 +1588,7 @@ void CaseLive(Host& host, const std::string& binary)
         std::cout << "live after_stop elapsed_ms=" << elapsed << " code=" << static_cast<int>(query.error().code)
                   << "\n";
         (void)fixture.client->Close();
-    }
+    });
 }
 
 int Run(int argc, char** argv)
@@ -1589,11 +1619,15 @@ int Run(int argc, char** argv)
         }));
     }
     BoundedWatchdog watchdog(180s);
+    const auto sockets_base = SocketCount();
     {
         Host host;
         if (mode != Mode::live) {
-            CaseValidation(host);
-            CaseUnreachable(host);
+            ExpectCode(consul::Client::Create(nullptr, {}), ErrorCode::InvalidContext);
+            RunCo([&] {
+                CaseValidation(host);
+                CaseUnreachable(host);
+            });
             CaseWireAndErrors(host);
             CaseOperationContext(host);
             CaseCloseContract(host);
@@ -1615,6 +1649,7 @@ int Run(int argc, char** argv)
         }
         host.Finish();
     }
+    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
     std::cout << "infra_consul_test PASS\n";
     return 0;
 }

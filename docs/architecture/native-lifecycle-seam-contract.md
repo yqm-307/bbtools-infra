@@ -46,7 +46,7 @@ public:
 ## 4. 关闭与回收
 
 - 组件只关闭自己拥有的对象，按[关闭控制面契约](close-options-contract.md)封口或限时排空；不会关闭共享 Engine。
-- 应用 `CoStop` 在 Engine 仍 Running 时收口组件与业务对象。主任务返回后由 host hook 请求 `Close()`。
+- 应用 `CoStop` 在 Engine 仍 Running 时收口组件与业务对象。`http::Server`、`http::Client` 与 MCP HTTP transport 的创建、关闭和最终释放留在受管协程内；原生宿主只传递停止请求和接收结果，不接手协议引用。主任务返回后由 host hook 请求 Engine `Close()`。
 - `Run` 返回后，宿主检查 `Phase()`。`Stopped` 确认本代物理收口。若仍为 `Closing`，保留本代引擎、报告首因，并由原生宿主按[网络执行域的重试契约](gnet-network-execution.md)调用 `FinalizeNative()`。
 - 网络组件的 `Shutdown(deadline)` 不证明 socket 已释放；网络物理收口由宿主等待 Engine。同理，Engine 停止也不能代替业务排空或 Mongo 的线程收口。`MongoClient::Shutdown(deadline)` 等 native finalizer 完成 worker join；Co 调用者挂起等信号，不在 Co worker 或析构中 join。
 - `Run` 提前失败、主任务异常、hook 失败都保留首因与 owner；同一次停止不换模式、不续预算、不自动重试；下一次显式关闭才可给新的绝对期限。

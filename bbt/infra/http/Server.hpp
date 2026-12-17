@@ -12,6 +12,7 @@
 #include <string>
 #include <variant>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
@@ -146,7 +147,8 @@ class ServerTestAccess;
 /**
  * @brief 原生协程 HTTP 服务端，独占 IAcceptor 的连接消费。
  *
- * 应用装配并推进接纳角色；Server 不创建线程或启动传输层。
+ * 创建、使用和最终释放均在受管协程内；原生宿主只装配并推进接纳角色。
+ * Server 不创建线程或启动传输层。
  * 同一接纳队列不得另设 raw reader 或其他接纳消费者。
  * 封口是单向的，逻辑关闭与物理回收见 Close。
  *
@@ -155,7 +157,7 @@ class ServerTestAccess;
  * 与响应队列共用接纳预算，缓冲响应体的总上限为
  * `limits.max_inflight * limits.max_body_bytes`。
  */
-class Server {
+class Server : public bbt::coroutine::CoRuntimeOnly {
 public:
     ~Server() noexcept;
 
@@ -208,14 +210,23 @@ public:
     void StopAccepting() noexcept;
 
     /**
-     * @brief 任意线程立即封口并取消活动流，不等 handler 退出或物理回收。
+     * @brief 在受管协程内立即封口并取消活动流，不等待 handler 退出或物理回收。
+     *
+     * @param reason 首次封口的原因；省略时用 Closed，重复调用不改首因
+     * @return 成功或 InvalidContext（未封口）
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
-     * 封口后在有限期限内等待本服务任务结算；超时不强制关闭。
+     * @brief 在受管协程内停止接纳，等待已接纳任务退出及在途回复结算。
+     *
+     * 超时保留未结算责任；等待被 Close 打断时返回首因。Close 后可再次限时等待。
+     *
+     * @param deadline 有限绝对期限；Deadline::max() 返回 InvalidArgument
+     * @param reason 首次封口的原因；省略时用 Closed
+     * @return 成功表示逻辑排空，不表示物理回收；非法域和自等待返回 InvalidContext 且不封口
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。

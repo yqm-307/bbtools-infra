@@ -7,7 +7,6 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -236,9 +235,9 @@ std::optional<std::uint16_t> PortMember(const boost::json::object& object, std::
  * 在飞登记：域外调用不进入登记，封口后拒绝新操作；析构归还名额，最后一个离开的操作负责启动专属
  * HTTP Client 的关闭（终态与唤醒的发布机制见 detail/ClientState.hpp）。
  */
-class Client::OpScope {
+class Client::OpScope : public bbt::coroutine::CoRuntimeOnly {
 public:
-    explicit OpScope(std::shared_ptr<State> state) :
+    bbt_co_domain_only explicit OpScope(std::shared_ptr<State> state) :
         m_state(std::move(state))
     {
         if (m_task == 0) {
@@ -287,16 +286,25 @@ public:
 
     Error error() const { return m_error; }
 
-    template <typename T> result<T> Deliver(result<T> outcome) const
+    result<void> Deliver(result<void> outcome) const
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
         if (m_state->immediate) {
-            return result<T>::err(*m_state->reason);
+            return result<void>::err(*m_state->reason);
         }
         return outcome;
     }
 
-    const std::shared_ptr<State>& state() const noexcept { return m_state; }
+    result<ServiceSnapshot> Deliver(result<ServiceSnapshot> outcome) const
+    {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        if (m_state->immediate) {
+            return result<ServiceSnapshot>::err(*m_state->reason);
+        }
+        return outcome;
+    }
+
+    bbt_co_domain_only const std::shared_ptr<State>& state() const noexcept { return m_state; }
 
 private:
     std::shared_ptr<State> m_state;
@@ -307,6 +315,10 @@ private:
 
 result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<bbt::infra::http::Client> http, Options options)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<std::shared_ptr<Client>>::err(
+            MakeError(ErrorCode::InvalidContext, "consul: Create requires coroutine context"));
+    }
     if (!http) {
         return result<std::shared_ptr<Client>>::err(InvalidArgument("http client required"));
     }
@@ -335,7 +347,7 @@ result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<bbt::infra::http:
     return result<std::shared_ptr<Client>>::ok(std::shared_ptr<Client>(new Client(state)));
 }
 
-Client::Client(std::shared_ptr<State> state) noexcept :
+bbt_co_domain_only Client::Client(std::shared_ptr<State> state) noexcept :
     m_state(std::move(state))
 {
 }
@@ -568,6 +580,9 @@ bbt_co_async result<ServiceSnapshot> Client::HealthyInstances(std::string_view s
 
 result<void> Client::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "consul: Close requires coroutine context"));
+    }
     const auto state = m_state;
     bool close_http;
     {
@@ -586,16 +601,14 @@ result<void> Client::Close(std::optional<Error> reason)
     return result<void>::ok();
 }
 
-result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     if (deadline == bbt::coroutine::Deadline::max()) {
         return result<void>::err(InvalidArgument("Shutdown requires a finite deadline"));
     }
     using namespace bbt::infra::detail;
-    const auto domain = CurrentCloseWaitDomain();
-    if (domain == CloseWaitDomain::Invalid) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "consul: Shutdown requires coroutine or native host"));
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "consul: Shutdown requires coroutine context"));
     }
     const auto state = m_state;
     bool already_immediate;
@@ -628,19 +641,15 @@ result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<E
         if (std::chrono::steady_clock::now() >= deadline) {
             return result<void>::err(MakeError(ErrorCode::TimedOut, "consul: Shutdown deadline expired"));
         }
-        if (domain == CloseWaitDomain::NativeHost) {
-            state->idle.wait_until(lock, deadline);
-        } else {
-            lock.unlock();
-            auto waited = WaitCloseSlice(state->close_signal, NextCloseSlice(deadline));
-            if (!waited) {
-                return result<void>::err(std::move(waited).error());
-            }
-            lock.lock();
+        lock.unlock();
+        auto waited = WaitCloseSlice(state->close_signal, NextCloseSlice(deadline));
+        if (!waited) {
+            return result<void>::err(std::move(waited).error());
         }
+        lock.lock();
     }
     lock.unlock();
-    auto settled = state->http->Shutdown(deadline);
+    auto settled = bbt_co_await state->http->Shutdown(deadline);
     lock.lock();
     if (state->immediate && !already_immediate) {
         return result<void>::err(*state->reason);

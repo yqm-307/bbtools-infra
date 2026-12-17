@@ -4,8 +4,9 @@
 
 ## 1. 输入与执行域
 
-- `Close` 拒绝新工作，可主动中断在途责任，不等待 handler 或 worker。合法线程均可调用；重复调用不改首因，也不重开。
+- `Close` 拒绝新工作，可主动中断在途责任，不等待 handler 或 worker。只在对象支持的执行域调用；重复调用不改首因，也不重开。
 - `Shutdown` 在任何副作用前校验有限绝对期限、执行域与自等待。无有限期限返回 `InvalidArgument`；不允许等待的域或等待自身返回 `InvalidContext`。Co 域挂起等待，不退回阻塞 native worker 的方式；明确支持的 native 宿主域可做有界等待。
+- `http::Server`、`http::Client` 和 `mcp::McpHttpTransport` 是 `CoRuntimeOnly`：创建、使用和最后一个协议引用的释放均在受管协程内。宿主只发布停止请求，不持有协议对象。`Shutdown` 可能挂起，调用处用 `bbt_co_await`。
 - 两个入口都发布首因。省略 `reason` 由模块补默认 `Closed`；显式提供的原因原样保留。逻辑排空到期只返回 `TimedOut`，保留封口与未结算责任，不自动升级。排空中被 `Close` 打断返回首因；`Close` 之后新发起的 `Shutdown` 仍可限时等待剩余责任。
 
 ## 2. 三种事实
@@ -22,10 +23,11 @@
 
 | 对象 | `Shutdown` / 等待责任 | 物理回收与支持域 |
 |---|---|---|
-| HTTP、RPC、Redis | 等待本对象逻辑责任结算；仅有排空职责的类型提供 `Shutdown` | 网络由宿主收口；RPC 的 `Shutdown` 需要协程消费 |
+| HTTP | 受管协程内停接纳、等待本对象逻辑责任结算；不支持原生 `Close` / `Shutdown` | 网络由宿主收口 |
+| RPC、Redis | 等待本对象逻辑责任结算；仅有排空职责的类型提供 `Shutdown` | 网络由宿主收口；RPC 的 `Shutdown` 需要协程消费 |
 | config::Watcher | 只等待已获准的回调完成；Co/native | `IsClosed()` 只表明封口；不等待源读取或轮询协程退出 |
-| consul::Client | 等已登记操作和专属 HTTP Client 的逻辑结算；Co/native | 不等待 socket 回收 |
-| MCP HTTP transport | 完全委托 `http::Server` | 不关闭共享 Engine |
+| consul::Client | 等已登记操作和专属 HTTP Client 的逻辑结算；`Close` / `Shutdown` 限受管协程 | 不等待 socket 回收 |
+| MCP HTTP transport | 受管协程内委托 `http::Server` | 不关闭共享 Engine |
 | MCP stdio transport | 等待已接纳请求和输出结算；Co/native | 成功也确认本 transport 的 reader/writer 收尾、sink 卸载和 fd 标志还原，不关闭调用方 fd |
 | mongo::MongoClient | 封口、通知 worker 退出并限时等待 native finalizer；Co/native | 成功确认 worker 已 join、lease 已归还；重复 `Close` 不打断此等待，等待取消不会取消回收 |
 | mongo::Cursor / Session / ChangeStream | 只提供 `Close(reason)`，异步请求所属 worker 释放句柄 | 不等待释放 |

@@ -42,13 +42,25 @@ private:
 
 enum class SourcePath { Direct, Forwarded };
 
-struct Fixture {
-    Host host;
+struct ClientHost {
     HttpPeer peer;
-    std::shared_ptr<http::Client> client;
-    std::size_t baseline{SocketCount()};
+    std::optional<HttpPeer> other;
+    bbt_net_test::SocketIdentity original;
+    Host host;
+};
 
-    explicit Fixture(http::ClientOptions options = {}, unsigned maximum = 1, SourcePath path = SourcePath::Direct)
+struct Fixture {
+    Host& host;
+    HttpPeer& peer;
+    std::shared_ptr<http::Client> client;
+
+    explicit Fixture(
+        ClientHost& native,
+        http::ClientOptions options = {},
+        unsigned maximum = 1,
+        SourcePath path = SourcePath::Direct) :
+        host(native.host),
+        peer(native.peer)
     {
         options.base_url = peer.base_url();
         options.limits.max_connections = maximum;
@@ -67,13 +79,7 @@ struct Fixture {
         return host.Call([&] { return bbt_co_await client->Get(path, {}, Until()); });
     }
 
-    void Finish()
-    {
-        (void)client->Close();
-        peer.Stop();
-        host.Finish();
-        CHECK(WaitUntil([&] { return SocketCount() <= baseline; }));
-    }
+    void Close() { CHECK(client->Close()); }
 };
 
 /**
@@ -123,9 +129,8 @@ private:
     std::shared_ptr<net::ISource> m_source;
 };
 
-void SourceNeedsOnlyConnect(bool tls)
+void SourceNeedsOnlyConnect(Host& host, bool tls)
 {
-    Host host;
     auto counted = std::make_shared<CountingSource>(host.source);
     std::shared_ptr<net::ISource> source = counted;
     if (tls) {
@@ -156,18 +161,14 @@ void SourceNeedsOnlyConnect(bool tls)
     CHECK(capable->plain_connect_calls.load() == 1);
     CHECK(control->Stats().budget == 0 && control->Stats().dialing == 0);
     CHECK(control->Close());
-
-    host.Finish();
 }
 
 /**
  * TLS 代理：下层已接纳真实拨号，但握手在明文对端上失败。
  * 握手失败即释放逻辑名额；原始 fd 在宿主收口时回收。
  */
-void TlsProxyHandshakeFailureReleasesBudget()
+void TlsProxyHandshakeFailureReleasesBudget(Host& host, HttpPeer& peer)
 {
-    Host host;
-    HttpPeer peer;
     auto forward = std::make_shared<ForwardingSource>(host.source);
     net::TlsClientOptions tls_options;
     tls_options.server_name = "localhost";
@@ -191,13 +192,10 @@ void TlsProxyHandshakeFailureReleasesBudget()
     CHECK(client->Stats().dialing == 0 && client->Stats().retiring == 0);
     CHECK(host.engine->Phase() == net::EnginePhase::Running);
     CHECK(client->Close());
-    peer.Stop();
-    host.Finish();
 }
 
-void FailedDialReleasesBudget()
+void FailedDialReleasesBudget(Host& host)
 {
-    Host host;
     auto source = std::make_shared<RefusingSource>();
     http::ClientOptions options;
     options.base_url = "http://127.0.0.1:1";
@@ -221,33 +219,31 @@ void FailedDialReleasesBudget()
     CHECK(client->Stats().dialing == 0 && client->Stats().retiring == 0);
 
     CHECK(client->Close());
-    host.Finish();
 }
 
-void Protocol(const std::string& mode)
+void Protocol(ClientHost& native, const std::string& mode)
 {
-    Fixture f;
+    Fixture f(native);
     if (mode == "fragment_header" || mode == "fragment_body") {
         std::promise<void> release;
         auto ready = release.get_future().share();
-        std::atomic<bool> first_sent{false};
-        f.peer.PushConnectionHook([&, ready](int fd) {
+        auto first_sent = std::make_shared<std::atomic<bool>>(false);
+        f.peer.PushConnectionHook([first_sent, ready, header = mode == "fragment_header"](int fd) {
             CHECK(HttpPeer::ReadRequestForHook(fd));
-            const bool header = mode == "fragment_header";
             CHECK(
                 HttpPeer::SendForHook(
                     fd, header ? "HTTP/1.1 200 O" : "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nAB"));
-            first_sent = true;
+            first_sent->store(true);
             ready.wait();
             CHECK(HttpPeer::SendForHook(fd, header ? "K\r\nContent-Length: 4\r\n\r\nABCD" : "CD"));
         });
-        auto call = f.host.Submit([&] { return bbt_co_await f.client->Get("/fragment", {}, Until()); });
-        CHECK(WaitUntil([&] { return first_sent.load(); }));
+        auto call = f.host.Submit([client = f.client] { return bbt_co_await client->Get("/fragment", {}, Until()); });
+        CHECK(WaitUntil([&] { return first_sent->load(); }));
 
         /**
          * 已收完整请求且首片已发；扣住后片时请求应仍待完成，而不是 need_more 错误。
          */
-        CHECK(call.wait_for(30ms) == std::future_status::timeout);
+        CHECK(!Ready(call, 30ms));
         release.set_value();
         auto response = Get(call);
         CHECK(response);
@@ -312,17 +308,17 @@ void Protocol(const std::string& mode)
     } else {
         CHECK(false);
     }
-    f.Finish();
+    f.Close();
 }
 
-void InputBoundary()
+void InputBoundary(ClientHost& native)
 {
     http::ClientOptions defaults;
     CHECK(
         defaults.connect_timeout == 5s && defaults.read_timeout == 5s && defaults.write_timeout == 5s
         && defaults.pool_timeout == 5s);
     defaults.SetConnectTimeout(2s).SetReadTimeout(3s).SetWriteTimeout(4s).SetPoolTimeout(6s);
-    Fixture f(defaults, 1, SourcePath::Forwarded);
+    Fixture f(native, defaults, 1, SourcePath::Forwarded);
     auto source = std::static_pointer_cast<ForwardingSource>(f.host.source);
 
     /**
@@ -458,12 +454,12 @@ void InputBoundary()
     const auto requests = f.peer.requests();
     CHECK(requests.size() == 2);
     CHECK(requests[0].target == "/first-valid%2F?q=%2F&param=%2F%252F");
-    f.Finish();
+    f.Close();
 }
 
-void Quotas()
+void Quotas(ClientHost& native)
 {
-    Fixture f;
+    Fixture f(native);
     http::ClientOptions options;
     options.base_url = f.peer.base_url();
     options.max_request_body_bytes = 3;
@@ -540,12 +536,12 @@ void Quotas()
     CHECK(!http::Client::Create(f.host.source, invalid));
     (void)bounded.value()->Close();
     (void)header_bounded.value()->Close();
-    f.Finish();
+    f.Close();
 }
 
-void PreexpiredCancelled()
+void PreexpiredCancelled(ClientHost& native)
 {
-    Fixture f;
+    Fixture f(native);
     const http::ClientRequest forbidden{"POST", f.peer.base_url() + "/must-not-send", {}, "side-effect"};
     auto reject = [&](bool cancel) {
         return f.host.Call([&] {
@@ -568,49 +564,50 @@ void PreexpiredCancelled()
     for (const auto& request : f.peer.requests()) {
         CHECK(request.method == "GET");
     }
-    f.Finish();
+    f.Close();
 }
 
-void PhaseTimeouts()
+void PhaseTimeouts(ClientHost& native)
 {
-    Fixture f;
+    Fixture f(native);
     std::promise<void> release;
     auto ready = release.get_future().share();
-    std::atomic<bool> first_seen{false};
-    f.peer.PushConnectionHook([&, ready](int fd) {
+    auto first_seen = std::make_shared<std::atomic<bool>>(false);
+    f.peer.PushConnectionHook([first_seen, ready](int fd) {
         CHECK(HttpPeer::ReadRequestForHook(fd));
-        first_seen = true;
+        first_seen->store(true);
         ready.wait();
         CHECK(HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "first")));
         CHECK(HttpPeer::ReadRequestForHook(fd));
         CHECK(HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "queued")));
     });
-    auto first = f.host.Submit([&] { return bbt_co_await f.client->Get("/first", {}, Until()); });
-    CHECK(WaitUntil([&] { return first_seen.load(); }));
+    auto first = f.host.Submit([client = f.client] { return bbt_co_await client->Get("/first", {}, Until()); });
+    CHECK(WaitUntil([&] { return first_seen->load(); }));
     http::RequestOptions options;
     options.SetTimeout(60ms).SetPoolTimeout(1s);
-    auto queued = f.host.Submit([&] { return bbt_co_await f.client->Get("/queued", options, Until()); });
+    auto queued =
+        f.host.Submit([client = f.client, options] { return bbt_co_await client->Get("/queued", options, Until()); });
     CHECK(WaitUntil([&] { return f.client->Stats().waiting == 1; }));
 
     /**
      * 排队阶段已成立；刻意持池超过后续阶段档，后续 write/read 仍各有 60ms。
      */
-    CHECK(queued.wait_for(160ms) == std::future_status::timeout);
+    CHECK(!Ready(queued, 160ms));
     release.set_value();
     CHECK(Get(first));
     auto response = Get(queued);
     CHECK(response && response.value().body == "queued");
     CHECK(f.peer.accept_total() == 1);
-    f.Finish();
+    f.Close();
 }
 
-void PerReadAndTotal()
+void PerReadAndTotal(ClientHost& native)
 {
-    Fixture f;
-    std::atomic<bool> request_seen{false};
-    f.peer.PushConnectionHook([&](int fd) {
+    Fixture f(native);
+    auto request_seen = std::make_shared<std::atomic<bool>>(false);
+    f.peer.PushConnectionHook([request_seen](int fd) {
         CHECK(HttpPeer::ReadRequestForHook(fd));
-        request_seen = true;
+        request_seen->store(true);
         CHECK(HttpPeer::SendForHook(fd, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"));
 
         /**
@@ -623,8 +620,8 @@ void PerReadAndTotal()
     });
     http::RequestOptions options;
     options.SetReadTimeout(200ms);
-    auto reading = f.host.Submit([&] { return bbt_co_await f.client->Get("/slow-chunks", options, Until()); });
-    CHECK(WaitUntil([&] { return request_seen.load(); }));
+    auto reading = f.host.Submit([client = f.client, options] { return bbt_co_await client->Get("/slow-chunks", options, Until()); });
+    CHECK(WaitUntil([&] { return request_seen->load(); }));
     auto response = Get(reading);
     CHECK(response && response.value().body == "xxxxxx");
 
@@ -633,48 +630,44 @@ void PerReadAndTotal()
      */
     std::promise<void> release;
     auto ready = release.get_future().share();
-    std::atomic<bool> committed{false};
-    f.peer.PushConnectionHook([&, ready](int fd) {
+    auto committed = std::make_shared<std::atomic<bool>>(false);
+    f.peer.PushConnectionHook([committed, ready](int fd) {
         CHECK(HttpPeer::ReadRequestForHook(fd));
-        committed = true;
+        committed->store(true);
         ready.wait();
     });
     options.DisableTimeout();
-    auto total =
-        f.host.Submit([&] { return bbt_co_await f.client->Post("/total", {"effect", ""}, options, Until(150ms)); });
-    CHECK(WaitUntil([&] { return committed.load(); }));
+    auto total = f.host.Submit([client = f.client, options] { return bbt_co_await client->Post("/total", {"effect", ""}, options, Until(150ms)); });
+    CHECK(WaitUntil([&] { return committed->load(); }));
     auto expired = Get(total);
     ExpectCode(expired, ErrorCode::OutcomeUnknown);
     CHECK(expired.error().request_phase == RequestPhase::RequestCommitted);
     release.set_value();
-    f.Finish();
+    f.Close();
 }
 
-void CrossOrigin()
+void CrossOrigin(ClientHost& native)
 {
-    Fixture f;
-    {
-        HttpPeer other;
-        CHECK(f.GetPath("/a"));
-        auto b = f.GetPath(other.base_url() + "/b");
-        CHECK(b && b.value().body == "peer-default");
-        CHECK(f.GetPath("/a-again"));
-        CHECK(f.peer.accept_total() == 2 && other.accept_total() == 1);
-        CHECK(f.client->Stats().budget <= 1);
-        other.Stop();
-    }
-    f.Finish();
+    Fixture f(native);
+    auto& other = *native.other;
+    CHECK(f.GetPath("/a"));
+    auto b = f.GetPath(other.base_url() + "/b");
+    CHECK(b && b.value().body == "peer-default");
+    CHECK(f.GetPath("/a-again"));
+    CHECK(f.peer.accept_total() == 2 && other.accept_total() == 1);
+    CHECK(f.client->Stats().budget <= 1);
+    f.Close();
 }
 
-void HandoffConcurrency()
+void HandoffConcurrency(ClientHost& native)
 {
-    Fixture f;
+    Fixture f(native);
     std::promise<void> release;
     auto ready = release.get_future().share();
-    std::atomic<bool> first_seen{false};
-    f.peer.PushConnectionHook([&, ready](int fd) {
+    auto first_seen = std::make_shared<std::atomic<bool>>(false);
+    f.peer.PushConnectionHook([first_seen, ready](int fd) {
         CHECK(HttpPeer::ReadRequestForHook(fd));
-        first_seen = true;
+        first_seen->store(true);
         ready.wait();
         CHECK(HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "ok")));
         for (unsigned i = 0; i != 8; ++i) {
@@ -682,11 +675,11 @@ void HandoffConcurrency()
             CHECK(HttpPeer::SendForHook(fd, HttpPeer::HttpResponse(200, "OK", "ok")));
         }
     });
-    auto first = f.host.Submit([&] { return bbt_co_await f.client->Get("/first", {}, Until()); });
-    CHECK(WaitUntil([&] { return first_seen.load(); }));
+    auto first = f.host.Submit([client = f.client] { return bbt_co_await client->Get("/first", {}, Until()); });
+    CHECK(WaitUntil([&] { return first_seen->load(); }));
     std::vector<std::future<result<http::Response>>> waiting;
     for (unsigned i = 0; i != 8; ++i) {
-        waiting.push_back(f.host.Submit([&] { return bbt_co_await f.client->Get("/handoff", {}, Until()); }));
+        waiting.push_back(f.host.Submit([client = f.client] { return bbt_co_await client->Get("/handoff", {}, Until()); }));
     }
     CHECK(WaitUntil([&] { return f.client->Stats().waiting == waiting.size(); }));
     release.set_value();
@@ -697,14 +690,14 @@ void HandoffConcurrency()
     }
     CHECK(f.peer.accept_total() == 1);
     CHECK(f.client->Stats().active == 0 && f.client->Stats().waiting == 0);
-    f.Finish();
+    f.Close();
 }
 
 /**
  * 放弃连接（对端 RST）不得提前归还 inflight 额度：仍在执行的 handler 协程
  * 继续持有名额，新连接的新请求停在接纳门前，直到该 handler 真正退出。
  */
-void AbandonHoldsInflight()
+void AbandonHoldsInflight(EngineHosts& engines)
 {
     Gate gate;
     Gate second_gate;
@@ -716,15 +709,15 @@ void AbandonHoldsInflight()
     options.limits.max_inflight = 2;
 
     struct ServerHost {
-        std::shared_ptr<net::Engine> engine{net::Engine::Create(std::shared_ptr<net::RawHandler>{})};
+        EngineHost& host;
+        const net::Address& address;
         std::shared_ptr<http::Server> server;
-        std::thread runner;
-        std::error_code run_error;
-        net::Address address;
 
-        ServerHost(http::ServerHandler handler, http::ServerOptions options)
+        ServerHost(EngineHosts& engines, http::ServerHandler handler, http::ServerOptions options) :
+            host(*engines.emplace_back(std::make_unique<EngineHost>())),
+            address(host.address)
         {
-            auto made = http::Server::Create(MakeTcpAcceptor(engine), std::move(handler), options);
+            auto made = http::Server::Create(host.acceptor, std::move(handler), options);
             CHECK(made);
             server = std::move(made).value();
             net::EngineConfig config;
@@ -733,23 +726,8 @@ void AbandonHoldsInflight()
             std::error_code error;
             config.listen_addresses = {net::Address::Ip("127.0.0.1", 0, error)};
             CHECK(!error);
-            runner = std::thread([this, config] { run_error = engine->Run(config); });
-            CHECK(WaitUntil([&] { return engine->Phase() == net::EnginePhase::Running; }));
-            std::vector<net::Address> addresses;
-            CHECK(!engine->LocalAddresses(addresses) && addresses.size() == 1);
-            address = addresses.front();
+            host.Start(std::move(config));
             CHECK(server->Start());
-        }
-
-        ~ServerHost()
-        {
-            if (server) {
-                (void)server->Close();
-            }
-            (void)engine->Close();
-            if (runner.joinable()) {
-                runner.join();
-            }
         }
 
         void Finish()
@@ -759,14 +737,12 @@ void AbandonHoldsInflight()
              * 逻辑收尾：Shutdown 在有限期限内等本服务任务结算（Close 之后同样可用），
              * 再显式 Close 封口；物理回收只由 Engine Run 返回 + Stopped 证明。
              */
-            CHECK(server->Shutdown(std::chrono::steady_clock::now() + 3s));
+            CHECK(bbt_co_await server->Shutdown(std::chrono::steady_clock::now() + 3s));
             (void)server->Close();
             const auto stats = server->Stats();
             CHECK(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
-            (void)engine->Close();
-            runner.join();
-            CHECK(!run_error && engine->Phase() == net::EnginePhase::Stopped);
-            CHECK(engine->CountConnections() == 0);
+            server.reset();
+            host.RequestClose();
         }
     };
 
@@ -793,19 +769,14 @@ void AbandonHoldsInflight()
 
         void Send(const std::string& bytes) { CHECK(HttpPeer::SendForHook(fd, bytes)); }
 
-        bool Quiet(std::chrono::milliseconds patience)
-        {
-            pollfd pfd{fd, POLLIN, 0};
-            return ::poll(&pfd, 1, static_cast<int>(patience.count())) == 0;
-        }
+        bool Quiet(std::chrono::milliseconds patience) { return PollPeer(fd, POLLIN, patience) == 0; }
 
         std::string ReadUntil(const std::string& needle, std::chrono::milliseconds timeout)
         {
             std::string out;
             const auto end = std::chrono::steady_clock::now() + timeout;
             while (out.find(needle) == std::string::npos && std::chrono::steady_clock::now() < end) {
-                pollfd pfd{fd, POLLIN, 0};
-                if (::poll(&pfd, 1, 50) <= 0) {
+                if (PollPeer(fd, POLLIN, 50ms) <= 0) {
                     continue;
                 }
                 char bytes[4096];
@@ -828,6 +799,7 @@ void AbandonHoldsInflight()
     };
 
     ServerHost host(
+        engines,
         [&](IncomingCallContext, http::IncomingRequest request) {
             if (request.target == "/first") {
                 gate.Pause();
@@ -864,7 +836,7 @@ void AbandonHoldsInflight()
     CHECK(WaitUntil([&] { return host.server->Stats().accepted == 2; }, 2s));
     CHECK(WaitUntil([&] { return host.server->Stats().requests == 2; }, 2s));
     CHECK(WaitUntil([&] { return host.server->Stats().inflight == 2; }, 2s));
-    std::this_thread::sleep_for(200ms);
+    TestPause(200ms);
 
     /**
      * B2 未被授权（旧行为会立刻变 3）
@@ -890,10 +862,10 @@ void AbandonHoldsInflight()
     std::cout << "abandoned connection keeps inflight credit until handler exits\n";
 }
 
-void LogicalBudget(unsigned maximum, SourcePath path)
+void LogicalBudget(ClientHost& native, unsigned maximum, SourcePath path)
 {
-    bbt_net_test::SocketIdentity original;
-    Fixture f({}, maximum, path);
+    auto& original = native.original;
+    Fixture f(native, {}, maximum, path);
     const auto port = f.peer.port();
     Access::SetConnectDeliveryDelay(*f.host.engine, 2s);
     http::RequestOptions options;
@@ -938,16 +910,13 @@ void LogicalBudget(unsigned maximum, SourcePath path)
     CHECK(f.GetPath("/reused"));
     CHECK(f.peer.accept_total() == accepted + 1 && f.peer.requests_total() == requests + 2);
     CHECK(f.host.engine->Phase() == net::EnginePhase::Running);
-    f.Finish();
-    if (path == SourcePath::Forwarded) {
-        CHECK(original.IsClosed());
-    }
+    f.Close();
 }
 
-void PhysicalCloseAfterUndeliveredDial()
+void PhysicalCloseAfterUndeliveredDial(ClientHost& native)
 {
     auto original = std::make_shared<bbt_net_test::SocketIdentity>();
-    Fixture f({}, 1, SourcePath::Forwarded);
+    Fixture f(native, {}, 1, SourcePath::Forwarded);
     const auto port = f.peer.port();
     Access::SetConnectDeliveryDelay(*f.host.engine, 2s);
     net::CoTestAccess::SetDialBarrier(*f.host.engine, [original, port] {
@@ -973,19 +942,19 @@ void PhysicalCloseAfterUndeliveredDial()
     CHECK(WaitUntil([&] { return original->IsClosed(); }));
     CHECK(f.client->Stats().budget == 0);
     CHECK(f.host.engine->Phase() == net::EnginePhase::Running);
-    f.Finish();
+    f.Close();
 }
 
-void PhysicalCancel()
+void PhysicalCancel(ClientHost& native)
 {
-    Fixture f;
+    Fixture f(native);
     Access::SetConnectDeliveryDelay(*f.host.engine, 400ms);
 
     /**
      * 已提交且真实对端已 accept，才在同一协程置取消；不是入口预取消。
      */
-    net::CoTestAccess::SetDialBarrier(*f.host.engine, [&] {
-        CHECK(WaitUntil([&] { return f.peer.accept_total() == 1; }));
+    net::CoTestAccess::SetDialBarrier(*f.host.engine, [&peer = f.peer] {
+        CHECK(WaitUntil([&] { return peer.accept_total() == 1; }));
         g_bbt_tls_coroutine_co->RequestCancel();
     });
     auto cancelled = f.host.Call([&] { return bbt_co_await f.client->Get("/cancel-dial", {}, Until()); });
@@ -996,7 +965,7 @@ void PhysicalCancel()
     CHECK(WaitUntil([&] { return f.client->Stats().budget == 0; }));
     CHECK(f.GetPath("/after-cancel"));
     CHECK(f.peer.accept_total() == 2 && f.peer.requests_total() == 1);
-    f.Finish();
+    f.Close();
 }
 
 int Run(int argc, char** argv)
@@ -1018,44 +987,67 @@ int Run(int argc, char** argv)
             warm.Finish();
         }
         const std::string mode = argv[1];
-        if (mode == "fragment_header" || mode == "fragment_body" || mode == "chunked" || mode == "head_interim"
-            || mode == "eof_truncated" || mode == "body_limit") {
-            Protocol(mode);
-        } else if (mode == "quotas") {
-            Quotas();
-        } else if (mode == "input_boundary") {
-            InputBoundary();
-        } else if (mode == "preexpired_cancelled") {
-            PreexpiredCancelled();
-        } else if (mode == "phase_timeouts") {
-            PhaseTimeouts();
-        } else if (mode == "per_read_total") {
-            PerReadAndTotal();
-        } else if (mode == "cross_origin") {
-            CrossOrigin();
-        } else if (mode == "handoff_concurrency") {
-            HandoffConcurrency();
-        } else if (mode == "logical_budget") {
-            LogicalBudget(1, SourcePath::Forwarded);
-        } else if (mode == "logical_budget_two") {
-            LogicalBudget(2, SourcePath::Direct);
-        } else if (mode == "physical_close_undelivered_dial") {
-            PhysicalCloseAfterUndeliveredDial();
-        } else if (mode == "physical_cancel") {
-            PhysicalCancel();
-        } else if (mode == "abandon_holds_inflight") {
-            AbandonHoldsInflight();
-        } else if (mode == "failed_dial_releases_budget") {
-            FailedDialReleasesBudget();
-        } else if (mode == "source_connect_only") {
-            SourceNeedsOnlyConnect(false);
-        } else if (mode == "tls_source_connect_only") {
-            SourceNeedsOnlyConnect(true);
-        } else if (mode == "tls_proxy_handshake_failure") {
-            TlsProxyHandshakeFailureReleasesBudget();
-        } else {
-            CHECK(false);
+        const auto baseline = SocketCount();
+        std::optional<ClientHost> native;
+        if (mode != "abandon_holds_inflight") {
+            native.emplace();
+            if (mode == "cross_origin") {
+                native->other.emplace();
+            }
         }
+        EngineHosts engines;
+        RunCo([&] {
+            if (mode == "fragment_header" || mode == "fragment_body" || mode == "chunked" || mode == "head_interim"
+                || mode == "eof_truncated" || mode == "body_limit") {
+                Protocol(*native, mode);
+            } else if (mode == "quotas") {
+                Quotas(*native);
+            } else if (mode == "input_boundary") {
+                InputBoundary(*native);
+            } else if (mode == "preexpired_cancelled") {
+                PreexpiredCancelled(*native);
+            } else if (mode == "phase_timeouts") {
+                PhaseTimeouts(*native);
+            } else if (mode == "per_read_total") {
+                PerReadAndTotal(*native);
+            } else if (mode == "cross_origin") {
+                CrossOrigin(*native);
+            } else if (mode == "handoff_concurrency") {
+                HandoffConcurrency(*native);
+            } else if (mode == "logical_budget") {
+                LogicalBudget(*native, 1, SourcePath::Forwarded);
+            } else if (mode == "logical_budget_two") {
+                LogicalBudget(*native, 2, SourcePath::Direct);
+            } else if (mode == "physical_close_undelivered_dial") {
+                PhysicalCloseAfterUndeliveredDial(*native);
+            } else if (mode == "physical_cancel") {
+                PhysicalCancel(*native);
+            } else if (mode == "abandon_holds_inflight") {
+                AbandonHoldsInflight(engines);
+            } else if (mode == "failed_dial_releases_budget") {
+                FailedDialReleasesBudget(native->host);
+            } else if (mode == "source_connect_only") {
+                SourceNeedsOnlyConnect(native->host, false);
+            } else if (mode == "tls_source_connect_only") {
+                SourceNeedsOnlyConnect(native->host, true);
+            } else if (mode == "tls_proxy_handshake_failure") {
+                TlsProxyHandshakeFailureReleasesBudget(native->host, native->peer);
+            } else {
+                CHECK(false);
+            }
+        });
+        if (native) {
+            native->host.Finish();
+            native->peer.Stop();
+            native->other.reset();
+        }
+        for (const auto& engine : engines) {
+            engine->FinishNative();
+        }
+        if (mode == "logical_budget") {
+            CHECK(native->original.IsClosed());
+        }
+        CHECK(WaitUntil([&] { return SocketCount() <= baseline; }));
         std::cout << "http regression " << mode << " PASS\n";
         return 0;
     } catch (const std::exception& error) {

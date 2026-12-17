@@ -1,7 +1,6 @@
 #include <bbt/infra/http/Server.hpp>
 
 #include <algorithm>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -298,11 +297,11 @@ std::string EncodeChunk(std::string_view data)
 
 class Server::State : public std::enable_shared_from_this<Server::State> {
 public:
-    static result<std::shared_ptr<Server>> Create(
+    bbt_co_domain_only static result<std::shared_ptr<Server>> Create(
         std::shared_ptr<net::IAcceptor> acceptor,
         ServerHandler handler,
         ServerOptions options);
-    static result<std::shared_ptr<Server>> CreateStreaming(
+    bbt_co_domain_only static result<std::shared_ptr<Server>> CreateStreaming(
         std::shared_ptr<net::IAcceptor> acceptor,
         StreamingServerHandler handler,
         ServerOptions options,
@@ -310,7 +309,7 @@ public:
 
     result<void> Start();
     void StopAccepting() noexcept;
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
     void BeginClose(Error reason) noexcept;
     std::optional<Error> CloseReason() const noexcept;
     ServerStats Stats() noexcept;
@@ -376,7 +375,6 @@ private:
         TaskLease& operator=(const TaskLease&) = delete;
 
         void CountLocked(std::shared_ptr<State> state, std::shared_ptr<Session> session, bool session_life);
-        void Run(const std::function<void()>& body);
 
     private:
         std::shared_ptr<State> m_state;
@@ -402,8 +400,7 @@ private:
     void NotifyLocked() noexcept;
     void Sweep();
     void UpdateTaskDoneLocked(const std::shared_ptr<Session>& session);
-    bool RegisterTask(
-        std::function<void()> body,
+    std::shared_ptr<TaskLease> AcquireTaskLease(
         std::shared_ptr<Session> session = {},
         bool session_life = false,
         bool allow_stopping = false);
@@ -467,7 +464,6 @@ private:
     StreamingOptions streaming{};
 
     mutable std::mutex mutex;
-    std::condition_variable cv;
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
 
     /* 按协程 id 拒绝自等待，不依赖任务恢复在哪个 worker。 */
@@ -501,6 +497,10 @@ result<std::shared_ptr<Server>> Server::Create(
     ServerHandler handler,
     ServerOptions options)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<std::shared_ptr<Server>>::err(
+            MakeError(ErrorCode::InvalidContext, "Server::Create requires coroutine context"));
+    }
     return State::Create(std::move(acceptor), std::move(handler), options);
 }
 
@@ -510,11 +510,18 @@ result<std::shared_ptr<Server>> Server::CreateStreaming(
     ServerOptions options,
     StreamingOptions streaming)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<std::shared_ptr<Server>>::err(
+            MakeError(ErrorCode::InvalidContext, "Server::CreateStreaming requires coroutine context"));
+    }
     return State::CreateStreaming(std::move(acceptor), std::move(handler), options, streaming);
 }
 
 result<void> Server::Start()
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return Failure(ErrorCode::InvalidContext, "Server::Start requires coroutine context");
+    }
     return m_state->Start();
 }
 
@@ -525,15 +532,18 @@ void Server::StopAccepting() noexcept
 
 result<void> Server::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return Failure(ErrorCode::InvalidContext, "Server::Close requires coroutine context");
+    }
     auto state = m_state;
     state->BeginClose(bbt::infra::detail::SettleCloseError(reason, "http server: closed by owner"));
     return result<void>::ok();
 }
 
-result<void> Server::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Server::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
     auto state = m_state;
-    return state->Shutdown(deadline, reason);
+    return bbt_co_await state->Shutdown(deadline, reason);
 }
 
 std::optional<Error> Server::CloseReason() const noexcept
@@ -546,7 +556,7 @@ ServerStats Server::Stats() const noexcept
     return m_state->Stats();
 }
 
-result<std::shared_ptr<Server>> Server::State::Create(
+bbt_co_domain_only result<std::shared_ptr<Server>> Server::State::Create(
     std::shared_ptr<net::IAcceptor> acceptor,
     ServerHandler handler,
     ServerOptions options)
@@ -567,7 +577,7 @@ result<std::shared_ptr<Server>> Server::State::Create(
     return R::ok(std::move(server));
 }
 
-result<std::shared_ptr<Server>> Server::State::CreateStreaming(
+bbt_co_domain_only result<std::shared_ptr<Server>> Server::State::CreateStreaming(
     std::shared_ptr<net::IAcceptor> acceptor,
     StreamingServerHandler handler,
     ServerOptions options,
@@ -609,8 +619,23 @@ result<void> Server::State::Start()
         state->started = true;
     }
     try {
-        if (state->RegisterTask([state] { bbt_co_await state->Accept(); })) {
-            return result<void>::ok();
+        if (auto lease = state->AcquireTaskLease()) {
+            bool registered = false;
+            // NOLINTNEXTLINE(coroutine-sugar) -- 请求任务需显式 128 KiB 栈；公开宏无指定栈大小的形态
+            g_scheduler->RegistCoroutineTask(
+                128 * 1024,
+                [lease = std::move(lease), state] {
+                    [[maybe_unused]] TaskMark mark{state};
+                    try {
+                        bbt_co_await state->Accept();
+                    } catch (...) {
+                        state->Stop(false);
+                    }
+                },
+                registered);
+            if (registered) {
+                return result<void>::ok();
+            }
         }
     } catch (...) {
     }
@@ -623,14 +648,13 @@ void Server::State::StopAccepting() noexcept
     Stop(false);
 }
 
-result<void> Server::State::Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason)
+bbt_co_async result<void> Server::State::Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason)
 {
     if (deadline == bbt::coroutine::Deadline::max()) {
         return Failure(ErrorCode::InvalidArgument, "Server::Shutdown requires a finite deadline");
     }
-    const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
-    if (domain == bbt::infra::detail::CloseWaitDomain::Invalid) {
-        return Failure(ErrorCode::InvalidContext, "Server::Shutdown requires coroutine or native host domain");
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return Failure(ErrorCode::InvalidContext, "Server::Shutdown requires coroutine context");
     }
     const auto self = bbt::coroutine::GetLocalCoroutineId();
     {
@@ -661,17 +685,12 @@ result<void> Server::State::Shutdown(bbt::coroutine::Deadline deadline, const st
         if (Clock::now() >= deadline) {
             return Failure(ErrorCode::TimedOut, "Server::Shutdown deadline expired");
         }
-        if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-            cv.wait_until(lock, deadline);
-        } else {
-            lock.unlock();
-            auto waited =
-                bbt::infra::detail::WaitCloseSlice(close_signal, bbt::infra::detail::NextCloseSlice(deadline));
-            if (!waited) {
-                return result<void>::err(waited.error());
-            }
-            lock.lock();
+        lock.unlock();
+        auto waited = bbt::infra::detail::WaitCloseSlice(close_signal, bbt::infra::detail::NextCloseSlice(deadline));
+        if (!waited) {
+            return result<void>::err(waited.error());
         }
+        lock.lock();
     }
     Sweep();
     return result<void>::ok();
@@ -723,22 +742,10 @@ void Server::State::TaskLease::CountLocked(
     }
 }
 
-void Server::State::TaskLease::Run(const std::function<void()>& body)
-{
-    TaskMark mark{m_state};
-    try {
-        body();
-    } catch (...) {
-        if (m_session) {
-            m_state->AbandonSession(m_session);
-        } else {
-            m_state->Stop(false);
-        }
-    }
-}
-
 Server::State::TaskLease::~TaskLease()
 {
+    static_assert(!bbt::coroutine::HasCoDomainRestriction_v<Server::State>);
+    static_assert(!bbt::coroutine::HasCoDomainRestriction_v<Server::State::TaskLease>);
     if (!m_state) {
         return;
     }
@@ -778,7 +785,6 @@ Server::State::TaskMark::~TaskMark()
  */
 void Server::State::NotifyLocked() noexcept
 {
-    cv.notify_all();
     if (close_signal) {
         close_signal->Notify();
     }
@@ -810,8 +816,7 @@ void Server::State::UpdateTaskDoneLocked(const std::shared_ptr<Session>& session
  * 统一任务登记：Stopping 后不再预约；登记失败由 TaskLease 回滚计数，
  * 调用方负责补齐 session 的 reader_done/writer_done 责任。
  */
-bool Server::State::RegisterTask(
-    std::function<void()> body,
+std::shared_ptr<Server::State::TaskLease> Server::State::AcquireTaskLease(
     std::shared_ptr<Session> session,
     bool session_life,
     bool allow_stopping)
@@ -836,25 +841,18 @@ bool Server::State::RegisterTask(
          * 新连接/新请求仍由 stopping 拒绝。
          */
         if (stopping && !allow_stopping) {
-            return false;
+            return nullptr;
         }
         if (std::exchange(fail_next_task, false)) {
 
             /**
              * 未计数，lease 无回滚责任
              */
-            return false;
+            return nullptr;
         }
         lease->CountLocked(shared_from_this(), std::move(session), session_life);
     }
-    bool registered = false;
-    try {
-        // NOLINTNEXTLINE(coroutine-sugar) -- 请求任务需显式 128 KiB 栈；公开宏无指定栈大小的形态
-        g_scheduler->RegistCoroutineTask(128 * 1024, [lease, body = std::move(body)] { lease->Run(body); }, registered);
-    } catch (...) {
-        registered = false;
-    }
-    return registered;
+    return lease;
 }
 
 /**
@@ -864,17 +862,21 @@ bool Server::State::StartSession(const std::shared_ptr<Session>& session)
 {
     bool reader_started = false;
     try {
-        reader_started = RegisterTask(
-            [state = shared_from_this(), session] {
-                try {
-                    bbt_co_await state->ReaderLoop(session);
-                } catch (...) {
-                    state->AbandonSession(session);
-                }
-                state->ReaderExit(session);
-            },
-            session,
-            true);
+        if (auto lease = AcquireTaskLease(session, true)) {
+            // NOLINTNEXTLINE(coroutine-sugar) -- 请求任务需显式 128 KiB 栈；公开宏无指定栈大小的形态
+            g_scheduler->RegistCoroutineTask(
+                128 * 1024,
+                [lease = std::move(lease), state = shared_from_this(), session] {
+                    [[maybe_unused]] TaskMark mark{state};
+                    try {
+                        bbt_co_await state->ReaderLoop(session);
+                    } catch (...) {
+                        state->AbandonSession(session);
+                    }
+                    state->ReaderExit(session);
+                },
+                reader_started);
+        }
     } catch (...) {
         reader_started = false;
     }
@@ -886,17 +888,21 @@ bool Server::State::StartSession(const std::shared_ptr<Session>& session)
     }
     bool writer_started = false;
     try {
-        writer_started = RegisterTask(
-            [state = shared_from_this(), session] {
-                try {
-                    bbt_co_await state->WriterLoop(session);
-                } catch (...) {
-                    state->AbandonSession(session);
-                }
-                state->WriterExit(session);
-            },
-            session,
-            true);
+        if (auto lease = AcquireTaskLease(session, true)) {
+            // NOLINTNEXTLINE(coroutine-sugar) -- 请求任务需显式 128 KiB 栈；公开宏无指定栈大小的形态
+            g_scheduler->RegistCoroutineTask(
+                128 * 1024,
+                [lease = std::move(lease), state = shared_from_this(), session] {
+                    [[maybe_unused]] TaskMark mark{state};
+                    try {
+                        bbt_co_await state->WriterLoop(session);
+                    } catch (...) {
+                        state->AbandonSession(session);
+                    }
+                    state->WriterExit(session);
+                },
+                writer_started);
+        }
     } catch (...) {
         writer_started = false;
     }
@@ -1239,45 +1245,52 @@ bool Server::State::Dispatch(
 
     bool registered = false;
     try {
-        registered = RegisterTask(
-            [state, session, record, request = std::move(request)]() mutable {
-                [[maybe_unused]] HandlerExitGuard exit_guard{state, session, record};
-                Response response;
-                std::shared_ptr<ResponseBody> source;
-                bool produced = false;
-                try {
-                    if (state->streaming_handler) {
-                        auto reply = state->streaming_handler({record->deadline, {}}, std::move(request));
-                        if (reply) {
-                            if (auto* buffered = std::get_if<Response>(&reply.value())) {
-                                response = std::move(*buffered);
-                                produced = true;
+        if (auto lease = AcquireTaskLease(session, false, true)) {
+            // NOLINTNEXTLINE(coroutine-sugar) -- 请求任务需显式 128 KiB 栈；公开宏无指定栈大小的形态
+            g_scheduler->RegistCoroutineTask(
+                128 * 1024,
+                [lease = std::move(lease), state, session, record, request = std::move(request)]() mutable {
+                    [[maybe_unused]] TaskMark mark{state};
+                    try {
+                        [[maybe_unused]] HandlerExitGuard exit_guard{state, session, record};
+                        Response response;
+                        std::shared_ptr<ResponseBody> source;
+                        bool produced = false;
+                        try {
+                            if (state->streaming_handler) {
+                                auto reply = state->streaming_handler({record->deadline, {}}, std::move(request));
+                                if (reply) {
+                                    if (auto* buffered = std::get_if<Response>(&reply.value())) {
+                                        response = std::move(*buffered);
+                                        produced = true;
+                                    } else {
+                                        source = std::get<std::shared_ptr<ResponseBody>>(std::move(reply.value()));
+                                        produced = source != nullptr;
+                                    }
+                                }
                             } else {
-                                source = std::get<std::shared_ptr<ResponseBody>>(std::move(reply.value()));
-                                produced = source != nullptr;
-                            }
-                        }
-                    } else {
-                        auto result = state->handler({record->deadline, {}}, std::move(request));
+                                auto result = state->handler({record->deadline, {}}, std::move(request));
 
-                        /**
-                         * handler 错误隔离为 500，仍算一个响应；异常同样落地为 500。
-                         */
-                        response = result ? std::move(result.value()) : Response{500, {}, {}};
-                        produced = true;
+                                /**
+                                 * handler 错误隔离为 500，仍算一个响应；异常同样落地为 500。
+                                 */
+                                response = result ? std::move(result.value()) : Response{500, {}, {}};
+                                produced = true;
+                            }
+                        } catch (...) {
+                            produced = false;
+                        }
+                        if (!produced) {
+                            response = Response{500, {}, {}};
+                            source.reset();
+                        }
+                        state->Publish(session, record, std::move(response), std::move(source));
+                    } catch (...) {
+                        state->AbandonSession(session);
                     }
-                } catch (...) {
-                    produced = false;
-                }
-                if (!produced) {
-                    response = Response{500, {}, {}};
-                    source.reset();
-                }
-                state->Publish(session, record, std::move(response), std::move(source));
-            },
-            session,
-            false,
-            true);
+                },
+                registered);
+        }
     } catch (...) {
         registered = false;
     }
@@ -1343,13 +1356,16 @@ bbt_co_async bool Server::State::WaitSession(
     if (!waiter) {
         return false;
     }
-    const auto status = waiter->WaitWithCallback({bbt::infra::detail::NextCloseSlice(deadline)}, [&] {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (ready_locked()) {
-            waiter->Notify();
-        }
-        return true;
-    });
+    const auto status = waiter->WaitWithCallback(
+        {bbt::infra::detail::NextCloseSlice(deadline)},
+        [&] {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (ready_locked()) {
+                waiter->Notify();
+            }
+            return true;
+        },
+        nullptr);
     switch (status) {
     case WaitStatus::Completed:
     case WaitStatus::TimedOut:
@@ -1780,13 +1796,13 @@ bool Server::State::Stop(bool force, const Error* reason)
     return already_closing;
 }
 
-void ServerTestAccess::FailNextTask(Server& server)
+bbt_co_domain_only void ServerTestAccess::FailNextTask(Server& server)
 {
     std::lock_guard<std::mutex> lock(server.m_state->mutex);
     server.m_state->fail_next_task = true;
 }
 
-void ServerTestAccess::SetRegistrationBarrierOnce(Server& server, std::function<void()> barrier)
+bbt_co_domain_only void ServerTestAccess::SetRegistrationBarrierOnce(Server& server, std::function<void()> barrier)
 {
     std::lock_guard<std::mutex> lock(server.m_state->mutex);
     server.m_state->register_barrier = std::move(barrier);

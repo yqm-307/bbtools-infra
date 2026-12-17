@@ -25,7 +25,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -139,7 +138,7 @@ public:
     /**
      * @brief 封口后等待在途责任结算；不等待物理回收。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
 
     /**
      * @brief 是否已封口（非 Open）。
@@ -210,9 +209,7 @@ private:
         const std::optional<std::uint64_t> header_limit;
         mutable std::mutex mutex;
 
-        /* 宿主与协程分别等待同一在途计数归零，成对唤醒。 */
-        std::condition_variable cv;
-
+        /* 协程等待在途计数归零或被立即关闭打断。 */
         std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
         Phase phase{Phase::Open};
 

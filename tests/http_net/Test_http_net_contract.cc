@@ -79,15 +79,9 @@ struct PeerHold {
         }
     }
 
-    bool WaitEntered(std::chrono::milliseconds timeout)
-    {
-        return arrival.wait_for(timeout) == std::future_status::ready;
-    }
+    bool WaitEntered(std::chrono::milliseconds timeout) { return Ready(arrival, timeout); }
 
-    bool WaitRelease(std::chrono::milliseconds timeout)
-    {
-        return released.wait_for(timeout) == std::future_status::ready;
-    }
+    bool WaitRelease(std::chrono::milliseconds timeout) { return Ready(released, timeout); }
 
     void Release()
     {
@@ -98,8 +92,7 @@ struct PeerHold {
     }
 
     /**
-     * 失败路径兜底：用例中途 CHECK 失败展开时先释放对端 hook，避免
-     * ~HttpPeer().Stop() 等 hold 线程超时而掩盖首个失败原因。
+     * 正常路径显式 Release；hook 等待有界，异常路径由原生宿主回收线程。
      */
     ~PeerHold() { Release(); }
 };
@@ -107,12 +100,8 @@ struct PeerHold {
 /**
  * 五次混合调用共用唯一连接；首个响应保留到最后。分别检查构造值和对端实收。
  */
-void GetPostReuse()
+void GetPostReuse(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
-    const auto sockets_base = SocketCount();
     http::PoolLimits limits;
     limits.max_connections = 1;
     limits.max_keepalive_connections = 1;
@@ -204,20 +193,13 @@ void GetPostReuse()
         CHECK(!HasHeader(received.headers, "X-Default", "d1"));
     }
     CHECK(client->Close());
-    peer.Stop();
-    host.Finish();
-    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
 }
 
 /**
  * 唯一连接在途时，单 worker 仍能处理过载、池超时和取消；取消不夺走在途连接。
  */
-void PoolQueueTimeout()
+void PoolQueueTimeout(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
-    const auto sockets_base = SocketCount();
     http::PoolLimits limits;
     limits.max_connections = 1;
     limits.max_keepalive_connections = 1;
@@ -291,21 +273,14 @@ void PoolQueueTimeout()
     CHECK(peer.accept_total() == 1);
 
     (void)client->Close();
-    peer.Stop();
-    host.Finish();
-    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
     std::cout << "pool_queue_timeout overload=1 pool_timeout=1 reuse_after=1\n";
 }
 
 /**
  * 关闭/取消与在飞、排队请求的竞争：结果唯一、等待者全部出账、Engine 收口。
  */
-void CloseCancelRace()
+void CloseCancelRace(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
-    const auto sockets_base = SocketCount();
     http::PoolLimits limits;
     limits.max_connections = 1;
     limits.max_keepalive_connections = 1;
@@ -315,15 +290,12 @@ void CloseCancelRace()
     CHECK(created);
     auto client = std::move(created).value();
 
-    std::atomic<bool> release{false};
-    std::atomic<bool> first_seen{false};
-    peer.PushConnectionHook([&](int fd) {
+    auto hold = std::make_shared<PeerHold>();
+    peer.PushConnectionHook([hold](int fd) {
         auto request = HttpPeer::ReadRequestForHook(fd);
         CHECK(request);
-        first_seen.store(true);
-        while (!release.load()) {
-            std::this_thread::sleep_for(1ms);
-        }
+        hold->SignalEntered();
+        (void)hold->WaitRelease(5s);
 
         /**
          * Close 已请求关闭本连接：发送可能失败，对端不得因此 abort（失败是预期）。
@@ -335,7 +307,7 @@ void CloseCancelRace()
      * a 占池；请求字节已到对端。
      */
     auto a = host.Submit([&] { return bbt_co_await client->Get("/inflight", http::RequestOptions{}, Until(5s)); });
-    CHECK(WaitUntil([&] { return first_seen.load(); }));
+    CHECK(hold->WaitEntered(3s));
     CHECK(WaitUntil([&] { return client->Stats().active == 1; }));
 
     /**
@@ -367,7 +339,7 @@ void CloseCancelRace()
      * 在飞 a：Close 令其失败（不再继续等业务完成）。请求字节已到对端，
      * 结果未知的事实必须保留，不谎报未执行。
      */
-    release.store(true);
+    hold->Release();
     auto a_result = Get(a);
     CHECK(!a_result);
     CHECK(a_result.error().code == ErrorCode::OutcomeUnknown);
@@ -381,9 +353,6 @@ void CloseCancelRace()
         ErrorCode::Closed);
     (void)client->Close();
 
-    peer.Stop();
-    host.Finish();
-    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
     std::cout << "close_cancel_race cancelled=1 closed_waiter=1 inflight_completed=1\n";
 }
 
@@ -391,11 +360,8 @@ void CloseCancelRace()
  * Close(reason)：立即封口、发布原因，令在飞请求失败；请求已提交时保留
  * OutcomeUnknown + request_phase，原因作为可观察详情，不谎报未执行。
  */
-void ClientCloseReason()
+void ClientCloseReason(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
     auto hold = std::make_shared<PeerHold>();
     peer.PushConnectionHook([hold](int fd) {
         auto request = HttpPeer::ReadRequestForHook(fd);
@@ -437,19 +403,14 @@ void ClientCloseReason()
     CHECK(late.error().message == "owner close");
 
     hold->Release();
-    peer.Stop();
-    host.Finish();
     std::cout << "client close reason observable, inflight failed with phase kept\n";
 }
 
 /**
  * Shutdown：封口拒新但已接纳请求照常完成；超时诚实 TimedOut；排空后成功。
  */
-void ClientShutdownDrain()
+void ClientShutdownDrain(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
     auto hold = std::make_shared<PeerHold>();
     peer.PushConnectionHook([hold](int fd) {
         auto request = HttpPeer::ReadRequestForHook(fd);
@@ -466,7 +427,7 @@ void ClientShutdownDrain()
     CHECK(hold->WaitEntered(5s));
     CHECK(WaitUntil([&] { return client->Stats().active == 1; }));
 
-    ExpectCode(client->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
+    ExpectCode(bbt_co_await client->Shutdown(std::chrono::steady_clock::now() + 50ms), ErrorCode::TimedOut);
     CHECK(client->IsClosed());
 
     /**
@@ -482,10 +443,8 @@ void ClientShutdownDrain()
     auto completed = Get(in_flight);
     CHECK(completed);
     CHECK(completed.value().body == "drained");
-    CHECK(client->Shutdown(std::chrono::steady_clock::now() + 3s));
+    CHECK(bbt_co_await client->Shutdown(std::chrono::steady_clock::now() + 3s));
 
-    peer.Stop();
-    host.Finish();
     std::cout << "client shutdown timeout sealed, admitted call completed after release\n";
 }
 
@@ -493,11 +452,8 @@ void ClientShutdownDrain()
  * Close 打断等待在飞租借的 Shutdown，使其返回首因。
  * 已提交的请求仍按 OutcomeUnknown 加首因详情结算。
  */
-void ClientShutdownInterruptedByClose()
+void ClientShutdownInterruptedByClose(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
     auto hold = std::make_shared<PeerHold>();
     peer.PushConnectionHook([hold](int fd) {
         auto request = HttpPeer::ReadRequestForHook(fd);
@@ -515,10 +471,10 @@ void ClientShutdownInterruptedByClose()
     CHECK(WaitUntil([&] { return client->Stats().active == 1; }));
 
     /**
-     * Shutdown 在等待线程阻塞；IsClosed 只由 Shutdown 封口产生，作阶段屏障。
+     * Shutdown 在兄弟协程内挂起；IsClosed 只由 Shutdown 封口产生，作阶段屏障。
      */
     auto waiter =
-        std::async(std::launch::async, [&] { return client->Shutdown(std::chrono::steady_clock::now() + 10s); });
+        host.Submit([client] { return bbt_co_await client->Shutdown(std::chrono::steady_clock::now() + 10s); });
     CHECK(WaitUntil([&] { return client->IsClosed(); }));
 
     /**
@@ -527,7 +483,7 @@ void ClientShutdownInterruptedByClose()
     CHECK(waiter.wait_for(0ms) == std::future_status::timeout);
 
     (void)client->Close(MakeError(ErrorCode::Unavailable, "owner abort"));
-    CHECK(waiter.wait_for(2s) == std::future_status::ready);
+    CHECK(Ready(waiter, 2s));
     const auto interrupted = waiter.get();
     CHECK(!interrupted && interrupted.error().code == ErrorCode::Closed);
     CHECK(interrupted.error().message == "http client: closed by owner");
@@ -554,20 +510,14 @@ void ClientShutdownInterruptedByClose()
     }
     CHECK(has_reason);
 
-    peer.Stop();
-    host.Finish();
     std::cout << "client close during shutdown aborts inflight, then shutdown awaits logical settle\n";
 }
 
 /**
  * 坏流退役：非 HTTP 字节→ProtocolError→连接退役不回池；下一请求新建连接成功。
  */
-void BadStreamRetire()
+void BadStreamRetire(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
-    const auto sockets_base = SocketCount();
     http::PoolLimits limits;
     limits.max_connections = 2;
     limits.max_keepalive_connections = 1;
@@ -615,9 +565,6 @@ void BadStreamRetire()
     CHECK(WaitUntil([&] { return client->Stats().budget == 1; }, 5s));
 
     (void)client->Close();
-    peer.Stop();
-    host.Finish();
-    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
     std::cout << "bad_stream_retire protocol_error=1 retired=1 redial=1\n";
 }
 
@@ -626,12 +573,8 @@ void BadStreamRetire()
  * CallOptions{}（epoch 期限）在池/I/O 前拒绝、对端零请求。两种形态分别证明
  * 「省略参数」与「显式过期」是不同语义。
  */
-void OmittedCallOptionsDeadline()
+void OmittedCallOptionsDeadline(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
-    const auto sockets_base = SocketCount();
     auto created = http::Client::Create(host.source, ClientOptionsFor(peer, {}));
     CHECK(created);
     auto client = std::move(created).value();
@@ -681,21 +624,15 @@ void OmittedCallOptionsDeadline()
     CHECK(peer.requests_total() == requests_before);
 
     (void)client->Close();
-    peer.Stop();
-    host.Finish();
-    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
     std::cout << "omitted_call_options get_ok=1 send_ok=1 expired_rejected=2 peer_zero_new=1\n";
 }
 
 /**
  * 不传总期限也要应用读超时：分别验证手工请求继承发送方默认值、构造产物保留覆盖。
  */
-void OmittedSendReadTimeout()
+void OmittedSendReadTimeout(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    Host host;
     for (bool built_request : {false, true}) {
-        HttpPeer peer;
         auto hold = std::make_shared<PeerHold>();
         peer.PushConnectionHook([hold](int fd) {
             CHECK(HttpPeer::ReadRequestForHook(fd));
@@ -719,28 +656,22 @@ void OmittedSendReadTimeout()
 
         auto pending = host.Submit([client, request] { return bbt_co_await client->Send(request); });
         CHECK(hold->WaitEntered(3s));
-        CHECK(pending.wait_for(3s) == std::future_status::ready);
+        CHECK(Ready(pending, 3s));
         const auto response = Get(pending);
         ExpectCode(response, ErrorCode::OutcomeUnknown);
         CHECK(response.error().request_phase == RequestPhase::RequestCommitted);
         CHECK(client->Stats().active == 0 && client->Stats().idle == 0);
         hold->Release();
         CHECK(client->Close());
-        peer.Stop();
     }
-    host.Finish();
 }
 
 /**
  * keepalive 过期：expiry=0 → 响应后连接立即过期，下一请求必须新建连接
  * （httpcore immediate_expiry 的等价验收，走真实 sweep 而不是 mock）。
  */
-void KeepaliveExpiry()
+void KeepaliveExpiry(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
-    const auto sockets_base = SocketCount();
     http::PoolLimits limits;
     limits.max_connections = 4;
     limits.max_keepalive_connections = 2;
@@ -767,16 +698,13 @@ void KeepaliveExpiry()
     CHECK(client->Stats().idle == 0);
 
     (void)client->Close();
-    peer.Stop();
-    host.Finish();
-    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
     std::cout << "keepalive_expiry immediate=1 dials=2\n";
 }
 
 /**
  * 直接驱动真实池租借，检查责任移动、重复归还、早退/异常及池句柄先销毁。
  */
-void LeaseOwnership()
+void LeaseOwnership(Host& host, HttpPeer& peer)
 {
     using Pool = http::detail::ConnectionPool;
     using Lease = Pool::Lease;
@@ -786,10 +714,6 @@ void LeaseOwnership()
     static_assert(std::is_nothrow_move_assignable_v<Lease>);
     static_assert(std::is_nothrow_destructible_v<Lease>);
 
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
-    const auto sockets_base = SocketCount();
     http::PoolLimits limits;
     limits.max_connections = 2;
     limits.max_keepalive_connections = 2;
@@ -800,8 +724,7 @@ void LeaseOwnership()
             return bbt_co_await owner.Acquire(
                 origin,
                 peer.address(),
-                http::detail::ResolveDeadlines(
-                    {}, {}, Until().deadline, std::chrono::steady_clock::now()));
+                http::detail::ResolveDeadlines({}, {}, Until().deadline, std::chrono::steady_clock::now()));
         });
     };
     const auto empty = [&] {
@@ -875,8 +798,7 @@ void LeaseOwnership()
         auto acquired = bbt_co_await pool.Acquire(
             origin,
             peer.address(),
-            http::detail::ResolveDeadlines(
-                {}, {}, Until().deadline, std::chrono::steady_clock::now()));
+            http::detail::ResolveDeadlines({}, {}, Until().deadline, std::chrono::steady_clock::now()));
         CHECK(acquired);
         auto refused = pool.Shutdown(std::chrono::steady_clock::now() + 1s, std::nullopt);
         CHECK(!refused);
@@ -893,8 +815,7 @@ void LeaseOwnership()
             auto acquired = bbt_co_await pool.Acquire(
                 origin,
                 peer.address(),
-                http::detail::ResolveDeadlines(
-                    {}, {}, Until().deadline, std::chrono::steady_clock::now()));
+                http::detail::ResolveDeadlines({}, {}, Until().deadline, std::chrono::steady_clock::now()));
             CHECK(acquired);
             exceptional = acquired.value().connection->Net();
             throw std::runtime_error("lease unwind");
@@ -928,20 +849,14 @@ void LeaseOwnership()
 
     (void)builder.value()->Close();
     pool.RequestClose(MakeError(ErrorCode::Closed, "test complete"));
-    peer.Stop();
-    host.Finish();
-    CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
 }
 
 /**
  * 单 worker 的 Co 域逻辑排空：Shutdown(deadline) 以 50ms 分片等待在飞请求，
  * 同 worker 的 pulse 任务必须在等待期间推进；物理收口由 host.Finish 证明。
  */
-void ShutdownFromCoroutine()
+void ShutdownFromCoroutine(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
     auto hold = std::make_shared<PeerHold>();
     peer.PushConnectionHook([hold](int fd) {
         auto request = HttpPeer::ReadRequestForHook(fd);
@@ -958,7 +873,7 @@ void ShutdownFromCoroutine()
      * 需要等待的 Shutdown 必须给有限绝对期限：无期限组合在任何副作用之前拒绝；
      * 失败调用不得污染关闭位（无首因、未封口），后续合法关闭仍能工作。
      */
-    auto unbounded_shutdown = host.Call([&] { return client->Shutdown(bbt::coroutine::Deadline::max()); });
+    auto unbounded_shutdown = host.Call([&] { return bbt_co_await client->Shutdown(bbt::coroutine::Deadline::max()); });
     CHECK(!unbounded_shutdown && unbounded_shutdown.error().code == ErrorCode::InvalidArgument);
     CHECK(!client->IsClosed());
     CHECK(!client->CloseReason().has_value());
@@ -973,7 +888,7 @@ void ShutdownFromCoroutine()
          * Shutdown 在同一调用内等已借出租借与在途操作归零，不推进物理回收。
          */
         // clang-format on
-        return client->Shutdown(std::chrono::steady_clock::now() + 5s);
+        return bbt_co_await client->Shutdown(std::chrono::steady_clock::now() + 5s);
     });
     auto pulse = host.Submit([&] {
         for (int i = 0; i != 50; ++i) {
@@ -997,18 +912,13 @@ void ShutdownFromCoroutine()
      * 排空成功即逻辑额度归零，可立即观察；重复 Shutdown 幂等成功。
      */
     CHECK(client->Stats().budget == 0);
-    CHECK(host.Call([&] { return client->Shutdown(std::chrono::steady_clock::now() + 3s); }));
+    CHECK(host.Call([&] { return bbt_co_await client->Shutdown(std::chrono::steady_clock::now() + 3s); }));
     CHECK(client->Stats().budget == 0);
-    peer.Stop();
-    host.Finish();
     std::cout << "http Shutdown Co slices advanced pulse on single worker\n";
 }
 
-void ImmediateDuringDial()
+void ImmediateDuringDial(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
     auto pool = std::make_shared<http::detail::ConnectionPool>(host.source, http::PoolLimits{}, 1024, std::nullopt);
     auto entered = std::make_shared<std::promise<void>>();
     auto arrival = entered->get_future();
@@ -1023,8 +933,7 @@ void ImmediateDuringDial()
         return bbt_co_await pool->Acquire(
             origin,
             address,
-            http::detail::ResolveDeadlines(
-                {}, {}, Until().deadline, std::chrono::steady_clock::now()));
+            http::detail::ResolveDeadlines({}, {}, Until().deadline, std::chrono::steady_clock::now()));
     });
     Get(arrival);
     CHECK(pool->Stats().dialing == 1);
@@ -1034,7 +943,7 @@ void ImmediateDuringDial()
      * 扣住已经成功的 net 拨号，验证封口后的 Shutdown 不会把未交付拨号当成
      * 已结算责任。用已到期限触发一次确定的检查，不靠延时撞窗口。
      */
-    const auto stopped = pool->Shutdown(std::chrono::steady_clock::now(), std::nullopt);
+    const auto stopped = bbt_co_await pool->Shutdown(std::chrono::steady_clock::now(), std::nullopt);
     CHECK(!stopped && stopped.error().code == ErrorCode::TimedOut);
     const auto retained = pool->Stats();
     CHECK(retained.budget == 1 && retained.dialing == 1);
@@ -1042,22 +951,17 @@ void ImmediateDuringDial()
     resume->Notify();
     const auto acquired = Get(acquire);
     CHECK(!acquired && acquired.error().code == ErrorCode::Closed);
-    CHECK(host.Call([&] { return pool->Shutdown(Until().deadline, std::nullopt); }));
+    CHECK(host.Call([&] { return bbt_co_await pool->Shutdown(Until().deadline, std::nullopt); }));
     CHECK(pool->Stats().budget == 0);
     CHECK(WaitUntil([&] { return host.engine->CountConnections() == 0; }));
-    peer.Stop();
-    host.Finish();
 }
 
 /**
  * 重复请求头保持（A8）：同一次请求内重复键与覆盖默认头后的多值头都必须原样上链，
  * 既不在 Client 合并阶段互相覆盖，也不在 Http11 序列化阶段用 set 覆写。
  */
-void DuplicateRequestHeaders()
+void DuplicateRequestHeaders(Host& host, HttpPeer& peer)
 {
-    Watchdog watchdog;
-    HttpPeer peer;
-    Host host;
     auto client_options = ClientOptionsFor(peer, {});
     client_options.headers.emplace_back("X-Override", "def");
     auto created = http::Client::Create(host.source, client_options);
@@ -1092,9 +996,7 @@ void DuplicateRequestHeaders()
     CHECK(multi_values == std::vector<std::string>({"v1", "v2"}));
     CHECK(override_values == std::vector<std::string>({"r1", "r2"}));
 
-    CHECK(host.Call([&] { return client->Shutdown(Until().deadline); }));
-    peer.Stop();
-    host.Finish();
+    CHECK(host.Call([&] { return bbt_co_await client->Shutdown(Until().deadline); }));
 }
 
 int Run(int argc, char** argv)
@@ -1122,37 +1024,47 @@ int Run(int argc, char** argv)
             }));
         }
         const std::string test_case = argv[1];
-        if (test_case == "get_post_reuse") {
-            GetPostReuse();
-        } else if (test_case == "lease_ownership") {
-            LeaseOwnership();
-        } else if (test_case == "pool_queue_timeout") {
-            PoolQueueTimeout();
-        } else if (test_case == "close_cancel_race") {
-            CloseCancelRace();
-        } else if (test_case == "client_close_reason") {
-            ClientCloseReason();
-        } else if (test_case == "client_shutdown_drain") {
-            ClientShutdownDrain();
-        } else if (test_case == "client_shutdown_interrupted_by_close") {
-            ClientShutdownInterruptedByClose();
-        } else if (test_case == "close_options_co") {
-            ShutdownFromCoroutine();
-        } else if (test_case == "immediate_during_dial") {
-            ImmediateDuringDial();
-        } else if (test_case == "bad_stream_retire") {
-            BadStreamRetire();
-        } else if (test_case == "keepalive_expiry") {
-            KeepaliveExpiry();
-        } else if (test_case == "omitted_call_options") {
-            OmittedCallOptionsDeadline();
-        } else if (test_case == "omitted_send_read_timeout") {
-            OmittedSendReadTimeout();
-        } else if (test_case == "duplicate_request_headers") {
-            DuplicateRequestHeaders();
-        } else {
-            CHECK(false);
-        }
+        const auto sockets_base = SocketCount();
+
+        /* 原生宿主在协议任务返回后回收 peer 和 Engine，避免占住唯一 worker。 */
+        Host host;
+        HttpPeer peer;
+        RunCo([&] {
+            if (test_case == "get_post_reuse") {
+                GetPostReuse(host, peer);
+            } else if (test_case == "lease_ownership") {
+                LeaseOwnership(host, peer);
+            } else if (test_case == "pool_queue_timeout") {
+                PoolQueueTimeout(host, peer);
+            } else if (test_case == "close_cancel_race") {
+                CloseCancelRace(host, peer);
+            } else if (test_case == "client_close_reason") {
+                ClientCloseReason(host, peer);
+            } else if (test_case == "client_shutdown_drain") {
+                ClientShutdownDrain(host, peer);
+            } else if (test_case == "client_shutdown_interrupted_by_close") {
+                ClientShutdownInterruptedByClose(host, peer);
+            } else if (test_case == "close_options_co") {
+                ShutdownFromCoroutine(host, peer);
+            } else if (test_case == "immediate_during_dial") {
+                ImmediateDuringDial(host, peer);
+            } else if (test_case == "bad_stream_retire") {
+                BadStreamRetire(host, peer);
+            } else if (test_case == "keepalive_expiry") {
+                KeepaliveExpiry(host, peer);
+            } else if (test_case == "omitted_call_options") {
+                OmittedCallOptionsDeadline(host, peer);
+            } else if (test_case == "omitted_send_read_timeout") {
+                OmittedSendReadTimeout(host, peer);
+            } else if (test_case == "duplicate_request_headers") {
+                DuplicateRequestHeaders(host, peer);
+            } else {
+                CHECK(false);
+            }
+        });
+        peer.Stop();
+        host.Finish();
+        CHECK(WaitUntil([&] { return SocketCount() <= sockets_base; }));
     } catch (const std::exception& error) {
         std::cerr << "http_net_test exception: " << error.what() << '\n';
         return 1;

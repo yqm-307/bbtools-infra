@@ -551,7 +551,7 @@
           "kind": "class",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "class bbt::infra::http::Client"
+            "class bbt::infra::http::Client:bbt::coroutine::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -605,7 +605,7 @@
           "kind": "class",
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
-            "class bbt::infra::http::Server"
+            "class bbt::infra::http::Server:bbt::coroutine::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -11306,7 +11306,7 @@
         "bbt/infra/consul/Client.hpp"
       ],
       "symbol_count": 31,
-      "signature_digest": "102ddd22cd0e4ab2"
+      "signature_digest": "ec1f81334bc42efa"
     },
     "mcp": {
       "headers": [
@@ -11318,7 +11318,7 @@
         "bbt/infra/mcp/schema/SchemaValidator.hpp"
       ],
       "symbol_count": 230,
-      "signature_digest": "f1f2a847f0197734"
+      "signature_digest": "4b54d6f542276bfc"
     }
   }
 }

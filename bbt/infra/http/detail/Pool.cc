@@ -132,17 +132,18 @@ void ConnectionPool::RequestClose(Error reason) noexcept
     }
 }
 
-result<void> ConnectionPool::Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason)
+bbt_co_async result<void> ConnectionPool::Shutdown(
+    bbt::coroutine::Deadline deadline,
+    const std::optional<Error>& reason)
 {
     if (auto valid =
             bbt::infra::detail::ValidateShutdownDeadline(deadline, "http pool: Shutdown requires a finite deadline");
         !valid) {
         return valid;
     }
-    const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
-    if (domain == bbt::infra::detail::CloseWaitDomain::Invalid) {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
         return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "http pool: Shutdown requires coroutine or native host domain"));
+            MakeError(ErrorCode::InvalidContext, "http pool: Shutdown requires coroutine context"));
     }
     const auto state = m_state;
     std::deque<std::shared_ptr<Waiter>> pending;
@@ -179,17 +180,13 @@ result<void> ConnectionPool::Shutdown(bbt::coroutine::Deadline deadline, const s
         if (std::chrono::steady_clock::now() >= deadline) {
             return result<void>::err(MakeError(ErrorCode::TimedOut, "http pool: Shutdown deadline expired"));
         }
-        if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-            state->cv.wait_until(lock, deadline);
-        } else {
-            lock.unlock();
-            auto waited =
-                bbt::infra::detail::WaitCloseSlice(state->close_signal, bbt::infra::detail::NextCloseSlice(deadline));
-            if (!waited) {
-                return result<void>::err(waited.error());
-            }
-            lock.lock();
+        lock.unlock();
+        auto waited =
+            bbt::infra::detail::WaitCloseSlice(state->close_signal, bbt::infra::detail::NextCloseSlice(deadline));
+        if (!waited) {
+            return result<void>::err(waited.error());
         }
+        lock.lock();
     }
     for (const auto& entry : state->entries) {
         (void)entry->connection->Close();
@@ -255,7 +252,6 @@ ConnectionPool::State::State(
 
 void ConnectionPool::State::NotifyLocked() noexcept
 {
-    cv.notify_all();
     if (close_signal) {
         close_signal->Notify();
     }
@@ -288,7 +284,6 @@ void ConnectionPool::State::DequeueLocked(const std::shared_ptr<Waiter>& waiter)
     for (auto it = waiters.begin(); it != waiters.end(); ++it) {
         if (*it == waiter) {
             waiters.erase(it);
-            cv.notify_all();
             return;
         }
     }
@@ -317,7 +312,6 @@ bool ConnectionPool::State::TakeIdleLocked(const Origin& origin, std::shared_ptr
         out = entry->http;
         entry->phase = Entry::Phase::Active;
         entry->expire_at = std::chrono::steady_clock::time_point::max();
-        cv.notify_all();
         return true;
     }
     return false;
@@ -653,7 +647,6 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
             std::make_shared<Http11Connection>(dial_entry->connection, state->body_limit, state->header_limit);
         auto connection = dial_entry->http;
         dial_entry->phase = Entry::Phase::Active;
-        state->cv.notify_all();
         return result<Lease>::ok(Lease(state, std::move(connection)));
     } catch (const std::exception& error) {
         state->RetireLocked(*dial_entry);

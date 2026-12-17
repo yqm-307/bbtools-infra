@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/http/Client.hpp>
@@ -151,21 +152,20 @@ struct ServiceSnapshot {
  *     同时交给 http::Client::CallOptions，与分阶段超时取更紧者。
  *   - token 只以 X-Consul-Token 头发送；错误消息与日志不含 token、完整请求头或
  *     注册/响应 payload。
- *   - Register、Deregister、HealthyInstances 只在受管协程中执行，调用处标记 `bbt_co_await`。
+ *   - 创建、使用和最后一次释放均限受管协程；异步调用处标记 `bbt_co_await`。
  *     域外调用不登记在途操作，先于关闭和参数校验返回 InvalidContext。
  *
  * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
-class Client {
+class Client : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 创建适配器并接管专属 HTTP Client。
      *
-     * http 必须非空；成功后由本对象独占并负责关闭。失败不接管 http 的所有权语义
-     * 之外的东西（调用方仍持有 shared_ptr，可按需自行关闭）。
+     * 仅限受管协程。成功后由本对象独占并负责关闭；失败时不接管关闭责任。
      * @param http 专属 HTTP 客户端，不得为空，也不得与其它业务共用。
      * @param options agent 地址、期限与查询选项。
-     * @return 成功返回适配器句柄；参数非法（含非 loopback/非 http 地址）返回 InvalidArgument。
+     * @return 成功返回适配器句柄；域外返回 InvalidContext，参数非法返回 InvalidArgument。
      */
     static result<std::shared_ptr<Client>> Create(std::shared_ptr<bbt::infra::http::Client> http, Options options);
 
@@ -213,14 +213,14 @@ public:
     bbt_co_async result<ServiceSnapshot> HealthyInstances(std::string_view service, std::uint64_t index = 0);
 
     /**
-     * @brief 立即封口并中断专属 HTTP 交换；任意线程可调用，首因固定，不等待在途操作。
+     * @brief 立即封口并中断专属 HTTP 交换；限受管协程，首因固定，不等待在途操作。
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
-     * @brief 拒新并限时等待已登记操作结算；排空中被 Close 打断时返回首因。
+     * @brief 在受管协程内拒新并限时等待已登记操作结算；被 Close 打断时返回首因。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。
@@ -237,7 +237,7 @@ private:
 
     struct State;
     class OpScope;
-    explicit Client(std::shared_ptr<State> state) noexcept;
+    bbt_co_domain_only explicit Client(std::shared_ptr<State> state) noexcept;
 
     std::shared_ptr<State> m_state;
 };

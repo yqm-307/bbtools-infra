@@ -7,9 +7,11 @@
 
 class Ecommerce {
 public:
-    explicit Ecommerce(const Args& args) :
+    Ecommerce(const Args& args, EngineHost& web_host, EngineHost& rpc_host) :
         args_(args),
-        events_(args.evidence / "orders.tsv")
+        events_(args.evidence / "orders.tsv"),
+        web_host_(web_host),
+        rpc_host_(rpc_host)
     {
         Check(events_.good(), "order_evidence_open");
     }
@@ -39,7 +41,6 @@ public:
                     }
                 }),
             "shop_route");
-        rpc_host_.Start(true);
         Take(rpc_->Start(), "shop_rpc_start");
         endpoint_ = "tcp://127.0.0.1:" + std::to_string(Take(rpc_->LocalAddress(), "shop_rpc_port").Port());
         web_ = Take(
@@ -62,7 +63,6 @@ public:
                 },
                 {}),
             "shop_http_server");
-        web_host_.Start(true);
         Take(web_->Start(), "shop_http_start");
         browser_ = HttpClient(web_host_, web_host_.Port());
     }
@@ -103,8 +103,8 @@ public:
 
     bbt_co_async void Shutdown()
     {
-        Take(browser_->Shutdown(Until().deadline), "shop_http_client_shutdown");
-        Take(web_->Shutdown(Until().deadline), "shop_http_server_shutdown");
+        Take(bbt_co_await browser_->Shutdown(Until().deadline), "shop_http_client_shutdown");
+        Take(bbt_co_await web_->Shutdown(Until().deadline), "shop_http_server_shutdown");
         Take(bbt_co_await rpc_->Shutdown(Until().deadline), "shop_rpc_server_shutdown");
         Check(turns_->size() == 1, "order_fixture_token_returned");
         turns_->Close();
@@ -121,12 +121,6 @@ public:
                 && r.service.queued == 0,
             "shop_responsibilities_zero");
         std::cout << "SETTLED ecommerce http=0 rpc=0 redis_shutdown=ok mongo_shutdown=ok\n";
-    }
-
-    void Finish()
-    {
-        web_host_.VerifyClosed();
-        rpc_host_.VerifyClosed();
     }
 
 private:
@@ -424,7 +418,7 @@ private:
     std::atomic_uint64_t wire_id_{0}, http_calls_{0}, rpc_calls_{0}, redis_ops_{0}, mongo_ops_{0};
     std::atomic_uint contenders_{0};
     std::shared_ptr<Gate> gate_;
-    EngineHost web_host_, rpc_host_;
+    EngineHost &web_host_, &rpc_host_;
     Turns turns_ = co::Chan<bool, 1>();
     std::shared_ptr<http::Client> browser_;
     std::shared_ptr<http::Server> web_;

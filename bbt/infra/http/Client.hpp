@@ -34,6 +34,7 @@
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/ISource.hpp>
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
 namespace bbt::infra::http {
@@ -290,10 +291,10 @@ struct PoolStats {
 /**
  * @brief 单一有栈协程 HTTP 客户端，持有连接池与默认配置。
  *
- * 生命周期单向：Open → Draining → Closed，不可重开。Client 只关闭自己的池连接，
- * 物理回收由底层 owner 收口。
+ * 创建、使用和最终释放均在受管协程内。生命周期单向：Open → Draining → Closed，不可重开。
+ * Client 只关闭自己的池连接，物理回收由网络宿主收口。
  */
-class Client {
+class Client : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 只装配：校验 options、构造池；不联网。
@@ -398,14 +399,21 @@ public:
     // clang-format on
 
     /**
-     * @brief 任意线程立即封口、取消在途请求；不等待物理回收，不关闭连接来源。
+     * @brief 在受管协程内立即封口并取消在途请求，不等待物理回收或关闭连接来源。
+     *
+     * @param reason 首次封口的原因；省略时用 Closed
+     * @return 成功或 InvalidContext（未封口）
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
-     * 封口后在有限期限内等待在途责任结算；超时不强制关闭。
+     * @brief 在受管协程内封口并限时等待在途责任结算；超时保留未结算责任。
+     *
+     * @param deadline 有限绝对期限
+     * @param reason 首次封口的原因；省略时用 Closed
+     * @return 成功表示逻辑排空；非法域和自等待返回 InvalidContext 且不封口
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 非 Open 即 true：优雅关闭置 Draining 后同样报已封口。

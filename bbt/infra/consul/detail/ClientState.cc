@@ -13,13 +13,13 @@
 
 namespace bbt::infra::consul {
 
-Client::State::State(std::shared_ptr<bbt::infra::http::Client> client, Options opts) :
+bbt_co_domain_only Client::State::State(std::shared_ptr<bbt::infra::http::Client> client, Options opts) :
     http(std::move(client)),
     options(std::move(opts))
 {
 }
 
-std::chrono::milliseconds Client::State::ReadBudgetForQuery(bool blocking) const
+bbt_co_domain_only std::chrono::milliseconds Client::State::ReadBudgetForQuery(bool blocking) const
 {
     if (!blocking || options.query_wait <= std::chrono::milliseconds{0}) {
         return options.request_timeout;
@@ -29,7 +29,7 @@ std::chrono::milliseconds Client::State::ReadBudgetForQuery(bool blocking) const
     return std::min(options.request_timeout, budget);
 }
 
-bool Client::State::BeginHttpCloseLocked()
+bbt_co_domain_only bool Client::State::BeginHttpCloseLocked()
 {
     if (!closed.load() || (!immediate && inflight != 0) || http_close_started) {
         return false;
@@ -65,13 +65,13 @@ bbt_co_async result<http::Response> Client::State::Send(
     return response;
 }
 
-std::shared_ptr<HealthDeliveryPause> Client::State::TakeHealthDeliveryPause()
+bbt_co_domain_only std::shared_ptr<HealthDeliveryPause> Client::State::TakeHealthDeliveryPause()
 {
     std::lock_guard<std::mutex> lock(mutex);
     return std::exchange(health_delivery_pause, {}).lock();
 }
 
-std::shared_ptr<HealthDeliveryPause> ClientTestAccess::PauseHealthDelivery(const Client& client)
+bbt_co_domain_only std::shared_ptr<HealthDeliveryPause> ClientTestAccess::PauseHealthDelivery(const Client& client)
 {
     auto pause = std::make_shared<HealthDeliveryPause>();
     const auto& state = client.m_state;
@@ -80,7 +80,7 @@ std::shared_ptr<HealthDeliveryPause> ClientTestAccess::PauseHealthDelivery(const
     return pause;
 }
 
-void Client::State::CompleteHttpClose() noexcept
+bbt_co_domain_only void Client::State::CompleteHttpClose() noexcept
 {
     (void)http->Close(MakeError(ErrorCode::Closed, "consul: owned http client closed"));
     {
@@ -90,10 +90,9 @@ void Client::State::CompleteHttpClose() noexcept
     NotifyClose();
 }
 
-void Client::State::NotifyClose() noexcept
+bbt_co_domain_only void Client::State::NotifyClose() noexcept
 {
     close_signal->Notify();
-    idle.notify_all();
 }
 
 // clang-format off

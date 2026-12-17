@@ -1,4 +1,5 @@
 #include "TlsTestSupport.hpp"
+#include "TestSupport.hpp"
 
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/Server.hpp>
@@ -142,33 +143,39 @@ int main()
         Certificate identity;
         Host host;
 
-        auto proxy = std::make_shared<ProxySource>(std::make_shared<net::TlsSource>(host.client, identity.Client()));
-        std::shared_ptr<net::IAcceptor> acceptor = std::make_shared<net::TlsAcceptor>(host.server, identity.Server());
-        auto server = http::Server::Create(acceptor, [](auto, http::IncomingRequest request) {
-            return bbt::infra::result<http::Response>::ok({200, {}, request.target});
-        });
-        TLS_CHECK(server && server.value()->Start());
-        CheckHandshakePeer(host.Address(), identity, false);
-        CheckHandshakePeer(host.Address(), identity, true);
-        http::ClientOptions options;
-        options.base_url = "http://127.0.0.1:" + std::to_string(host.Address().Port());
-        auto client = http::Client::Create(proxy, options);
-        TLS_CHECK(client);
-        auto response = Take(StartCo([&] {
+        http_net_test::RunCo([&] {
+            auto proxy =
+                std::make_shared<ProxySource>(std::make_shared<net::TlsSource>(host.client, identity.Client()));
+            std::shared_ptr<net::IAcceptor> acceptor =
+                std::make_shared<net::TlsAcceptor>(host.server, identity.Server());
+            auto server = http::Server::Create(acceptor, [](auto, http::IncomingRequest request) {
+                return bbt::infra::result<http::Response>::ok({200, {}, request.target});
+            });
+            TLS_CHECK(server && server.value()->Start());
+            auto handshakes = std::async(std::launch::async, [address = host.Address(), &identity] {
+                CheckHandshakePeer(address, identity, false);
+                CheckHandshakePeer(address, identity, true);
+            });
+            http_net_test::Get(handshakes);
+            http::ClientOptions options;
+            options.base_url = "http://127.0.0.1:" + std::to_string(host.Address().Port());
+            auto client = http::Client::Create(proxy, options);
+            TLS_CHECK(client);
             bbt::infra::CallOptions call;
             call.deadline = Until().deadline;
-            return bbt_co_await client.value()->Get("/tls", {}, call);
-        }));
-        TLS_CHECK(response && response.value().status_code == 200 && response.value().body == "/tls");
+            auto response = bbt_co_await client.value()->Get("/tls", {}, call);
+            TLS_CHECK(response && response.value().status_code == 200 && response.value().body == "/tls");
 
-        auto business_connection = proxy->last_connection.lock();
-        TLS_CHECK(business_connection);
-        TLS_CHECK(!std::dynamic_pointer_cast<net::TcpConnectionHandle>(business_connection));
-        auto forwarded = std::dynamic_pointer_cast<ForwardedConnection>(business_connection);
-        TLS_CHECK(forwarded && forwarded->read_calls.load() > 0);
-        TLS_CHECK(client.value()->Close());
-        TLS_CHECK(forwarded->close_calls.load() > 0);
-        std::cout << "tls proxy business connection=forwarded read=1 close=1 transport=preserved\n";
-        TLS_CHECK(server.value()->Close());
+            auto business_connection = proxy->last_connection.lock();
+            TLS_CHECK(business_connection);
+            TLS_CHECK(!std::dynamic_pointer_cast<net::TcpConnectionHandle>(business_connection));
+            auto forwarded = std::dynamic_pointer_cast<ForwardedConnection>(business_connection);
+            TLS_CHECK(forwarded && forwarded->read_calls.load() > 0);
+            TLS_CHECK(client.value()->Close());
+            TLS_CHECK(forwarded->close_calls.load() > 0);
+            std::cout << "tls proxy business connection=forwarded read=1 close=1 transport=preserved\n";
+            TLS_CHECK(server.value()->Close());
+            TLS_CHECK(bbt_co_await server.value()->Shutdown(Until().deadline));
+        });
     });
 }

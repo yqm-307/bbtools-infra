@@ -437,6 +437,10 @@ private:
 
 result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<net::ISource> source, ClientOptions options)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<std::shared_ptr<Client>>::err(
+            MakeError(ErrorCode::InvalidContext, "http client: Create requires coroutine context"));
+    }
     if (!source || source->IsStopped()) {
         return result<std::shared_ptr<Client>>::err(InvalidArgument("a non-stopped connection source is required"));
     }
@@ -662,6 +666,9 @@ void Client::_BeginClose(Error reason) noexcept
 
 result<void> Client::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "http client: Close requires coroutine context"));
+    }
     _BeginClose(bbt::infra::detail::SettleCloseError(reason, "http client: closed by owner"));
     return result<void>::ok();
 }
@@ -678,13 +685,20 @@ std::optional<Error> Client::CloseReason() const noexcept
     return state ? state->pool.CloseReason() : std::nullopt;
 }
 
-result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return result<void>::err(InvalidArgument("Shutdown requires a finite deadline"));
+    }
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "http client: Shutdown requires coroutine context"));
+    }
     const auto state = m_state;
     if (!state) {
         return result<void>::err(MakeError(ErrorCode::Closed, "http client: closed"));
     }
-    return state->pool.Shutdown(deadline, reason);
+    return bbt_co_await state->pool.Shutdown(deadline, reason);
 }
 
 PoolStats Client::Stats() const noexcept

@@ -108,6 +108,9 @@ template <class T> struct HasReleasedField<T, std::void_t<decltype(std::declval<
 
 static_assert(SplitClose<bbt::infra::http::Client, true>());
 static_assert(SplitClose<bbt::infra::http::Server, true>());
+static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::http::Client>);
+static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::http::Server>);
+static_assert(!bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::http::ResponseBody>);
 static_assert(SplitClose<bbt::infra::rpc::CoRpcClient, true>());
 static_assert(SplitClose<bbt::infra::rpc::CoRpcServer, true>());
 static_assert(SplitClose<bbt::infra::redis::IRedisCli, false>());
@@ -162,6 +165,7 @@ static_assert(std::is_same_v<decltype(&net::Engine::Shutdown), void (net::Engine
 static_assert(!HasListenerStop<net::Engine>::value);
 #ifdef BBT_CLOSE_MCP
 static_assert(SplitClose<bbt::infra::mcp::McpHttpTransport, true>());
+static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::mcp::McpHttpTransport>);
 static_assert(SplitClose<bbt::infra::mcp::McpStdioTransport, true>());
 static_assert(!HasShutdown<bbt::infra::mcp::McpServer>::value);
 static_assert(std::is_same_v<decltype(std::declval<bbt::infra::mcp::McpServer&>().Close()), void>);
@@ -169,6 +173,8 @@ static_assert(noexcept(std::declval<bbt::infra::mcp::McpServer&>().Close()));
 #endif
 #ifdef BBT_CLOSE_CONSUL
 static_assert(SplitClose<bbt::infra::consul::Client, true>());
+static_assert(bbt::coroutine::IsCoRuntimeOnly_v<bbt::infra::consul::Client>);
+static_assert(bbt::coroutine::HasCoDomainRestriction_v<std::shared_ptr<bbt::infra::consul::Client>>);
 #endif
 #endif
 // clang-format off
