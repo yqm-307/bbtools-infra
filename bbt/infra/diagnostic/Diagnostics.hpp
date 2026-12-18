@@ -122,6 +122,7 @@ struct QueryOptions {
     /* 0 表示不过滤对应的标识。 */
     std::uint64_t coroutine_id_filter{0};
     std::uint64_t resource_id_filter{0};
+    std::uint64_t local_attempt_id_filter{0};
 };
 
 /**

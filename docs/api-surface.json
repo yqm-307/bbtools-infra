@@ -769,6 +769,15 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::diagnostics::QueryOptions::local_attempt_id_filter": {
+          "id": "bbt::infra::diagnostics::QueryOptions::local_attempt_id_filter",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t local_attempt_id_filter"
+          ],
+          "deprecated": false
+        },
         "member:variable:bbt::infra::diagnostics::QueryOptions::max_items": {
           "id": "bbt::infra::diagnostics::QueryOptions::max_items",
           "kind": "variable",

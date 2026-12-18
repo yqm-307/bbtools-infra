@@ -47,6 +47,7 @@ BOOST_AUTO_TEST_CASE(diagnostics_not_compiled)
 #include <bbt/infra/http/Server.hpp>
 #endif
 #ifdef BBT_DIAG_TEST_RPC_NET
+#include <optional>
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 #include <bbt/infra/rpc/CoRpcServer.hpp>
@@ -216,6 +217,51 @@ struct LoopbackHost {
         (void)engine->Close();
         runner.join();
     }
+};
+#endif
+
+#ifdef BBT_DIAG_TEST_RPC_NET
+namespace rpc = bbt::infra::rpc;
+constexpr auto kInboundAttempt = RelationKind::RpcInboundAttempt;
+
+diag::RelationSnapshot QueryInboundAttempt(std::uint64_t id)
+{
+    return diag::QueryRelations({100, 100ms, kInboundAttempt, 0, 0, id});
+}
+
+void CheckInboundSnapshot(const diag::RelationSnapshot& snapshot)
+{
+    BOOST_REQUIRE(snapshot.status == SwitchStatus::Ok);
+    BOOST_REQUIRE_NE(snapshot.generation, 0U);
+    BOOST_REQUIRE(!snapshot.partial);
+    BOOST_REQUIRE(!snapshot.timed_out);
+}
+
+void CheckInboundCompleted(std::uint64_t id)
+{
+    const auto snapshot = QueryInboundAttempt(id);
+    CheckInboundSnapshot(snapshot);
+    BOOST_CHECK(snapshot.active_relations.empty());
+    BOOST_REQUIRE_EQUAL(snapshot.recent_events.size(), 1U);
+    const auto& completed = snapshot.recent_events.front();
+    BOOST_CHECK(completed.kind == kInboundAttempt);
+    BOOST_CHECK_EQUAL(completed.local_attempt_id, id);
+    BOOST_CHECK(completed.phase == RelationPhase::Completed);
+}
+
+struct InboundCallProbe {
+    rpc::AdmissionItem item;
+    diag::RelationSnapshot handling;
+    co::sync::CoSignal admitted;
+    std::optional<bbt::infra::result<rpc::Response>> response;
+    co::sync::CoSignal returned;
+};
+
+struct InboundAdmissionProbe {
+    std::array<InboundCallProbe, 3> calls;
+
+    /* 只有 FIFO 接纳回调读写此计数。 */
+    unsigned next{0};
 };
 #endif
 // clang-format off
@@ -413,6 +459,145 @@ BOOST_AUTO_TEST_CASE(diagnostics_rpc_attempt_ids_are_per_call)
         BOOST_CHECK_NE(b, 0U);
         BOOST_CHECK_NE(a, b);
     }
+}
+
+BOOST_AUTO_TEST_CASE(diagnostics_rpc_framework_inbound_attempt_lifecycle)
+{
+    using bbt::infra::result;
+    DisableOnExit cleanup;
+    LoopbackHost host;
+    auto probe = std::make_shared<InboundAdmissionProbe>();
+    std::array<std::future<void>, 3> callers;
+    BOOST_REQUIRE(diag::Enable() == SwitchStatus::Ok);
+    auto done = SubmitCo([&host, &callers, probe] {
+        BOOST_REQUIRE(bbt_co_await host.engine->CoWaitRunning({Clock::now() + kDeadline}));
+        auto source = std::make_shared<net::TcpClient>(host.engine);
+        rpc::ClientOptions client_options;
+        client_options.SetLocalIdentity("diag-caller").SetTrustedNetworkPlaintext(true);
+        auto client = rpc::CoRpcClient::Create(source, client_options);
+        client_options.SetLocalIdentity("diag-server");
+        auto owner = rpc::CoRpcClient::Create(source, client_options);
+        BOOST_REQUIRE(client && owner);
+        rpc::ServerOptions server_options;
+        server_options.SetListenAddress(host.listen);
+        auto server = rpc::CoRpcServer::Create(
+            host.acceptor, owner.value(), [probe](rpc::AdmissionItem&& item) {
+                if (probe->next >= probe->calls.size()) {
+                    return result<void>::err(
+                        bbt::infra::MakeError(bbt::infra::ErrorCode::InternalError, "Unexpected RPC admission"));
+                }
+                auto& slot = probe->calls[probe->next++];
+                slot.handling = QueryInboundAttempt(item.local_attempt_id);
+                slot.item = std::move(item);
+                slot.admitted.Notify();
+                return result<void>::ok();
+            }, server_options);
+        BOOST_REQUIRE(server && server.value()->Start());
+        const auto local = server.value()->LocalAddress();
+        BOOST_REQUIRE(local);
+        const auto target = "tcp://127.0.0.1:" + std::to_string(local.value().Port());
+
+        rpc::Request request("diagnostics", "echo");
+        request.SetRequestId("dup-req-42")
+            .SetReply(rpc::ReplyMode::Required)
+            .SetRequestSchema("request")
+            .SetResponseSchema("response")
+            .SetPayload({'o', 'k'});
+        auto start_call = [&](unsigned index, rpc::Request call) {
+            callers[index] = SubmitCo([client = client.value(), target, call = std::move(call), probe, index] {
+                auto& slot = probe->calls[index];
+                slot.response.emplace(bbt_co_await client->Call(target, call, {Clock::now() + kDeadline}));
+                slot.returned.Notify();
+            });
+        };
+        auto take_admission = [probe](unsigned index) {
+            auto& slot = probe->calls[index];
+            BOOST_REQUIRE(bbt_co_await slot.admitted.Wait({Clock::now() + kDeadline}) == co::WaitStatus::Completed);
+            auto item = std::move(slot.item);
+            BOOST_REQUIRE(item.reply && item.lease);
+            BOOST_REQUIRE_NE(item.local_attempt_id, 0U);
+            CheckInboundSnapshot(slot.handling);
+            const auto& active = OnlyActive(slot.handling, kInboundAttempt);
+            BOOST_CHECK_EQUAL(active.local_attempt_id, item.local_attempt_id);
+            BOOST_CHECK(active.phase == RelationPhase::Handling);
+            BOOST_CHECK_EQUAL(active.coroutine_id, 0U);
+            return item;
+        };
+        auto wait_for_reply = [probe, &request](unsigned index) {
+            auto& slot = probe->calls[index];
+            BOOST_REQUIRE(bbt_co_await slot.returned.Wait({Clock::now() + kDeadline}) == co::WaitStatus::Completed);
+            const auto& reply = *slot.response;
+            BOOST_REQUIRE_MESSAGE(static_cast<bool>(reply), (reply ? std::string{} : reply.error().message));
+            BOOST_CHECK(reply.value().Payload() == request.Payload());
+        };
+
+        auto abandoned_request = request;
+        abandoned_request.SetRequestId("abandoned");
+        start_call(0, std::move(abandoned_request));
+        const auto abandoned_id = take_admission(0).local_attempt_id;
+
+        start_call(1, request);
+        auto reply_first = take_admission(1);
+        const auto first_id = reply_first.local_attempt_id;
+        BOOST_CHECK_EQUAL(reply_first.request.RequestId(), request.RequestId());
+        BOOST_REQUIRE_NE(first_id, abandoned_id);
+
+        /*
+         * 下一次 FIFO 回调已开始：worker 已放下上一项的副本。此时仍有另一项活跃，
+         * 用已丢弃项的 ID 查询也验证过滤器不会返回该活跃项。
+         */
+        const auto abandoned = QueryInboundAttempt(abandoned_id);
+        CheckInboundSnapshot(abandoned);
+        BOOST_CHECK(abandoned.active_relations.empty());
+
+        auto response = rpc::Response::FromRequest(reply_first.request);
+        response.SetPayload(reply_first.request.Payload());
+        BOOST_REQUIRE(bbt_co_await reply_first.reply->Complete(std::move(response)));
+        wait_for_reply(1);
+        const auto held = QueryInboundAttempt(first_id);
+        CheckInboundSnapshot(held);
+        const auto& lease_held = OnlyActive(held, kInboundAttempt);
+        BOOST_CHECK_EQUAL(lease_held.local_attempt_id, first_id);
+        BOOST_CHECK(lease_held.phase == RelationPhase::LeaseHeld);
+        BOOST_CHECK_EQUAL(lease_held.coroutine_id, 0U);
+        BOOST_REQUIRE(reply_first.lease->Release());
+        CheckInboundCompleted(first_id);
+
+        start_call(2, request);
+        auto lease_first = take_admission(2);
+        const auto second_id = lease_first.local_attempt_id;
+        BOOST_CHECK_EQUAL(lease_first.request.RequestId(), request.RequestId());
+        BOOST_REQUIRE_NE(second_id, first_id);
+        BOOST_REQUIRE(lease_first.lease->Release());
+        const auto unsettled = QueryInboundAttempt(second_id);
+        CheckInboundSnapshot(unsettled);
+        const auto& replying = OnlyActive(unsettled, kInboundAttempt);
+        BOOST_CHECK_EQUAL(replying.local_attempt_id, second_id);
+        BOOST_CHECK(replying.phase == RelationPhase::Replying);
+        BOOST_CHECK(replying.caller_exited);
+        response = rpc::Response::FromRequest(lease_first.request);
+        response.SetPayload(lease_first.request.Payload());
+        BOOST_REQUIRE(bbt_co_await lease_first.reply->Complete(std::move(response)));
+        wait_for_reply(2);
+        CheckInboundCompleted(second_id);
+        const auto completed_late = QueryInboundAttempt(second_id);
+        BOOST_REQUIRE_EQUAL(completed_late.recent_events.size(), 1U);
+        BOOST_CHECK(completed_late.recent_events.front().caller_exited);
+
+        BOOST_CHECK(server.value()->Close());
+        auto& dropped = probe->calls[0];
+        BOOST_REQUIRE(bbt_co_await dropped.returned.Wait({Clock::now() + kDeadline}) == co::WaitStatus::Completed);
+        BOOST_CHECK(!*dropped.response);
+        BOOST_CHECK(client.value()->Close());
+        BOOST_CHECK(owner.value()->Close());
+    });
+    if (done.wait_for(2 * kDeadline) != std::future_status::ready)
+        std::terminate();
+    for (auto& caller : callers) {
+        if (caller.valid())
+            Take(caller);
+    }
+    Take(done);
 }
 #endif
 

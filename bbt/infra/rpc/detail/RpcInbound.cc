@@ -23,7 +23,7 @@ namespace {
  * 本函数直接构造错误终态帧入队，不等待写终态：写责任仍由 WriterLoop/Kill
  * 在真实终态唯一结算，reader 立即返回继续 Read。调用方已认领 terminal。
  */
-void PostReplyErrorNoWait(const detail::ReplyCompletionImpl& impl, Error error)
+void PostReplyErrorNoWait(detail::ReplyCompletionImpl& impl, Error error)
 {
     detail::ReplyDiagSettlement reply_diag{impl};
     const auto session = impl.session.lock();
@@ -569,7 +569,7 @@ result<void> detail::DispatchAdmission(const std::shared_ptr<ServerState>& serve
         RouteResponsibility responsibility(server);
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
         if (item.diag) {
-            item.diag->MarkHandling(bbt::coroutine::GetLocalCoroutineId());
+            item.diag->MarkHandoff();
         }
 #endif
         return fallback(std::move(item));

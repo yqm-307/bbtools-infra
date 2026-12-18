@@ -262,6 +262,9 @@ template <typename Change> void ChangeRelation(const RelationToken& token, bool 
 
 bool Matches(const RelationRecord& record, const QueryOptions& opts) noexcept
 {
+    if (opts.local_attempt_id_filter != 0 && record.local_attempt_id != opts.local_attempt_id_filter) {
+        return false;
+    }
     return (!opts.kind_filter || record.kind == *opts.kind_filter)
            && (opts.coroutine_id_filter == 0 || record.coroutine_id == opts.coroutine_id_filter)
            && (opts.resource_id_filter == 0 || record.resource_id == opts.resource_id_filter);
@@ -545,7 +548,7 @@ void RecordRelationUpdate(
         record.phase = phase;
         record.coroutine_id = coroutine_id;
         record.worker_or_slot_id = worker_or_slot_id;
-        record.caller_exited = caller_exited;
+        record.caller_exited |= caller_exited;
     });
 }
 

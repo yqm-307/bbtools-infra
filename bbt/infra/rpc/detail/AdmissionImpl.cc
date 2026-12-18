@@ -96,8 +96,8 @@ private:
 // clang-format on
 
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
-detail::ReplyDiagSettlement::ReplyDiagSettlement(const ReplyCompletionImpl& reply) noexcept :
-    m_diag(reply.diag)
+detail::ReplyDiagSettlement::ReplyDiagSettlement(ReplyCompletionImpl& reply) noexcept :
+    m_diag(std::move(reply.diag))
 {
     if (m_diag) {
         m_diag->MarkReplying(bbt::coroutine::GetLocalCoroutineId());
@@ -107,7 +107,7 @@ detail::ReplyDiagSettlement::ReplyDiagSettlement(const ReplyCompletionImpl& repl
 void detail::ReplyDiagSettlement::Finish() noexcept
 {
     if (const auto diag = std::move(m_diag)) {
-        diag->FinishResponsibility();
+        diag->FinishReply();
     }
 }
 #endif
@@ -628,7 +628,7 @@ bool AdmissionLease::Release() noexcept
         ++server->finished[LaneIndex(impl->lane)];
     }
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
-    impl->diag.FinishResponsibility();
+    impl->diag.FinishLease();
 #endif
     return true;
 }

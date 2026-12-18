@@ -91,6 +91,10 @@ auto completed = bbt_co_await item.reply->Complete(std::move(response));
 
 两类对象的静态 `LifecycleStats()` 可在任意线程读取，不依赖 `CoObjectManager`。创建、实际销毁和峰值按对象数在进程内单调累计，`alive` 是当前存活对象数，不因逻辑关闭而减少。
 
+编入 `BBT_INFRA_ENABLE_DIAGNOSTICS` 后，`AdmissionItem::local_attempt_id` 是进程内单调分配的非持有型尝试标识，不会保活资源，也不同于线协议 `request_id`；线协议不变。开启采集窗口后，可用 `QueryOptions::local_attempt_id_filter` 按该 ID 查询活跃关系和近期终态（`0` 表示不过滤）。
+
+`RpcInboundAttempt` 从 `Queued` 进入 `Handling`；移交 framework 时 `coroutine_id == 0`，`RegisterRpc` 路由则记录实际 handler 协程。`Replying` 表示正在结算回复或租约已释放但回复尚未结清，`LeaseHeld` 表示回复已结清、仍持有租约，`Completed` 表示所有适用的责任均已结清。
+
 ## 构建与配置
 
 ```bash

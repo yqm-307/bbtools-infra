@@ -129,7 +129,7 @@ class ReplyDiagSettlement {
 public:
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     ReplyDiagSettlement() = default;
-    explicit ReplyDiagSettlement(const ReplyCompletionImpl& reply) noexcept;
+    explicit ReplyDiagSettlement(ReplyCompletionImpl& reply) noexcept;
     ReplyDiagSettlement(ReplyDiagSettlement&&) noexcept = default;
 
     ~ReplyDiagSettlement() { Finish(); }
@@ -139,7 +139,7 @@ public:
 private:
     std::shared_ptr<InboundDiagState> m_diag;
 #else
-    explicit ReplyDiagSettlement(const ReplyCompletionImpl&) noexcept {}
+    explicit ReplyDiagSettlement(ReplyCompletionImpl&) noexcept {}
 #endif
 };
 
@@ -564,7 +564,8 @@ struct InboundDiagState {
             return;
         }
         relation = token;
-        remaining_responsibilities.store(expects_reply ? 2 : 1, std::memory_order_relaxed);
+        pending_responsibilities.store(
+            expects_reply ? (kLeasePending | kReplyPending) : kLeasePending, std::memory_order_relaxed);
     }
 
     /**
@@ -580,6 +581,11 @@ struct InboundDiagState {
     }
 
     /**
+     * @brief 移交给 framework，不将接纳 worker 记作业务 handler。
+     */
+    void MarkHandoff() noexcept { MarkHandling(0); }
+
+    /**
      * @brief 回复进入终态结算阶段。
      */
     void MarkReplying(std::uint64_t coroutine_id) noexcept
@@ -591,20 +597,53 @@ struct InboundDiagState {
     }
 
     /**
-     * @brief 租约释放与回复结算各调用一次；最后一份责任结束关系。
+     * @brief 幂等结清回复责任；若租约仍持有，关系保持活跃。
      */
-    void FinishResponsibility() noexcept
+    void FinishReply() noexcept
     {
-        if (relation.valid() && remaining_responsibilities.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (!relation.valid()) {
+            return;
+        }
+        const auto pending = pending_responsibilities.fetch_and(~kReplyPending, std::memory_order_acq_rel);
+        if ((pending & kReplyPending) == 0) {
+            return;
+        }
+        if (pending & kLeasePending) {
+            diagnostic_detail::RecordRelationUpdate(
+                relation, diagnostic_detail::RelationPhase::LeaseHeld, 0, 0, 0, false);
+        } else {
             diagnostic_detail::RecordRelationEnd(relation, diagnostic_detail::RelationPhase::Completed);
         }
     }
 
+    /**
+     * @brief 幂等结清租约责任；未结的回复可在调用方退出后继续。
+     */
+    void FinishLease() noexcept
+    {
+        if (!relation.valid()) {
+            return;
+        }
+        const auto pending = pending_responsibilities.fetch_and(~kLeasePending, std::memory_order_acq_rel);
+        if ((pending & kLeasePending) == 0) {
+            return;
+        }
+        if (pending & kReplyPending) {
+            diagnostic_detail::RecordRelationUpdate(
+                relation, diagnostic_detail::RelationPhase::Replying, 0, 0, 0, true);
+        } else {
+            diagnostic_detail::RecordRelationEnd(relation, diagnostic_detail::RelationPhase::Completed);
+        }
+    }
+
+private:
+    static constexpr unsigned kLeasePending = 1u;
+    static constexpr unsigned kReplyPending = 2u;
+
     /* 发布接纳项后，关系凭据不再修改。 */
     diagnostic_detail::RelationToken relation;
 
-    /* 仅单向 Send 为一份；Call 及需远端确认的 Send 各有两份。 */
-    std::atomic<int> remaining_responsibilities{0};
+    std::atomic<unsigned> pending_responsibilities{0};
 };
 #endif
 
@@ -612,6 +651,15 @@ struct InboundDiagState {
  * Admission 的私有实现与单 FIFO worker。
  */
 struct ReplyCompletionImpl {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ~ReplyCompletionImpl()
+    {
+        if (diag) {
+            diag->FinishReply();
+        }
+    }
+#endif
+
     std::weak_ptr<SessionCore> session;
     std::weak_ptr<ServerState> server;
 
@@ -636,12 +684,16 @@ struct ReplyCompletionImpl {
     std::atomic<bool> terminal{false};
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
 
-    /* 别名指针与接纳租约实现共用控制块；无采集时为空。 */
+    /* 与接纳租约实现共用控制块；认领回复终态后转交 ReplyDiagSettlement。 */
     std::shared_ptr<InboundDiagState> diag;
 #endif
 };
 
 struct AdmissionLeaseImpl {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ~AdmissionLeaseImpl() { diag.FinishLease(); }
+#endif
+
     std::weak_ptr<ServerState> server;
     TrafficClass lane{TrafficClass::Service};
     std::atomic<bool> released{false};
