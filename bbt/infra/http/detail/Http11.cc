@@ -6,8 +6,8 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 
-#include <bbt/infra/NetError.hpp>
-#include <bbt/infra/detail/CloseWait.hpp>
+#include <bbt/infra/net/NetError.hpp>
+#include <bbt/infra/common/detail/CloseWait.hpp>
 
 namespace bbt::infra::http {
 namespace detail {

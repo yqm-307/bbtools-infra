@@ -19,7 +19,7 @@
 #include <memory>
 #include <string>
 
-#include <bbt/infra/config/Source.hpp>
+#include <bbt/infra/config/interface/ISource.hpp>
 
 namespace bbt::infra::config {
 

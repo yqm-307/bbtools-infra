@@ -1,5 +1,5 @@
 #include <bbt/infra/mongo/Bson.hpp>
-#include <bbt/infra/mongo/detail/MongoDetail.hpp>
+#include <bbt/infra/mongo/detail/Detail.hpp>
 
 #include <cctype>
 #include <iterator>

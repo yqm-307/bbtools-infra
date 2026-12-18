@@ -1,32 +1,19 @@
 # Consul agent HTTP adapter（BBT_INFRA_CONSUL=ON 时经 cmake/Consul.cmake 接入）。
-# 布局对齐 bbt/infra/http、bbt/infra/redis：公开头与实现同目录，include 路径是
-# <bbt/infra/consul/...>，以 PROJECT_SOURCE_DIR 为 include root；namespace
-# bbt::infra::consul。关闭状态机与测试接缝归 detail/，不进公共接口面。
-#
-# HTTP 提供出网，Boost.JSON 是私有实现；不依赖其他协议模块。
 add_library(bbt_infra_consul STATIC Client.cc detail/ClientState.cc)
 add_library(bbt::infra_consul ALIAS bbt_infra_consul)
 target_include_directories(bbt_infra_consul
-    PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>"
-           "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>")
+    PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>")
 target_compile_features(bbt_infra_consul PUBLIC cxx_std_17)
 target_link_libraries(bbt_infra_consul
     PUBLIC bbt::infra_http_net bbt::infra_common
     PRIVATE bbt_infra_boost_json Boost::headers Threads::Threads)
 target_compile_options(bbt_infra_consul PRIVATE -Wall -Wextra -Wpedantic)
 
-# 公开头自给编译自检：公开头各自单独成 TU。
-set(_consul_headers Client.hpp)
-set(_consul_selfcheck_srcs "")
-foreach(_hdr IN LISTS _consul_headers)
-    set(_tu "${CMAKE_CURRENT_BINARY_DIR}/header_selfcheck/${_hdr}.cc")
-    file(WRITE "${_tu}" "#include <bbt/infra/consul/${_hdr}>\n")
-    list(APPEND _consul_selfcheck_srcs "${_tu}")
-endforeach()
-add_library(bbt_infra_consul_header_selfcheck STATIC ${_consul_selfcheck_srcs})
-target_link_libraries(bbt_infra_consul_header_selfcheck PRIVATE bbt::infra_consul)
-target_compile_options(bbt_infra_consul_header_selfcheck PRIVATE -Wall -Wextra -Wpedantic)
-set_target_properties(bbt_infra_consul_header_selfcheck PROPERTIES LINKER_LANGUAGE CXX)
+bbt_add_header_selfcheck(
+    TARGET bbt_infra_consul_header_selfcheck
+    LINK_TARGET bbt::infra_consul
+    PREFIX "bbt/infra/consul"
+    HEADERS consul.hpp Client.hpp)
 
 # 依赖方向门禁：本 target 的接口闭包不得引入旧栈或 RPC/Redis/Mongo。
 get_target_property(_consul_links bbt_infra_consul INTERFACE_LINK_LIBRARIES)

@@ -8,7 +8,7 @@
 #include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/mongo/ChangeStream.hpp>
 #include <bbt/infra/mongo/Collection.hpp>
 

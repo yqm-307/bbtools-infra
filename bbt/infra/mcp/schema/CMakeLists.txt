@@ -55,7 +55,7 @@ add_library(bbt_infra_mcp_schema STATIC
     SchemaValidator.cc)
 add_library(bbt::infra_mcp_schema ALIAS bbt_infra_mcp_schema)
 target_include_directories(bbt_infra_mcp_schema PRIVATE
-    "${PROJECT_SOURCE_DIR}/bbt/infra"    # mcp/schema/SchemaValidator.hpp、mcp/detail/Server.hpp
+    "${PROJECT_SOURCE_DIR}"
     "${BBT_JSONCONS_PREFIX}/include"
     "${BBT_ICU_PREFIX}/usr/include")
 target_link_libraries(bbt_infra_mcp_schema

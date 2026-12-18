@@ -9,7 +9,7 @@
 #include <vector>
 
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 
 namespace bbt::infra::rpc {
 

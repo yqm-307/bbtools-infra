@@ -100,7 +100,7 @@ export BOOST_ROOT="$BOOST_PREFIX"
 # TIMEOUT 60/120 测试属性优先级更高。保持 180：contract.basics 无实测耗时证据
 # 就收紧会造成门禁 flake。
 bash "$SCRIPT_DIR/run_test_profile.sh" --build-dir "$BUILD_DIR" --profile full --timeout 180
-bash "$REPO_DIR/tests/redis-live/run.sh" "$BUILD_DIR"
+bash "$REPO_DIR/tests/redis/live/run.sh" "$BUILD_DIR"
 
 # ---- 新 RPC/HTTP Release 编译与完整契约门禁 ----
 RPC_BUILD_DIR="${BUILD_DIR}-rpc-release"
@@ -165,7 +165,7 @@ import pathlib, subprocess, sys
 build = sys.argv[1]
 for relative in ('bbt_infra_http_net/libbbt_infra_http_net.a',
                  'bbt_infra_redis_net/libbbt_infra_redis_net.a',
-                 'bbt/infra/libbbt_infra_mongo.a'):
+                 'bbt/infra/mongo/libbbt_infra_mongo.a'):
     archive = pathlib.Path(build) / relative
     if not archive.exists():
         raise SystemExit(f'FAIL: 缺 Release 归档 {archive}')
@@ -186,8 +186,8 @@ if [ -z "$(find . -name 'libbbt_core.so*' -print -quit)" ]; then
     echo "WARN: 未见 libbbt_core.so（coroutine 自闭环预期内）"
 fi
 echo "=== test 二进制 ldd（关键依赖）==="
-for bin in tests/Test_contract_basics bbt_infra_http_net/http_net_tests/Test_http_net_contract bbt_infra_http_net/http_net_tests/Test_http_net_server \
-           bbt_infra_redis_net/redis_net_tests/Test_redis_net_contract tests/Test_mongo_unit; do
+for bin in tests/common/Test_contract_basics bbt_infra_http_net/http_net_tests/Test_http_net_contract bbt_infra_http_net/http_net_tests/Test_http_net_server \
+           bbt_infra_redis_net/redis_net_tests/Test_redis_net_contract tests/mongo/Test_mongo_unit; do
     [ -x "$bin" ] || continue
     echo "--- $bin ---"
     ldd "$bin" | grep -E 'bbt|boost|libevent|hiredis|mongo|bson' || echo "(静态/无外部依赖)"

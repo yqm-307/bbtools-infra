@@ -27,7 +27,7 @@
  * 无第三方测试框架；经 ${PROJECT_SOURCE_DIR}/bbt 消费内部面
  * （detail/Server.hpp 的 CreateSession/ProtocolLimits）。
  */
-#include "../http_net/TestSupport.hpp"
+#include "../http/TestSupport.hpp"
 #undef CHECK
 
 #include <arpa/inet.h>
@@ -55,12 +55,12 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/mcp/JsonValue.hpp>
-#include <bbt/infra/mcp/McpHttpTransport.hpp>
-#include <bbt/infra/mcp/McpServer.hpp>
-#include <bbt/infra/mcp/McpTypes.hpp>
+#include <bbt/infra/mcp/HttpTransport.hpp>
+#include <bbt/infra/mcp/Server.hpp>
+#include <bbt/infra/mcp/Types.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
 
@@ -69,7 +69,7 @@
 #include <bbt/coroutine/detail/LocalThread.hpp>
 #include <bbt/coroutine/detail/Processer.hpp>
 #include <bbt/coroutine/detail/Scheduler.hpp>
-#include "mcp/detail/Server.hpp"
+#include <bbt/infra/mcp/detail/Server.hpp>
 
 namespace bbt::infra::mcp {
 std::shared_ptr<http::ResponseBody> MakeMcpEventBody(

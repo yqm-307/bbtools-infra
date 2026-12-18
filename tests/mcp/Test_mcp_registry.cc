@@ -26,12 +26,12 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/mcp/JsonValue.hpp>
-#include <bbt/infra/mcp/McpServer.hpp>
-#include <bbt/infra/mcp/McpTypes.hpp>
+#include <bbt/infra/mcp/Server.hpp>
+#include <bbt/infra/mcp/Types.hpp>
 
-#include "mcp/detail/Server.hpp"
+#include <bbt/infra/mcp/detail/Server.hpp>
 
 namespace {
 

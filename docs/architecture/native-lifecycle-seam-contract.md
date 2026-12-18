@@ -65,7 +65,7 @@ public:
 
 ## 6. 下游落点与归属（目标，不表示已实现）
 
-- **infra-engine**：删除 `EngineLifecycle.hpp/.cc` 与 CMake/导出；Engine 增加 `CoWaitRunning` 与 Running/Stopped 通知，收敛控制门；迁移 `examples/http_net/main.cc` 等直接 infra 消费；保留并改写 `tests/net/Test_net_lifecycle_seam.cc` 的等价覆盖。命令见派发说明的 VERIFY（target `Test_net_lifecycle_seam Test_net_reactor_driver Test_net_reclaim_receipt Test_rpc_co_lifecycle`，regex `^net\.lifecycle_|^rpc\.net\.co_lifecycle$`）。
+- **infra-engine**：删除 `EngineLifecycle.hpp/.cc` 与 CMake/导出；Engine 增加 `CoWaitRunning` 与 Running/Stopped 通知，收敛控制门；迁移 `examples/http/main.cc` 等直接 infra 消费；保留并改写 `tests/net/Test_net_lifecycle_seam.cc` 的等价覆盖。命令见派发说明的 VERIFY（target `Test_net_lifecycle_seam Test_net_reactor_driver Test_net_reclaim_receipt Test_rpc_co_lifecycle`，regex `^net\.lifecycle_|^rpc\.net\.co_lifecycle$`）。
 - **runtime-hook**：`RuntimeMain` 增加提交后 host hook、`OnMainTaskDone` 恰好一次、两向退出与完成优先级；新增/调整 `Test_runtime_main` 与宏覆盖。
 - **framework-components**：宿主闸门、`bbtco_main` 的 host hook 函数体、应用根创建并发布 Engine、组件借用规则；修复 F2/F3/F6 的关闭路径。
 - **consumers-docs**：`examples/ecommerce_cluster/discovery.*`、`docs/guides/http-net.md`、`docs/guides/http-host.md` 中旧 handle 叙述与示例迁移。

@@ -350,7 +350,7 @@ endforeach()
 
 # 仓外式最小消费：只依赖新 target，不包含旧 infra 头。
 add_executable(net_foundation_consumer
-    ${PROJECT_SOURCE_DIR}/examples/net_foundation_consumer/main.cc)
+    ${PROJECT_SOURCE_DIR}/examples/consumers/net_foundation/main.cc)
 target_link_libraries(net_foundation_consumer PRIVATE bbt::infra_net)
 target_compile_options(net_foundation_consumer PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME net.consumer COMMAND net_foundation_consumer)

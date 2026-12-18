@@ -1,0 +1,42 @@
+# 公共底座、契约与关闭公开面测试。
+add_executable(Test_contract_basics Test_contract_basics.cc)
+target_link_libraries(Test_contract_basics PRIVATE bbt::infra_common)
+target_compile_options(Test_contract_basics PRIVATE -Wall -Wextra)
+add_test(NAME contract.basics COMMAND Test_contract_basics)
+set_tests_properties(contract.basics PROPERTIES TIMEOUT 60 LABELS "smoke;unit")
+
+add_executable(Test_version Test_version.cc)
+target_link_libraries(Test_version PRIVATE bbt::infra_common)
+target_compile_options(Test_version PRIVATE -Wall -Wextra)
+add_test(NAME contract.version COMMAND Test_version)
+set_tests_properties(contract.version PROPERTIES TIMEOUT 60 LABELS "smoke;unit")
+
+# 通用位置参数 payload codec（只链接 bbt::infra_common；HTTP-only 闭包不注册 RPC 测试）。
+if(NOT BBT_INFRA_HTTP_NET OR BBT_INFRA_RPC_NET)
+    add_executable(Test_positional_codec Test_positional_codec.cc)
+    target_link_libraries(Test_positional_codec PRIVATE bbt::infra_common)
+    target_compile_options(Test_positional_codec PRIVATE -Wall -Wextra)
+    add_test(NAME rpc.payload COMMAND Test_positional_codec)
+    set_tests_properties(rpc.payload PROPERTIES TIMEOUT 60 LABELS "smoke;unit")
+endif()
+
+# 关闭公开面契约（Config-only Fast 也编译 Watcher 关闭契约）。
+if(TARGET bbt_infra_config)
+    add_executable(Test_close_public_surface Test_close_public_surface.cc)
+    target_link_libraries(Test_close_public_surface PRIVATE bbt::infra_config)
+    if(TARGET bbt_infra_http_net AND TARGET bbt_infra_rpc_net AND TARGET bbt_infra_redis_net AND TARGET bbt_infra_mongo)
+        target_link_libraries(Test_close_public_surface PRIVATE
+            bbt::infra_http_net bbt::infra_rpc_net bbt::infra_redis_net bbt::infra_mongo)
+        target_compile_definitions(Test_close_public_surface PRIVATE BBT_CLOSE_FULL_SURFACE)
+        if(TARGET bbt_infra_mcp_http)
+            target_link_libraries(Test_close_public_surface PRIVATE bbt::infra_mcp_http bbt::infra_mcp_stdio)
+            target_compile_definitions(Test_close_public_surface PRIVATE BBT_CLOSE_MCP)
+        endif()
+        if(TARGET bbt_infra_consul)
+            target_link_libraries(Test_close_public_surface PRIVATE bbt::infra_consul)
+            target_compile_definitions(Test_close_public_surface PRIVATE BBT_CLOSE_CONSUL)
+        endif()
+    endif()
+    add_test(NAME close.public_surface COMMAND Test_close_public_surface)
+    set_tests_properties(close.public_surface PROPERTIES LABELS "unit" TIMEOUT 30)
+endif()

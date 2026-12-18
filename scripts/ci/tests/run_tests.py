@@ -36,8 +36,8 @@ DEPS_BUNDLE = os.path.join(CI_DIR, "deps_bundle.sh")
 CHANGED = os.path.join(CI_DIR, "changed_files.py")
 RESULT = os.path.join(CI_DIR, "result.py")
 RES_DEPS = os.path.join(WORKTREE, "scripts", "prepare_resource_deps.sh")
-REDIS_LIVE = os.path.join(WORKTREE, "tests", "redis-live", "run.sh")
-MONGO_LIVE = os.path.join(WORKTREE, "tests", "mongo-live", "run.sh")
+REDIS_LIVE = os.path.join(WORKTREE, "tests", "redis", "live", "run.sh")
+MONGO_LIVE = os.path.join(WORKTREE, "tests", "mongo", "live", "run.sh")
 
 GATE_SCRIPTS = [
     "verify_coroutine_pin.sh", "prepare_deps.sh", "resolve_ccache.sh",
@@ -639,7 +639,7 @@ class SmokeSelectionTests(unittest.TestCase):
 
     def _labels(self):
         labels = {}
-        for module in ("", "net", "http_net", "redis_net"):
+        for module in ("common", "config", "mongo", "net", "http", "redis"):
             text = raw(os.path.join(WORKTREE, "tests", module, "CMakeLists.txt"))
             # Expand the actual flat foreach case lists before parsing properties.
             def expand(match):
@@ -1119,7 +1119,7 @@ class WorkflowOrchestrationTests(unittest.TestCase):
             "live job 须在 live_redis_gate.sh 之前安装 redis-server/redis-tools",
         )
 
-        # tests/redis-live/run.sh 前置检查与短 TMPDIR（防止 AF_UNIX socket 路径超 107 字节）
+        # tests/redis/live/run.sh 前置检查与短 TMPDIR（防止 AF_UNIX socket 路径超 107 字节）
         redis_live_sh = raw(REDIS_LIVE)
         self.assertIn("command -v redis-server", redis_live_sh)
         self.assertIn("command -v redis-cli", redis_live_sh)
@@ -1325,8 +1325,8 @@ class GateTargetCoverageTests(unittest.TestCase):
         for exe, (rel, excluded) in all_exes.items():
             if rel in (
                 "tests/net/CMakeLists.txt",
-                "examples/co_net_service/CMakeLists.txt",
-                "examples/ico_connection/CMakeLists.txt",
+                "examples/net/co_service/CMakeLists.txt",
+                "examples/net/ico_connection/CMakeLists.txt",
             ):
                 self.assertFalse(excluded, f"{rel} 中的 {exe} 不得标记 EXCLUDE_FROM_ALL")
         return test_to_exes
@@ -1473,11 +1473,11 @@ class GateTargetCoverageTests(unittest.TestCase):
             )
 
         # 2) 多目标测试反例：直接执行 Test_a 且参数带 $<TARGET_FILE:Test_helper> 时，缺后者必报错
-        multi_probe = raw(os.path.join(WORKTREE, "tests", "redis_net", "CMakeLists.txt")) + (
+        multi_probe = raw(os.path.join(WORKTREE, "tests", "redis", "CMakeLists.txt")) + (
             "\nadd_executable(Test_helper Test_helper.cc)\n"
             "add_test(NAME redis.net.multi_probe COMMAND Test_redis_resp2 $<TARGET_FILE:Test_helper>)\n"
         )
-        _, multi_map = self._collect_cmake_inventory({"tests/redis_net/CMakeLists.txt": multi_probe})
+        _, multi_map = self._collect_cmake_inventory({"tests/redis/CMakeLists.txt": multi_probe})
         self.assertEqual(multi_map["redis.net.multi_probe"], {"Test_redis_resp2", "Test_helper"})
         with self.assertRaisesRegex(AssertionError, r"依赖目标 Test_helper，但构建列表缺失"):
             self._verify_targets_cover_tests(

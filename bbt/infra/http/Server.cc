@@ -11,10 +11,10 @@
 #include <boost/beast/http.hpp>
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/Processer.hpp>
-#include <bbt/infra/detail/CloseWait.hpp>
+#include <bbt/infra/common/detail/CloseWait.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
 #include <bbt/infra/http/detail/ServerTestAccess.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
 #include <bbt/infra/diagnostic/detail/RelationScope.hpp>
 #endif

@@ -121,7 +121,7 @@ client->Close();
 
 上面 2)–4) 的片段都位于 `bbtco_main()` 内；Engine 的发布、host hook 与两向退出
 见 [Engine 主线程宿主与共享所有权契约](../architecture/native-lifecycle-seam-contract.md)。
-完整宿主入口见[HTTP 消费示例](../../examples/http_net/main.cc)。
+完整宿主入口见[HTTP 消费示例](../../examples/http/main.cc)。
 
 示例场景：新 Client 向新 Server 发两次 GET（200/404）与一次 POST 回显；真实 accepted=1/requests=3 证明复用，不含自带 POSIX HTTP 服务端。
 

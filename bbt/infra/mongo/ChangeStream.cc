@@ -2,9 +2,9 @@
 
 #include <utility>
 
-#include <bbt/infra/mongo/MongoClient.hpp>
-#include <bbt/infra/mongo/detail/MongoChangeStreamState.hpp>
-#include <bbt/infra/mongo/detail/MongoRuntime.hpp>
+#include <bbt/infra/mongo/Client.hpp>
+#include <bbt/infra/mongo/detail/ChangeStreamState.hpp>
+#include <bbt/infra/mongo/detail/Runtime.hpp>
 
 namespace bbt::infra::mongo {
 

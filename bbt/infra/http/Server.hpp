@@ -16,10 +16,10 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
-#include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/http/Client.hpp>
-#include <bbt/infra/net/IAcceptor.hpp>
+#include <bbt/infra/net/interface/IAcceptor.hpp>
 
 namespace bbt::infra::http {
 

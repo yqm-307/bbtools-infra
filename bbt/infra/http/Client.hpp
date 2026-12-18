@@ -31,9 +31,9 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/Result.hpp>
-#include <bbt/infra/net/ISource.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/common/Result.hpp>
+#include <bbt/infra/net/interface/ISource.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 

@@ -20,7 +20,7 @@
 
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/http/Client.hpp>
 
 namespace bbt::infra::consul {

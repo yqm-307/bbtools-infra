@@ -29,7 +29,7 @@
 #include <vector>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 
 namespace bbt::infra::rpc {
 

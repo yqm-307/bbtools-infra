@@ -5,8 +5,8 @@ if(BBT_INFRA_NETWORK_ONLY OR BBT_INFRA_NET OR BBT_INFRA_REDIS_NET OR BBT_INFRA_H
     include("${CMAKE_CURRENT_LIST_DIR}/NetBase.cmake")
     # 普通模式稍后由 examples/CMakeLists.txt 接入示例。
     if(BBT_INFRA_NETWORK_ONLY)
-        add_subdirectory(examples/co_net_service)
-        add_subdirectory(examples/ico_connection)
+        add_subdirectory(examples/net/co_service)
+        add_subdirectory(examples/net/ico_connection)
     endif()
     if(BUILD_TESTING)
         add_subdirectory(tests/net)

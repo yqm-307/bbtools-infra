@@ -1,5 +1,5 @@
 #include <bbt/infra/rpc/detail/Tcp.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 
 namespace bbt::infra::rpc {
 namespace detail {

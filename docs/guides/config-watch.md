@@ -114,8 +114,8 @@ ctest --test-dir <build> -j1 -R '^(config\.unit|config\.watch|contract\.basics)$
 <build>/examples/Example_config_consume
 # 结果：valid→ACCEPT、invalid→REJECT、malformed→读取失败（code=9 ProtocolError）、memory→ACCEPT，退出码 0
 
-# 4) 独立 consumer（仓内可重现入口 examples/config_consumer）
-cmake -S examples/config_consumer -B <build>/config-consumer -G Ninja \
+# 4) 独立 consumer（仓内可重现入口 examples/consumers/config）
+cmake -S examples/consumers/config -B <build>/config-consumer -G Ninja \
   -DBBT_INFRA_SOURCE_DIR="$PWD" -DBBT_COROUTINE_SOURCE_DIR=<bbtools-coroutine 源码树> \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 flock /tmp/bbt-build.lock cmake --build <build>/config-consumer --target config_consumer --parallel 2

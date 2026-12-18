@@ -38,7 +38,7 @@ class ClassifyPathTests(unittest.TestCase):
     def test_cmake_lists_txt_is_code(self):
         # 构建入口绝不允许被 .txt 后缀带成 docs-only。
         for path in ("CMakeLists.txt", "tests/CMakeLists.txt",
-                     "bbt/infra/CMakeLists.txt", "examples/co_net_service/CMakeLists.txt"):
+                     "bbt/infra/CMakeLists.txt", "examples/net/co_service/CMakeLists.txt"):
             with self.subTest(path=path):
                 self.assertEqual(changed_files.classify_path(path), "code")
 
@@ -49,7 +49,7 @@ class ClassifyPathTests(unittest.TestCase):
 
     def test_python_is_code(self):
         for path in ("scripts/ci/changed_files.py", "scripts/ci/tests/run_tests.py",
-                     "examples/config_consumer/consumer.py"):
+                     "examples/consumers/config/consumer.py"):
             with self.subTest(path=path):
                 self.assertEqual(changed_files.classify_path(path), "code")
 
@@ -428,7 +428,7 @@ class StableImpactTests(unittest.TestCase):
     def test_http_and_rpc_require_net_without_selecting_its_consumers(self):
         for module, path, deps in (
             ("http", "bbt/infra/http/Client.cc", ["boost"]),
-            ("rpc", "tests/rpc_net/Test_rpc_net.cc", ["boost", "protobuf"]),
+            ("rpc", "tests/rpc/Test_rpc_net.cc", ["boost", "protobuf"]),
         ):
             with self.subTest(module=module):
                 self.assert_impact([path], direct=[module], build=[module, "net"], deps=deps)
@@ -451,14 +451,14 @@ class StableImpactTests(unittest.TestCase):
     def test_shared_protected_or_unknown_input_routes_all_stable(self):
         for status, paths in (
             ("ok", ["CMakeLists.txt"]),
-            ("ok", ["bbt/infra/rpc/codec/PositionalCodec.cc"]),
+            ("ok", ["bbt/infra/common/PositionalCodec.cc"]),
             ("ok", ["bbt/infra/unmapped.cc"]),
             ("ok", ["docs/performance.md"]),
-            ("ok", ["examples/http_net/main.cc"]),
-            ("ok", ["examples/co_net_service/main.cc"]),
-            ("ok", ["examples/ico_connection/main.cc"]),
-            ("ok", ["examples/rpc_net/session_main.cc"]),
-            ("ok", ["examples/redis_net/main.cc"]),
+            ("ok", ["examples/http/main.cc"]),
+            ("ok", ["examples/net/co_service/main.cc"]),
+            ("ok", ["examples/net/ico_connection/main.cc"]),
+            ("ok", ["examples/rpc/session_main.cc"]),
+            ("ok", ["examples/redis/main.cc"]),
             ("ok", []),
             ("unknown", ["docs/guides/ci.md"]),
             ("over-budget", ["bbt/infra/config/Watch.cc"]),
@@ -473,7 +473,7 @@ class FocusedRegexTests(unittest.TestCase):
     """FOCUS_MAP：变更路径前缀 → ctest 测试名正则。"""
 
     def test_module_paths_map_to_test_prefixes(self):
-        cases = {'bbt/infra/config/Watch.cc': '^config\\.', 'bbt/infra/mongo/detail/MongoSupport.hpp': '^mongo\\.', 'bbt/infra/mongo/MongoClient.hpp': '^mongo\\.', 'bbt/infra/net/Engine.cc': '^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.net\\.', 'bbt/infra/http/Client.cc': '^http\\.net\\.|^rpc\\.net\\.', 'bbt/infra/redis/CoRedisCli.cc': '^redis\\.net\\.', 'bbt/infra/debug/InfraDebug.hpp': '^mongo\\.', 'tests/Test_config_watch.cc': '^config\\.', 'tests/Test_mongo_unit.cc': '^mongo\\.', 'tests/Test_rpc_payload.cc': '^rpc\\.payload', 'tests/http_net/Test_x.cc': '^http\\.net\\.', 'tests/redis_net/Test_x.cc': '^redis\\.net\\.', 'tests/rpc_net/Test_x.cc': '^rpc\\.net\\.', 'cmake/RpcNet.cmake': '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.', 'CMakeLists.txt': '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.'}
+        cases = {'bbt/infra/config/Watch.cc': '^config\\.', 'bbt/infra/mongo/detail/Support.hpp': '^mongo\\.', 'bbt/infra/mongo/Client.hpp': '^mongo\\.', 'bbt/infra/net/Engine.cc': '^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.net\\.', 'bbt/infra/http/Client.cc': '^http\\.net\\.|^rpc\\.net\\.', 'bbt/infra/redis/Client.cc': '^redis\\.net\\.', 'bbt/infra/debug/Debug.hpp': '^mongo\\.', 'tests/config/Test_config_watch.cc': '^config\\.', 'tests/mongo/Test_mongo_unit.cc': '^mongo\\.', 'tests/common/Test_positional_codec.cc': '^rpc\\.payload', 'tests/http/Test_x.cc': '^http\\.net\\.', 'tests/redis/Test_x.cc': '^redis\\.net\\.', 'tests/rpc/Test_x.cc': '^rpc\\.net\\.', 'cmake/RpcNet.cmake': '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.', 'CMakeLists.txt': '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.'}
         for path, expected in cases.items():
             with self.subTest(path=path):
                 self.assertEqual(

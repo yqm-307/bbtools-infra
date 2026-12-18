@@ -8,7 +8,7 @@
 #include <memory>
 #include <utility>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
-#include <bbt/infra/mcp/McpStdioTransport.hpp>
+#include <bbt/infra/mcp/StdioTransport.hpp>
 
 namespace bbt::infra::mcp {
 struct StdioTestPause {

@@ -6,9 +6,9 @@
 
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
-#include <bbt/infra/rpc/CoRpcClient.hpp>
-#include <bbt/infra/rpc/CoRpcServer.hpp>
-#include <bbt/infra/rpc/detail/RpcSessionState.hpp>
+#include <bbt/infra/rpc/Client.hpp>
+#include <bbt/infra/rpc/Server.hpp>
+#include <bbt/infra/rpc/detail/SessionState.hpp>
 
 namespace bbt::infra::rpc {
 namespace {

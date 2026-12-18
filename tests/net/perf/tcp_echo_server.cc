@@ -44,7 +44,7 @@
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/Error.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 
 #include <atomic>

@@ -1,10 +1,10 @@
 /**
  * 客户端 owner 和服务端的启动、accept 与关闭流程。
  */
-#include <bbt/infra/rpc/CoRpcServer.hpp>
+#include <bbt/infra/rpc/Server.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 #include <bbt/infra/rpc/detail/SessionTestAccess.hpp>
-#include <bbt/infra/rpc/detail/RpcSessionState.hpp>
+#include <bbt/infra/rpc/detail/SessionState.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -17,7 +17,7 @@
 #include <vector>
 
 #include <bbt/coroutine/syntax/SyntaxMacro.hpp>
-#include <bbt/infra/detail/CloseWait.hpp>
+#include <bbt/infra/common/detail/CloseWait.hpp>
 
 namespace bbt::infra::rpc {
 
@@ -275,7 +275,7 @@ void detail::SessionOwnerEndOperation(const std::shared_ptr<SessionOwnerState>& 
 namespace {
 
 /**
- * 关闭等待唯一分片实现见 bbt/infra/detail/CloseWait.hpp：每轮取
+ * 关闭等待唯一分片实现见 bbt/infra/common/detail/CloseWait.hpp：每轮取
  * min(deadline, now+50ms)，AlreadyWaiting 让出 5ms 后复查谓词。
  */
 using bbt::infra::detail::WaitCloseSlice;

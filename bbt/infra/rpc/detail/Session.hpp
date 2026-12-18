@@ -14,8 +14,8 @@
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 
-#include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/Stats.hpp>
 #include <bbt/infra/rpc/detail/SessionTestAccess.hpp>

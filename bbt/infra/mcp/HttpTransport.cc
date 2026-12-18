@@ -22,7 +22,7 @@
  *     并 EndAllSubscriptions（断连驱动）；transport Close 委托
  *     http::Server 四段收口，不关闭 acceptor 背后的共享网络执行域。
  */
-#include <bbt/infra/mcp/McpHttpTransport.hpp>
+#include <bbt/infra/mcp/HttpTransport.hpp>
 
 #include <bbt/infra/mcp/detail/Server.hpp>
 
@@ -42,8 +42,8 @@
 
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/mcp/JsonValue.hpp>
-#include <bbt/infra/mcp/McpTypes.hpp>
-#include <bbt/infra/net/IAcceptor.hpp>
+#include <bbt/infra/mcp/Types.hpp>
+#include <bbt/infra/net/interface/IAcceptor.hpp>
 
 namespace bbt::infra::mcp {
 namespace {

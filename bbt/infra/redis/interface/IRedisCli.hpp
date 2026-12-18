@@ -12,9 +12,9 @@
 #include <vector>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/Result.hpp>
-#include <bbt/infra/redis/RedisTypes.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/common/Result.hpp>
+#include <bbt/infra/redis/Types.hpp>
 
 namespace bbt::infra::redis {
 

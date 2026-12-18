@@ -13,7 +13,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 
-#include <bbt/infra/detail/CloseWait.hpp>
+#include <bbt/infra/common/detail/CloseWait.hpp>
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
 #include <bbt/infra/diagnostic/detail/RelationScope.hpp>
 #endif

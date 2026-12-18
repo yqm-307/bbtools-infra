@@ -13,7 +13,7 @@
 #include <string_view>
 #include <utility>
 
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/mcp/JsonValue.hpp>
 
 namespace {

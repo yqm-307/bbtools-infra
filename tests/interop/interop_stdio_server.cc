@@ -14,8 +14,8 @@
  * 11 stdin EOF 未在期限内上报（不无限自旋）。
  */
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/infra/mcp/McpServer.hpp>
-#include <bbt/infra/mcp/McpStdioTransport.hpp>
+#include <bbt/infra/mcp/Server.hpp>
+#include <bbt/infra/mcp/StdioTransport.hpp>
 
 #include <chrono>
 #include <utility>

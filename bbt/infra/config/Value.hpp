@@ -17,7 +17,7 @@
 #include <string_view>
 #include <system_error>
 
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 
 namespace bbt::infra::config {
 

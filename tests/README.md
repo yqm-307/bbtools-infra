@@ -10,12 +10,12 @@
 |---|---|---|
 | `tests/` 平铺 `Test_*.cc` | config + Mongo 客户端 + rpc payload codec + 通用契约 | `BBT_INFRA_CONFIG` / Mongo 模块 target 存在 |
 | `tests/net/` | 新 gnet 网络面 | `BBT_INFRA_NET`（默认与严格闭包共用） |
-| `tests/http_net/` | 新 HTTP 协议面 | `BBT_INFRA_HTTP_NET` |
-| `tests/rpc_net/` | 新 RPC 协议面 | `BBT_INFRA_RPC_NET` |
-| `tests/redis_net/` | 新 Redis 协议面 | `BBT_INFRA_REDIS_NET` |
-| `tests/mongo_async/`、`tests/redis_net/AsyncCompile.*`、`tests/net/consumers/` | 编译门禁/消费面 stub | 随对应模块 |
-| `tests/redis-live/`、`tests/mongo-live/` | live 容器编排脚本（`run.sh` + `compose.yml`） | 手动驱动，注入 `BBT_TEST_REDIS_ADDR` / `BBT_TEST_MONGO_URI` |
-| `tests/resource-prefix/` | 资源前缀拒绝门禁脚本 | 手动驱动 |
+| `tests/http/` | 新 HTTP 协议面 | `BBT_INFRA_HTTP_NET` |
+| `tests/rpc/` | 新 RPC 协议面 | `BBT_INFRA_RPC_NET` |
+| `tests/redis/` | 新 Redis 协议面 | `BBT_INFRA_REDIS_NET` |
+| `tests/mongo/async/`、`tests/redis/AsyncCompile.*`、`tests/net/consumers/` | 编译门禁/消费面 stub | 随对应模块 |
+| `tests/redis/live/`、`tests/mongo/live/` | live 容器编排脚本（`run.sh` + `compose.yml`） | 手动驱动，注入 `BBT_TEST_REDIS_ADDR` / `BBT_TEST_MONGO_URI` |
+| `tests/packaging/resource_prefix/` | 资源前缀拒绝门禁脚本 | 手动驱动 |
 | `tests/interop/` | MCP 跨语言与依赖闭包互操作 harness（独立 consumer 工程 + Python 脚本） | 手动驱动，见 `tests/interop/README.md` |
 | `tests/net/perf/` | 纯 TCP 基准 harness（server/loadgen） | `-DBBT_INFRA_PERF_BENCH=ON` |
 
@@ -30,8 +30,8 @@
    （`tests/net/ProcessRuntimeTestMain.hpp`）。
 
 2. **自建 main + case-dispatch**（`tests/net/` 的 7 个文件与 `tests/` 平铺层的
-   契约/iowait/rpc_payload 等非 Boost.Test 文件，以及 `tests/http_net/`、
-   `tests/rpc_net/`、`tests/redis_net/` 的契约文件）：`main(argc, argv)`
+   契约/iowait/rpc_payload 等非 Boost.Test 文件，以及 `tests/http/`、
+   `tests/rpc/`、`tests/redis/` 的契约文件）：`main(argc, argv)`
    按 `argv[1]` 分发到具名 case 函数，CTest 每 case 注册一条
    `add_test(NAME <module>.<case> COMMAND <exe> <case>)`。
 

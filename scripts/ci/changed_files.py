@@ -96,10 +96,11 @@ def classify_path(path: str, *, performance_history_only: bool = False) -> str:
 # Stable 模块注册的 `<module>.<行为>` 命名轴对齐。
 # 无匹配 → focused 输出空串，workflow 不追加 focused 实跑。
 FOCUS_MAP = (
+    ('bbt/infra/common/', '^contract\\.|^config\\.|^mongo\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.net\\.'),
     ('bbt/infra/config/', '^config\\.'),
     ('bbt/infra/mongo/', '^mongo\\.'),
-    ('bbt/infra/mongo/MongoClient.hpp', '^mongo\\.'),
     ('bbt/infra/debug/', '^mongo\\.'),
+    ('bbt/infra/diagnostic/', '^infra\\.diagnostics'),
     ('bbt/infra/net/', '^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.net\\.'),
     ('bbt/infra/http/', '^http\\.net\\.|^rpc\\.net\\.'),
     ('bbt/infra/redis/', '^redis\\.net\\.'),
@@ -107,18 +108,19 @@ FOCUS_MAP = (
     ('proto/', '^rpc\\.'),
     ('bbt/infra/', '^contract\\.|^config\\.|^mongo\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.net\\.'),
     ('tests/net/', '^net\\.'),
-    ('tests/http_net/', '^http\\.net\\.'),
-    ('tests/redis_net/', '^redis\\.net\\.'),
-    ('tests/rpc_net/', '^rpc\\.net\\.'),
-    ('tests/Test_config', '^config\\.'),
-    ('tests/Test_mongo', '^mongo\\.'),
-    ('tests/mongo_async/', '^mongo\\.async_compile'),
-    ('tests/Test_rpc_payload', '^rpc\\.payload'),
+    ('tests/http/', '^http\\.net\\.'),
+    ('tests/redis/', '^redis\\.net\\.'),
+    ('tests/rpc/', '^rpc\\.net\\.'),
+    ('tests/config/', '^config\\.'),
+    ('tests/mongo/', '^mongo\\.'),
+    ('tests/common/Test_positional_codec', '^rpc\\.payload'),
+    ('tests/common/', '^contract\\.'),
+    ('tests/diagnostic/', '^infra\\.diagnostics'),
     ('tests/Test_iowait', '^iowait\\.'),
     ('tests/', '^contract\\.'),
     ('cmake/', '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.'),
     ('CMakeLists.txt', '^contract\\.|^net\\.|^http\\.net\\.|^redis\\.net\\.|^rpc\\.'),
-    ('examples/rpc_net/', '^rpc\\.net\\.v2_session_consumer'),
+    ('examples/rpc/', '^rpc\\.net\\.v2_session_consumer'),
     ('examples/', '^example_|^net\\.consumer|^mongo\\.client\\.consumer'),
 )
 
@@ -158,11 +160,11 @@ def classify_status(status: str, changed_files, *, performance_history_only: boo
 # Fast 构建范围只描述模块边界；实际链接依赖仍由 CMake 闭包决定。
 STABLE_PATHS = {
     "net": ("bbt/infra/net/", "tests/net/"),
-    "http": ("bbt/infra/http/", "tests/http_net/"),
-    "rpc": ("bbt/infra/rpc/", "proto/", "tests/rpc_net/", "tests/Test_rpc_payload.cc"),
-    "redis": ("bbt/infra/redis/", "tests/redis_net/", "tests/redis-live/"),
-    "mongo": ("bbt/infra/mongo/", "bbt/infra/debug/", "tests/Test_mongo", "tests/mongo_async/", "tests/mongo-live/"),
-    "config": ("bbt/infra/config/", "tests/Test_config"),
+    "http": ("bbt/infra/http/", "tests/http/"),
+    "rpc": ("bbt/infra/rpc/", "proto/", "tests/rpc/", "tests/common/Test_positional_codec.cc"),
+    "redis": ("bbt/infra/redis/", "tests/redis/"),
+    "mongo": ("bbt/infra/mongo/", "bbt/infra/debug/", "tests/mongo/"),
+    "config": ("bbt/infra/config/", "tests/config/"),
 }
 EXPERIMENTAL_PATHS = ("bbt/infra/mcp/", "bbt/infra/consul/", "tests/mcp/", "tests/consul/")
 NET_CONSUMER_SMOKE = {
@@ -188,8 +190,8 @@ def plan_stable_impact(changed_files, status: str, *, performance_history_only: 
     experimental = False
     if not conservative:
         for path in changed_files:
-            # PositionalCodec is compiled into common even when RPC is disabled.
-            if path.startswith("bbt/infra/rpc/codec/"):
+            # common (including PositionalCodec) is shared across all modules.
+            if path.startswith(("bbt/infra/common/", "bbt/infra/infra.hpp")):
                 conservative = True
             elif classify_path(path, performance_history_only=performance_history_only) == "doc":
                 continue

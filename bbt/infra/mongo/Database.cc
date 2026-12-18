@@ -1,6 +1,6 @@
 #include <bbt/infra/mongo/Database.hpp>
-#include <bbt/infra/mongo/MongoClient.hpp>
-#include <bbt/infra/mongo/detail/MongoRuntime.hpp>
+#include <bbt/infra/mongo/Client.hpp>
+#include <bbt/infra/mongo/detail/Runtime.hpp>
 
 #include <bsoncxx/builder/basic/document.hpp>
 #include <bsoncxx/builder/basic/kvp.hpp>

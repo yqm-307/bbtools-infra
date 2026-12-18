@@ -54,7 +54,7 @@ codec/PositionalCodec.hpp                   payload 位置参数 codec，不被�
 
 ## 6. 测试与证据
 
-用例注册见 `tests/rpc_net/CMakeLists.txt`、`tests/CMakeLists.txt` 与 `examples/rpc_net/CMakeLists.txt`；label 与执行口径见 [测试策略](../guides/testing.md)。本文不记录通过数，以 CI 实跑为准。
+用例注册见 `tests/rpc/CMakeLists.txt`、`tests/CMakeLists.txt` 与 `examples/rpc/CMakeLists.txt`；label 与执行口径见 [测试策略](../guides/testing.md)。本文不记录通过数，以 CI 实跑为准。
 
 - `rpc.net.*`（`ctest -j1 -R '^rpc\.net\.'`）覆盖并点名：
   - `rpc.net.v2_protocol_seam`：通过私有兼容壳 `RpcFrameProtocol` 驱动 `SessionCodec`，覆盖分片、粘连和独立 decoder；生产不使用该壳；
@@ -62,7 +62,7 @@ codec/PositionalCodec.hpp                   payload 位置参数 codec，不被�
   - `rpc.net.v2s_close_negative_timeout` 验证等待类关闭在缺少有限期限时拒绝调用；
   - `rpc.net.v2s_server_cross_engine`：跨 Engine 装配拒绝；
   - 会话层 `rpc.net.v2s_*`、`rpc.net.co_lifecycle`、`rpc.net.v1_absent` 公共面负向门禁。
-- `rpc.net.v2_session_consumer`（`examples/rpc_net/session_consumer.py` 驱动）：双进程 Call/Send 与收口测试。
+- `rpc.net.v2_session_consumer`（`examples/rpc/session_consumer.py` 驱动）：双进程 Call/Send 与收口测试。
 - `rpc.payload`：PositionalCodec 对旧源 literal 的字节级 golden 比对（smoke/debug 必选）。它不是线上帧的跨语言 fixture。
 
 ## 7. 已删除的旧面

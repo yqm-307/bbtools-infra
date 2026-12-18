@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""校验 CMakeLists.txt、bbt/infra/Version.hpp 与 CHANGELOG.md 三段版本真源一致。
+"""校验 CMakeLists.txt、bbt/infra/common/Version.hpp 与 CHANGELOG.md 三段版本真源一致。
 
 设计约定：
 - 源码（CMakeLists.txt、Version.hpp、CHANGELOG.md 顶部发布节）仅维护三段版本号 X.Y.Z，
@@ -110,7 +110,7 @@ def read_changelog_versions(path: str) -> list[str]:
 
 def check_sync(root: str, expect_tag: str | None = None) -> str:
     cmake_ver = read_cmake_version(os.path.join(root, "CMakeLists.txt"))
-    header_ver = read_header_version(os.path.join(root, "bbt", "infra", "Version.hpp"))
+    header_ver = read_header_version(os.path.join(root, "bbt", "infra", "common", "Version.hpp"))
     if cmake_ver != header_ver:
         raise ValueError(
             f"CMakeLists.txt 版本 ({cmake_ver[3]}) 与 Version.hpp ({header_ver[3]}) 不一致"

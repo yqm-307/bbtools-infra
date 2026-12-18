@@ -7,7 +7,7 @@
 #include <bbt/infra/config/Watch.hpp>
 #include <bbt/infra/net/TlsAcceptor.hpp>
 #include <bbt/infra/net/TlsSource.hpp>
-#include <bbt/infra/redis/RedisSession.hpp>
+#include <bbt/infra/redis/Session.hpp>
 #include <array>
 #include <fstream>
 #include <mutex>

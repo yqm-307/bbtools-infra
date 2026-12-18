@@ -18,10 +18,10 @@
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/ICoObject.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/CoWait.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/config/Snapshot.hpp>
-#include <bbt/infra/config/Source.hpp>
+#include <bbt/infra/config/interface/ISource.hpp>
 
 namespace bbt::infra::config {
 

@@ -1,7 +1,7 @@
 #include <bbt/infra/mongo/Cursor.hpp>
-#include <bbt/infra/mongo/MongoClient.hpp>
-#include <bbt/infra/mongo/detail/MongoCursorState.hpp>
-#include <bbt/infra/mongo/detail/MongoRuntime.hpp>
+#include <bbt/infra/mongo/Client.hpp>
+#include <bbt/infra/mongo/detail/CursorState.hpp>
+#include <bbt/infra/mongo/detail/Runtime.hpp>
 
 namespace bbt::infra::mongo {
 

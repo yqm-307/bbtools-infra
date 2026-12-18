@@ -4,15 +4,17 @@
 
 | 目录 | 目标 | 内容 |
 |---|---|---|
-| `co_net_service/` | `Example_co_net_service` | Engine 与 NativeSocket 的 TCP 回显 |
-| `ico_connection/` | `Example_ico_connection` | 同一 Engine 拨号与接入：CoRead、CoWrite 与逻辑关闭 |
-| `http_net/` | `http_net_example` | Client/Server GET、404、POST、连接复用与排空 |
-| `redis_net/` | `redis_net_example` | 单连接/池命令、唯一 key 清理；需要真实 Redis |
-| `rpc_net/` | `rpc_v2_session_example` | V2 双向会话双进程 consumer：Call/Send 与协作收口 |
-| `config_consume/` | `Example_config_consume` | 内存/文件配置，校验成功才接受 |
-| `mongo_client/` | `mongo_client_example` | BSON 与 async CRUD，真实 Mongo 由 `BBT_TEST_MONGO_URI` 注入 |
+| `net/co_service/` | `Example_co_net_service` | Engine 与 NativeSocket 的 TCP 回显 |
+| `net/ico_connection/` | `Example_ico_connection` | 同一 Engine 拨号与接入：CoRead、CoWrite 与逻辑关闭 |
+| `http/` | `http_net_example` | Client/Server GET、404、POST、连接复用与排空 |
+| `redis/` | `redis_net_example` | 单连接/池命令、唯一 key 清理；需要真实 Redis |
+| `rpc/` | `rpc_v2_session_example` | V2 双向会话双进程 consumer：Call/Send 与协作收口 |
+| `config/` | `Example_config_consume` | 内存/文件配置，校验成功才接受 |
+| `mongo/` | `mongo_client_example` | BSON 与 async CRUD，真实 Mongo 由 `BBT_TEST_MONGO_URI` 注入 |
+| `mcp/stdio/` | `Example_mcp_stdio_server` | MCP stdio transport 与资源/提示/可选 schema 校验 |
+| `mcp/http/` | `Example_mcp_http_server` | MCP Streamable HTTP transport 与 SSE 订阅 |
 
-`config_consumer/` 与 `net_foundation_consumer/` 是独立 CMake 消费工程，不由默认示例构建接入。各目录 README 给出模块用法。
+`consumers/config/` 与 `consumers/net_foundation/` 是独立 CMake 消费工程，不由默认示例构建接入。各目录 README 给出模块用法。
 
 ```bash
 cmake -S . -B <build> -G Ninja \

@@ -2,7 +2,7 @@
 
 本目录是 MCP 的独立接入与互操作 harness：一个只消费公共面的独立 C++ consumer
 工程，加上驱动它的 Python 脚本。**它不是 CTest 用例，也不进默认 CI**——和
-`tests/redis-live/`、`tests/resource-prefix/` 一样由人手动驱动，用于回答
+`tests/redis/live/`、`tests/packaging/resource_prefix/` 一样由人手动驱动，用于回答
 「外部 consumer 能不能只用公共面构建并跑通」这类构建级问题。
 
 | 文件 | 作用 |

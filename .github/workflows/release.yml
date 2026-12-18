@@ -244,7 +244,7 @@ jobs:
           printf 'LD_LIBRARY_PATH=%s\n' "$loader" >> "$GITHUB_ENV"
 
       - name: "资源前缀拒绝路径回归（早停）"
-        run: bash "$REPO_DIR/tests/resource-prefix/run.sh"
+        run: bash "$REPO_DIR/tests/packaging/resource_prefix/run.sh"
 
       - name: "Stable Release Full 门禁（含符号/ldd 校验）"
         timeout-minutes: 35

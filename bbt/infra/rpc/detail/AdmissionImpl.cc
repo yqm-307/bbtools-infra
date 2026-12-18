@@ -6,7 +6,7 @@
  */
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
-#include <bbt/infra/rpc/detail/RpcSessionState.hpp>
+#include <bbt/infra/rpc/detail/SessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 
 #include <algorithm>

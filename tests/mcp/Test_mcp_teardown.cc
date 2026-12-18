@@ -53,16 +53,16 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/mcp/JsonValue.hpp>
-#include <bbt/infra/mcp/McpServer.hpp>
-#include <bbt/infra/mcp/McpStdioTransport.hpp>
-#include <bbt/infra/mcp/McpTypes.hpp>
+#include <bbt/infra/mcp/Server.hpp>
+#include <bbt/infra/mcp/StdioTransport.hpp>
+#include <bbt/infra/mcp/Types.hpp>
 
 #include <bbt/coroutine/detail/GlobalConfig.hpp>
 #include <bbt/coroutine/detail/Scheduler.hpp>
 
-#include "mcp/detail/Server.hpp"
+#include <bbt/infra/mcp/detail/Server.hpp>
 
 /**
  * 内部面：RequestOwner 终态计数（仅本目标可见）

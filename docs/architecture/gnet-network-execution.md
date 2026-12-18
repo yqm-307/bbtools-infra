@@ -156,7 +156,7 @@ Buffer 不持连接状态、锁或 socket，持有已交付数据不阻碍物理
 
 这些观察不能合成一个“已关闭”标志。对端半关闭后仍可能合法写入，所以 EOF 只属于读方向。一次发送出错与主动关闭都要拒绝向正在结算的旧队列追加，但只有前者在结算后可能重新接纳，所以写接纳状态 `Settling` 不等于已请求关闭。`OnClose` 执行时逻辑终态已经可见，但不代表回调和物理收口均完成。`TcpConnectionHandle::Status()` 只读取逻辑状态，不维护另一份状态，也不是跨字段的原子快照。
 
-**谁负责回收：** [回显示例](../../examples/co_net_service/main.cc) 在协程中 `CoRead` 到自己的 Buffer，`CoWrite` 等本地发送完成，最后 `Close()`，不等 fd 回收。未交付即失败的拨号由内部 owner 收口；HTTP、RPC 和 Redis 只结算各自的逻辑责任。网络物理回收由宿主按[关闭契约](close-options-contract.md)确认。
+**谁负责回收：** [回显示例](../../examples/net/co_service/main.cc) 在协程中 `CoRead` 到自己的 Buffer，`CoWrite` 等本地发送完成，最后 `Close()`，不等 fd 回收。未交付即失败的拨号由内部 owner 收口；HTTP、RPC 和 Redis 只结算各自的逻辑责任。网络物理回收由宿主按[关闭契约](close-options-contract.md)确认。
 
 `Buffer` 同时可由使用者构造为二进制流；`<<`/`>>` 支持整数、bool、float/double 与字符串。
 整数采用类型宽度的大端编码，线上字段应使用 `uint32_t` 等固定宽度类型；
@@ -215,7 +215,7 @@ C++17、`bbt::infra::net`、Boost 优先及现有构建目标保持，不新增�
 
 当前 runtime 模型没有 Stop/重启/优雅停机：调度线程随进程存活，公共契约即「runtime 进程寿命」。由此有一个**未修复的已知退出限制**：启动 runtime 的测试进程从 main 正常 `return`（或 `exit`）进入静态析构后，runtime 线程仍可能 `PollOnce` 延迟销毁 Event → `CancelListen` → `DelEventCallback` → 对已析构的 `Event::m_callback_map` 执行 `erase`（是 erase 非 find）→ SIGSEGV（GDB27/exit-forensics-24 受控交错复现）。
 
-约定（`tests/net/ProcessRuntimeTestMain.hpp`，测试私有，不是产品 API）：已启动 runtime 的测试 main 与示例一律经 `bbt_net_test::RunTestProcessExit` 收口（`tests/net/Test_net_tcp.cc`、`Test_net_contract_regressions.cc`、`Test_net_reactor_driver.cc`、`Test_net_foundation.cc` 与 `examples/co_net_service/main.cc`）。推荐写法是一 case 一独立进程，顺序固定为：
+约定（`tests/net/ProcessRuntimeTestMain.hpp`，测试私有，不是产品 API）：已启动 runtime 的测试 main 与示例一律经 `bbt_net_test::RunTestProcessExit` 收口（`tests/net/Test_net_tcp.cc`、`Test_net_contract_regressions.cc`、`Test_net_reactor_driver.cc`、`Test_net_foundation.cc` 与 `examples/net/co_service/main.cc`）。推荐写法是一 case 一独立进程，顺序固定为：
 
 ```
 case 作用域 → 业务资源显式 close/join（socket/listener/owner loop、callback/ticket/snapshot 配对、FD/线程回 warm 基线）→ 断言 → 原退出码 → flush C++/C stdio → std::_Exit(code)
@@ -372,14 +372,14 @@ worker server 布局已支持。
 
 | 对象/行为 | 处理 | 目标名/创建入口 | 所有权与执行域 | 错误/测试映射 |
 |---|---|---|---|---|
-| `bbt/infra/ICoObject.hpp` 与 `bbt::coroutine::ICoObject` | reuse | 不复制类型；继续聚合 coroutine 的 `ICoObject/CoObjectInfo/Deadline/WaitOptions` | 不拥有对象；公共类型由 coroutine 真源提供 | 公开头 selfcheck、`Test_contract_basics`；不新增 infra 同名接口 |
+| `bbt/infra/common/CoWait.hpp` 与 `bbt::coroutine::ICoObject` | reuse | 不复制类型；继续聚合 coroutine 的 `ICoObject/CoObjectInfo/Deadline/WaitOptions` | 不拥有对象；公共类型由 coroutine 真源提供 | 公开头 selfcheck、`Test_contract_basics`；不新增 infra 同名接口 |
 | `rpc::CoRpcClient::Create`、`rpc::CoRpcServer::Create` | adapt | 既有 Create 委托 `MakeCoObject<T>(kind,name,creator)` → coroutine ManagerBase 唯一路径，沿用合法 shared_ptr creator/deleter | CoRpcClient/CoRpcServer owner 仍由 infra/framework AppNetwork 持有；观测索引只存 weak_ptr，Member 析构通知不保活；业务/回收 owner 不改弱 | 工厂构造/观测登记失败不提交计数；已创建后业务发布失败正常 destroyed；测试见 §10.4 实名映射 |
 | `net::Engine` | adapt observation, reuse native execution | 保留 Engine 名与 EnginePhase；`Engine::Run` 是唯一 native 控制入口；R3 创建点统一经 `Engine::Create`（委托 `MakeCoObject<Engine>("infra.net.Engine",name,creator)`），Engine 接 CoObject 身份/Member 实际析构通知 | 保留 native owner 和既有合法 owner/deleter；不继承 CoRuntimeOnly，Run 仍仅 native；物理回收与 G01 不因观测解决 | 创建/实际析构计数一次，Close()/Run 返回均不减 alive；观察不保活；现有 net.reactor_driver_*/net.stop_*/net.reclaim_* 另证明原执行/物理语义 |
 | `Connection`/`TcpConnectionHandle` | reuse behavior, omit factory | `TcpConnectionHandle` 继续是值语义视图；不新增对象 registry | 视图销毁不关连接；owner 兑现 close；Co 方法在受管协程，状态/Close() 可观察 | `Close` 不等待回收；`net.ico_*`、`net.reclaim_*` |
 | `ConnectionResult` | adapt | `Engine::TcpResult` 保留低层 TCP 值句柄；角色层 `ConnectionResult` 使用 `std::shared_ptr<IConnection>` 与 `{error, connection}` | 不返回物理回收凭据 | 未交付与握手失败由 owner 内部收口 |
 | raw callback 与 native `AsyncConnect` | reuse | 保留 `RawHandler`、`AsyncConnect`；不加 `Co` 前缀 | native owner 短回调；通过状态/通知桥接 Co，不能直接 Resume 或调业务 hook | callback 抛错隔离、投递失败、fd 物理回收；`net.tcp_*`、driver failure |
 | `CoAccept`/`CoDial` 与 `IConnection` Co 方法 | adapt | 保留现有成员名；统一调用 coroutine context gate 和 `WaitOptions.deadline` | Co 域等待，native owner 持有连接和物理责任 | `InvalidContext`/`TimedOut`/`Closed`/`Overloaded`；快路径负例与真实 loopback |
-| RPC `Call`/`Send` | reuse | `bbt_co_async result<Response> Call(...)`、`bbt_co_async result<void> Send(...)` | 业务 Co handler 与 admission lease 分层；infra session owner 继续推进 callback/写终态 | `Deadline` 取 min；`OutcomeUnknown` 保留；按 `tests/rpc_net/CMakeLists.txt` 的真实 `rpc.net.v2s_*`、`rpc.net.*` 名称映射，不使用未注册的 `rpc.app_session.*` |
+| RPC `Call`/`Send` | reuse | `bbt_co_async result<Response> Call(...)`、`bbt_co_async result<void> Send(...)` | 业务 Co handler 与 admission lease 分层；infra session owner 继续推进 callback/写终态 | `Deadline` 取 min；`OutcomeUnknown` 保留；按 `tests/rpc/CMakeLists.txt` 的真实 `rpc.net.v2s_*`、`rpc.net.*` 名称映射，不使用未注册的 `rpc.app_session.*` |
 | RPC 关闭控制面 | adapt | 目标签名与状态语义唯一见 [关闭控制面契约](close-options-contract.md) §1–3；Start 仍由 native 宿主调用，不能据此认定生成式入口的宿主接缝已完成 | Close() 不等待；逻辑关闭、callback、写终态、物理 Released 分别断言；不恢复 RPC StopAccepting/Drain 入口 |
 | `detail/Session.cc` 物理回收 ledger | reuse/adapt | 保留 handshake/lease 的逻辑结算，不维护物理退役台账 | 会话 owner 持有已接纳责任，网络最终回收归宿主 | F6/F9/F10 原有上限不重置；`Test_rpc_v2_session` 定向物理窗口 |
 
@@ -390,12 +390,12 @@ worker server 布局已支持。
 |---|---|---|---|
 | native Engine bridge / 观测 | `bbt/infra/net/Engine.hpp/.cc`、`Options.hpp`、`detail/ReactorDriver.*`、`detail/DriverBinder.*`、`detail/WaitSet.*`、Engine 直接创建点 | 同一 creator/CoObject 接身份和实际析构（`Engine::Create` 委托 `MakeCoObject<Engine>`）；`Engine::Run` 保留为唯一 native 控制入口，由应用入口 native host hook 调用一次；Close()/Shutdown()/CoAccept/CoDial 保留，新增 `CoWaitRunning`；删除 `EngineLifecycle` 与 runner/timer，不新增 Begin/Advance/MainEngineControl/CoRun/runtime Stop | `net.reactor_driver_*`、`net.stop_*`、`net.tcp_*` 保原断言；R3 另补 Engine 创建/销毁计数及 native 非 Co-only 正例（`net.co_lifecycle`）与主线程 Run/CoWaitRunning 失败观察 |
 | TCP 连接句柄 | `bbt/infra/net/Connection.hpp`、`IConnection.hpp`、`TcpConnectionHandle.hpp` | `Engine::TcpResult` 使用值句柄，角色层 `ConnectionResult` 返回错误码和 `IConnection` 共享指针；等待读写为 `CoRead/CoWrite`，关闭只提交请求 | `net.ico_*`、`net.reclaim_*`；失败等待结束后未交付责任仍由 net owner 收口 |
-| RPC consumer | `bbt/infra/rpc/CoRpcClient.hpp/.cc`、`CoRpcServer.hpp/.cc`、`detail/Session.cc`、`SessionCodec.hpp/.cc`、`detail/Session.hpp`、必要 `Admission.hpp` | 保留 `Call/Send` Co 签名与 `Deadline`；关闭迁移只消费 [关闭控制面契约](close-options-contract.md) §1–3，不保留冲突旧控制面或复制 session ledger | `tests/rpc_net/Test_rpc_v2_session.cc` 的 `rpc.net.v2s_roundtrip`、`rpc.net.v2s_bidirectional`、`rpc.net.v2s_admission_*`、`rpc.net.v2s_close_*`；`Test_rpc_v2_wire.cc` 的 `rpc.net.v2_*`；`Test_rpc_co_lifecycle.cc` 的 `rpc.net.co_lifecycle`、`rpc.net.v1_absent` 等真实注册项 |
+| RPC consumer | `bbt/infra/rpc/Client.hpp/.cc`、`CoRpcServer.hpp/.cc`、`detail/Session.cc`、`SessionCodec.hpp/.cc`、`detail/Session.hpp`、必要 `Admission.hpp` | 保留 `Call/Send` Co 签名与 `Deadline`；关闭迁移只消费 [关闭控制面契约](close-options-contract.md) §1–3，不保留冲突旧控制面或复制 session ledger | `tests/rpc/Test_rpc_v2_session.cc` 的 `rpc.net.v2s_roundtrip`、`rpc.net.v2s_bidirectional`、`rpc.net.v2s_admission_*`、`rpc.net.v2s_close_*`；`Test_rpc_v2_wire.cc` 的 `rpc.net.v2_*`；`Test_rpc_co_lifecycle.cc` 的 `rpc.net.co_lifecycle`、`rpc.net.v1_absent` 等真实注册项 |
 | framework v2 单 worker loopback | 拟新增 framework `tests/Test_framework_v2_coapp_loopback.cc`、`tests/CMakeLists.txt` 和直接消费点 | 拟新增 target `Test_framework_v2_coapp_loopback` / CTest `framework.v2_coapp_loopback`；真实 Engine/动态端口，单 worker 装配→启动→请求→CoStop/子对象 Join→实际 Released/计数回基线 | 尚未注册/构建/运行；按 §10.1.1 单槽 client-only Engine + 动态端口 peer 子进程；旧 framework.coapp_lifecycle/StubNetHost 不能充数。断言 worker raw I/O 由既有 P driver 推进、waiter 早到不丢、request≠stop、超时保 owner、解绑 Pending 无强制回收，真实 conn Released 后以析构通知而非 sleep 核统计回基线 |
 
 R3 只能在 coroutine R1/R2 的实际公开头、构建 pin 和 CTest 注册已可消费后开始。**仅 R3** 可更新 `infra-v2-r2`、`framework-v2-r2` 的隔离消费 pin/直接依赖引用，绑定本次 coroutine 候选完整源码指纹（包括未提交改动，不拿 HEAD 冒充），使用各自隔离 build/prefix 真实重建、核公开头及链接路径；不改 `infra-framework-base-v3`、`bbtools-coroutine-pin-206772b` 旧只读依赖、任何主仓和共享安装 prefix，本契约节点不改 pin。F17 主入口已定型为 runtime 的 `bbtco_main` 生成式入口（§10.1.1）；不在 worker 同步 Run、不新增永久线程或第二 runtime。旧 RPC repair/review 上限、deadline、admission/写终态、Released 与 Close 责任均保持原边界。
 
-CTest 的直接断言映射以当前 `tests/rpc_net/CMakeLists.txt` 为准，不存在 `rpc.app_session.*`：
+CTest 的直接断言映射以当前 `tests/rpc/CMakeLists.txt` 为准，不存在 `rpc.app_session.*`：
 
 | 保留的断言责任 | 真实 CTest 名（均非本节点通过证据） |
 |---|---|

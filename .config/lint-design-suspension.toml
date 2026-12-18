@@ -23,7 +23,7 @@ roots = [
   "bbt/infra/http/detail/Pool.cc",
   "bbt/infra/net/TcpConnectionHandle.cc",
 ]
-boundaries = ["bbt/infra/http/Client.hpp", "bbt/infra/net/IConnection.hpp"]
+boundaries = ["bbt/infra/http/Client.hpp", "bbt/infra/net/interface/IConnection.hpp"]
 coroutine_pin_file = "cmake/coroutine.sha"
 subjects = [
   "bbt::infra::http::Client::Close",
@@ -33,7 +33,7 @@ subjects = [
   "bbt::infra::net::TcpConnectionHandle::AsyncWrite",
 ]
 anchors = [
-  { symbol = "bbt::infra::net::IConnection::CoRead", arity = 1, declaration = "bbt/infra/net/IConnection.hpp:86", contract = "bbt/infra/net/IConnection.hpp:71" },
-  { symbol = "bbt::infra::net::IConnection::CoWrite", arity = 2, declaration = "bbt/infra/net/IConnection.hpp:131", contract = "bbt/infra/net/IConnection.hpp:116" },
-  { symbol = "bbt::infra::detail::WaitCloseSlice", arity = 2, declaration = "bbt/infra/detail/CloseWait.hpp:67", contract = "docs/architecture/close-options-contract.md:15" },
+  { symbol = "bbt::infra::net::IConnection::CoRead", arity = 1, declaration = "bbt/infra/net/interface/IConnection.hpp:82", contract = "bbt/infra/net/interface/IConnection.hpp:75" },
+  { symbol = "bbt::infra::net::IConnection::CoWrite", arity = 2, declaration = "bbt/infra/net/interface/IConnection.hpp:126", contract = "bbt/infra/net/interface/IConnection.hpp:110" },
+  { symbol = "bbt::infra::detail::WaitCloseSlice", arity = 2, declaration = "bbt/infra/common/detail/CloseWait.hpp:54", contract = "docs/architecture/close-options-contract.md:15" },
 ]

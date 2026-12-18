@@ -71,7 +71,7 @@ target_link_libraries(my_app PRIVATE bbt::infra_redis_net)
 
 hiredis 用于 RESP2 reader 和命令编码；锁定版本不能正确解析 RESP3 属性，因此 RESP3 使用自有增量解码器。公共头不含 hiredis 类型，TLS 不走 hiredis SSL。
 
-可运行示例是 [examples/redis_net/main.cc](../../examples/redis_net/main.cc)。将 `BBT_REDIS_PORT` 设为自有回环 Redis 的端口后，执行 `BBT_REDIS_PORT="${BBT_REDIS_PORT:?}" ctest --test-dir "$build" -j1 --no-tests=error --output-on-failure -R '^example_redis_net_consumer$'`。示例写入独有 key，并在删除后用 `EXISTS` 确认清理。真实后端测试的环境要求见[验证边界](#验证边界)。
+可运行示例是 [examples/redis/main.cc](../../examples/redis/main.cc)。将 `BBT_REDIS_PORT` 设为自有回环 Redis 的端口后，执行 `BBT_REDIS_PORT="${BBT_REDIS_PORT:?}" ctest --test-dir "$build" -j1 --no-tests=error --output-on-failure -R '^example_redis_net_consumer$'`。示例写入独有 key，并在删除后用 `EXISTS` 确认清理。真实后端测试的环境要求见[验证边界](#验证边界)。
 
 ## 调用语义
 
@@ -163,7 +163,7 @@ Sentinel（[ADR 0029](../decisions/0029-redis-sentinel-topology.md)）：`PoolOp
 
 ## 验证边界
 
-用 `ctest --test-dir "$build" -N -R '^redis\.net\.'` 查看注册集；用例与标签见 [tests/redis_net/CMakeLists.txt](../../tests/redis_net/CMakeLists.txt)。前面的测试命令排除了 `live`。本地跑真实服务用例时，先给 `BBT_REDIS_PORT` 指定自有的无鉴权回环 Redis 端口，再运行：
+用 `ctest --test-dir "$build" -N -R '^redis\.net\.'` 查看注册集；用例与标签见 [tests/redis/CMakeLists.txt](../../tests/redis/CMakeLists.txt)。前面的测试命令排除了 `live`。本地跑真实服务用例时，先给 `BBT_REDIS_PORT` 指定自有的无鉴权回环 Redis 端口，再运行：
 
 ```bash
 BBT_REDIS_PORT="${BBT_REDIS_PORT:?}" ctest --test-dir "$build" -j1 --no-tests=error \

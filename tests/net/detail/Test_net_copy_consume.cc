@@ -13,7 +13,7 @@
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Connection.hpp>
 #include <bbt/infra/net/Error.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 #include <bbt/infra/net/detail/CoInternal.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>

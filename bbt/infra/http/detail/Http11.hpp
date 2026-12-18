@@ -25,8 +25,8 @@
 #include <boost/beast/http.hpp>
 
 #include <bbt/coroutine/sync/CoWaiter.hpp>
-#include <bbt/infra/Result.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/common/Result.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 
 #include <bbt/infra/http/Client.hpp>
 

@@ -322,7 +322,7 @@ Redis 使用动态端口，并核对 `redis.net.*` 注册集与 JUnit 实跑集�
 redis_live_build="$PWD/build-redis-live"
 # 先按上面的 Redis 本地切片配置并构建全部 live 目标，至少包括：
 # Test_redis_net_contract Test_redis_resp2 Test_redis_net_tls redis_net_example
-timeout --kill-after=15s 20m bash tests/redis-live/run.sh "$redis_live_build"
+timeout --kill-after=15s 20m bash tests/redis/live/run.sh "$redis_live_build"
 ```
 
 Mongo live 由三相位脚本编排：A 在线 CRUD/错误/并发/关闭，B 停止态命令必须有界失败，C 重启后新 client 恢复。容器上限为 0.75 CPU、512 MiB，WiredTiger cache 为 0.25 GB；脚本使用动态宿主端口并在结束时 `down -v`：

@@ -108,7 +108,7 @@ ctest --test-dir <private-build> -j1 -R '<affected-tests>' --output-on-failure -
 
 - 修改 Stable 公开头文件后，必须通过 `DOCS_WERROR=1 bash scripts/docs/build_docs.sh` 与 `python3 -I scripts/ci/api_surface.py --check --xml-dir build-docs/xml --modules scripts/docs/modules.json --baseline docs/api-surface.json`。兼容新增须同步刷新 `docs/api-surface.json`；正式 `v0.1.0` 后严禁无声明删除或破坏性修改 Stable 符号。
 - 要单独核对 Stable 与根公共头，可运行 `DOCS_SCOPE=stable DOCS_WERROR=1 bash scripts/docs/build_docs.sh`。它只排除模块表显式标记的 Experimental 目录。完整文档和刷新基线仍用默认 `DOCS_SCOPE=full`。
-- 发版须先在 PR 中同步更新 `CMakeLists.txt`、`bbt/infra/Version.hpp` 与 `CHANGELOG.md`（经 `scripts/ci/check_version_sync.py` 校验）并合入 `main`，待 `main` 集成 `CI` 的 `result` 作业绿灯后，再手动触发 `.github/workflows/release.yml`（可先跑 `dry_run=true` 演练），经 `release-rc` 或 `release-stable` Environment 审批完成发布。
+- 发版须先在 PR 中同步更新 `CMakeLists.txt`、`bbt/infra/common/Version.hpp` 与 `CHANGELOG.md`（经 `scripts/ci/check_version_sync.py` 校验）并合入 `main`，待 `main` 集成 `CI` 的 `result` 作业绿灯后，再手动触发 `.github/workflows/release.yml`（可先跑 `dry_run=true` 演练），经 `release-rc` 或 `release-stable` Environment 审批完成发布。
 
 ## 审查与交付
 
