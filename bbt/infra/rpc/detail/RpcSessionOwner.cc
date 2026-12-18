@@ -4,6 +4,9 @@
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 #include <bbt/infra/rpc/detail/SessionCodecInternal.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 #ifdef BBT_INFRA_RPC_TEST_ATTEMPT_BARRIER
 #include <bbt/infra/rpc/detail/SessionTestAccess.hpp>
 #endif
@@ -288,8 +291,11 @@ result<std::shared_ptr<SessionCore>> GetSession(
         return *completion->outcome;
     }
 
-    /* 拨号或握手异常也必须归还登记和名额，并向同址等待方发布结果。 */
     result<std::shared_ptr<SessionCore>> made = R::err(Err(ErrorCode::InternalError, "establish did not run"));
+
+    /**
+     * 拨号或握手异常也必须归还登记和名额，并向同址等待方发布结果。
+     */
     try {
         made = EstablishOutbound(owner, target, endpoint_key, mine, deadline);
     } catch (const std::exception& error) {
@@ -378,6 +384,38 @@ result<void> ParseTarget(std::string_view target, std::string& host, std::uint16
     return detail::ParseTcpEndpoint(value.substr(6), host, port);
 }
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+/**
+ * @brief 每次出站尝试独立登记；只采集本地路由名，不记录目标地址或报文。
+ */
+diagnostic_detail::RelationScope BeginOutboundRelation(const SessionOwnerState& owner, const Request& request) noexcept
+{
+    if (!__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+        return {};
+    }
+
+    char tag[48];
+    const auto service_size = std::min(request.Service().size(), sizeof(tag) - 2);
+    const auto method_size = std::min(request.Method().size(), sizeof(tag) - service_size - 2);
+    std::copy_n(request.Service().data(), service_size, tag);
+    tag[service_size] = '/';
+    std::copy_n(request.Method().data(), method_size, tag + service_size + 1);
+    const auto local_attempt_id = diagnostic_detail::NextAttemptId();
+    return diagnostic_detail::RelationScope{diagnostic_detail::RecordRelationBegin(
+        diagnostic_detail::RelationKind::RpcOutboundCall,
+        diagnostic_detail::RelationPhase::WaitingReply,
+        owner.m_diagId,
+        owner.m_diagId,
+        local_attempt_id,
+        bbt::coroutine::GetLocalCoroutineId(),
+        0,
+        0,
+        false,
+        std::string_view{tag, service_size + 1 + method_size})};
+}
+#endif
+
 /**
  * 已接纳调用的一次性责任：与 owner 封口同门登记，作用域结束（含所有
  * 早退/异常路径）归还并通知等待排空的 Close 调用方。
@@ -463,7 +501,13 @@ result<Response> CallImpl(
     std::shared_ptr<SessionCore> session;
     std::shared_ptr<SessionCore::PendingCall> pending;
     bool inserted = false;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    diagnostic_detail::RelationScope diag_relation;
+#endif
     for (unsigned attempt = 0; attempt != 2 && !inserted; ++attempt) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        auto attempt_relation = BeginOutboundRelation(*owner, request);
+#endif
         auto session_result = GetSession(owner, std::string(target), address, options.deadline);
         if (!session_result) {
             return R::err(session_result.error());
@@ -543,6 +587,9 @@ result<Response> CallImpl(
             }
             return R::err(enqueued.error());
         }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diag_relation = std::move(attempt_relation);
+#endif
     }
     if (!inserted) {
         return R::err(Err(ErrorCode::Closed, "session fenced during dial"));
@@ -638,11 +685,20 @@ result<void> SendImpl(
         return R::err(Err(ErrorCode::InvalidArgument, "invalid target address"));
     }
 
-    /* 只在入队前的 fencing 竞态重选一次；已入队帧不重发。 */
     std::shared_ptr<SessionCore> session;
     std::shared_ptr<SessionCore::PendingSend> pending;
     bool inserted = false;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    diagnostic_detail::RelationScope diag_relation;
+#endif
+
+    /**
+     * 只在入队前的 fencing 竞态重选一次；已入队帧不重发。
+     */
     for (unsigned attempt = 0; attempt != 2 && !inserted; ++attempt) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        auto attempt_relation = BeginOutboundRelation(*owner, message);
+#endif
         auto session_result = GetSession(owner, std::string(target), address, options.Deadline());
         if (!session_result) {
             return R::err(session_result.error());
@@ -717,6 +773,9 @@ result<void> SendImpl(
             }
             return R::err(enqueued.error());
         }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diag_relation = std::move(attempt_relation);
+#endif
     }
     if (!inserted) {
         return R::err(Err(ErrorCode::Closed, "session fenced during dial"));

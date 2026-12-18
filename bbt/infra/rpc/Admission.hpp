@@ -46,6 +46,9 @@ namespace detail {
 struct ReplyCompletionImpl;
 struct AdmissionLeaseImpl;
 class AdmissionQueueImpl;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+struct InboundDiagState;
+#endif
 
 /**
  * 内部接缝的唯一入口，见 detail/Session.hpp
@@ -169,6 +172,15 @@ struct AdmissionItem {
      * 本项的在飞名额租约
      */
     std::shared_ptr<AdmissionLease> lease;
+
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+    /* 本地接纳尝试标识；不拥有对象，不等同 wire request_id。 */
+    std::uint64_t local_attempt_id{0};
+
+    /* 与私有租约状态共用控制块，不保活会话或服务端。 */
+    std::shared_ptr<detail::InboundDiagState> diag;
+#endif
 };
 
 /**

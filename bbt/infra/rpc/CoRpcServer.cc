@@ -33,6 +33,10 @@ bbt::infra::detail::LifecycleCounterBucket& ServerLifecycle() noexcept
 
 CoRpcServer::CoRpcServer(std::shared_ptr<ServerState> state) noexcept :
     m_state(std::move(state))
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ,
+    m_diag_flag(0)
+#endif
 {
 }
 

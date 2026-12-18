@@ -67,6 +67,10 @@ bbt::infra::detail::LifecycleCounterBucket& EngineLifecycle() noexcept
  */
 Engine::Engine(std::shared_ptr<RawHandler> handler) :
     m_impl(std::make_shared<EngineImpl>(std::move(handler)))
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ,
+    m_diag_flag(0)
+#endif
 {
 }
 

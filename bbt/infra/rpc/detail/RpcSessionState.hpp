@@ -40,6 +40,9 @@
 #include <bbt/infra/rpc/SessionCodec.hpp>
 #include <bbt/infra/rpc/Stats.hpp>
 #include <bbt/infra/rpc/detail/Tcp.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/DiagHooks.hpp>
+#endif
 
 namespace bbt::infra::rpc {
 
@@ -117,6 +120,33 @@ struct HookGate {
     bbt::coroutine::Deadline deadline{bbt::coroutine::Deadline::max()};
 };
 
+namespace detail {
+
+/**
+ * 回复认领后持有诊断责任；入队时转交给写终态凭据，等待超时不归还这份责任。
+ */
+class ReplyDiagSettlement {
+public:
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ReplyDiagSettlement() = default;
+    explicit ReplyDiagSettlement(const ReplyCompletionImpl& reply) noexcept;
+    ReplyDiagSettlement(ReplyDiagSettlement&&) noexcept = default;
+
+    ~ReplyDiagSettlement() { Finish(); }
+
+    void Finish() noexcept;
+
+private:
+    std::shared_ptr<InboundDiagState> m_diag;
+#else
+    explicit ReplyDiagSettlement(const ReplyCompletionImpl&) noexcept {}
+#endif
+};
+
+// clang-format off
+}
+// clang-format on
+
 /**
  * SessionCore：单 link 的会话状态——收发缓存、拆包、pending、顺序与关闭。
  */
@@ -147,6 +177,15 @@ public:
          */
         class Settle {
         public:
+            Settle() = default;
+            explicit Settle([[maybe_unused]] detail::ReplyDiagSettlement&& reply_diag)
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                :
+                m_reply_diag(std::move(reply_diag))
+#endif
+            {
+            }
+
             void Publish(result<void> outcome);
             result<void> Wait(bbt::coroutine::Deadline deadline);
 
@@ -154,6 +193,9 @@ public:
             std::mutex m_mutex;
             std::optional<result<void>> m_outcome;
             bbt::coroutine::sync::CoSignal m_ready;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            detail::ReplyDiagSettlement m_reply_diag;
+#endif
         };
 
         std::shared_ptr<Settle> settle;
@@ -383,6 +425,9 @@ public:
 
     std::unordered_map<std::string, std::shared_ptr<Establishing>> establishing;
     std::weak_ptr<ServerState> inbound_server;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
 
 private:
     std::uint64_t epoch_counter{0};
@@ -493,12 +538,75 @@ public:
      * 刚 accept 出 conn、尚未登记 handshakes，谓词不能以「台账空」放行。
      */
     bool accept_loop_exited{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
 };
 
 /**
  * 检查点与跨 TU 接缝声明（实现见对应 .cc；外部接缝仍走 detail/Session.hpp）。
  */
 namespace detail {
+
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+/**
+ * @brief 单次入站接纳的共享采集状态；跨 reader、worker、回复与租约更新。
+ */
+struct InboundDiagState {
+
+    /**
+     * @brief 在发布接纳项前固定采集凭据和排队起点。
+     */
+    void Begin(diagnostic_detail::RelationToken token, bool expects_reply) noexcept
+    {
+        if (!token.valid()) {
+            return;
+        }
+        relation = token;
+        remaining_responsibilities.store(expects_reply ? 2 : 1, std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief 进入实际处理阶段；排队时长由采集器按入队时戳计算。
+     */
+    void MarkHandling(std::uint64_t coroutine_id, std::uint64_t worker_or_slot_id = 0) noexcept
+    {
+        if (!relation.valid()) {
+            return;
+        }
+        diagnostic_detail::RecordRelationUpdate(
+            relation, diagnostic_detail::RelationPhase::Handling, coroutine_id, worker_or_slot_id, 0, false);
+    }
+
+    /**
+     * @brief 回复进入终态结算阶段。
+     */
+    void MarkReplying(std::uint64_t coroutine_id) noexcept
+    {
+        if (relation.valid()) {
+            diagnostic_detail::RecordRelationUpdate(
+                relation, diagnostic_detail::RelationPhase::Replying, coroutine_id, 0, 0, false);
+        }
+    }
+
+    /**
+     * @brief 租约释放与回复结算各调用一次；最后一份责任结束关系。
+     */
+    void FinishResponsibility() noexcept
+    {
+        if (relation.valid() && remaining_responsibilities.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            diagnostic_detail::RecordRelationEnd(relation, diagnostic_detail::RelationPhase::Completed);
+        }
+    }
+
+    /* 发布接纳项后，关系凭据不再修改。 */
+    diagnostic_detail::RelationToken relation;
+
+    /* 仅单向 Send 为一份；Call 及需远端确认的 Send 各有两份。 */
+    std::atomic<int> remaining_responsibilities{0};
+};
+#endif
 
 /**
  * Admission 的私有实现与单 FIFO worker。
@@ -526,12 +634,20 @@ struct ReplyCompletionImpl {
      */
     bbt::coroutine::Deadline reply_deadline{bbt::coroutine::Deadline::max()};
     std::atomic<bool> terminal{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+    /* 别名指针与接纳租约实现共用控制块；无采集时为空。 */
+    std::shared_ptr<InboundDiagState> diag;
+#endif
 };
 
 struct AdmissionLeaseImpl {
     std::weak_ptr<ServerState> server;
     TrafficClass lane{TrafficClass::Service};
     std::atomic<bool> released{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    InboundDiagState diag;
+#endif
 };
 
 class AdmissionQueueImpl final : public std::enable_shared_from_this<AdmissionQueueImpl> {

@@ -423,6 +423,10 @@ public:
     State(std::shared_ptr<net::ISource> source, ClientOptions options_arg) :
         options(std::move(options_arg)),
         pool(std::move(source), options.limits, options.max_body_bytes, options.max_header_bytes)
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        ,
+        m_diag_flag(0)
+#endif
     {
     }
 
@@ -460,6 +464,9 @@ private:
     std::size_t requests_failed_total{0};
     std::size_t requests_timed_out_total{0};
     std::size_t requests_cancelled_total{0};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 };
 
 result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<net::ISource> source, ClientOptions options)

@@ -6,6 +6,11 @@
 
 #include <bbt/infra/net/detail/CoInternal.hpp>
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
+
 namespace bbt::infra::net {
 
 ReceiveRing::ReceiveRing(
@@ -210,13 +215,23 @@ std::error_code ReceiveRing::Read(Buffer& out, const bbt::coroutine::WaitOptions
         } else {
             InvokeWouldBlockBeforeWaiterHookForTest();
         }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope relation;
+        const auto coroutine_id =
+            m_ownerWake && diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+#endif
         const auto wait = WaitChange(
             m_waiters,
             busy ? WaitLane::Release : WaitLane::Data,
             options,
             [&] {
-                return busy ? (AccessGeneration() != generation)
-                            : (Size() > 0 || ReadEof() || HasReadError() || ReadClosed());
+                const bool ready = busy ? (AccessGeneration() != generation)
+                                        : (Size() > 0 || ReadEof() || HasReadError() || ReadClosed());
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                if (!ready && coroutine_id != 0)
+                    relation = m_ownerWake->CaptureIoWait(coroutine_id, Size(), "read");
+#endif
+                return ready;
             },
             m_testHooks,
             [&] { InvokeAfterAddHookForTest(); });

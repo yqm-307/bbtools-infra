@@ -15,6 +15,9 @@
 #include <bbt/infra/http/detail/Http11.hpp>
 #include <bbt/infra/http/detail/ServerTestAccess.hpp>
 #include <bbt/infra/net/IConnection.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 
 namespace bbt::infra::http {
 namespace {
@@ -297,6 +300,12 @@ std::string EncodeChunk(std::string_view data)
 
 class Server::State : public std::enable_shared_from_this<Server::State> {
 public:
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    State() :
+        m_diag_flag(0)
+    {
+    }
+#endif
     bbt_co_domain_only static result<std::shared_ptr<Server>> Create(
         std::shared_ptr<net::IAcceptor> acceptor,
         ServerHandler handler,
@@ -340,6 +349,11 @@ private:
 
         Response response;
         std::shared_ptr<ResponseBody> source;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+        /* 由 mutex 串行化 handler、writer 与放弃路径。 */
+        diagnostic_detail::RelationScope diag;
+#endif
     };
 
     struct Session {
@@ -491,6 +505,9 @@ private:
 
     bool fail_next_task{false};
     std::function<void()> register_barrier;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 };
 
 Server::Server(std::shared_ptr<State> state) noexcept :
@@ -1289,6 +1306,26 @@ bool Server::State::Dispatch(
                     [[maybe_unused]] TaskMark mark{state};
                     try {
                         [[maybe_unused]] HandlerExitGuard exit_guard{state, session, record};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                        if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+                            std::lock_guard<std::mutex> lock(state->mutex);
+                            if (!record->settled) {
+                                record->diag = diagnostic_detail::RelationScope{
+                                    diagnostic_detail::RecordRelationBegin(
+                                        diagnostic_detail::RelationKind::HttpServerAttempt,
+                                        diagnostic_detail::RelationPhase::Handling,
+                                        0,
+                                        0,
+                                        diagnostic_detail::NextAttemptId(),
+                                        bbt::coroutine::GetLocalCoroutineId(),
+                                        0,
+                                        0,
+                                        false,
+                                        "attempt"),
+                                    diagnostic_detail::RelationPhase::Retired};
+                            }
+                        }
+#endif
                         Response response;
                         std::shared_ptr<ResponseBody> source;
                         bool produced = false;
@@ -1366,6 +1403,11 @@ void Server::State::Publish(
         record->response = std::move(response);
         record->source = source;
         record->complete = true;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        if (!record->abandoned && !session->closed) {
+            record->diag.Update(diagnostic_detail::RelationPhase::Replying, bbt::coroutine::GetLocalCoroutineId());
+        }
+#endif
         if (record->abandoned || session->closed) {
             if (source && !record->source_cancelled) {
                 record->source_cancelled = true;
@@ -1504,6 +1546,10 @@ bbt_co_async void Server::State::WriterLoop(const std::shared_ptr<Session>& sess
                     ++requests_failed_total;
                 }
             }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            record->diag.End(
+                served ? diagnostic_detail::RelationPhase::Completed : diagnostic_detail::RelationPhase::Retired);
+#endif
             SettleLocked(record);
             record->source.reset();
             auto it = std::find(session->queue.begin(), session->queue.end(), record);
@@ -1662,6 +1708,9 @@ bbt_co_async bool Server::State::WriteStream(
     {
         std::lock_guard<std::mutex> lock(mutex);
         record->streaming = true;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        record->diag.Update(diagnostic_detail::RelationPhase::Streaming, bbt::coroutine::GetLocalCoroutineId());
+#endif
     }
     const auto stream_deadline = std::min(Clock::now() + streaming.max_stream_lifetime, record->deadline);
     if (!bbt_co_await WriteStreamChunk(session, start.first_chunk, stream_deadline)) {
@@ -1739,6 +1788,9 @@ void Server::State::SettleLocked(const std::shared_ptr<RequestRecord>& record)
         return;
     }
     record->settled = true;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    record->diag.End(diagnostic_detail::RelationPhase::Retired);
+#endif
     if (inflight > 0) {
         --inflight;
     }

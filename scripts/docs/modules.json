@@ -8,6 +8,7 @@
     "rpc": "stable",
     "mongo": "stable",
     "config": "stable",
+    "diagnostic": "stable",
     "mcp": "experimental",
     "consul": "experimental"
   },
@@ -19,6 +20,7 @@
     "rpc": "RPC 双向 TCP 会话：CoRpcClient、CoRpcServer、SessionFrame、Admission、Hooks、Options 与统计",
     "mongo": "MongoDB 协程客户端：MongoClient、Database、Collection、Cursor、Session、ChangeStream 与 BSON",
     "config": "动态配置：Source、Value、Snapshot、Watch、内存源与文件源",
+    "diagnostic": "按需诊断：进程内采集窗口、当前资源关系和近期事件的有界快照",
     "mcp": "Experimental（不稳定，使用须慎重）：McpServer、McpTypes、JsonValue、stdio / Streamable HTTP 传输与可选 schema 校验",
     "consul": "Experimental（不稳定，使用须慎重）：Consul agent HTTP API 注册、注销与健康发现 adapter"
   },

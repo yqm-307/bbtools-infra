@@ -29,6 +29,21 @@ target_compile_options(Test_version PRIVATE -Wall -Wextra)
 add_test(NAME contract.version COMMAND Test_version)
 set_tests_properties(contract.version PROPERTIES TIMEOUT 60 LABELS "smoke;unit")
 
+add_executable(Test_infra_diagnostics Test_infra_diagnostics.cc)
+target_link_libraries(Test_infra_diagnostics PRIVATE bbt::infra_common)
+target_compile_options(Test_infra_diagnostics PRIVATE -Wall -Wextra)
+if(BBT_INFRA_ENABLE_DIAGNOSTICS)
+    foreach(module IN ITEMS http_net rpc_net config)
+        if(TARGET bbt_infra_${module})
+            string(TOUPPER "${module}" module_define)
+            target_link_libraries(Test_infra_diagnostics PRIVATE bbt::infra_${module})
+            target_compile_definitions(Test_infra_diagnostics PRIVATE BBT_DIAG_TEST_${module_define})
+        endif()
+    endforeach()
+endif()
+add_test(NAME infra.diagnostics COMMAND Test_infra_diagnostics)
+set_tests_properties(infra.diagnostics PROPERTIES TIMEOUT 60 LABELS "unit")
+
 # --- waypoint 3-3 前置：infra 通用位置参数 payload codec。----------------------
 # 只链接 bbt::infra_common（模板实现随头提供，非模板实现由库目标提供）。
 # HTTP-only 闭包不注册 RPC 测试。

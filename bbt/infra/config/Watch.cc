@@ -14,6 +14,9 @@
 #include <bbt/coroutine/coroutine.hpp>
 
 #include <bbt/infra/detail/CloseWait.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 
 namespace bbt::infra::config {
 
@@ -21,7 +24,14 @@ class Watcher::Impl {
     friend class Watcher;
 
 public:
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    Impl() :
+        m_diag_flag(0)
+    {
+    }
+#else
     Impl() = default;
+#endif
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
 
@@ -32,6 +42,10 @@ private:
     WatchCallback callback;
     std::chrono::milliseconds poll_interval{100};
     bool deliver_initial{true};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+    const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
 
     bbt::coroutine::CoObjectInfo info;
 
@@ -89,6 +103,9 @@ private:
 
     void PollTick()
     {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        auto relation = CapturePoll(diagnostic_detail::RelationPhase::Active, "poll");
+#endif
         auto read = source->Read();
         bool was_failing;
         {
@@ -148,6 +165,27 @@ private:
     }
 
 private:
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    diagnostic_detail::RelationScope CapturePoll(diagnostic_detail::RelationPhase phase, std::string_view tag)
+        const noexcept
+    {
+        if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+            return diagnostic_detail::RelationScope{diagnostic_detail::RecordRelationBegin(
+                diagnostic_detail::RelationKind::ConfigWatchPoll,
+                phase,
+                m_diagId,
+                m_diagId,
+                0,
+                bbt::coroutine::GetLocalCoroutineId(),
+                0,
+                0,
+                false,
+                tag)};
+        }
+        return {};
+    }
+#endif
+
     /**
      * 投递与封口的线性化：open 检查与置在途标记在 gate 内完成，见 gate 不变量。
      * 回调本身在 gate 外执行：封口不等用户代码，等待归 Shutdown。
@@ -175,6 +213,9 @@ private:
                 break;
             }
         }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        auto relation = CapturePoll(diagnostic_detail::RelationPhase::Handling, "deliver");
+#endif
         try {
             callback(event);
         } catch (...) {

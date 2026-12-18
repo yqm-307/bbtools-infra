@@ -11,6 +11,12 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <chrono>
+#include <cstdint>
+
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 
 #include <bbt/infra/mongo/Collection.hpp>
 #include <bbt/infra/mongo/Session.hpp>
@@ -117,6 +123,15 @@ private:
     bbt::coroutine::sync::CoWaiter::SPtr m_sig;
     std::optional<result<MongoOpOutcome>> m_outcome;
     std::atomic<Phase> m_phase{Phase::kQueued};
+
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+    /* 入队发布后不变；其余采集状态由 runtime 的队列锁保护。 */
+    std::uint64_t m_diagCallerId{0};
+    diagnostic_detail::RelationScope m_diagRelation;
+    std::optional<std::size_t> m_diagWorkerIndex;
+    bool m_diagCallerExited{false};
+#endif
 
     enum class Publication { kPending, kPublishing, kPublished };
     std::atomic<Publication> m_publication{Publication::kPending};

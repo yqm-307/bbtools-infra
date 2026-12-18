@@ -8,6 +8,9 @@
 
 #include <bbt/infra/redis/CoRedisCli.hpp>
 #include <bbt/infra/redis/interface/IRedisCli.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -148,6 +151,9 @@ public:
          * 借出方协程 id（自等待拒绝用）
          */
         std::uint64_t borrower_{0};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope m_diag;
+#endif
         bool finished_{false};
     };
 

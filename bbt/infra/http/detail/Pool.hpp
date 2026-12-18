@@ -44,6 +44,9 @@
 
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 
 namespace bbt::infra::http {
 namespace detail {
@@ -99,15 +102,31 @@ public:
     private:
         friend class ConnectionPool;
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        Lease(
+            std::shared_ptr<State> state,
+            std::shared_ptr<Http11Connection> http,
+            diagnostic_detail::RelationScope diag) noexcept :
+            connection(std::move(http)),
+            m_state(std::move(state)),
+            m_task(bbt::coroutine::GetLocalCoroutineId()),
+            m_diag(std::move(diag))
+        {
+        }
+#else
         Lease(std::shared_ptr<State> state, std::shared_ptr<Http11Connection> http) noexcept :
             connection(std::move(http)),
             m_state(std::move(state)),
             m_task(bbt::coroutine::GetLocalCoroutineId())
         {
         }
+#endif
 
         std::shared_ptr<State> m_state;
         std::uint64_t m_task{0};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope m_diag;
+#endif
     };
 
     ConnectionPool(
@@ -207,6 +226,9 @@ private:
         const PoolLimits limits;
         const std::uint64_t body_limit;
         const std::optional<std::uint64_t> header_limit;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
         mutable std::mutex mutex;
 
         /* 协程等待在途计数归零或被立即关闭打断。 */
@@ -272,7 +294,7 @@ private:
         /**
          * 连接回空闲（封口/预算外则退役）。
          */
-        void AdmitToIdleLocked(Entry& entry);
+        bool AdmitToIdleLocked(Entry& entry);
 
         /**
          * 孤儿 handoff 回池：封口即退役；否则交下一个同 origin 等待者或回空闲。
@@ -307,7 +329,12 @@ private:
     static result<Lease> DialReserved(
         const std::shared_ptr<State>& state,
         Entry* dial_entry,
-        const PhaseDeadlines& deadlines);
+        const PhaseDeadlines& deadlines
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        ,
+        diagnostic_detail::RelationScope& relation
+#endif
+    );
 
     std::shared_ptr<State> m_state;
 };

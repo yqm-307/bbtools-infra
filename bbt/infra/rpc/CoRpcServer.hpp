@@ -205,6 +205,9 @@ private:
     std::shared_ptr<ServerState> m_state;
     bbt::coroutine::CoObjectInfo m_info;
     bool m_counted{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 };
 
 // clang-format off

@@ -116,6 +116,9 @@ void SessionCore::OutItem::Settle::Publish(result<void> outcome)
         }
         m_outcome.emplace(std::move(outcome));
     }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    m_reply_diag.Finish();
+#endif
     m_ready.Notify();
 }
 

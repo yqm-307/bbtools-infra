@@ -3,6 +3,7 @@
   "stability": {
     "config": "stable",
     "consul": "experimental",
+    "diagnostic": "stable",
     "http": "stable",
     "infra": "stable",
     "mcp": "experimental",
@@ -641,6 +642,490 @@
           "header": "bbt/infra/config/Watch.hpp",
           "signatures": [
             "struct bbt::infra::config::WatchStats"
+          ],
+          "deprecated": false
+        }
+      }
+    },
+    "diagnostic": {
+      "headers": [
+        "bbt/infra/diagnostic/Diagnostics.hpp"
+      ],
+      "symbols": {
+        "member:variable:bbt::infra::diagnostics::ControlStatus::compiled": {
+          "id": "bbt::infra::diagnostics::ControlStatus::compiled",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "bool compiled"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::ControlStatus::dropped_total": {
+          "id": "bbt::infra::diagnostics::ControlStatus::dropped_total",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t dropped_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::ControlStatus::enabled": {
+          "id": "bbt::infra::diagnostics::ControlStatus::enabled",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "bool enabled"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::ControlStatus::expired": {
+          "id": "bbt::infra::diagnostics::ControlStatus::expired",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "bool expired"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::ControlStatus::generation": {
+          "id": "bbt::infra::diagnostics::ControlStatus::generation",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t generation"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::ControlStatus::memory_budget_bytes": {
+          "id": "bbt::infra::diagnostics::ControlStatus::memory_budget_bytes",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t memory_budget_bytes"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::ControlStatus::memory_used_bytes": {
+          "id": "bbt::infra::diagnostics::ControlStatus::memory_used_bytes",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t memory_used_bytes"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::ControlStatus::window_deadline_ns": {
+          "id": "bbt::infra::diagnostics::ControlStatus::window_deadline_ns",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t window_deadline_ns"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::ControlStatus::window_start_ns": {
+          "id": "bbt::infra::diagnostics::ControlStatus::window_start_ns",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t window_start_ns"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::EnableOptions::duration": {
+          "id": "bbt::infra::diagnostics::EnableOptions::duration",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::chrono::milliseconds duration"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::EnableOptions::max_samples_per_sec_per_shard": {
+          "id": "bbt::infra::diagnostics::EnableOptions::max_samples_per_sec_per_shard",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint32_t max_samples_per_sec_per_shard"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::QueryOptions::coroutine_id_filter": {
+          "id": "bbt::infra::diagnostics::QueryOptions::coroutine_id_filter",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t coroutine_id_filter"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::QueryOptions::kind_filter": {
+          "id": "bbt::infra::diagnostics::QueryOptions::kind_filter",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::optional<RelationKind>kind_filter"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::QueryOptions::max_items": {
+          "id": "bbt::infra::diagnostics::QueryOptions::max_items",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::size_t max_items"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::QueryOptions::resource_id_filter": {
+          "id": "bbt::infra::diagnostics::QueryOptions::resource_id_filter",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t resource_id_filter"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::QueryOptions::timeout": {
+          "id": "bbt::infra::diagnostics::QueryOptions::timeout",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::chrono::milliseconds timeout"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::bytes_pending": {
+          "id": "bbt::infra::diagnostics::RelationRecord::bytes_pending",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t bytes_pending"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::caller_exited": {
+          "id": "bbt::infra::diagnostics::RelationRecord::caller_exited",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "bool caller_exited"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::coroutine_id": {
+          "id": "bbt::infra::diagnostics::RelationRecord::coroutine_id",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t coroutine_id"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::generation": {
+          "id": "bbt::infra::diagnostics::RelationRecord::generation",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t generation"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::kind": {
+          "id": "bbt::infra::diagnostics::RelationRecord::kind",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "RelationKind kind"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::local_attempt_id": {
+          "id": "bbt::infra::diagnostics::RelationRecord::local_attempt_id",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t local_attempt_id"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::phase": {
+          "id": "bbt::infra::diagnostics::RelationRecord::phase",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "RelationPhase phase"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::queue_wait_ns": {
+          "id": "bbt::infra::diagnostics::RelationRecord::queue_wait_ns",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t queue_wait_ns"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::record_gen": {
+          "id": "bbt::infra::diagnostics::RelationRecord::record_gen",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t record_gen"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::resource_gen": {
+          "id": "bbt::infra::diagnostics::RelationRecord::resource_gen",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t resource_gen"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::resource_id": {
+          "id": "bbt::infra::diagnostics::RelationRecord::resource_id",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t resource_id"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::shared_resource": {
+          "id": "bbt::infra::diagnostics::RelationRecord::shared_resource",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "bool shared_resource"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::start_ns": {
+          "id": "bbt::infra::diagnostics::RelationRecord::start_ns",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t start_ns"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::tag": {
+          "id": "bbt::infra::diagnostics::RelationRecord::tag",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "char tag"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::updated_ns": {
+          "id": "bbt::infra::diagnostics::RelationRecord::updated_ns",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t updated_ns"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationRecord::worker_or_slot_id": {
+          "id": "bbt::infra::diagnostics::RelationRecord::worker_or_slot_id",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t worker_or_slot_id"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::active_relations": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::active_relations",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::vector<RelationRecord>active_relations"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::dropped_total": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::dropped_total",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t dropped_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::generation": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::generation",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t generation"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::partial": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::partial",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "bool partial"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::recent_events": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::recent_events",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::vector<RelationRecord>recent_events"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::snapshot_ns": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::snapshot_ns",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t snapshot_ns"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::status": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::status",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "SwitchStatus status"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::timed_out": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::timed_out",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "bool timed_out"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::diagnostics::RelationSnapshot::window_duration_ns": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot::window_duration_ns",
+          "kind": "variable",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "std::uint64_t window_duration_ns"
+          ],
+          "deprecated": false
+        },
+        "ns:enum:bbt::infra::diagnostics::RelationKind": {
+          "id": "bbt::infra::diagnostics::RelationKind",
+          "kind": "enum",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "enum class RelationKind{Unknown, NetIoWait, HttpPoolBorrow, HttpServerAttempt, RpcInboundAttempt, RpcOutboundCall, RedisPoolBorrow, MongoOpExecution, ConfigWatchPoll}"
+          ],
+          "deprecated": false
+        },
+        "ns:enum:bbt::infra::diagnostics::RelationPhase": {
+          "id": "bbt::infra::diagnostics::RelationPhase",
+          "kind": "enum",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "enum class RelationPhase{Queued, Dialing, Active, Handling, Replying, Streaming, WaitingReply, CallerExitedInDriver, LeaseHeld, Completed, Retired}"
+          ],
+          "deprecated": false
+        },
+        "ns:enum:bbt::infra::diagnostics::SwitchStatus": {
+          "id": "bbt::infra::diagnostics::SwitchStatus",
+          "kind": "enum",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "enum class SwitchStatus{Ok, NotCompiled, InvalidArgument, Busy}"
+          ],
+          "deprecated": false
+        },
+        "ns:function:bbt::infra::diagnostics::Disable": {
+          "id": "bbt::infra::diagnostics::Disable",
+          "kind": "function",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "SwitchStatus Disable() noexcept"
+          ],
+          "deprecated": false
+        },
+        "ns:function:bbt::infra::diagnostics::Enable": {
+          "id": "bbt::infra::diagnostics::Enable",
+          "kind": "function",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "SwitchStatus Enable( const EnableOptions&={}) noexcept"
+          ],
+          "deprecated": false
+        },
+        "ns:function:bbt::infra::diagnostics::QueryRelations": {
+          "id": "bbt::infra::diagnostics::QueryRelations",
+          "kind": "function",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "RelationSnapshot QueryRelations( const QueryOptions&={}) noexcept"
+          ],
+          "deprecated": false
+        },
+        "ns:function:bbt::infra::diagnostics::Status": {
+          "id": "bbt::infra::diagnostics::Status",
+          "kind": "function",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "ControlStatus Status() noexcept"
+          ],
+          "deprecated": false
+        },
+        "struct:bbt::infra::diagnostics::ControlStatus": {
+          "id": "bbt::infra::diagnostics::ControlStatus",
+          "kind": "struct",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "struct bbt::infra::diagnostics::ControlStatus"
+          ],
+          "deprecated": false
+        },
+        "struct:bbt::infra::diagnostics::EnableOptions": {
+          "id": "bbt::infra::diagnostics::EnableOptions",
+          "kind": "struct",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "struct bbt::infra::diagnostics::EnableOptions"
+          ],
+          "deprecated": false
+        },
+        "struct:bbt::infra::diagnostics::QueryOptions": {
+          "id": "bbt::infra::diagnostics::QueryOptions",
+          "kind": "struct",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "struct bbt::infra::diagnostics::QueryOptions"
+          ],
+          "deprecated": false
+        },
+        "struct:bbt::infra::diagnostics::RelationRecord": {
+          "id": "bbt::infra::diagnostics::RelationRecord",
+          "kind": "struct",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "struct bbt::infra::diagnostics::RelationRecord"
+          ],
+          "deprecated": false
+        },
+        "struct:bbt::infra::diagnostics::RelationSnapshot": {
+          "id": "bbt::infra::diagnostics::RelationSnapshot",
+          "kind": "struct",
+          "header": "bbt/infra/diagnostic/Diagnostics.hpp",
+          "signatures": [
+            "struct bbt::infra::diagnostics::RelationSnapshot"
           ],
           "deprecated": false
         }

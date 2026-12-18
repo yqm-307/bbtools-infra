@@ -11,6 +11,12 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <algorithm>
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
+
 namespace bbt::infra::net {
 namespace {
 constexpr std::size_t kMaxViews = 4;
@@ -107,6 +113,9 @@ Connection::Connection(
     std::shared_ptr<RawHandler> handler,
     std::shared_ptr<EngineMetrics> metrics) :
     m_id(id),
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    m_diag_conn_gen(diagnostic_detail::NextResourceGen()),
+#endif
     m_owner(std::move(owner)),
     m_testHooks(std::move(hooks)),
     m_metrics(std::move(metrics)),
@@ -117,6 +126,9 @@ Connection::Connection(
     m_outbound_max(outbound),
     m_max_ops(max_ops),
     m_writes(std::make_unique<WriteLedger>(outbound, max_ops)),
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    m_diag_flag(0),
+#endif
     m_socket(std::move(socket)),
     m_observedFd(m_socket ? m_socket->descriptor.native_handle() : -1),
     m_handler(std::move(handler))
@@ -190,6 +202,26 @@ std::error_code Connection::Read(Buffer& out, const bbt::coroutine::WaitOptions&
     return m_receive->Read(out, options);
 }
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+diagnostic_detail::RelationScope Connection::CaptureIoWait(
+    std::uint64_t coroutine_id,
+    std::size_t bytes_pending,
+    std::string_view tag) const noexcept
+{
+    return diagnostic_detail::RelationScope{diagnostic_detail::RecordRelationBegin(
+        diagnostic_detail::RelationKind::NetIoWait,
+        diagnostic_detail::RelationPhase::Active,
+        m_diag_conn_gen,
+        m_diag_conn_gen,
+        0,
+        coroutine_id,
+        0,
+        bytes_pending,
+        false,
+        tag)};
+}
+#endif
+
 std::tuple<Buffer, std::error_code> Connection::TryRead()
 {
     Buffer out;
@@ -223,6 +255,10 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
             return {0, no_buffer};
         if (Closed())
             return {0, make_error_code(NetErrc::Closed)};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope relation;
+        const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+#endif
         const auto wait = WaitChange(
             *m_waiters,
             WaitLane::Write,
@@ -230,6 +266,10 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
             [&] {
                 WriteGuard lock(*this);
                 const auto admission = WriteAdmissionLocked(wanted, false);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                if (coroutine_id != 0 && (admission == no_buffer || admission == settling))
+                    relation = CaptureIoWait(coroutine_id, wanted, "write_admission");
+#endif
                 return admission != no_buffer && admission != settling;
             },
             m_testHooks,
@@ -252,11 +292,31 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
             const auto sample = QueryWrite(result);
             if (sample.result)
                 return {sample.result->sent, sample.result->error};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            diagnostic_detail::RelationScope relation;
+            const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+#endif
             const auto wait = WaitChange(
                 *m_waiters,
                 WaitLane::Write,
                 options,
-                [&] { return QueryWrite(result).result.has_value(); },
+                [&] {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                    if (coroutine_id != 0) {
+                        WriteGuard lock(*this);
+                        if (result.result)
+                            return true;
+                        const auto entry = std::find_if(
+                            m_writes->intervals.begin(), m_writes->intervals.end(), [id](const auto& write) {
+                                return write.id == id;
+                            });
+                        if (entry != m_writes->intervals.end())
+                            relation = CaptureIoWait(coroutine_id, entry->size - entry->sent, "write");
+                        return false;
+                    }
+#endif
+                    return QueryWrite(result).result.has_value();
+                },
                 m_testHooks,
                 [&] {
                     if (m_testHooks)
@@ -488,11 +548,22 @@ std::error_code Connection::WaitTlsAdmission(std::size_t bytes, const bbt::corou
     for (;;) {
         if (const auto error = TlsAdmission(bytes); error != pressure || bytes > MaxOutboundBytes())
             return error;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope relation;
+        const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+#endif
         const auto wait = WaitChange(
             *m_waiters,
             WaitLane::Write,
             options,
-            [&] { return TlsAdmission(bytes) != pressure; },
+            [&] {
+                const bool ready = TlsAdmission(bytes) != pressure;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                if (!ready && coroutine_id != 0)
+                    relation = CaptureIoWait(coroutine_id, bytes, "tls_admission");
+#endif
+                return ready;
+            },
             m_testHooks,
             [&] {
                 if (m_testHooks)

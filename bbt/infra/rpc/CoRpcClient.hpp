@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -193,6 +194,9 @@ private:
     std::shared_ptr<SessionOwnerState> m_owner;
     bbt::coroutine::CoObjectInfo m_info;
     bool m_counted{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 };
 
 // clang-format off

@@ -66,6 +66,10 @@ bool RpcInvoker::Expired() const noexcept
 
 CoRpcClient::CoRpcClient(std::shared_ptr<SessionOwnerState> owner) noexcept :
     m_owner(std::move(owner))
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ,
+    m_diag_flag(0)
+#endif
 {
 }
 

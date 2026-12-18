@@ -7,10 +7,16 @@
 #include <system_error>
 #include <unordered_map>
 #include <utility>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <chrono>
+#endif
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/infra/detail/CloseWait.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 #include <bbt/infra/redis/CoRedisCli.hpp>
 #include "detail/PoolTestAccess.hpp"
 
@@ -165,6 +171,10 @@ class CoRedisPool::State {
     bool immediate{false};
     bool ready{false};
     bool connecting{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+    const std::uint64_t m_diag_id{diagnostic_detail::NextResourceGen()};
+#endif
 
     /**
      * 首个关闭原因固定
@@ -198,12 +208,22 @@ class CoRedisPool::State {
     std::unordered_map<bbt::coroutine::detail::CoroutineId, std::uint32_t> borrowers;
 
 public:
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    State(std::shared_ptr<net::ISource> src, net::Address a, PoolOptions opt) :
+        source(std::move(src)),
+        address(a),
+        options(std::move(opt)),
+        m_diag_flag(0)
+    {
+    }
+#else
     State(std::shared_ptr<net::ISource> src, net::Address a, PoolOptions opt) :
         source(std::move(src)),
         address(a),
         options(std::move(opt))
     {
     }
+#endif
 
     State(const State&) = delete;
     State& operator=(const State&) = delete;
@@ -417,6 +437,9 @@ CoRedisPool::Borrow& CoRedisPool::Borrow::operator=(Borrow&& other) noexcept
     other.finished_ = true;
     other.index_ = 0;
     other.borrower_ = 0;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    m_diag = std::move(other.m_diag);
+#endif
     return *this;
 }
 
@@ -436,6 +459,9 @@ CoRedisPool::Borrow::~Borrow()
 void CoRedisPool::Borrow::GiveBack(bool force_retire, RedisSession::Lease* session)
 {
     if (finished_ || !client) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        m_diag.End(diagnostic_detail::RelationPhase::Completed);
+#endif
         return;
     }
     finished_ = true;
@@ -469,6 +495,13 @@ void CoRedisPool::Borrow::GiveBack(bool force_retire, RedisSession::Lease* sessi
     if (!retired && requeued == State::RequeueResult::Discarded) {
         (void)client->Close();
     }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    if (retired) {
+        m_diag.End(diagnostic_detail::RelationPhase::Retired);
+    } else {
+        m_diag.End(diagnostic_detail::RelationPhase::Completed);
+    }
+#endif
     client.reset();
 }
 
@@ -916,6 +949,25 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
     if (bbt::coroutine::GetLocalCoroutineId() == 0) {
         return result<Borrow>::err(ContextError());
     }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    auto relation = diagnostic_detail::RelationScope{};
+    if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+        const auto token = diagnostic_detail::RecordRelationBegin(
+            diagnostic_detail::RelationKind::RedisPoolBorrow,
+            diagnostic_detail::RelationPhase::Queued,
+            state->m_diag_id,
+            state->m_diag_id,
+            diagnostic_detail::NextAttemptId(),
+            bbt::coroutine::GetLocalCoroutineId(),
+            0,
+            0,
+            true,
+            "acquire");
+        if (token.valid()) {
+            relation = diagnostic_detail::RelationScope{token};
+        }
+    }
+#endif
     std::shared_ptr<CoRedisCli> taken;
     std::size_t index = 0;
     {
@@ -936,6 +988,13 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
              * 返回包装可能分配失败；Borrow 析构归还时会再取池锁。
              */
             lock.unlock();
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            acquired.value().m_diag = std::move(relation);
+            if (acquired.value().m_diag.Valid()) {
+                acquired.value().m_diag.Update(
+                    diagnostic_detail::RelationPhase::Active, id, static_cast<std::uint64_t>(index));
+            }
+#endif
             return acquired;
         }
         if (!state->AdmitLocked()) {
@@ -954,9 +1013,20 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
      */
     class Cleanup {
     public:
-        Cleanup(std::shared_ptr<State> state, std::shared_ptr<State::Waiter> waiter) :
+        Cleanup(
+            std::shared_ptr<State> state,
+            std::shared_ptr<State::Waiter> waiter
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            ,
+            diagnostic_detail::RelationScope& relation
+#endif
+            ) :
             state(std::move(state)),
             waiter(std::move(waiter))
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            ,
+            m_relation(&relation)
+#endif
         {
         }
 
@@ -991,15 +1061,35 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
                     }
                 }
             }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            const bool discarded = static_cast<bool>(discard);
+#endif
             if (discard) {
                 (void)discard->Close();
             }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            if (m_relation != nullptr) {
+                if (discarded) {
+                    m_relation->End(diagnostic_detail::RelationPhase::Retired);
+                } else {
+                    m_relation->End(diagnostic_detail::RelationPhase::Completed);
+                }
+            }
+#endif
         }
 
     private:
         std::shared_ptr<State> state;
         std::shared_ptr<State::Waiter> waiter;
-    } cleanup{state, waiter};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope* m_relation{nullptr};
+#endif
+    };
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    Cleanup cleanup{state, waiter, relation};
+#else
+    Cleanup cleanup{state, waiter};
+#endif
 
     bool overloaded = false;
     std::exception_ptr registration_error;
@@ -1064,6 +1154,14 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
             ++state->borrowers[id];
             auto acquired = result<Borrow>::ok(Borrow(state, std::move(waiter->handed), waiter->handed_index, id));
             lock.unlock();
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            const auto slot_index = acquired.value().index_;
+            acquired.value().m_diag = std::move(relation);
+            if (acquired.value().m_diag.Valid()) {
+                acquired.value().m_diag.Update(
+                    diagnostic_detail::RelationPhase::Active, id, static_cast<std::uint64_t>(slot_index), 0);
+            }
+#endif
             return acquired;
         } else if (waiter->handed) {
             retired_handoff = status == bbt::coroutine::WaitStatus::Completed;
@@ -1098,6 +1196,11 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
     if (discard) {
         (void)discard->Close();
     }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    if (discard) {
+        relation.End(diagnostic_detail::RelationPhase::Retired);
+    }
+#endif
     if (closed_now) {
         return result<Borrow>::err(ClosedError());
     }

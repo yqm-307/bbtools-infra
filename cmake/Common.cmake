@@ -26,6 +26,7 @@ endif()
 #      该 INTERFACE 的模块库及其内部测试消费者拿到宏，不污染无关 target。
 option(BBT_INFRA_STRINGENT_DEBUG
     "启用 bbtools-infra 内部 debug 观测层（仅 Debug 配置定义宏）" OFF)
+option(BBT_INFRA_ENABLE_DIAGNOSTICS "Enable on-demand infra diagnostics" OFF)
 add_library(bbt_infra_internal_debug STATIC
     "${PROJECT_SOURCE_DIR}/bbt/infra/debug/InfraDebug.cc")
 target_include_directories(bbt_infra_internal_debug PUBLIC
@@ -59,6 +60,10 @@ target_include_directories(bbt_infra_common PUBLIC
     $<INSTALL_INTERFACE:include>)
 target_compile_features(bbt_infra_common PUBLIC cxx_std_17)
 target_compile_options(bbt_infra_common PRIVATE -Wall -Wextra -Wpedantic)
+if(BBT_INFRA_ENABLE_DIAGNOSTICS)
+    target_compile_definitions(bbt_infra_common PUBLIC BBT_INFRA_ENABLE_DIAGNOSTICS)
+    target_sources(bbt_infra_common PRIVATE "${PROJECT_SOURCE_DIR}/bbt/infra/diagnostic/Diagnostics.cc")
+endif()
 
 # --- bbtools-coroutine 源码接入 + pin（两条消费路径共用）-------------------------
 # 上游不导出可消费的 CMake 包，源码消费只能经显式路径 add_subdirectory 接入。

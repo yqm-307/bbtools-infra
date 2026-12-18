@@ -401,6 +401,73 @@ bbt_co_async result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
          std::move(out.raw_replies)});
 }
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+/**
+ * 入队方持队列锁发布记录；worker、调用方及封口只在同一锁下推进采集阶段。
+ */
+void MongoRuntime::_CaptureOpQueued(MongoOp& op) noexcept
+{
+    if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+        const auto caller_id = bbt::coroutine::GetLocalCoroutineId();
+        op.m_diagRelation = diagnostic_detail::RelationScope{
+            diagnostic_detail::RecordRelationBegin(
+                diagnostic_detail::RelationKind::MongoOpExecution,
+                diagnostic_detail::RelationPhase::Queued,
+                m_diagId,
+                m_diagId,
+                diagnostic_detail::NextAttemptId(),
+                caller_id,
+                0,
+                0,
+                false,
+                "mongo-op"),
+            diagnostic_detail::RelationPhase::Retired};
+        if (op.m_diagRelation.Valid()) {
+            op.m_diagCallerId = caller_id;
+        }
+    }
+}
+
+void MongoRuntime::_CaptureOpActive(MongoOp& op, std::size_t worker_index) noexcept
+{
+    if (op.m_diagCallerId == 0)
+        return;
+    std::lock_guard<std::mutex> lock(m_queue_mtx);
+    op.m_diagWorkerIndex = worker_index;
+    op.m_diagRelation.Update(
+        op.m_diagCallerExited ? diagnostic_detail::RelationPhase::CallerExitedInDriver
+                              : diagnostic_detail::RelationPhase::Active,
+        op.m_diagCallerExited ? 0 : op.m_diagCallerId,
+        worker_index,
+        0,
+        op.m_diagCallerExited);
+}
+
+void MongoRuntime::_CaptureOpCallerExited(MongoOp& op) noexcept
+{
+    if (op.m_diagCallerId == 0 || op.m_phase.load() == MongoOp::Phase::kDone)
+        return;
+    std::lock_guard<std::mutex> lock(m_queue_mtx);
+    op.m_diagCallerExited = true;
+    op.m_diagRelation.Update(
+        op.m_diagWorkerIndex ? diagnostic_detail::RelationPhase::CallerExitedInDriver
+                             : diagnostic_detail::RelationPhase::Queued,
+        0,
+        op.m_diagWorkerIndex.value_or(0),
+        0,
+        true);
+}
+
+void MongoRuntime::_EndOpCapture(MongoOp& op, diagnostic_detail::RelationPhase phase) noexcept
+{
+    if (op.m_diagCallerId == 0)
+        return;
+    std::lock_guard<std::mutex> lock(m_queue_mtx);
+    op.m_diagRelation.End(phase);
+}
+#endif
+
 bbt_co_async result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options)
 {
     bool dispatched = false;
@@ -459,6 +526,9 @@ bbt_co_async result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<M
             std::lock_guard<std::mutex> lk(m_queue_mtx);
             if (!m_queue_stopping && m_queue.size() < m_config.max_queue) {
                 m_queue.push_back(op);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                _CaptureOpQueued(*op);
+#endif
                 m_submitted_total.fetch_add(1, std::memory_order_relaxed);
                 if (op->m_worker_affinity)
                     m_queue_cv.notify_all();
@@ -489,6 +559,9 @@ bbt_co_async result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<M
     m_waiters.Unregister(sig.get());
 
     if (status == bbt::coroutine::WaitStatus::Completed) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        _CaptureOpCallerExited(*op);
+#endif
         if (op->m_outcome)
             return account(std::move(*op->m_outcome));
         return account(
@@ -505,6 +578,9 @@ bbt_co_async result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<M
         op->m_phase.store(MongoOp::Phase::kDone);
     const auto wait_err = WaitStatusToError(status);
     op->Finish(result<MongoOpOutcome>::err(wait_err));
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    _CaptureOpCallerExited(*op);
+#endif
     return account(result<MongoOpOutcome>::err(wait_err));
 }
 
@@ -616,16 +692,25 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
          * 二次检查覆盖取出后到标记 kRunning 之间的竞争。
          */
         if (op->IsFinishing()) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            _EndOpCapture(*op, diagnostic_detail::RelationPhase::Retired);
+#endif
             op->m_phase.store(MongoOp::Phase::kDone);
             op->MaybeUnregister();
             continue;
         }
         op->m_phase.store(MongoOp::Phase::kRunning);
         if (op->IsFinishing()) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            _EndOpCapture(*op, diagnostic_detail::RelationPhase::Retired);
+#endif
             op->m_phase.store(MongoOp::Phase::kDone);
             op->MaybeUnregister();
             continue;
         }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        _CaptureOpActive(*op, worker_index);
+#endif
         m_busy_workers.fetch_add(1, std::memory_order_relaxed);
         auto r = RunDriverCall(*op, cursors, sessions, streams);
         if (op->m_cursor && (!r || op->m_cursor_exhausted)) {
@@ -653,6 +738,9 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
         if (op->IsFinishing())
             m_late_driver_reclaimed_total.fetch_add(1, std::memory_order_relaxed);
         m_busy_workers.fetch_sub(1, std::memory_order_relaxed);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        _EndOpCapture(*op, diagnostic_detail::RelationPhase::Completed);
+#endif
         op->m_phase.store(MongoOp::Phase::kDone);
         Publish(op, std::move(r));
     }
@@ -1489,6 +1577,9 @@ void MongoRuntime::Teardown() noexcept
      * ——op、client lease 与 payload 保活到 driver 调用返回。
      */
     for (auto& op : queued) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        _EndOpCapture(*op, diagnostic_detail::RelationPhase::Retired);
+#endif
         op->m_phase.store(MongoOp::Phase::kDone);
         op->Finish(result<MongoOpOutcome>::err(MakeError(ErrorCode::Closed, "mongo runtime closed")));
     }
@@ -1573,6 +1664,10 @@ namespace bbt::infra::mongo_detail {
 MongoRuntime::MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info) :
     m_config(std::move(config)),
     m_info(std::move(info))
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ,
+    m_diag_flag(0)
+#endif
 {
 }
 

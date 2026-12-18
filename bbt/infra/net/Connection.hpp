@@ -6,6 +6,7 @@
  * owner 或同步解绑后的控制域销毁底层资源；残留引用可以继续消费已收字节。
  */
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -14,6 +15,14 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/net/Buffer.hpp>
 #include <bbt/infra/net/Types.hpp>
+
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+namespace bbt::infra::diagnostic_detail {
+class RelationScope;
+// clang-format off
+}
+// clang-format on
+#endif
 
 namespace bbt::infra::net {
 class Reactor;
@@ -183,6 +192,12 @@ private:
     void ShutdownOwner(std::error_code reason);
     void CancelControl();
     bool Released() const noexcept;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    diagnostic_detail::RelationScope CaptureIoWait(
+        std::uint64_t coroutine_id,
+        std::size_t bytes_pending,
+        std::string_view tag) const noexcept;
+#endif
 
     /**
      * 连接从 owner 台账摘除时调用：归还 retiring（或补齐 active）并计入 reclaimed。
@@ -192,6 +207,9 @@ private:
     int Fd() const noexcept { return m_observedFd.load(); }
 
     const std::uint64_t m_id;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const std::uint64_t m_diag_conn_gen;
+#endif
     const std::weak_ptr<Reactor> m_owner;
     const std::shared_ptr<TestHooks> m_testHooks;
     const std::shared_ptr<EngineMetrics> m_metrics;
@@ -210,6 +228,9 @@ private:
     std::atomic<bool> m_close_requested{false};
     std::atomic<AcceptanceState> m_acceptance{AcceptanceState::Open};
     bool m_tls_transport{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
     std::error_code m_close_reason;
     std::error_code m_last_error;
     std::uint64_t m_last_error_op{0};

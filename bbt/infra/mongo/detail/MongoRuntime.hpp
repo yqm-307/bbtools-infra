@@ -309,6 +309,12 @@ private:
      */
     using WorkerCursors = std::forward_list<std::shared_ptr<MongoCursorState>>;
     bbt_co_async result<MongoOpOutcome> Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    void _CaptureOpQueued(MongoOp& op) noexcept;
+    void _CaptureOpActive(MongoOp& op, std::size_t worker_index) noexcept;
+    void _CaptureOpCallerExited(MongoOp& op) noexcept;
+    void _EndOpCapture(MongoOp& op, diagnostic_detail::RelationPhase phase) noexcept;
+#endif
     result<MongoOpOutcome> RunDriverCall(
         MongoOp& op,
         WorkerCursors& cursors,
@@ -389,6 +395,9 @@ private:
 
     mongo::MongoClientOptions m_config;
     bbt::coroutine::CoObjectInfo m_info;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
 
     /**
      * 完成回投域
@@ -415,6 +424,9 @@ private:
      * m_ops_mtx 保护：teardown 后置位
      */
     bool m_io_dead{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 
     /**
      * 测试注入点的当前状态；生产默认 kSpawnFailNone。
