@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-19",
+  "commit": "c4c908e8eed8666c31e17f32c1241561dc1ba231",
+  "base": "d914ff27abf2847a2077930af019313354215236",
+  "result": "pass",
+  "reviewer": "acpx reviewer (read-only independent review)",
+  "summary": "首轮审查发现 F-01(P1 api-surface 未同步)、F-02(P2 mixed_soak 旧 Chan 工厂)、F-03(P2 provenance 文档旧 SHA)、F-04(P2 文档旧命名空间/CHANGELOG)；修复提交 c4c908e 全部 4/4 闭环，定向复审 pass，新增 P0/P1/P2/P3 为 0。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "定向复审确认 docs/api-surface.json 无旧命名空间残留（1425 符号）、mixed_soak/Main.cc C++17 语法编译通过、provenance 与契约文档/CHANGELOG 均已同步；base-vs-candidate breaking waiver 需 PR 创建后显式配置。",
+      "evidence": {
+        "reviewer": "acpx reviewer",
+        "scope": "d914ff27abf2847a2077930af019313354215236..c4c908e8eed8666c31e17f32c1241561dc1ba231"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
