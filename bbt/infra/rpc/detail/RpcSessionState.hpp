@@ -1,6 +1,8 @@
 #pragma once
 
-// 会话私有状态：单 link、共享连接的 owner 和服务端接纳各持一份台账。
+/**
+ * 会话私有状态：单 link、共享连接的 owner 和服务端接纳各持一份台账。
+ */
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -175,7 +177,7 @@ public:
     void TakeHandshakeDecoder(SessionFrameDecoder&& handshake_decoder);
     void NoteOperationStarted(TrafficClass traffic);
     void NoteEnqueueFailed(TrafficClass traffic);
-    void NoteOperationFinished(TrafficClass traffic, bool published);
+    void NoteOperationFinished(TrafficClass traffic);
     void AccumulateOutboundStats(ClientStats& stats) const;
     bbt::coroutine::WaitStatus WaitPending(const PendingWrite& pending, bbt::coroutine::Deadline deadline);
 
@@ -217,7 +219,9 @@ private:
      */
     void FailItemPending(const OutItem& item, const Error& error);
     void FailPendingOnLinkLoss();
-    void DispatchInbound(const SessionFrame& frame);
+    void NoteFrameDropped(TrafficClass traffic);
+    void NoteFrameTransferred(TrafficClass traffic, std::size_t bytes);
+    void DispatchInbound(const SessionFrame& frame, std::size_t wire_bytes);
     void AdmitInbound(const SessionFrame& frame, Request request);
     void PostSessionError(const Error& error);
 
@@ -371,6 +375,12 @@ public:
     std::unordered_map<std::string, std::weak_ptr<SessionCore>> by_identity;
     std::vector<LinkLease> link_leases;
 
+    /* Cumulative fields only; retirement and late Call/Send settlement hold mu. */
+    TrafficStats retired_lanes[kLaneCount];
+    std::uint64_t failed_total{0};
+    std::uint64_t timed_out_total{0};
+    std::atomic<std::uint64_t> handshake_bytes{0};
+
     std::unordered_map<std::string, std::shared_ptr<Establishing>> establishing;
     std::weak_ptr<ServerState> inbound_server;
 
@@ -420,6 +430,8 @@ public:
     void NoteReplyOpenedLocked();
     void NoteReplySettledLocked();
 
+    std::uint64_t OpenRepliesLocked() const noexcept { return open_replies; }
+
     std::shared_ptr<net::IAcceptor> acceptor;
     std::shared_ptr<SessionOwnerState> owner;
     AdmissionHandler handler;
@@ -466,9 +478,11 @@ private:
     std::uint64_t open_replies{0};
 
 public:
+    std::uint64_t dequeued[kLaneCount] = {0, 0, 0};
     std::uint64_t inflight[kLaneCount] = {0, 0, 0};
     std::uint64_t finished[kLaneCount] = {0, 0, 0};
     std::uint64_t dropped[kLaneCount] = {0, 0, 0};
+    std::atomic<std::uint64_t> bytes_transferred[kLaneCount] = {0, 0, 0};
     std::vector<LinkLease> links;
 
     /* 空值表示连接已移交 link；握手责任仍登记到任务退账。 */

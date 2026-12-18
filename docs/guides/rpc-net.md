@@ -59,10 +59,11 @@ auto completed = bbt_co_await item.reply->Complete(std::move(response));
 - payload 是不透明字节。需要位置参数编码时，直接包含 `bbt/infra/rpc/codec/PositionalCodec.hpp`。
 - 错误语义：
   - 输入非法 → `InvalidArgument`；
-  - deadline 已过期 → `TimedOut`，不发请求；
+  - 接纳前 deadline 已过期 → `TimedOut`，不发请求；
   - 传输、排队、取消错误原样透传（`TransportError` / `Overloaded` / `Closed` / `Cancelled`）；
   - 请求已提交后失联或超时 → `OutcomeUnknown`，`Error.request_phase` 保留阶段事实。
 - RPC 只在 fencing 导致本地接纳失败时最多重选一次 link，不重发已入队帧，也不做业务重试、协议升级或降级。无序 Call 提交前取消可撤回；已入队的有序 Call 和等待远端确认的 Send 在取消后仍由 writer 结算，取消不会撤销对端业务。
+- 有序 Call 入队后，调用方超时只结束等待；writer 在自己的有限写期限内继续处理该帧，以免后继帧出现序号缺口。
 - 等待基础设施失败返回 `RuntimeUnavailable`；错误等待域返回 `InvalidContext`；私有单等待位冲突为 `InternalError`。已提交时保留 `RequestCommitted` 阶段，不能据此断言远端未执行。
 
 ## 装配与启动
@@ -81,6 +82,14 @@ auto completed = bbt_co_await item.reply->Complete(std::move(response));
 - `Close(reason)` 在受管协程内同步封口，可打断正在进行的排空，首因不变。原生 `Close` / `Shutdown` 返回 `InvalidContext`（使用有限期限），不改变封口状态。
 - 正例：协程所有者创建 client 和 server、启动 server，在 Engine 继续推进时排空，按 server、client 的顺序释放最后一个公开引用。原生宿主关闭 Engine 并在 `Run()` 返回后检查 `Phase() == Stopped`；RPC 不等待 socket 或 listener 物理回收。
 - 反例：把 `CoRpcServer` 交给原生宿主直接 `Start` 或 `Close`，或在宿主释放最后一个 `CoRpcClient` 引用。给域外调用添 `bbt_co_await` 也不会把调用切换到受管协程。
+
+## 诊断统计
+
+`CoRpcClient::Stats()` 和 `CoRpcServer::Stats()` 在受管协程内可读，也可由原生线程在借用有效对象期间采样，不改变对象的所有权约束。队列、在途请求和 `open_replies` 按条计当前量；每 lane 的 `dequeued` 按条、`bytes_transferred` 按完整线帧字节（含长度前缀）单调累计。字段独立取样，`closed` 不证明网络资源已回收。
+
+客户端 lane 的 `TrafficStats::dropped` 只计因 lane 过载、link 关闭清队或写前撤回而丢弃的出站帧；`TrafficStats::finished` 则计已入队且调用方已结束的操作。调用失败和超时由 `ClientStats::failed_total` 和 `timed_out_total` 报告，不另计为帧丢弃。
+
+两类对象的静态 `LifecycleStats()` 可在任意线程读取，不依赖 `CoObjectManager`。创建、实际销毁和峰值按对象数在进程内单调累计，`alive` 是当前存活对象数，不因逻辑关闭而减少。
 
 ## 构建与配置
 

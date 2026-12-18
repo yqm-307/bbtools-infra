@@ -150,6 +150,10 @@ Sentinel（[ADR 0029](../decisions/0029-redis-sentinel-topology.md)）：`PoolOp
 
 最终收尾由普通 native 宿主执行：停止接纳业务、Close 所有 client、整体 Engine Close()、等待 Run 返回并 join，确认 Phase 是 Stopped 及检查错误；运行时继续推进直至全部登记任务完成、任务捕获与 client 释放，随后核对 fd/driver/未交付拨号等资源。Run 返回但仍 Closing 不构成排空；CountConnections==0 和 IsClosed 也不能单独证明完成。没有 coroutine Stop/restart。示例在所有局部业务资源收口后以 `_Exit` 结束进程寿命 runtime，不验证全局静态析构；测试统一复用 `tests/net/ProcessRuntimeTestMain.hpp` 的退出边界。
 
+## 诊断统计
+
+`CoRedisCli::Stats()` 和 `CoRedisPool::Stats()` 可在协程或原生线程读取，不等待命令或关闭。池的槽位、借出连接和等待者是当前个数；建连、借还、拒绝与命令计数在实例内单调累计。单连接流水线按命令项计数；池命令计数只包括已借到连接的直接调用，不包括独占 Session 内的命令。
+
 ## 兼容性
 
 - `IRedisCli` 的普通命令签名不变。两个具体工厂的首参为 `std::shared_ptr<net::ISource>`；原来传 `Engine` 的消费者应先装配 `net::TcpClient` 再传给工厂。默认协议仍为 RESP2；RESP3、TLS 和 Sentinel 需要显式配置。迁移后应重新编译库和消费者，不混用旧版二进制。

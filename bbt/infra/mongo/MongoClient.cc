@@ -69,6 +69,11 @@ std::optional<Error> MongoClient::CloseReason() const noexcept
     return m_runtime->CloseReason();
 }
 
+MongoStats MongoClient::Stats() const noexcept
+{
+    return m_runtime->Stats();
+}
+
 Database::Database(std::shared_ptr<MongoClient> client, std::string name) :
     m_client(std::move(client)),
     m_name(std::move(name))

@@ -10,6 +10,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -133,6 +134,21 @@ struct ServiceSnapshot {
 };
 
 /**
+ * @brief 已接纳操作与其交付终态；封口拒绝单列，连接数据来自专属 HTTP 池。
+ */
+struct ClientStats {
+    bool closed{false};
+    std::size_t inflight{0};
+    std::uint64_t register_total{0};
+    std::uint64_t deregister_total{0};
+    std::uint64_t query_total{0};
+    std::uint64_t succeeded_total{0};
+    std::uint64_t failed_total{0};
+    std::uint64_t rejected_closed_total{0};
+    bbt::infra::http::PoolStats http_pool{};
+};
+
+/**
  * @brief Consul agent 适配器：注册、注销与 passing 实例查询，含同步关闭收口。
  *
  * 不承担（由上层决定，不能在本层假装）：
@@ -231,6 +247,11 @@ public:
      * @brief 只读查询是否已封口。
      */
     bool IsClosed() const noexcept;
+
+    /**
+     * @brief 读取操作与 HTTP 池的诊断快照，不发请求也不等待在途操作结束。
+     */
+    ClientStats Stats() const noexcept;
 
 private:
     friend struct ClientTestAccess;

@@ -132,6 +132,12 @@ struct ServerOptions {
  * 请求关闭的会话，不指示物理回收。inflight 覆盖授权到
  * 回复写终态或明确放弃，放弃时 handler 仍存活则额度保留到其退出；tasks 是
  * accept/reader/writer/请求执行等受管协程寿命，不含 传输层 driver。
+ * max_connections/max_inflight 是装配限额快照。requests_*_total 是已接纳请求的
+ * 终态分类累计：completed 回复完整写终态、failed 回复写出失败、rejected 解析
+ * 完成但未接纳（封口或准入期满）、abandoned 已接纳未写终态即放弃。
+ * streaming_active 是 chunked 头已提交、仍由 writer 持有的流数；
+ * streaming_completed_total 是流完整收尾的累计。closed 表示立即关闭已发布；
+ * accepting 表示已启动且未停止接纳新连接。
  */
 struct ServerStats {
     std::size_t accepted{0};
@@ -140,6 +146,16 @@ struct ServerStats {
     std::size_t retiring{0};
     std::size_t inflight{0};
     std::size_t tasks{0};
+    std::size_t max_connections{0};
+    std::size_t max_inflight{0};
+    std::size_t requests_completed_total{0};
+    std::size_t requests_failed_total{0};
+    std::size_t requests_rejected_total{0};
+    std::size_t requests_abandoned_total{0};
+    std::size_t streaming_active{0};
+    std::size_t streaming_completed_total{0};
+    bool closed{false};
+    bool accepting{false};
 };
 
 class ServerTestAccess;

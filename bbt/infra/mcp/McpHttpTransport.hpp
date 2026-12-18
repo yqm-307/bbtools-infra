@@ -63,17 +63,9 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/Result.hpp>
+#include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/mcp/McpServer.hpp>
 #include <bbt/infra/net/IAcceptor.hpp>
-
-namespace bbt::infra {
-namespace http {
-class Server;
-}
-
-// clang-format off
-}
-// clang-format on
 
 namespace bbt::infra::mcp {
 
@@ -197,6 +189,11 @@ public:
      * @brief 是否已封口。
      */
     bool IsClosed() const noexcept;
+
+    /**
+     * @brief 读取专属 HTTP 服务端的诊断快照，不另行统计连接。
+     */
+    bbt::infra::http::ServerStats HttpStats() const noexcept;
 
 private:
     class Impl;

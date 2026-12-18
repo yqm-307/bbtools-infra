@@ -334,6 +334,10 @@ private:
         /* 放弃后仍占 inflight，直到 HandlerExit。 */
         bool handler_active{false};
         bool source_cancelled{false};
+
+        /* chunked 头已提交、流写进行中；Stats 快照用队列扫描统计活跃流。 */
+        bool streaming{false};
+
         Response response;
         std::shared_ptr<ResponseBody> source;
     };
@@ -475,6 +479,14 @@ private:
     std::optional<Error> close_reason;
 
     std::size_t accepted{0}, requests{0}, inflight{0}, tasks{0};
+
+    /* 已接纳请求的终态分类与流式写入的累计；与上方计数同受 mutex 保护。 */
+    std::size_t requests_completed_total{0};
+    std::size_t requests_failed_total{0};
+    std::size_t requests_rejected_total{0};
+    std::size_t requests_abandoned_total{0};
+    std::size_t streaming_completed_total{0};
+
     std::vector<std::shared_ptr<Session>> sessions;
 
     bool fail_next_task{false};
@@ -719,13 +731,32 @@ ServerStats Server::State::Stats() noexcept
 {
     std::lock_guard<std::mutex> lock(mutex);
     Sweep();
-    std::size_t retiring = 0;
+    ServerStats stats;
+    stats.accepted = accepted;
+    stats.requests = requests;
+    stats.sessions = sessions.size();
+    stats.inflight = inflight;
+    stats.tasks = tasks;
+    stats.max_connections = options.limits.max_connections;
+    stats.max_inflight = options.limits.max_inflight;
+    stats.requests_completed_total = requests_completed_total;
+    stats.requests_failed_total = requests_failed_total;
+    stats.requests_rejected_total = requests_rejected_total;
+    stats.requests_abandoned_total = requests_abandoned_total;
+    stats.streaming_completed_total = streaming_completed_total;
     for (const auto& session : sessions) {
         if (session->task_done || session->connection->IsClosed()) {
-            ++retiring;
+            ++stats.retiring;
+        }
+        for (const auto& record : session->queue) {
+            if (record->streaming && !record->settled && !record->abandoned) {
+                ++stats.streaming_active;
+            }
         }
     }
-    return {accepted, requests, sessions.size(), retiring, inflight, tasks};
+    stats.closed = closing;
+    stats.accepting = started && !stopping;
+    return stats;
 }
 
 void Server::State::TaskLease::CountLocked(
@@ -1161,6 +1192,7 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
                 std::lock_guard<std::mutex> lock(mutex);
                 if (session->closed || stopping) {
                     sealed_after_parse = true;
+                    ++requests_rejected_total;
                     break;
                 }
                 if (inflight < options.limits.max_inflight) {
@@ -1179,6 +1211,10 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
                 }
             }
             if (!bbt_co_await WaitAdmission(session, deadline)) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++requests_rejected_total;
+                }
                 if (!IsSealed(session)) {
                     AbandonSession(session);
                 }
@@ -1454,6 +1490,20 @@ bbt_co_async void Server::State::WriterLoop(const std::shared_ptr<Session>& sess
         bool close_after = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (!record->abandoned && !record->settled) {
+
+                /**
+                 * 已在放弃路径统计的序号不再计入成功/失败；这里唯一区分写终态。
+                 */
+                if (served) {
+                    ++requests_completed_total;
+                    if (record->streaming) {
+                        ++streaming_completed_total;
+                    }
+                } else {
+                    ++requests_failed_total;
+                }
+            }
             SettleLocked(record);
             record->source.reset();
             auto it = std::find(session->queue.begin(), session->queue.end(), record);
@@ -1609,6 +1659,10 @@ bbt_co_async bool Server::State::WriteStream(
         CancelSource(record);
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        record->streaming = true;
+    }
     const auto stream_deadline = std::min(Clock::now() + streaming.max_stream_lifetime, record->deadline);
     if (!bbt_co_await WriteStreamChunk(session, start.first_chunk, stream_deadline)) {
         CancelSource(record);
@@ -1700,6 +1754,9 @@ void Server::State::AbandonSessionLocked(
 {
     CloseSessionLocked(session);
     for (const auto& record : session->queue) {
+        if (!record->abandoned) {
+            ++requests_abandoned_total;
+        }
         record->abandoned = true;
         if (record->source && !record->source_cancelled) {
             record->source_cancelled = true;
@@ -1721,6 +1778,14 @@ void Server::State::HandlerExit(const std::shared_ptr<Session>& session, const s
     std::lock_guard<std::mutex> lock(mutex);
     record->handler_active = false;
     if ((record->abandoned || session->closed) && !record->settled) {
+
+        /**
+         * 未经 AbandonSessionLocked 登记的 closed-session 结算仍计入放弃，
+         * 保证 requests_*_total 覆盖全部已接纳终态。
+         */
+        if (!record->abandoned) {
+            ++requests_abandoned_total;
+        }
         SettleLocked(record);
         NotifyLocked();
     }

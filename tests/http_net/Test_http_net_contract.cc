@@ -208,6 +208,13 @@ void PoolQueueTimeout(Host& host, HttpPeer& peer)
     auto created = http::Client::Create(host.source, ClientOptionsFor(peer, limits));
     CHECK(created);
     auto client = std::move(created).value();
+    const auto check_outcomes =
+        [&](std::size_t succeeded, std::size_t failed, std::size_t timed_out, std::size_t cancelled = 0) {
+            const auto stats = client->Stats();
+            CHECK(stats.requests_total == stats.requests_succeeded_total + stats.requests_failed_total);
+            CHECK(stats.requests_succeeded_total == succeeded && stats.requests_failed_total == failed);
+            CHECK(stats.requests_timed_out_total == timed_out && stats.requests_cancelled_total == cancelled);
+        };
 
     auto hold = std::make_shared<PeerHold>();
     peer.PushConnectionHook([hold](int fd) {
@@ -227,6 +234,7 @@ void PoolQueueTimeout(Host& host, HttpPeer& peer)
     auto a = host.Submit([client] { return bbt_co_await client->Get("/slow", {}, Until(5s)); });
     CHECK(hold->WaitEntered(3s));
     CHECK(client->Stats().active == 1);
+    check_outcomes(0, 0, 0);
 
     /**
      * Run 固定一个 worker；两个请求仍挂起时，第三个协程能在同一 worker 返回过载。
@@ -241,6 +249,7 @@ void PoolQueueTimeout(Host& host, HttpPeer& peer)
         host.Call([client] { return bbt_co_await client->Get("/overload", {}, Until()); }), ErrorCode::Overloaded);
     ExpectCode(Get(b), ErrorCode::TimedOut);
     CHECK(client->Stats().waiting == 0);
+    check_outcomes(0, 2, 1);
 
     /* 在同一 worker 取消新的排队请求，不关闭活跃租借。 */
     auto queued_co = std::make_shared<std::promise<bbt::coroutine::detail::Coroutine*>>();
@@ -263,6 +272,7 @@ void PoolQueueTimeout(Host& host, HttpPeer& peer)
     CHECK(a_result);
     CHECK(a_result.value().body == "slow");
     CHECK(WaitUntil([&] { return client->Stats().idle == 1; }));
+    check_outcomes(1, 3, 1, 1);
 
     /**
      * 空闲连接复用：不再新建（accept 仍为 1；hook 续接服务返回 "fast"）。
@@ -272,7 +282,21 @@ void PoolQueueTimeout(Host& host, HttpPeer& peer)
     CHECK(again.value().body == "fast");
     CHECK(peer.accept_total() == 1);
 
-    (void)client->Close();
+    constexpr auto invalid_url = "/bad%URL";
+    ExpectCode(client->BuildRequest("GET", invalid_url, http::RequestOptions{}), ErrorCode::InvalidArgument);
+    check_outcomes(2, 3, 1, 1);
+    ExpectCode(
+        host.Call([&] { return bbt_co_await client->Get(invalid_url, http::RequestOptions{}, Until()); }),
+        ErrorCode::InvalidArgument);
+    ExpectCode(
+        host.Call([&] { return bbt_co_await client->Post(invalid_url, {}, http::RequestOptions{}, Until()); }),
+        ErrorCode::InvalidArgument);
+    check_outcomes(2, 5, 1, 1);
+    CHECK(host.Call([&] { return client->Close(); }));
+    ExpectCode(
+        host.Call([&] { return bbt_co_await client->Get("/closed", http::RequestOptions{}, Until()); }),
+        ErrorCode::Closed);
+    check_outcomes(2, 6, 1, 1);
     std::cout << "pool_queue_timeout overload=1 pool_timeout=1 reuse_after=1\n";
 }
 

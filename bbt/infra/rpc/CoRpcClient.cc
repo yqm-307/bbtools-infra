@@ -3,12 +3,31 @@
  */
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 
+#include <new>
 #include <utility>
 
+#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 
 namespace bbt::infra::rpc {
+
+namespace {
+
+/**
+ * The bucket outlives client handles released during static teardown.
+ */
+bbt::infra::detail::LifecycleCounterBucket& ClientLifecycle() noexcept
+{
+    using Bucket = bbt::infra::detail::LifecycleCounterBucket;
+    alignas(Bucket) static unsigned char storage[sizeof(Bucket)];
+    static auto* const bucket = ::new (storage) Bucket;
+    return *bucket;
+}
+
+// clang-format off
+}
+// clang-format on
 
 RpcInvoker::RpcInvoker(std::weak_ptr<SessionOwnerState> owner) noexcept :
     m_owner(std::move(owner))
@@ -68,10 +87,12 @@ result<std::shared_ptr<CoRpcClient>> CoRpcClient::Create(std::shared_ptr<net::IS
     auto owner = std::make_shared<SessionOwnerState>();
     owner->source = std::move(source);
     owner->options = std::move(options);
-    return R::ok(
-        bbt::coroutine::MakeCoObject<CoRpcClient>("infra.rpc.CoRpcClient", owner->options.LocalIdentity(), [&] {
-            return std::shared_ptr<CoRpcClient>(new CoRpcClient(std::move(owner)));
-        }));
+    auto info = bbt::coroutine::CreateObjectInfo("infra.rpc.CoRpcClient", owner->options.LocalIdentity());
+    auto client = std::shared_ptr<CoRpcClient>(new CoRpcClient(std::move(owner)));
+    client->m_info = std::move(info);
+    ClientLifecycle().OnCreate();
+    client->m_counted = true;
+    return R::ok(std::move(client));
 }
 
 bbt_co_async result<Response> CoRpcClient::Call(std::string_view target, Request request, const CallOptions& options)
@@ -105,9 +126,22 @@ ClientStats CoRpcClient::Stats() const noexcept
     return detail::SessionOwnerStats(m_owner);
 }
 
+bbt::coroutine::CoObjectInfo CoRpcClient::GetObjectInfo() const noexcept
+{
+    return m_info;
+}
+
+ObjectLifecycleStats CoRpcClient::LifecycleStats() noexcept
+{
+    return ClientLifecycle().Snapshot();
+}
+
 CoRpcClient::~CoRpcClient() noexcept
 {
     detail::SessionOwnerSeal(m_owner, SettleCloseReason(std::nullopt, "rpc client: closed by owner"));
+    if (m_counted) {
+        ClientLifecycle().OnDestroy();
+    }
 }
 
 bbt_co_async result<void> CoRpcClient::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)

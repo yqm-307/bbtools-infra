@@ -1392,6 +1392,9 @@ void Lifecycle(http_net_test::EngineHosts& hosts)
         {{"MCP-Protocol-Version", "2026-07-28"}, {"Mcp-Method", "subscriptions/listen"}}));
     const auto head = peer.ReadUntil("acknowledged");
     CHECK(head.find("acknowledged") != std::string::npos);
+    const auto streaming = host.transport->HttpStats();
+    CHECK(streaming.accepting && !streaming.closed);
+    CHECK(streaming.requests >= 1 && streaming.streaming_active == 1);
 
     /**
      * Graceful 短期限（流仍挂起）→ TimedOut 且保留流责任与封口。
@@ -1408,6 +1411,8 @@ void Lifecycle(http_net_test::EngineHosts& hosts)
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
     const auto stopped = bbt_co_await host.transport->Shutdown(std::chrono::steady_clock::now() + 5s);
     CHECK(stopped);
+    const auto closed = host.transport->HttpStats();
+    CHECK(closed.closed && !closed.accepting && closed.streaming_active == 0);
     host.StopEngine();
 }
 

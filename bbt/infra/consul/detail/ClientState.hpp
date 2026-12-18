@@ -89,6 +89,9 @@ private:
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
     std::unordered_map<std::uint64_t, std::size_t> operation_tasks;
     std::size_t inflight{0};
+
+    /* 操作计数由 mutex 保护；HTTP 池快照不在此缓存。 */
+    ClientStats stats;
     std::atomic<bool> closed{false};
 
     bool http_closed{false};

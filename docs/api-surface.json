@@ -347,6 +347,15 @@
           ],
           "deprecated": false
         },
+        "member:function:bbt::infra::config::Watcher::Stats": {
+          "id": "bbt::infra::config::Watcher::Stats",
+          "kind": "function",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "WatchStats Stats() const noexcept"
+          ],
+          "deprecated": false
+        },
         "member:typedef:bbt::infra::config::FileSource::SPtr": {
           "id": "bbt::infra::config::FileSource::SPtr",
           "kind": "typedef",
@@ -482,6 +491,96 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::config::WatchStats::callback_inflight": {
+          "id": "bbt::infra::config::WatchStats::callback_inflight",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "bool callback_inflight"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::closed": {
+          "id": "bbt::infra::config::WatchStats::closed",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "bool closed"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::deliveries_total": {
+          "id": "bbt::infra::config::WatchStats::deliveries_total",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "std::uint64_t deliveries_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::failures_delivered": {
+          "id": "bbt::infra::config::WatchStats::failures_delivered",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "std::uint64_t failures_delivered"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::initial_delivered": {
+          "id": "bbt::infra::config::WatchStats::initial_delivered",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "std::uint64_t initial_delivered"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::poll_failures_total": {
+          "id": "bbt::infra::config::WatchStats::poll_failures_total",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "std::uint64_t poll_failures_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::polls_total": {
+          "id": "bbt::infra::config::WatchStats::polls_total",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "std::uint64_t polls_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::recoveries_delivered": {
+          "id": "bbt::infra::config::WatchStats::recoveries_delivered",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "std::uint64_t recoveries_delivered"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::source_failing": {
+          "id": "bbt::infra::config::WatchStats::source_failing",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "bool source_failing"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::config::WatchStats::updates_delivered": {
+          "id": "bbt::infra::config::WatchStats::updates_delivered",
+          "kind": "variable",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "std::uint64_t updates_delivered"
+          ],
+          "deprecated": false
+        },
         "ns:enum:bbt::infra::config::WatchEventKind": {
           "id": "bbt::infra::config::WatchEventKind",
           "kind": "enum",
@@ -533,6 +632,15 @@
           "header": "bbt/infra/config/Watch.hpp",
           "signatures": [
             "struct bbt::infra::config::WatchOptions"
+          ],
+          "deprecated": false
+        },
+        "struct:bbt::infra::config::WatchStats": {
+          "id": "bbt::infra::config::WatchStats",
+          "kind": "struct",
+          "header": "bbt/infra/config/Watch.hpp",
+          "signatures": [
+            "struct bbt::infra::config::WatchStats"
           ],
           "deprecated": false
         }
@@ -1428,6 +1536,15 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::http::PoolStats::closed": {
+          "id": "bbt::infra::http::PoolStats::closed",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "bool closed"
+          ],
+          "deprecated": false
+        },
         "member:variable:bbt::infra::http::PoolStats::dialing": {
           "id": "bbt::infra::http::PoolStats::dialing",
           "kind": "variable",
@@ -1443,6 +1560,114 @@
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
             "std::size_t idle"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::max_connections": {
+          "id": "bbt::infra::http::PoolStats::max_connections",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t max_connections"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::max_keepalive_connections": {
+          "id": "bbt::infra::http::PoolStats::max_keepalive_connections",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t max_keepalive_connections"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::max_queue": {
+          "id": "bbt::infra::http::PoolStats::max_queue",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t max_queue"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::pool_dialed_total": {
+          "id": "bbt::infra::http::PoolStats::pool_dialed_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t pool_dialed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::pool_queue_rejected_total": {
+          "id": "bbt::infra::http::PoolStats::pool_queue_rejected_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t pool_queue_rejected_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::pool_reused_total": {
+          "id": "bbt::infra::http::PoolStats::pool_reused_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t pool_reused_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::pool_wait_timed_out_total": {
+          "id": "bbt::infra::http::PoolStats::pool_wait_timed_out_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t pool_wait_timed_out_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::requests_cancelled_total": {
+          "id": "bbt::infra::http::PoolStats::requests_cancelled_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t requests_cancelled_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::requests_failed_total": {
+          "id": "bbt::infra::http::PoolStats::requests_failed_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t requests_failed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::requests_succeeded_total": {
+          "id": "bbt::infra::http::PoolStats::requests_succeeded_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t requests_succeeded_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::requests_timed_out_total": {
+          "id": "bbt::infra::http::PoolStats::requests_timed_out_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t requests_timed_out_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::PoolStats::requests_total": {
+          "id": "bbt::infra::http::PoolStats::requests_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Client.hpp",
+          "signatures": [
+            "std::size_t requests_total"
           ],
           "deprecated": false
         },
@@ -1626,6 +1851,24 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::http::ServerStats::accepting": {
+          "id": "bbt::infra::http::ServerStats::accepting",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "bool accepting"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::ServerStats::closed": {
+          "id": "bbt::infra::http::ServerStats::closed",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "bool closed"
+          ],
+          "deprecated": false
+        },
         "member:variable:bbt::infra::http::ServerStats::inflight": {
           "id": "bbt::infra::http::ServerStats::inflight",
           "kind": "variable",
@@ -1635,12 +1878,66 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::http::ServerStats::max_connections": {
+          "id": "bbt::infra::http::ServerStats::max_connections",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "std::size_t max_connections"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::ServerStats::max_inflight": {
+          "id": "bbt::infra::http::ServerStats::max_inflight",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "std::size_t max_inflight"
+          ],
+          "deprecated": false
+        },
         "member:variable:bbt::infra::http::ServerStats::requests": {
           "id": "bbt::infra::http::ServerStats::requests",
           "kind": "variable",
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
             "std::size_t requests"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::ServerStats::requests_abandoned_total": {
+          "id": "bbt::infra::http::ServerStats::requests_abandoned_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "std::size_t requests_abandoned_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::ServerStats::requests_completed_total": {
+          "id": "bbt::infra::http::ServerStats::requests_completed_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "std::size_t requests_completed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::ServerStats::requests_failed_total": {
+          "id": "bbt::infra::http::ServerStats::requests_failed_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "std::size_t requests_failed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::ServerStats::requests_rejected_total": {
+          "id": "bbt::infra::http::ServerStats::requests_rejected_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "std::size_t requests_rejected_total"
           ],
           "deprecated": false
         },
@@ -1659,6 +1956,24 @@
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
             "std::size_t sessions"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::ServerStats::streaming_active": {
+          "id": "bbt::infra::http::ServerStats::streaming_active",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "std::size_t streaming_active"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::http::ServerStats::streaming_completed_total": {
+          "id": "bbt::infra::http::ServerStats::streaming_completed_total",
+          "kind": "variable",
+          "header": "bbt/infra/http/Server.hpp",
+          "signatures": [
+            "std::size_t streaming_completed_total"
           ],
           "deprecated": false
         },
@@ -1958,6 +2273,7 @@
         "bbt/infra/ICoObject.hpp",
         "bbt/infra/NetError.hpp",
         "bbt/infra/NetworkTypes.hpp",
+        "bbt/infra/ObjectLifecycleStats.hpp",
         "bbt/infra/Result.hpp",
         "bbt/infra/ValueCodec.hpp",
         "bbt/infra/Version.hpp"
@@ -2308,6 +2624,42 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::ObjectLifecycleStats::alive": {
+          "id": "bbt::infra::ObjectLifecycleStats::alive",
+          "kind": "variable",
+          "header": "bbt/infra/ObjectLifecycleStats.hpp",
+          "signatures": [
+            "uint64_t alive"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::ObjectLifecycleStats::created_total": {
+          "id": "bbt::infra::ObjectLifecycleStats::created_total",
+          "kind": "variable",
+          "header": "bbt/infra/ObjectLifecycleStats.hpp",
+          "signatures": [
+            "uint64_t created_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::ObjectLifecycleStats::destroyed_total": {
+          "id": "bbt::infra::ObjectLifecycleStats::destroyed_total",
+          "kind": "variable",
+          "header": "bbt/infra/ObjectLifecycleStats.hpp",
+          "signatures": [
+            "uint64_t destroyed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::ObjectLifecycleStats::peak_alive": {
+          "id": "bbt::infra::ObjectLifecycleStats::peak_alive",
+          "kind": "variable",
+          "header": "bbt/infra/ObjectLifecycleStats.hpp",
+          "signatures": [
+            "uint64_t peak_alive"
+          ],
+          "deprecated": false
+        },
         "ns:enum:bbt::infra::ErrorCode": {
           "id": "bbt::infra::ErrorCode",
           "kind": "enum",
@@ -2503,6 +2855,15 @@
           "header": "bbt/infra/NetworkTypes.hpp",
           "signatures": [
             "struct bbt::infra::NetworkLimits"
+          ],
+          "deprecated": false
+        },
+        "struct:bbt::infra::ObjectLifecycleStats": {
+          "id": "bbt::infra::ObjectLifecycleStats",
+          "kind": "struct",
+          "header": "bbt/infra/ObjectLifecycleStats.hpp",
+          "signatures": [
+            "struct bbt::infra::ObjectLifecycleStats"
           ],
           "deprecated": false
         },
@@ -3176,6 +3537,15 @@
           ],
           "deprecated": false
         },
+        "member:function:bbt::infra::mongo::MongoClient::Stats": {
+          "id": "bbt::infra::mongo::MongoClient::Stats",
+          "kind": "function",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "MongoStats Stats() const noexcept"
+          ],
+          "deprecated": false
+        },
         "member:function:bbt::infra::mongo::MongoClient::Watch": {
           "id": "bbt::infra::mongo::MongoClient::Watch",
           "kind": "function",
@@ -3833,6 +4203,159 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::mongo::MongoStats::busy_workers": {
+          "id": "bbt::infra::mongo::MongoStats::busy_workers",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::size_t busy_workers"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::cancelled_total": {
+          "id": "bbt::infra::mongo::MongoStats::cancelled_total",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::uint64_t cancelled_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::closed": {
+          "id": "bbt::infra::mongo::MongoStats::closed",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "bool closed"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::completed_total": {
+          "id": "bbt::infra::mongo::MongoStats::completed_total",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::uint64_t completed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::configured_workers": {
+          "id": "bbt::infra::mongo::MongoStats::configured_workers",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::size_t configured_workers"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::failed_total": {
+          "id": "bbt::infra::mongo::MongoStats::failed_total",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::uint64_t failed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::inflight_ops": {
+          "id": "bbt::infra::mongo::MongoStats::inflight_ops",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::size_t inflight_ops"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::late_driver_reclaimed_total": {
+          "id": "bbt::infra::mongo::MongoStats::late_driver_reclaimed_total",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::uint64_t late_driver_reclaimed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::live_workers": {
+          "id": "bbt::infra::mongo::MongoStats::live_workers",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::size_t live_workers"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::pending_reclaim_ops": {
+          "id": "bbt::infra::mongo::MongoStats::pending_reclaim_ops",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::size_t pending_reclaim_ops"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::queue_capacity": {
+          "id": "bbt::infra::mongo::MongoStats::queue_capacity",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::size_t queue_capacity"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::queued_ops": {
+          "id": "bbt::infra::mongo::MongoStats::queued_ops",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::size_t queued_ops"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::rejected_closed_total": {
+          "id": "bbt::infra::mongo::MongoStats::rejected_closed_total",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::uint64_t rejected_closed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::rejected_overloaded_total": {
+          "id": "bbt::infra::mongo::MongoStats::rejected_overloaded_total",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::uint64_t rejected_overloaded_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::running": {
+          "id": "bbt::infra::mongo::MongoStats::running",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "bool running"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::submitted_total": {
+          "id": "bbt::infra::mongo::MongoStats::submitted_total",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::uint64_t submitted_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::mongo::MongoStats::timed_out_total": {
+          "id": "bbt::infra::mongo::MongoStats::timed_out_total",
+          "kind": "variable",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "std::uint64_t timed_out_total"
+          ],
+          "deprecated": false
+        },
         "member:variable:bbt::infra::mongo::ReadConcern::level": {
           "id": "bbt::infra::mongo::ReadConcern::level",
           "kind": "variable",
@@ -4409,6 +4932,15 @@
           ],
           "deprecated": false
         },
+        "struct:bbt::infra::mongo::MongoStats": {
+          "id": "bbt::infra::mongo::MongoStats",
+          "kind": "struct",
+          "header": "bbt/infra/mongo/MongoClient.hpp",
+          "signatures": [
+            "struct bbt::infra::mongo::MongoStats"
+          ],
+          "deprecated": false
+        },
         "struct:bbt::infra::mongo::ReadConcern": {
           "id": "bbt::infra::mongo::ReadConcern",
           "kind": "struct",
@@ -4550,7 +5082,7 @@
           "kind": "class",
           "header": "bbt/infra/net/Engine.hpp",
           "signatures": [
-            "class bbt::infra::net::Engine:bbt::coroutine::CoObject"
+            "class bbt::infra::net::Engine"
           ],
           "deprecated": false
         },
@@ -5184,6 +5716,15 @@
           ],
           "deprecated": false
         },
+        "member:function:bbt::infra::net::Engine::GetObjectInfo": {
+          "id": "bbt::infra::net::Engine::GetObjectInfo",
+          "kind": "function",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept"
+          ],
+          "deprecated": false
+        },
         "member:function:bbt::infra::net::Engine::HandlerErrorCount": {
           "id": "bbt::infra::net::Engine::HandlerErrorCount",
           "kind": "function",
@@ -5208,6 +5749,15 @@
           "header": "bbt/infra/net/Engine.hpp",
           "signatures": [
             "std::exception_ptr LastFailure() const"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::net::Engine::LifecycleStats": {
+          "id": "bbt::infra::net::Engine::LifecycleStats",
+          "kind": "function",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "static bbt::infra::ObjectLifecycleStats LifecycleStats() noexcept"
           ],
           "deprecated": false
         },
@@ -5253,6 +5803,15 @@
           "header": "bbt/infra/net/Engine.hpp",
           "signatures": [
             "void Shutdown() noexcept"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::net::Engine::Stats": {
+          "id": "bbt::infra::net::Engine::Stats",
+          "kind": "function",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "EngineStats Stats() const noexcept"
           ],
           "deprecated": false
         },
@@ -6236,6 +6795,213 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::net::EngineStats::accept_failed_total": {
+          "id": "bbt::infra::net::EngineStats::accept_failed_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t accept_failed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::accept_handoff_capacity": {
+          "id": "bbt::infra::net::EngineStats::accept_handoff_capacity",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t accept_handoff_capacity"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::accept_handoff_queued": {
+          "id": "bbt::infra::net::EngineStats::accept_handoff_queued",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t accept_handoff_queued"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::accept_handoff_rejected_total": {
+          "id": "bbt::infra::net::EngineStats::accept_handoff_rejected_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t accept_handoff_rejected_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::accept_total": {
+          "id": "bbt::infra::net::EngineStats::accept_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t accept_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::bytes_read_total": {
+          "id": "bbt::infra::net::EngineStats::bytes_read_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t bytes_read_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::bytes_written_total": {
+          "id": "bbt::infra::net::EngineStats::bytes_written_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t bytes_written_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::connections_active": {
+          "id": "bbt::infra::net::EngineStats::connections_active",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t connections_active"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::connections_created_total": {
+          "id": "bbt::infra::net::EngineStats::connections_created_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t connections_created_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::connections_reclaimed_total": {
+          "id": "bbt::infra::net::EngineStats::connections_reclaimed_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t connections_reclaimed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::connections_retiring": {
+          "id": "bbt::infra::net::EngineStats::connections_retiring",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t connections_retiring"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::dial_cancelled_total": {
+          "id": "bbt::infra::net::EngineStats::dial_cancelled_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t dial_cancelled_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::dial_failed_total": {
+          "id": "bbt::infra::net::EngineStats::dial_failed_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t dial_failed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::dial_inflight": {
+          "id": "bbt::infra::net::EngineStats::dial_inflight",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t dial_inflight"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::dial_started_total": {
+          "id": "bbt::infra::net::EngineStats::dial_started_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t dial_started_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::dial_succeeded_total": {
+          "id": "bbt::infra::net::EngineStats::dial_succeeded_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t dial_succeeded_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::handler_errors_total": {
+          "id": "bbt::infra::net::EngineStats::handler_errors_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t handler_errors_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::listeners_active": {
+          "id": "bbt::infra::net::EngineStats::listeners_active",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t listeners_active"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::pending_write_bytes": {
+          "id": "bbt::infra::net::EngineStats::pending_write_bytes",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t pending_write_bytes"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::phase": {
+          "id": "bbt::infra::net::EngineStats::phase",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "EnginePhase phase"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::read_errors_total": {
+          "id": "bbt::infra::net::EngineStats::read_errors_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t read_errors_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::write_errors_total": {
+          "id": "bbt::infra::net::EngineStats::write_errors_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t write_errors_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::net::EngineStats::write_rejected_total": {
+          "id": "bbt::infra::net::EngineStats::write_rejected_total",
+          "kind": "variable",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "std::uint64_t write_rejected_total"
+          ],
+          "deprecated": false
+        },
         "member:variable:bbt::infra::net::IoResult::bytes": {
           "id": "bbt::infra::net::IoResult::bytes",
           "kind": "variable",
@@ -6686,6 +7452,15 @@
           ],
           "deprecated": false
         },
+        "struct:bbt::infra::net::EngineStats": {
+          "id": "bbt::infra::net::EngineStats",
+          "kind": "struct",
+          "header": "bbt/infra/net/Engine.hpp",
+          "signatures": [
+            "struct bbt::infra::net::EngineStats"
+          ],
+          "deprecated": false
+        },
         "struct:bbt::infra::net::IoResult": {
           "id": "bbt::infra::net::IoResult",
           "kind": "struct",
@@ -7081,6 +7856,15 @@
           ],
           "deprecated": false
         },
+        "member:function:bbt::infra::redis::CoRedisCli::Stats": {
+          "id": "bbt::infra::redis::CoRedisCli::Stats",
+          "kind": "function",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "RedisCliStats Stats() const noexcept"
+          ],
+          "deprecated": false
+        },
         "member:function:bbt::infra::redis::CoRedisCli::Ttl": {
           "id": "bbt::infra::redis::CoRedisCli::Ttl",
           "kind": "function",
@@ -7340,6 +8124,15 @@
           "header": "bbt/infra/redis/CoRedisPool.hpp",
           "signatures": [
             "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::redis::CoRedisPool::Stats": {
+          "id": "bbt::infra::redis::CoRedisPool::Stats",
+          "kind": "function",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "RedisPoolStats Stats() const noexcept"
           ],
           "deprecated": false
         },
@@ -8443,6 +9236,78 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::redis::RedisCliStats::broken": {
+          "id": "bbt::infra::redis::RedisCliStats::broken",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "bool broken"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisCliStats::busy": {
+          "id": "bbt::infra::redis::RedisCliStats::busy",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "bool busy"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisCliStats::closed": {
+          "id": "bbt::infra::redis::RedisCliStats::closed",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "bool closed"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisCliStats::commands_failed_total": {
+          "id": "bbt::infra::redis::RedisCliStats::commands_failed_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "std::uint64_t commands_failed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisCliStats::commands_total": {
+          "id": "bbt::infra::redis::RedisCliStats::commands_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "std::uint64_t commands_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisCliStats::connected": {
+          "id": "bbt::infra::redis::RedisCliStats::connected",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "bool connected"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisCliStats::connects_total": {
+          "id": "bbt::infra::redis::RedisCliStats::connects_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "std::uint64_t connects_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisCliStats::rejected_busy_total": {
+          "id": "bbt::infra::redis::RedisCliStats::rejected_busy_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "std::uint64_t rejected_busy_total"
+          ],
+          "deprecated": false
+        },
         "member:variable:bbt::infra::redis::RedisHandshake::database": {
           "id": "bbt::infra::redis::RedisHandshake::database",
           "kind": "variable",
@@ -8548,6 +9413,186 @@
           "header": "bbt/infra/redis/RedisPipeline.hpp",
           "signatures": [
             "std::optional<Error>terminal_error"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::acquire_cancelled_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::acquire_cancelled_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t acquire_cancelled_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::acquire_immediate_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::acquire_immediate_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t acquire_immediate_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::acquire_queued_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::acquire_queued_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t acquire_queued_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::acquire_rejected_closed_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::acquire_rejected_closed_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t acquire_rejected_closed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::acquire_rejected_overloaded_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::acquire_rejected_overloaded_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t acquire_rejected_overloaded_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::acquire_timed_out_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::acquire_timed_out_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t acquire_timed_out_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::alive_connections": {
+          "id": "bbt::infra::redis::RedisPoolStats::alive_connections",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::size_t alive_connections"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::borrowed": {
+          "id": "bbt::infra::redis::RedisPoolStats::borrowed",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::size_t borrowed"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::capacity": {
+          "id": "bbt::infra::redis::RedisPoolStats::capacity",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::size_t capacity"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::closed": {
+          "id": "bbt::infra::redis::RedisPoolStats::closed",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "bool closed"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::commands_completed_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::commands_completed_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t commands_completed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::commands_failed_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::commands_failed_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t commands_failed_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::connecting": {
+          "id": "bbt::infra::redis::RedisPoolStats::connecting",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "bool connecting"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::generation": {
+          "id": "bbt::infra::redis::RedisPoolStats::generation",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t generation"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::idle": {
+          "id": "bbt::infra::redis::RedisPoolStats::idle",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::size_t idle"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::max_waiters": {
+          "id": "bbt::infra::redis::RedisPoolStats::max_waiters",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::size_t max_waiters"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::queued": {
+          "id": "bbt::infra::redis::RedisPoolStats::queued",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::size_t queued"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::ready": {
+          "id": "bbt::infra::redis::RedisPoolStats::ready",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "bool ready"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::retired_bad_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::retired_bad_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t retired_bad_total"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::redis::RedisPoolStats::returned_total": {
+          "id": "bbt::infra::redis::RedisPoolStats::returned_total",
+          "kind": "variable",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "std::uint64_t returned_total"
           ],
           "deprecated": false
         },
@@ -8803,6 +9848,15 @@
           ],
           "deprecated": false
         },
+        "struct:bbt::infra::redis::RedisCliStats": {
+          "id": "bbt::infra::redis::RedisCliStats",
+          "kind": "struct",
+          "header": "bbt/infra/redis/CoRedisCli.hpp",
+          "signatures": [
+            "struct bbt::infra::redis::RedisCliStats"
+          ],
+          "deprecated": false
+        },
         "struct:bbt::infra::redis::RedisHandshake": {
           "id": "bbt::infra::redis::RedisHandshake",
           "kind": "struct",
@@ -8827,6 +9881,15 @@
           "header": "bbt/infra/redis/RedisPipeline.hpp",
           "signatures": [
             "struct bbt::infra::redis::RedisPipelineResult"
+          ],
+          "deprecated": false
+        },
+        "struct:bbt::infra::redis::RedisPoolStats": {
+          "id": "bbt::infra::redis::RedisPoolStats",
+          "kind": "struct",
+          "header": "bbt/infra/redis/CoRedisPool.hpp",
+          "signatures": [
+            "struct bbt::infra::redis::RedisPoolStats"
           ],
           "deprecated": false
         },
@@ -8959,7 +10022,7 @@
           "kind": "class",
           "header": "bbt/infra/rpc/CoRpcClient.hpp",
           "signatures": [
-            "class bbt::infra::rpc::CoRpcClient:bbt::coroutine::CoObject, bbt::coroutine::CoRuntimeOnly"
+            "class bbt::infra::rpc::CoRpcClient:bbt::coroutine::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -8968,7 +10031,7 @@
           "kind": "class",
           "header": "bbt/infra/rpc/CoRpcServer.hpp",
           "signatures": [
-            "class bbt::infra::rpc::CoRpcServer:bbt::coroutine::CoObject, bbt::coroutine::CoRuntimeOnly"
+            "class bbt::infra::rpc::CoRpcServer:bbt::coroutine::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -9361,6 +10424,15 @@
           ],
           "deprecated": false
         },
+        "member:function:bbt::infra::rpc::CoRpcClient::GetObjectInfo": {
+          "id": "bbt::infra::rpc::CoRpcClient::GetObjectInfo",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcClient.hpp",
+          "signatures": [
+            "bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept"
+          ],
+          "deprecated": false
+        },
         "member:function:bbt::infra::rpc::CoRpcClient::Hooks": {
           "id": "bbt::infra::rpc::CoRpcClient::Hooks",
           "kind": "function",
@@ -9385,6 +10457,15 @@
           "header": "bbt/infra/rpc/CoRpcClient.hpp",
           "signatures": [
             "bool IsClosed() const noexcept"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::rpc::CoRpcClient::LifecycleStats": {
+          "id": "bbt::infra::rpc::CoRpcClient::LifecycleStats",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcClient.hpp",
+          "signatures": [
+            "static ObjectLifecycleStats LifecycleStats() noexcept"
           ],
           "deprecated": false
         },
@@ -9460,12 +10541,30 @@
           ],
           "deprecated": false
         },
+        "member:function:bbt::infra::rpc::CoRpcServer::GetObjectInfo": {
+          "id": "bbt::infra::rpc::CoRpcServer::GetObjectInfo",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcServer.hpp",
+          "signatures": [
+            "bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept"
+          ],
+          "deprecated": false
+        },
         "member:function:bbt::infra::rpc::CoRpcServer::IsClosed": {
           "id": "bbt::infra::rpc::CoRpcServer::IsClosed",
           "kind": "function",
           "header": "bbt/infra/rpc/CoRpcServer.hpp",
           "signatures": [
             "bool IsClosed() const noexcept"
+          ],
+          "deprecated": false
+        },
+        "member:function:bbt::infra::rpc::CoRpcServer::LifecycleStats": {
+          "id": "bbt::infra::rpc::CoRpcServer::LifecycleStats",
+          "kind": "function",
+          "header": "bbt/infra/rpc/CoRpcServer.hpp",
+          "signatures": [
+            "static ObjectLifecycleStats LifecycleStats() noexcept"
           ],
           "deprecated": false
         },
@@ -10323,6 +11422,24 @@
           ],
           "deprecated": false
         },
+        "member:variable:bbt::infra::rpc::ClientStats::closed": {
+          "id": "bbt::infra::rpc::ClientStats::closed",
+          "kind": "variable",
+          "header": "bbt/infra/rpc/Stats.hpp",
+          "signatures": [
+            "bool closed"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::rpc::ClientStats::failed_total": {
+          "id": "bbt::infra::rpc::ClientStats::failed_total",
+          "kind": "variable",
+          "header": "bbt/infra/rpc/Stats.hpp",
+          "signatures": [
+            "std::uint64_t failed_total"
+          ],
+          "deprecated": false
+        },
         "member:variable:bbt::infra::rpc::ClientStats::links": {
           "id": "bbt::infra::rpc::ClientStats::links",
           "kind": "variable",
@@ -10365,6 +11482,15 @@
           "header": "bbt/infra/rpc/Stats.hpp",
           "signatures": [
             "TrafficStats system"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::rpc::ClientStats::timed_out_total": {
+          "id": "bbt::infra::rpc::ClientStats::timed_out_total",
+          "kind": "variable",
+          "header": "bbt/infra/rpc/Stats.hpp",
+          "signatures": [
+            "std::uint64_t timed_out_total"
           ],
           "deprecated": false
         },
@@ -10509,6 +11635,42 @@
           "header": "bbt/infra/rpc/Stats.hpp",
           "signatures": [
             "std::uint64_t callbacks"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::rpc::ServerStats::closed": {
+          "id": "bbt::infra::rpc::ServerStats::closed",
+          "kind": "variable",
+          "header": "bbt/infra/rpc/Stats.hpp",
+          "signatures": [
+            "bool closed"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::rpc::ServerStats::open_replies": {
+          "id": "bbt::infra::rpc::ServerStats::open_replies",
+          "kind": "variable",
+          "header": "bbt/infra/rpc/Stats.hpp",
+          "signatures": [
+            "std::uint64_t open_replies"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::rpc::ServerStats::queue_max_bytes": {
+          "id": "bbt::infra::rpc::ServerStats::queue_max_bytes",
+          "kind": "variable",
+          "header": "bbt/infra/rpc/Stats.hpp",
+          "signatures": [
+            "std::uint64_t queue_max_bytes"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::rpc::ServerStats::queue_max_items": {
+          "id": "bbt::infra::rpc::ServerStats::queue_max_items",
+          "kind": "variable",
+          "header": "bbt/infra/rpc/Stats.hpp",
+          "signatures": [
+            "std::uint64_t queue_max_items"
           ],
           "deprecated": false
         },
@@ -10734,6 +11896,15 @@
           "header": "bbt/infra/rpc/Stats.hpp",
           "signatures": [
             "std::uint64_t bytes_queued"
+          ],
+          "deprecated": false
+        },
+        "member:variable:bbt::infra::rpc::TrafficStats::bytes_transferred": {
+          "id": "bbt::infra::rpc::TrafficStats::bytes_transferred",
+          "kind": "variable",
+          "header": "bbt/infra/rpc/Stats.hpp",
+          "signatures": [
+            "std::uint64_t bytes_transferred"
           ],
           "deprecated": false
         },
@@ -11359,8 +12530,8 @@
       "headers": [
         "bbt/infra/consul/Client.hpp"
       ],
-      "symbol_count": 31,
-      "signature_digest": "ec1f81334bc42efa"
+      "symbol_count": 42,
+      "signature_digest": "3181d62a0eb08e55"
     },
     "mcp": {
       "headers": [
@@ -11371,8 +12542,8 @@
         "bbt/infra/mcp/McpTypes.hpp",
         "bbt/infra/mcp/schema/SchemaValidator.hpp"
       ],
-      "symbol_count": 230,
-      "signature_digest": "4b54d6f542276bfc"
+      "symbol_count": 248,
+      "signature_digest": "e2e43ba5aea1bca0"
     }
   }
 }

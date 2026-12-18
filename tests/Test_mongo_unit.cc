@@ -707,6 +707,79 @@ BOOST_AUTO_TEST_CASE(t_server_unreachable)
     CloseClientDrained(cli);
 }
 
+BOOST_AUTO_TEST_CASE(t_client_stats_tracks_backpressure_and_reclaim)
+{
+    auto cli = NewOwner(MakeRtCfg(1, 1, 4000));
+    auto selected = GetCollection(cli, "bbt_ut", "c");
+    BOOST_REQUIRE(selected);
+    const auto coll = selected.value();
+    const auto started = cli->Stats();
+    BOOST_CHECK(started.running);
+    BOOST_CHECK(!started.closed);
+    BOOST_CHECK_EQUAL(started.configured_workers, 1U);
+    BOOST_CHECK_EQUAL(started.live_workers, 1U);
+    BOOST_CHECK_EQUAL(started.queue_capacity, 1U);
+    BOOST_CHECK_EQUAL(started.busy_workers, 0U);
+
+    auto submit = [coll](int budget_ms) {
+        auto promise = std::make_shared<std::promise<result<std::optional<Document>>>>();
+        auto future = promise->get_future();
+        bool submitted = false;
+        bbtco_noexcept(&submitted) [coll, promise, budget_ms]() {
+            promise->set_value(bbt_co_await coll->FindOne(EmptyDoc(), Opt(budget_ms)));
+        };
+        BOOST_REQUIRE(submitted);
+        return future;
+    };
+    auto timed = submit(1500);
+    BOOST_REQUIRE(WaitUntil([&] { return cli->Stats().inflight_ops == 1; }, 1500));
+    auto queued = submit(15000);
+    BOOST_REQUIRE(WaitUntil([&] { return cli->Stats().queued_ops == 1; }, 1500));
+    const auto full = cli->Stats();
+    BOOST_CHECK_EQUAL(full.busy_workers, 1U);
+    BOOST_CHECK_EQUAL(full.queued_ops, 1U);
+    BOOST_CHECK_EQUAL(full.submitted_total, 2U);
+
+    auto overloaded = submit(15000);
+    BOOST_REQUIRE(overloaded.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto overloaded_result = overloaded.get();
+    BOOST_REQUIRE(!overloaded_result && overloaded_result.error().code == ErrorCode::Overloaded);
+    BOOST_CHECK_EQUAL(cli->Stats().rejected_overloaded_total, 1U);
+
+    BOOST_REQUIRE(timed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto timed_result = timed.get();
+    BOOST_REQUIRE(!timed_result && timed_result.error().code == ErrorCode::TimedOut);
+    const auto pending = cli->Stats();
+    BOOST_CHECK_EQUAL(pending.timed_out_total, 1U);
+    BOOST_CHECK_EQUAL(pending.busy_workers, 1U);
+    BOOST_CHECK_EQUAL(pending.pending_reclaim_ops, 1U);
+
+    BOOST_REQUIRE(queued.wait_for(std::chrono::seconds(12)) == std::future_status::ready);
+    const auto queued_result = queued.get();
+    BOOST_REQUIRE(!queued_result && queued_result.error().code == ErrorCode::Unavailable);
+    CloseClientDrained(cli);
+
+    auto closed = submit(3000);
+    BOOST_REQUIRE(closed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto closed_result = closed.get();
+    BOOST_REQUIRE(!closed_result && closed_result.error().code == ErrorCode::Closed);
+    const auto stopped = cli->Stats();
+    BOOST_CHECK(stopped.closed);
+    BOOST_CHECK(!stopped.running);
+    BOOST_CHECK_EQUAL(stopped.submitted_total, 2U);
+    BOOST_CHECK_EQUAL(stopped.completed_total, 0U);
+    BOOST_CHECK_EQUAL(stopped.failed_total, 2U);
+    BOOST_CHECK_EQUAL(stopped.timed_out_total, 1U);
+    BOOST_CHECK_EQUAL(stopped.rejected_overloaded_total, 1U);
+    BOOST_CHECK_EQUAL(stopped.rejected_closed_total, 1U);
+    BOOST_CHECK_EQUAL(stopped.late_driver_reclaimed_total, 1U);
+    BOOST_CHECK_EQUAL(stopped.queued_ops, 0U);
+    BOOST_CHECK_EQUAL(stopped.inflight_ops, 0U);
+    BOOST_CHECK_EQUAL(stopped.pending_reclaim_ops, 0U);
+    BOOST_CHECK_EQUAL(stopped.busy_workers, 0U);
+    BOOST_CHECK_EQUAL(stopped.live_workers, 0U);
+}
+
 BOOST_AUTO_TEST_CASE(t_capacity_overloaded)
 {
 

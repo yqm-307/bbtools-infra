@@ -37,6 +37,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <forward_list>
 #include <bbt/infra/mongo/Cursor.hpp>
@@ -65,6 +66,7 @@
 
 namespace bbt::infra::mongo {
 class MongoClient;
+struct MongoStats;
 // clang-format off
 }
 // clang-format on
@@ -152,6 +154,8 @@ public:
      * 首个关闭原因；封口前为空，封口后固定。
      */
     std::optional<Error> CloseReason() const noexcept;
+
+    mongo::MongoStats Stats() const noexcept;
 
     bool IsClosed() const noexcept { return m_state.load() == kClosed; }
 
@@ -459,6 +463,16 @@ private:
      * 的排空等待（不在此发布终态）。
      */
     std::atomic<int> m_live_workers{0};
+    std::atomic<std::size_t> m_busy_workers{0};
+
+    std::atomic<std::uint64_t> m_submitted_total{0};
+    std::atomic<std::uint64_t> m_completed_total{0};
+    std::atomic<std::uint64_t> m_failed_total{0};
+    std::atomic<std::uint64_t> m_timed_out_total{0};
+    std::atomic<std::uint64_t> m_cancelled_total{0};
+    std::atomic<std::uint64_t> m_rejected_overloaded_total{0};
+    std::atomic<std::uint64_t> m_rejected_closed_total{0};
+    std::atomic<std::uint64_t> m_late_driver_reclaimed_total{0};
 
     /**
      * worker 起跑闩与 join 串行：m_started_workers（m_workers_mtx 保护）只增

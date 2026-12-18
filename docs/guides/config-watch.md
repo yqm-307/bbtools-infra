@@ -70,6 +70,8 @@ Boost 1.90 的 `boost/property_tree/ini_parser.hpp`（`read_ini`）是成熟能�
 - 若封口先于回调准入，**本拍事件被丢弃**，包括 `Read()` 在封口后才返回的结果。已获准的单个回调可以和 `Close` 并发，即使它尚未开始执行。
 - 轮询因异常、取消或等待失败退出时也会封口并发布原因，不覆盖已有首因。
 
+`Watcher::Stats()` 在受管协程内可读，也可在原生线程安全借用对象时取样。`polls_total` / `poll_failures_total` 按轮询尝试计，`deliveries_total` 与四类事件按获准执行的回调计，均在实例内单调累计。`callback_inflight` 和 `closed` 是当前状态；统计不读取源，也不等待回调。
+
 ## 所有权与资源边界
 
 coroutine 运行时按进程寿命存在，不靠停止运行时来收口 Watcher。`Close()` 唤醒轮询但不等待退出，

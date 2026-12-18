@@ -237,7 +237,7 @@ std::optional<std::uint16_t> PortMember(const boost::json::object& object, std::
  */
 class Client::OpScope : public bbt::coroutine::CoRuntimeOnly {
 public:
-    bbt_co_domain_only explicit OpScope(std::shared_ptr<State> state) :
+    bbt_co_domain_only OpScope(std::shared_ptr<State> state, std::uint64_t ClientStats::* total) :
         m_state(std::move(state))
     {
         if (m_task == 0) {
@@ -246,11 +246,13 @@ public:
         }
         std::lock_guard<std::mutex> lock(m_state->mutex);
         if (m_state->closed.load()) {
+            ++m_state->stats.rejected_closed_total;
             m_error = ClosedError();
             return;
         }
         ++m_state->operation_tasks[m_task];
         ++m_state->inflight;
+        ++(m_state->stats.*total);
         m_entered = true;
     }
 
@@ -264,6 +266,9 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
             --m_state->inflight;
+            if (!m_delivered) {
+                ++m_state->stats.failed_total;
+            }
             auto task = m_state->operation_tasks.find(m_task);
             if (--task->second == 0) {
                 m_state->operation_tasks.erase(task);
@@ -286,21 +291,18 @@ public:
 
     Error error() const { return m_error; }
 
-    result<void> Deliver(result<void> outcome) const
+    template <typename T> result<T> Deliver(result<T> outcome)
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
         if (m_state->immediate) {
-            return result<void>::err(*m_state->reason);
+            outcome = result<T>::err(*m_state->reason);
         }
-        return outcome;
-    }
-
-    result<ServiceSnapshot> Deliver(result<ServiceSnapshot> outcome) const
-    {
-        std::lock_guard<std::mutex> lock(m_state->mutex);
-        if (m_state->immediate) {
-            return result<ServiceSnapshot>::err(*m_state->reason);
+        if (outcome) {
+            ++m_state->stats.succeeded_total;
+        } else {
+            ++m_state->stats.failed_total;
         }
+        m_delivered = true;
         return outcome;
     }
 
@@ -311,6 +313,7 @@ private:
     const std::uint64_t m_task = bbt::coroutine::GetLocalCoroutineId();
     Error m_error;
     bool m_entered{false};
+    bool m_delivered{false};
 };
 
 result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<bbt::infra::http::Client> http, Options options)
@@ -359,7 +362,7 @@ Client::~Client() noexcept
 
 bbt_co_async result<void> Client::Register(ServiceRegistration registration)
 {
-    OpScope scope(m_state);
+    OpScope scope(m_state, &ClientStats::register_total);
     if (!scope.entered()) {
         return result<void>::err(scope.error());
     }
@@ -399,7 +402,7 @@ bbt_co_async result<void> Client::Register(ServiceRegistration registration)
 
 bbt_co_async result<void> Client::Deregister(std::string_view id)
 {
-    OpScope scope(m_state);
+    OpScope scope(m_state, &ClientStats::deregister_total);
     if (!scope.entered()) {
         return result<void>::err(scope.error());
     }
@@ -426,7 +429,7 @@ bbt_co_async result<void> Client::Deregister(std::string_view id)
 
 bbt_co_async result<ServiceSnapshot> Client::HealthyInstances(std::string_view service, std::uint64_t index)
 {
-    OpScope scope(m_state);
+    OpScope scope(m_state, &ClientStats::query_total);
     if (!scope.entered()) {
         return result<ServiceSnapshot>::err(scope.error());
     }
@@ -667,6 +670,21 @@ std::optional<Error> Client::CloseReason() const noexcept
 bool Client::IsClosed() const noexcept
 {
     return m_state->closed.load();
+}
+
+ClientStats Client::Stats() const noexcept
+{
+    ClientStats stats;
+    {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        stats = m_state->stats;
+        stats.closed = m_state->closed.load();
+        stats.inflight = m_state->inflight;
+    }
+    if (m_state->http) {
+        stats.http_pool = m_state->http->Stats();
+    }
+    return stats;
 }
 
 // clang-format off

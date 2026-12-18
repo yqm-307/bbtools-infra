@@ -26,6 +26,7 @@
  */
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -167,6 +168,28 @@ struct StdioCloseEvidence {
 };
 
 /**
+ * @brief stdio 的生命周期、队列与帧计数；队列深度不含 writer 正在写的帧。
+ * 读取计数包含接纳的非空帧，写出计数只包含完整写出的帧。
+ */
+struct StdioStats {
+    bool input_sealed{false};
+    bool output_sealed{false};
+    bool closed_done{false};
+    bool reader_exited{false};
+    bool writer_exited{false};
+    bool writing{false};
+    std::size_t admitted_inflight{0};
+    std::size_t pending_frames{0};
+    std::size_t pending_bytes{0};
+    std::size_t max_pending_bytes{0};
+    std::size_t peak_pending_bytes{0};
+    std::uint64_t frames_read_total{0};
+    std::uint64_t frames_written_total{0};
+    std::uint64_t dropped_frames{0};
+    std::uint64_t abandoned_frames{0};
+};
+
+/**
  * @brief MCP stdio transport：逐行 JSON 帧的 stdin/stdout 通道。
  *
  * 持 server 强引用，core 对 transport 只经会话 sink 弱引用（无环）；不归属 fd，
@@ -208,6 +231,11 @@ public:
      * @brief 是否已逻辑封口（Close 生效）；不代表协程已退出或物理回收。
      */
     bool IsClosed() const noexcept;
+
+    /**
+     * @brief 读取当前传输快照，不访问 fd，也不等待读写或关闭结算。
+     */
+    StdioStats Stats() const noexcept;
 
     /**
      * @brief 有界输出观测：当前挂起字节数。

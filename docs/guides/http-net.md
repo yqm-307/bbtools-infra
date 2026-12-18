@@ -207,6 +207,14 @@ auto drained = bbt_co_await server->Shutdown(deadline);
 - **关闭**：`Shutdown(deadline, reason)` 封口、拒新并限时排空已借出 Lease 和在途操作；`Close(reason)` 立即封口并请求取消，不等在途完成。超时不自动升级；`Close` 打断正在排空的 `Shutdown` 时，后者返回首因。`Close` 后新发起的 `Shutdown` 仍可限时等逻辑结算。析构只请求封口，不等待排空或物理回收。
 - 两个入口都不关闭共享网络执行域，也不等待 socket 物理回收。
 
+## 诊断统计
+
+`http::Client::Stats()` 和 `http::Server::Stats()` 返回值快照，可在受管协程内读取，也可由原生线程在借用有效对象时采样。池占用按连接数、排队按等待者数、`streaming_active` 按当前流数；请求、池事件和完成的响应流单调累计。`McpHttpTransport::HttpStats()` 透传专属 HTTP Server 的同一口径，不重复计连接；`McpStdioTransport::Stats()` 则累计接纳和完整写出的帧数，当前输出队列按帧和字节计，不含 writer 正在写的帧，原生线程或协程均可采样。
+
+客户端 `PoolStats::requests_*` 只累计协程内 `Get`、`Post`、`Request`、`Send` 已结束的请求，包含请求构造或校验失败以及已关闭客户端的拒绝，不包含非协程调用返回的 `InvalidContext` 或直接调用 `BuildRequest`。每次快照均满足 `requests_total == requests_succeeded_total + requests_failed_total`，有请求在途时也成立。超时和取消是失败的子集。
+
+底层 `net::Engine::Stats()` 可从任意线程读取：监听器和连接的当前用量按个数计，待写量按字节计；接纳、拨号、连接回收和实际读写量在本代内单调累计，TLS 的网络读写量按密文字节计。`net::Engine::LifecycleStats()` 在进程内累计成功创建数、实际销毁数和峰值，`alive` 是当前存活对象数。这些快照不用于关闭仲裁，物理收口仍以 `Run()` 返回且为 `Stopped` 为准。
+
 ## 输入边界与协议覆盖
 
 - `BuildRequest` 和 `Send` 均校验输入；发送时按最终 URL 派生报文目标、数值地址与默认 Host，序列化前检查最终头和正文。

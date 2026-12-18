@@ -991,6 +991,11 @@ bool McpHttpTransport::IsClosed() const noexcept
     return m_impl->m_http->CloseReason().has_value();
 }
 
+bbt::infra::http::ServerStats McpHttpTransport::HttpStats() const noexcept
+{
+    return m_impl->m_http->Stats();
+}
+
 // clang-format off
 }
 // clang-format on

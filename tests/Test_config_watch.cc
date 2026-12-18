@@ -302,6 +302,13 @@ BOOST_AUTO_TEST_CASE(watch_initial_dedup_update_memory)
     BOOST_CHECK(watcher->IsClosed());
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
+    const auto stats = watcher->Stats();
+    BOOST_CHECK(stats.closed);
+    BOOST_CHECK(!stats.callback_inflight);
+    BOOST_CHECK_GE(stats.polls_total, 2U);
+    BOOST_CHECK_EQUAL(stats.deliveries_total, 2U);
+    BOOST_CHECK_EQUAL(stats.initial_delivered, 1U);
+    BOOST_CHECK_EQUAL(stats.updates_delivered, 1U);
     });
 }
 
@@ -441,6 +448,15 @@ BOOST_AUTO_TEST_CASE(watch_failure_recovery_file)
     BOOST_CHECK(watcher->IsClosed());
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     BOOST_REQUIRE(stopped);
+    const auto stats = watcher->Stats();
+    BOOST_CHECK(stats.closed);
+    BOOST_CHECK(!stats.callback_inflight);
+    BOOST_CHECK_GE(stats.polls_total, 4U);
+    BOOST_CHECK_GE(stats.poll_failures_total, 2U);
+    BOOST_CHECK_EQUAL(stats.deliveries_total, 4U);
+    BOOST_CHECK_EQUAL(stats.initial_delivered, 1U);
+    BOOST_CHECK_EQUAL(stats.failures_delivered, 2U);
+    BOOST_CHECK_EQUAL(stats.recoveries_delivered, 1U);
     ::unlink(path.c_str());
     });
 }

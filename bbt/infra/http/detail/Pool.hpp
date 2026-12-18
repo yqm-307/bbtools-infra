@@ -241,6 +241,12 @@ private:
          */
         std::deque<std::shared_ptr<Waiter>> waiters;
 
+        /* 取连接路径的累计计数；与上方状态同受 mutex 保护。 */
+        std::size_t reused_total{0};
+        std::size_t dialed_total{0};
+        std::size_t queue_rejected_total{0};
+        std::size_t wait_timed_out_total{0};
+
         /**
          * 状态变化后统一唤醒 native 与 Co 等待者。
          */

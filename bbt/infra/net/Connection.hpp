@@ -22,6 +22,7 @@ class ReceiveRing;
 class WaitSet;
 class TestHooks;
 struct ConnectionSocket;
+struct EngineMetrics;
 struct WriteResult;
 
 /**
@@ -135,7 +136,8 @@ private:
         std::shared_ptr<TestHooks> hooks,
         std::weak_ptr<Reactor> owner,
         std::unique_ptr<ConnectionSocket> socket,
-        std::shared_ptr<RawHandler> handler);
+        std::shared_ptr<RawHandler> handler,
+        std::shared_ptr<EngineMetrics> metrics = {});
 
     struct WriteLedger;
     struct WriteWait;
@@ -160,6 +162,11 @@ private:
     bool AttributeSentLocked(std::size_t bytes);
     void CompleteLocked(WriteEntry&, std::error_code);
     void FailCurrentLocked(std::error_code);
+
+    /**
+     * 清空待发队列并归还 pending_write_bytes 计数。
+     */
+    void DiscardPendingWritesLocked();
     void RequestCloseLocked(std::error_code);
     void RequestClose(std::error_code);
     bool PublishClose(std::error_code reason, bool owner);
@@ -177,11 +184,20 @@ private:
     void CancelControl();
     bool Released() const noexcept;
 
+    /**
+     * 连接从 owner 台账摘除时调用：归还 retiring（或补齐 active）并计入 reclaimed。
+     */
+    void NoteReclaimed();
+
     int Fd() const noexcept { return m_observedFd.load(); }
 
     const std::uint64_t m_id;
     const std::weak_ptr<Reactor> m_owner;
     const std::shared_ptr<TestHooks> m_testHooks;
+    const std::shared_ptr<EngineMetrics> m_metrics;
+
+    /* 已迁入 retiring 计数；摘除时归还，保证 retiring 不透支。 */
+    std::atomic<bool> m_retire_counted{false};
     std::atomic<bool> m_owner_released;
     const std::shared_ptr<std::atomic<bool>> m_service_sealed;
     std::unique_ptr<WaitSet> m_waiters;

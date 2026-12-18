@@ -278,6 +278,14 @@ struct ClientRequest {
  *
  * active 是在飞请求占用；idle 空闲可复用；dialing 建连中；waiting 是排队等待者。
  * budget 为前三种连接之和，受 max_connections 约束。retiring 不再参与记账，恒为零。
+ * max_connections/max_keepalive_connections/max_queue 是装配限额快照。
+ * requests_* 累计协程内 Get/Post/Request/Send 已结束的请求，含构造或校验失败和
+ * 封口拒绝，不含非协程调用的 InvalidContext 和直接调用 BuildRequest。
+ * 有效响应（含 4xx/5xx）计为成功，timed_out/cancelled 是失败按对外错误码单列的子集。
+ * 每次快照均满足 requests_total == requests_succeeded_total + requests_failed_total。
+ * pool_* 是取连接路径累计：reused 复用既有连接（含等待者领取的转交连接）、
+ * dialed 新建连接、queue_rejected 满队拒绝、wait_timed_out 排队期限到点。
+ * closed 表示池已封口（非 Open）。
  */
 struct PoolStats {
     std::size_t active{0};
@@ -286,6 +294,19 @@ struct PoolStats {
     std::size_t retiring{0};
     std::size_t waiting{0};
     std::size_t budget{0};
+    std::size_t max_connections{0};
+    std::size_t max_keepalive_connections{0};
+    std::size_t max_queue{0};
+    std::size_t requests_total{0};
+    std::size_t requests_succeeded_total{0};
+    std::size_t requests_failed_total{0};
+    std::size_t requests_timed_out_total{0};
+    std::size_t requests_cancelled_total{0};
+    std::size_t pool_reused_total{0};
+    std::size_t pool_dialed_total{0};
+    std::size_t pool_queue_rejected_total{0};
+    std::size_t pool_wait_timed_out_total{0};
+    bool closed{false};
 };
 
 /**

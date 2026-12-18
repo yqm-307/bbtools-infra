@@ -116,26 +116,6 @@ bbt_co_async result<net::Address> DiscoverSentinelMaster(
 // clang-format on
 
 /**
- * 命令包装共用样板：按现有借还语义借连接（失败原样透传），把借到的
- * client 交给 invoke，返回其终态；离开作用域时 Borrow RAII 按实际流
- * 健康状态归还或退役，不改变既有命令的可观察行为。
- */
-template <typename R, typename Invoke>
-bbt_co_async R CoRedisPool::RunBorrowed(std::shared_ptr<State> state, CallOptions options, Invoke invoke)
-{
-    auto acquired = bbt_co_await Acquire(state, options);
-    if (!acquired) {
-        return R::err(std::move(acquired.error()));
-    }
-    auto borrow = std::move(acquired).value();
-
-    /**
-     * borrow 析构归还。
-     */
-    return bbt_co_await invoke(*borrow.client);
-}
-
-/**
  * State：公开句柄与 State 各自持有 shared_ptr；命令入口先拷贝 state 再挂起，
  * 恢复后不再访问公开句柄。每个等待者持独立 CoWaiter（单等待位语义），归还方
  * 锁内 handoff 连接后 Notify，无 native 条件变量等待，不阻塞 worker。
@@ -174,6 +154,9 @@ class CoRedisPool::State {
     const PoolOptions options;
 
     mutable std::mutex mutex;
+
+    /* 累计计数由 mutex 保护；瞬时值读取现有池状态。 */
+    RedisPoolStats stats;
     bool closed{false};
 
     /**
@@ -273,6 +256,7 @@ public:
         available.pop_front();
         out = slots[index].client;
         ++borrowed;
+        ++stats.acquire_immediate_total;
         return true;
     }
 
@@ -358,11 +342,32 @@ private:
      */
     void RetireLocked(const std::shared_ptr<CoRedisCli>& client, std::size_t index)
     {
-        if (index < slots.size() && slots[index].client == client) {
+        if (OwnsLiveSlotLocked(index, client)) {
             slots[index].alive = false;
+            ++stats.retired_bad_total;
         }
     }
 };
+
+template <typename R, typename Invoke>
+bbt_co_async R CoRedisPool::RunBorrowed(std::shared_ptr<State> state, CallOptions options, Invoke invoke)
+{
+    auto acquired = bbt_co_await Acquire(state, options);
+    if (!acquired) {
+        return R::err(std::move(acquired.error()));
+    }
+    auto borrow = std::move(acquired).value();
+    auto outcome = bbt_co_await invoke(*borrow.client);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (outcome) {
+            ++state->stats.commands_completed_total;
+        } else {
+            ++state->stats.commands_failed_total;
+        }
+    }
+    return outcome;
+}
 
 /**
  * 测试探针只保存池状态和选项，消费时才尝试借连接。
@@ -444,6 +449,7 @@ void CoRedisPool::Borrow::GiveBack(bool force_retire, RedisSession::Lease* sessi
         if (retired) {
             state_->RetireLocked(client, index_);
         } else {
+            ++state_->stats.returned_total;
             requeued = state_->RequeueLocked(client, index_);
         }
         if (requeued != State::RequeueResult::Handed) {
@@ -839,6 +845,24 @@ bool CoRedisPool::IsClosed() const noexcept
     return state->closed;
 }
 
+RedisPoolStats CoRedisPool::Stats() const noexcept
+{
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    auto stats = state_->stats;
+    stats.capacity = state_->options.connections;
+    stats.max_waiters = state_->options.max_waiters;
+    stats.alive_connections =
+        std::count_if(state_->slots.begin(), state_->slots.end(), [](const auto& slot) { return slot.alive; });
+    stats.borrowed = state_->borrowed;
+    stats.idle = state_->available.size();
+    stats.queued = state_->waiters.size();
+    stats.generation = state_->generation;
+    stats.ready = state_->ready;
+    stats.connecting = state_->connecting;
+    stats.closed = state_->closed;
+    return stats;
+}
+
 std::uint64_t CoRedisPool::Generation() const noexcept
 {
     const auto state = state_;
@@ -865,13 +889,18 @@ bbt_co_async result<RedisSession> CoRedisPool::AcquireSession(const CallOptions&
     auto borrow = std::make_shared<Borrow>(std::move(acquired).value());
     std::lock_guard<std::mutex> lock(state->mutex);
     if (state->closed) {
+        ++state->stats.acquire_rejected_closed_total;
         return result<RedisSession>::err(ClosedError());
     }
     if (!state->OwnsLiveSlotLocked(borrow->index_, borrow->client)) {
         return result<RedisSession>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis pool: borrowed slot retired"));
     }
-    return CoRedisCli::LeaseConnection(
+    auto leased = CoRedisCli::LeaseConnection(
         borrow->client->state_, options, [borrow](RedisSession::Lease& lease) { borrow->GiveBack(false, &lease); });
+    if (!leased && leased.error().code == ErrorCode::TimedOut) {
+        ++state->stats.acquire_timed_out_total;
+    }
+    return leased;
 }
 
 /**
@@ -892,6 +921,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
     {
         std::unique_lock<std::mutex> lock(state->mutex);
         if (state->closed) {
+            ++state->stats.acquire_rejected_closed_total;
             return result<Borrow>::err(ClosedError());
         }
         if (!state->ready) {
@@ -909,6 +939,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
             return acquired;
         }
         if (!state->AdmitLocked()) {
+            ++state->stats.acquire_rejected_overloaded_total;
             return result<Borrow>::err(OverloadedError());
         }
     }
@@ -993,6 +1024,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
                 } else {
                     state->waiters.push_back(waiter);
                     waiter->in_queue = true;
+                    ++state->stats.acquire_queued_total;
                 }
             }
             if (state->wait_hook) {
@@ -1021,12 +1053,10 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
         std::unique_lock<std::mutex> lock(state->mutex);
         state->DequeueLocked(waiter);
         if (state->closed) {
+            ++state->stats.acquire_rejected_closed_total;
             closed_now = true;
         } else if (overloaded) {
-
-            /**
-             * 下面统一返回 Overloaded。
-             */
+            ++state->stats.acquire_rejected_overloaded_total;
         } else if (
             status == bbt::coroutine::WaitStatus::Completed && waiter->handed
             && state->OwnsLiveSlotLocked(waiter->handed_index, waiter->handed)) {
@@ -1055,6 +1085,13 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
                      */
                     discard.reset();
                 }
+            }
+        }
+        if (!closed_now && !overloaded) {
+            if (status == bbt::coroutine::WaitStatus::Cancelled) {
+                ++state->stats.acquire_cancelled_total;
+            } else if (status == bbt::coroutine::WaitStatus::TimedOut) {
+                ++state->stats.acquire_timed_out_total;
             }
         }
     }

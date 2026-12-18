@@ -104,6 +104,8 @@ header 直接返回 `ProtocolError`。
 - 正例：在网络执行域仍可推进时由协程所有者关闭并释放最后一个 `consul::Client` 引用，由它关闭并释放专属 HTTP Client。原生宿主关闭 Engine 并等待 `Run()` 返回、确认 `Stopped`。[关闭控制面契约](../architecture/close-options-contract.md)区分逻辑排空和物理回收。
 - 反例：原生宿主直接 `client->Close()` 或 `client->Shutdown(deadline)`，均返回 `InvalidContext`；宿主不能持有任一 Client 的最后一个引用。
 
+`consul::Client::Stats()` 在受管协程内可读，也可在原生线程安全借用对象时取样。注册、注销、查询、交付结果和封口拒绝均按操作次数在本实例内单调累计；`inflight` 是当前在途操作数。`http_pool` 是另一次采样，连接数与请求计数见 [HTTP 指南](http-net.md#诊断统计)。
+
 ## 真实后端与 pin
 
 测试使用的 Consul 固定为官方 **1.20.2**（`consul version` → `Consul v1.20.2`,

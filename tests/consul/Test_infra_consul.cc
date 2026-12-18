@@ -970,6 +970,10 @@ void CaseOperationContext(Host& host)
     expect_native_rejection();
     host.Call([&] { expect_rejection(ErrorCode::Closed); });
     CHECK(!peer.WaitFirstRequest(200ms));
+    const auto stats = client.Stats();
+    CHECK(stats.closed && stats.inflight == 0);
+    CHECK(stats.register_total == 0 && stats.deregister_total == 0 && stats.query_total == 0);
+    CHECK(stats.rejected_closed_total == 6);
     });
 }
 

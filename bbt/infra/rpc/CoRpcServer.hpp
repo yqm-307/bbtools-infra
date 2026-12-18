@@ -16,10 +16,11 @@
 #include <string_view>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+#include <bbt/coroutine/object/interface/ICoObject.hpp>
 
 #include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/ObjectLifecycleStats.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
@@ -63,7 +64,7 @@ bbt_co_domain_only ServerLedger ServerLedgerForTest(const CoRpcServer& server) n
  * 装配时校验接纳角色与出站来源同域、CoRpcClient owner、admission handler 与 options，
  * 不监听、不建线程。受管协程负责创建、启动和最后一次释放，原生宿主负责回收 Engine。
  */
-class CoRpcServer : public bbt::coroutine::CoObject, public bbt::coroutine::CoRuntimeOnly {
+class CoRpcServer : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 路由处理器：接收一个 owning Request，返回可挂起的 Response。
@@ -176,7 +177,18 @@ public:
      * 逐 peer/epoch 观测缺口见 docs/decisions/0014-app-session.md。
      */
     ServerStats Stats() const noexcept;
-    ~CoRpcServer() noexcept override;
+
+    /**
+     * @brief Returns the identity assigned when this server was created.
+     */
+    bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept;
+
+    /**
+     * @brief Returns process-lifetime counts of server creation and destruction, not logical closure.
+     */
+    static ObjectLifecycleStats LifecycleStats() noexcept;
+
+    ~CoRpcServer() noexcept;
     CoRpcServer(const CoRpcServer&) = delete;
     CoRpcServer& operator=(const CoRpcServer&) = delete;
 
@@ -191,6 +203,8 @@ private:
      */
     explicit CoRpcServer(std::shared_ptr<ServerState> state) noexcept;
     std::shared_ptr<ServerState> m_state;
+    bbt::coroutine::CoObjectInfo m_info;
+    bool m_counted{false};
 };
 
 // clang-format off

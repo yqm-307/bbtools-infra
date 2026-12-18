@@ -12,6 +12,7 @@
 #include <functional>
 #include <exception>
 #include <memory>
+#include <type_traits>
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/object/CoObject.hpp>
@@ -31,6 +32,9 @@ using bbt::infra::ErrorCode;
 using bbt::infra::result;
 
 namespace {
+static_assert(!std::is_base_of_v<bbt::coroutine::CoObject, rpc::CoRpcClient>);
+static_assert(!std::is_base_of_v<bbt::coroutine::CoObject, rpc::CoRpcServer>);
+
 struct Runtime {
     Runtime()
     {
@@ -74,12 +78,12 @@ template <class T> void ExpectCode(const result<T>& value, ErrorCode code)
     BOOST_CHECK(!value && value.error().code == code);
 }
 
-void ExpectUnchangedStats(const char* type, const co::CoObjectStats& before)
+void ExpectUnchangedStats(const bbt::infra::ObjectLifecycleStats& before, const bbt::infra::ObjectLifecycleStats& after)
 {
-    const auto after = co::GetCoObjectStats(type);
     BOOST_CHECK_EQUAL(after.created_total, before.created_total);
     BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
     BOOST_CHECK_EQUAL(after.alive, before.alive);
+    BOOST_CHECK_EQUAL(after.peak_alive, before.peak_alive);
 }
 
 // clang-format off
@@ -136,6 +140,9 @@ BOOST_AUTO_TEST_CASE(non_co_session_call_send_do_not_create_pending_work)
         BOOST_CHECK_THROW(
             (void)(bbt_co_await client->Send("invalid", rpc::Request{}, rpc::SendOptions{})), std::logic_error);
         const auto stats = client->Stats();
+        BOOST_CHECK_EQUAL(stats.closed, closed);
+        BOOST_CHECK_EQUAL(stats.service.dequeued, 0U);
+        BOOST_CHECK_EQUAL(stats.service.bytes_transferred, 0U);
         BOOST_CHECK_EQUAL(stats.sessions, 0U);
         BOOST_CHECK_EQUAL(stats.links, 0U);
         BOOST_CHECK_EQUAL(stats.remote_acceptance_pending, 0U);
@@ -149,14 +156,12 @@ BOOST_AUTO_TEST_CASE(non_co_session_call_send_do_not_create_pending_work)
 }
 
 /**
- * Close 幂等、IsClosed 只读、Co 对象观测不延长 Server
- * 寿命（弱引用与 created/destroyed 台账收口）。旧 inbound transport 的 close
- * 计数随该接口删除，收口凭据改为 Co 对象台账与弱引用。
+ * Close 幂等，生命周期统计不延长 Server 寿命（弱引用与创建/销毁计数）。
  */
 BOOST_AUTO_TEST_CASE(close_callback_once_and_observation_does_not_retain_server)
 {
     OnCo([] {
-        const auto before = co::GetCoObjectStats("infra.rpc.CoRpcServer");
+        const auto before = rpc::CoRpcServer::LifecycleStats();
         auto engine = bbt::infra::net::Engine::Create(nullptr);
         rpc::ClientOptions client_options;
         client_options.SetLocalIdentity("close-observer").SetTrustedNetworkPlaintext(true);
@@ -180,15 +185,21 @@ BOOST_AUTO_TEST_CASE(close_callback_once_and_observation_does_not_retain_server)
         std::weak_ptr<rpc::CoRpcServer> weak = server;
         const auto identity = server->GetObjectInfo();
         BOOST_CHECK(identity.id != 0);
-        BOOST_REQUIRE(co::GetCoObjectManager()->GetObjectInfo(identity.id));
+        BOOST_CHECK(!server->Stats().closed);
         BOOST_CHECK(server->Close());
         BOOST_CHECK(server->Close());
         BOOST_CHECK(server->IsClosed());
-        BOOST_CHECK_EQUAL(co::GetCoObjectStats("infra.rpc.CoRpcServer").alive, before.alive + 1);
+        const auto stats = server->Stats();
+        BOOST_CHECK(stats.closed);
+        BOOST_CHECK_EQUAL(stats.open_replies, 0U);
+        BOOST_CHECK_EQUAL(stats.service.dequeued, 0U);
+        BOOST_CHECK_EQUAL(stats.service.bytes_transferred, 0U);
+        const auto live = rpc::CoRpcServer::LifecycleStats();
+        BOOST_CHECK_EQUAL(live.alive, before.alive + 1);
+        BOOST_CHECK_EQUAL(live.destroyed_total, before.destroyed_total);
         server.reset();
         BOOST_CHECK(weak.expired());
-        BOOST_CHECK(!co::GetCoObjectManager()->GetObjectInfo(identity.id));
-        const auto after = co::GetCoObjectStats("infra.rpc.CoRpcServer");
+        const auto after = rpc::CoRpcServer::LifecycleStats();
         BOOST_CHECK_EQUAL(after.alive, before.alive);
         BOOST_CHECK_EQUAL(after.created_total, before.created_total + 1);
         BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total + 1);
@@ -196,13 +207,12 @@ BOOST_AUTO_TEST_CASE(close_callback_once_and_observation_does_not_retain_server)
 }
 
 /**
- * Create 失败不得提交 Co 对象观测：以 source 缺失与空 identity
- * 为拒绝面（旧 IRpcTransport 空 seam 已随接口删除）。
+ * Create 因 source 缺失或 identity 为空失败时不得更新生命周期统计。
  */
 BOOST_AUTO_TEST_CASE(failed_create_has_no_committed_observation)
 {
     OnCo([] {
-        const auto before = co::GetCoObjectStats("infra.rpc.CoRpcClient");
+        const auto before = rpc::CoRpcClient::LifecycleStats();
         rpc::ClientOptions options;
         options.SetLocalIdentity("create-gate").SetTrustedNetworkPlaintext(true);
         ExpectCode(rpc::CoRpcClient::Create(nullptr, options), ErrorCode::InvalidArgument);
@@ -212,7 +222,7 @@ BOOST_AUTO_TEST_CASE(failed_create_has_no_committed_observation)
             rpc::CoRpcClient::Create(
                 std::make_shared<bbt::infra::net::TcpClient>(bbt::infra::net::Engine::Create(nullptr)), empty_identity),
             ErrorCode::InvalidArgument);
-        ExpectUnchangedStats("infra.rpc.CoRpcClient", before);
+        ExpectUnchangedStats(before, rpc::CoRpcClient::LifecycleStats());
     });
 }
 
@@ -288,12 +298,12 @@ BOOST_AUTO_TEST_CASE(native_lifecycle_is_rejected_and_co_close_keeps_first_reaso
     BOOST_REQUIRE(!address_error);
     auto source = std::make_shared<bbt::infra::net::TcpClient>(engine);
     auto acceptor = std::make_shared<bbt::infra::net::TcpServer>(engine);
-    const auto clients = co::GetCoObjectStats("infra.rpc.CoRpcClient");
-    const auto servers = co::GetCoObjectStats("infra.rpc.CoRpcServer");
+    const auto clients = rpc::CoRpcClient::LifecycleStats();
+    const auto servers = rpc::CoRpcServer::LifecycleStats();
     ExpectCode(rpc::CoRpcClient::Create(source, client_options), ErrorCode::InvalidContext);
     ExpectCode(rpc::CoRpcServer::Create(acceptor, nullptr, handler, server_options), ErrorCode::InvalidContext);
-    ExpectUnchangedStats("infra.rpc.CoRpcClient", clients);
-    ExpectUnchangedStats("infra.rpc.CoRpcServer", servers);
+    ExpectUnchangedStats(clients, rpc::CoRpcClient::LifecycleStats());
+    ExpectUnchangedStats(servers, rpc::CoRpcServer::LifecycleStats());
 
     std::promise<std::pair<rpc::CoRpcClient*, rpc::CoRpcServer*>> published;
     auto borrowed = published.get_future();
@@ -347,8 +357,8 @@ BOOST_AUTO_TEST_CASE(native_lifecycle_is_rejected_and_co_close_keeps_first_reaso
     }
 
     /* 原生线程只借用；所有者等反例结束后才关闭并释放对象。 */
-    const auto live_clients = co::GetCoObjectStats("infra.rpc.CoRpcClient");
-    const auto live_servers = co::GetCoObjectStats("infra.rpc.CoRpcServer");
+    const auto live_clients = rpc::CoRpcClient::LifecycleStats();
+    const auto live_servers = rpc::CoRpcServer::LifecycleStats();
     const auto finite_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
     ExpectCode(server->Start(), ErrorCode::InvalidContext);
     ExpectCode(client->Close(), ErrorCode::InvalidContext);
@@ -359,10 +369,18 @@ BOOST_AUTO_TEST_CASE(native_lifecycle_is_rejected_and_co_close_keeps_first_reaso
     ExpectCode(server->Shutdown(co::Deadline::max()), ErrorCode::InvalidContext);
     BOOST_CHECK(!client->IsClosed() && !client->CloseReason());
     BOOST_CHECK(!server->IsClosed() && !server->CloseReason());
-    ExpectUnchangedStats("infra.rpc.CoRpcClient", live_clients);
-    ExpectUnchangedStats("infra.rpc.CoRpcServer", live_servers);
+    ExpectUnchangedStats(live_clients, rpc::CoRpcClient::LifecycleStats());
+    ExpectUnchangedStats(live_servers, rpc::CoRpcServer::LifecycleStats());
     tested.Notify();
     Take(done);
+    const auto stopped_clients = rpc::CoRpcClient::LifecycleStats();
+    const auto stopped_servers = rpc::CoRpcServer::LifecycleStats();
+    BOOST_CHECK_EQUAL(stopped_clients.alive, clients.alive);
+    BOOST_CHECK_EQUAL(stopped_clients.created_total, clients.created_total + 1);
+    BOOST_CHECK_EQUAL(stopped_clients.destroyed_total, clients.destroyed_total + 1);
+    BOOST_CHECK_EQUAL(stopped_servers.alive, servers.alive);
+    BOOST_CHECK_EQUAL(stopped_servers.created_total, servers.created_total + 1);
+    BOOST_CHECK_EQUAL(stopped_servers.destroyed_total, servers.destroyed_total + 1);
 }
 
 /**

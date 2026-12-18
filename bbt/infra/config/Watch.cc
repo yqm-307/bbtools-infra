@@ -48,6 +48,9 @@ private:
     /* 在途回调（同一时刻最多一个，轮询协程内联执行）；Shutdown 等它归零。 */
     bool callback_inflight{false};
 
+    /* 轮询结果与投递计数由 gate 保护；不在持锁时调用源或回调。 */
+    WatchStats stats;
+
     /* 由 gate 保护；用于拒绝回调自等待。 */
     std::uint64_t poll_co_id{0};
 
@@ -87,16 +90,24 @@ private:
     void PollTick()
     {
         auto read = source->Read();
+        bool was_failing;
+        {
+            std::lock_guard<std::mutex> lk(gate);
+            ++stats.polls_total;
+            was_failing = stats.source_failing;
+            stats.source_failing = !read;
+            if (!read)
+                ++stats.poll_failures_total;
+        }
         if (!read) {
             WatchEvent event;
             event.kind = WatchEventKind::Failed;
             event.error = std::move(read).error();
-            if (!failed) {
+            if (!was_failing) {
 
                 /**
                  * 失败去重：持续失败期间不重复通知。
                  */
-                failed = true;
                 Deliver(event);
             }
             return;
@@ -106,9 +117,8 @@ private:
         WatchEvent event;
         event.snapshot = snapshot;
 
-        if (failed) {
+        if (was_failing) {
             event.kind = WatchEventKind::Recovered;
-            failed = false;
             has_last = true;
             last_version = snapshot.version;
             last_revision = snapshot.revision;
@@ -149,6 +159,21 @@ private:
             if (closed.load())
                 return;
             callback_inflight = true;
+            ++stats.deliveries_total;
+            switch (event.kind) {
+            case WatchEventKind::Initial:
+                ++stats.initial_delivered;
+                break;
+            case WatchEventKind::Updated:
+                ++stats.updates_delivered;
+                break;
+            case WatchEventKind::Failed:
+                ++stats.failures_delivered;
+                break;
+            case WatchEventKind::Recovered:
+                ++stats.recoveries_delivered;
+                break;
+            }
         }
         try {
             callback(event);
@@ -172,7 +197,6 @@ private:
     bool has_last{false};
     std::uint64_t last_version{0};
     std::string last_revision;
-    bool failed{false};
 };
 
 void Watcher::Impl::RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal)
@@ -375,6 +399,15 @@ bool Watcher::IsClosed() const noexcept
 {
     auto* impl = m_impl.get();
     return impl == nullptr || impl->closed.load();
+}
+
+WatchStats Watcher::Stats() const noexcept
+{
+    std::lock_guard<std::mutex> lk(m_impl->gate);
+    auto stats = m_impl->stats;
+    stats.closed = m_impl->closed.load();
+    stats.callback_inflight = m_impl->callback_inflight;
+    return stats;
 }
 
 // clang-format off

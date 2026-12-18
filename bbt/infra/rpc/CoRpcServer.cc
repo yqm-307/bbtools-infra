@@ -5,12 +5,31 @@
 #include <bbt/infra/rpc/CoRpcClient.hpp>
 
 #include <cmath>
+#include <new>
 #include <utility>
 
+#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 
 namespace bbt::infra::rpc {
+
+namespace {
+
+/**
+ * The bucket outlives server handles released during static teardown.
+ */
+bbt::infra::detail::LifecycleCounterBucket& ServerLifecycle() noexcept
+{
+    using Bucket = bbt::infra::detail::LifecycleCounterBucket;
+    alignas(Bucket) static unsigned char storage[sizeof(Bucket)];
+    static auto* const bucket = ::new (storage) Bucket;
+    return *bucket;
+}
+
+// clang-format off
+}
+// clang-format on
 
 CoRpcServer::CoRpcServer(std::shared_ptr<ServerState> state) noexcept :
     m_state(std::move(state))
@@ -39,10 +58,12 @@ result<std::shared_ptr<CoRpcServer>> CoRpcServer::Create(
     if (!made) {
         return R::err(made.error());
     }
-    auto state = std::move(made.value());
-    return R::ok(bbt::coroutine::MakeCoObject<CoRpcServer>("infra.rpc.CoRpcServer", "", [&] {
-        return std::shared_ptr<CoRpcServer>(new CoRpcServer(std::move(state)));
-    }));
+    auto info = bbt::coroutine::CreateObjectInfo("infra.rpc.CoRpcServer", "");
+    auto server = std::shared_ptr<CoRpcServer>(new CoRpcServer(std::move(made.value())));
+    server->m_info = std::move(info);
+    ServerLifecycle().OnCreate();
+    server->m_counted = true;
+    return R::ok(std::move(server));
 }
 
 result<void> CoRpcServer::RegisterRpc(std::string rpc_name, RpcHandler handler)
@@ -111,6 +132,19 @@ result<void> CoRpcServer::Close(std::optional<Error> reason)
 CoRpcServer::~CoRpcServer() noexcept
 {
     detail::ServerSeal(m_state, SettleCloseReason(std::nullopt, "rpc server: closed by owner"));
+    if (m_counted) {
+        ServerLifecycle().OnDestroy();
+    }
+}
+
+bbt::coroutine::CoObjectInfo CoRpcServer::GetObjectInfo() const noexcept
+{
+    return m_info;
+}
+
+ObjectLifecycleStats CoRpcServer::LifecycleStats() noexcept
+{
+    return ServerLifecycle().Snapshot();
 }
 
 bool CoRpcServer::IsClosed() const noexcept
@@ -155,6 +189,10 @@ ServerStats CoRpcServer::Stats() const noexcept
     out.active_connections = active;
     out.retiring_connections = state.links.size() > active ? state.links.size() - active : 0;
     out.callbacks = state.callbacks;
+    out.closed = state.closed || state.draining;
+    out.open_replies = state.OpenRepliesLocked();
+    out.queue_max_items = state.options.MaxInflight();
+    out.queue_max_bytes = state.options.MaxHandlerBytes();
 
     /**
      * queue 计数经 AdmissionQueue 同步观察面读（impl->mu 内取），不得在
@@ -173,11 +211,13 @@ ServerStats CoRpcServer::Stats() const noexcept
     }
     for (std::size_t i = 0; i != kLaneCount; ++i) {
         auto& dst = i == 0 ? out.system : i == 1 ? out.service : out.actor;
+        dst.dequeued = state.dequeued[i];
         dst.inflight = state.inflight[i];
         dst.finished = state.finished[i];
         dst.dropped = state.dropped[i];
         dst.queued = queued_items[i];
         dst.bytes_queued = queued_bytes[i];
+        dst.bytes_transferred = state.bytes_transferred[i].load(std::memory_order_relaxed);
     }
     return out;
 }

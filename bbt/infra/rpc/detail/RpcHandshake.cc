@@ -1,4 +1,6 @@
-// 在未安装的字节通道上交换 Hello / HelloAck。
+/**
+ * 在未安装的字节通道上交换 Hello / HelloAck。
+ */
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 
@@ -54,8 +56,17 @@ result<SessionFrame> ReadHandshakeFrame(
     net::IConnection& channel,
     SessionFrameDecoder& decoder,
     bbt::coroutine::Deadline deadline,
-    HandshakeStash& stash)
+    HandshakeStash& stash,
+    detail::HandshakeTraffic traffic)
 {
+    const auto next = [&] {
+        const auto pending = decoder.PendingBytes();
+        auto frame = decoder.Next();
+        if (frame && frame.value() && frame.value()->traffic == TrafficClass::System) {
+            traffic.Add(pending - decoder.PendingBytes());
+        }
+        return frame;
+    };
 
     /**
      * 帧接受门禁：kind 校验 + 已喂未解余字节移交 stash。stash 内字节序 =
@@ -92,7 +103,7 @@ result<SessionFrame> ReadHandshakeFrame(
          * 先耗缓存：上次已移交的字节先解。一帧到手即返回。
          */
         {
-            auto cached = decoder.Next();
+            auto cached = next();
             if (!cached) {
                 return result<SessionFrame>::err(cached.error());
             }
@@ -112,7 +123,7 @@ result<SessionFrame> ReadHandshakeFrame(
                 return result<SessionFrame>::err(Err(ErrorCode::ProtocolError, "handshake stash decode rejected"));
             }
             stash.bytes.erase(stash.bytes.begin(), stash.bytes.begin() + take);
-            auto nxt = decoder.Next();
+            auto nxt = next();
             if (!nxt) {
                 return result<SessionFrame>::err(nxt.error());
             }
@@ -143,7 +154,7 @@ result<SessionFrame> ReadHandshakeFrame(
                             Err(ErrorCode::ProtocolError, "handshake frame decode rejected"));
                     }
                     offset += take;
-                    auto nxt = decoder.Next();
+                    auto nxt = next();
                     if (!nxt) {
                         return result<SessionFrame>::err(nxt.error());
                     }
@@ -199,14 +210,19 @@ result<void> WriteHandshakeFrame(
     net::IConnection& channel,
     const SessionFrame& frame,
     bbt::coroutine::Deadline deadline,
-    std::size_t max_frame)
+    std::size_t max_frame,
+    detail::HandshakeTraffic traffic)
 {
     auto bytes = EncodeFramedSessionFrame(frame, max_frame);
     if (!bytes) {
         return result<void>::err(bytes.error());
     }
     std::string out(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
-    return detail::WriteFrameBytes(channel, std::move(out), deadline, "handshake write failed");
+    auto wrote = detail::WriteFrameBytes(channel, std::move(out), deadline, "handshake write failed");
+    if (wrote) {
+        traffic.Add(bytes.value().size());
+    }
+    return wrote;
 }
 
 SessionFrame MakeHello(const ClientOptions& options, std::uint64_t epoch, std::uint64_t nonce)
@@ -231,7 +247,9 @@ SessionFrame MakeHelloAck(const ClientOptions& options, std::uint64_t epoch, std
     return frame;
 }
 
-} // namespace
+// clang-format off
+}
+// clang-format on
 
 /**
  * 出站方向（拨号侧）：写 Hello → 读 Hello → epoch owner 决定 epoch →
@@ -246,16 +264,17 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
     std::uint64_t nonce,
     std::string& out_peer_identity,
     SessionFrameDecoder& out_decoder,
-    bbt::coroutine::Deadline deadline)
+    bbt::coroutine::Deadline deadline,
+    HandshakeTraffic traffic)
 {
     using R = result<std::uint64_t>;
     HandshakeStash stash;
     auto hello = MakeHello(options, proposal, nonce);
-    if (auto wrote = WriteHandshakeFrame(channel, hello, deadline, options.MaxFrameBytes()); !wrote) {
+    if (auto wrote = WriteHandshakeFrame(channel, hello, deadline, options.MaxFrameBytes(), traffic); !wrote) {
         return R::err(wrote.error());
     }
     SessionFrameDecoder decoder(options.MaxFrameBytes());
-    auto peer_hello = ReadHandshakeFrame(channel, decoder, deadline, stash);
+    auto peer_hello = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
     if (!peer_hello) {
         return R::err(peer_hello.error());
     }
@@ -276,7 +295,7 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
          */
         epoch = proposal;
         auto ack = MakeHelloAck(options, epoch, remote.connection_nonce);
-        if (auto wrote = WriteHandshakeFrame(channel, ack, deadline, options.MaxFrameBytes()); !wrote) {
+        if (auto wrote = WriteHandshakeFrame(channel, ack, deadline, options.MaxFrameBytes(), traffic); !wrote) {
             return R::err(wrote.error());
         }
     }
@@ -285,7 +304,7 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
      * 第一帧取出时若有同批余字节（合包 HelloAck 前缀/数据帧等），留在
      * stash——ReadHandshakeFrame 内按握手限额增量补喂，不整批硬喂。
      */
-    auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash);
+    auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
     if (!peer_ack) {
         return R::err(peer_ack.error());
     }
@@ -316,7 +335,7 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
      */
     epoch = ack.session_epoch;
     auto echo = MakeHelloAck(options, epoch, remote.connection_nonce);
-    if (auto wrote = WriteHandshakeFrame(channel, echo, deadline, options.MaxFrameBytes()); !wrote) {
+    if (auto wrote = WriteHandshakeFrame(channel, echo, deadline, options.MaxFrameBytes(), traffic); !wrote) {
         return R::err(wrote.error());
     }
     if (auto committed = CommitStashAfterFinalAck(decoder, stash); !committed) {
@@ -337,12 +356,13 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
     std::uint64_t nonce,
     std::string& out_peer_identity,
     SessionFrameDecoder& out_decoder,
-    bbt::coroutine::Deadline deadline)
+    bbt::coroutine::Deadline deadline,
+    HandshakeTraffic traffic)
 {
     using R = result<std::uint64_t>;
     HandshakeStash stash;
     SessionFrameDecoder decoder(options.MaxFrameBytes());
-    auto peer_hello = ReadHandshakeFrame(channel, decoder, deadline, stash);
+    auto peer_hello = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
     if (!peer_hello) {
         return R::err(peer_hello.error());
     }
@@ -355,7 +375,7 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
     }
     out_peer_identity = remote.peer_identity;
     auto hello = MakeHello(options, proposal, nonce);
-    if (auto wrote = WriteHandshakeFrame(channel, hello, deadline, options.MaxFrameBytes()); !wrote) {
+    if (auto wrote = WriteHandshakeFrame(channel, hello, deadline, options.MaxFrameBytes(), traffic); !wrote) {
         return R::err(wrote.error());
     }
     const bool i_own_epoch = options.LocalIdentity() < remote.peer_identity;
@@ -363,10 +383,10 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
     if (i_own_epoch) {
         epoch = proposal;
         auto ack = MakeHelloAck(options, epoch, remote.connection_nonce);
-        if (auto wrote = WriteHandshakeFrame(channel, ack, deadline, options.MaxFrameBytes()); !wrote) {
+        if (auto wrote = WriteHandshakeFrame(channel, ack, deadline, options.MaxFrameBytes(), traffic); !wrote) {
             return R::err(wrote.error());
         }
-        auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash);
+        auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
         if (!peer_ack) {
             return R::err(peer_ack.error());
         }
@@ -388,7 +408,7 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
     /**
      * 对端是 epoch owner：先读 selected epoch，再 echo。
      */
-    auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash);
+    auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
     if (!peer_ack) {
         return R::err(peer_ack.error());
     }
@@ -398,7 +418,7 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
     }
     epoch = peer_ack.value().session_epoch;
     auto echo = MakeHelloAck(options, epoch, remote.connection_nonce);
-    if (auto wrote = WriteHandshakeFrame(channel, echo, deadline, options.MaxFrameBytes()); !wrote) {
+    if (auto wrote = WriteHandshakeFrame(channel, echo, deadline, options.MaxFrameBytes(), traffic); !wrote) {
         return R::err(wrote.error());
     }
     if (auto committed = CommitStashAfterFinalAck(decoder, stash); !committed) {
@@ -408,4 +428,6 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
     return R::ok(epoch);
 }
 
-} // namespace bbt::infra::rpc
+// clang-format off
+}
+// clang-format on

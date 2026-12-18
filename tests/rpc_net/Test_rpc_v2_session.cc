@@ -572,11 +572,25 @@ void Roundtrip()
     b.ProcessAdmitted(Echo);
     const auto result = Get(second);
     CHECK(result && result.value().RequestId() == "c2");
+    CHECK(WaitUntil([&] { return b.server.Stats().service.finished == 2; }));
     const auto stats = a.client.Stats();
     CHECK(stats.sessions == 1 && stats.links == 1);
     const auto server_stats = b.server.Stats();
     CHECK(server_stats.accepted_connections >= 1);
     CHECK(server_stats.callbacks >= 1);
+    CHECK(stats.service.dequeued > 0 && stats.service.bytes_transferred > 0);
+    CHECK(server_stats.service.dequeued > 0 && server_stats.service.bytes_transferred > 0);
+    CHECK(a.client.Close());
+    CHECK(WaitUntil([&] {
+        const auto server = b.server.Stats();
+        return a.client.Stats().sessions == 0 && server.active_connections == 0 && server.retiring_connections == 0;
+    }));
+    const auto retired_client = a.client.Stats();
+    const auto retired_server = b.server.Stats();
+    CHECK(retired_client.service.dequeued == stats.service.dequeued);
+    CHECK(retired_client.service.bytes_transferred == stats.service.bytes_transferred);
+    CHECK(retired_server.service.dequeued == server_stats.service.dequeued);
+    CHECK(retired_server.service.bytes_transferred == server_stats.service.bytes_transferred);
     std::cout << "roundtrip call ok sessions=1 links=1\n";
 }
 
@@ -5900,6 +5914,7 @@ void UnorderedQueuedTimeoutPreservesLink()
     const auto r_timeout = Get(timed_out);
     CHECK(!r_timeout);
     CHECK(r_timeout.error().code == ErrorCode::TimedOut);
+    CHECK(a.client.Stats().service.dropped == 0);
 
     gate->Release();
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }, 5s));
@@ -5913,8 +5928,53 @@ void UnorderedQueuedTimeoutPreservesLink()
     const auto r3 = Get(after);
     CHECK(r3 && r3.value().RequestId() == "c3");
     CHECK(a.client.Stats().links == 1);
+    CHECK(a.client.Stats().service.dropped == 1);
     CHECK(b.server.Stats().accepted_connections == 1);
     std::cout << "unordered queued timeout withdrew item and preserved shared link\n";
+}
+
+void OutboundDropAccounting()
+{
+    AppHost a("drop-a"), b("drop-b");
+    CHECK(CallCo([&] { return bbt_co_await a.client.Send(b.Target(), MakeSend("boot", 0, ""), SendUntil()); }));
+    CHECK(WaitUntil([&] { return b.sends.load() == 1; }));
+
+    auto hooks = a.client.Hooks();
+    constexpr auto point = HookPoint::BeforeWrite;
+    const auto pause_writer = [&](const char* id) {
+        const auto armed = hooks->Arm(point, HookAction::Pause, Clock::now() + 5s);
+        CHECK(armed);
+        CHECK(CallCo([&] { return bbt_co_await a.client.Send(b.Target(), MakeSend(id, 0, ""), SendUntil(5s)); }));
+        CHECK(WaitUntil([&] { return HookState(hooks, point).in_flight == 1; }));
+        return armed.value();
+    };
+    const auto time_out_queued_call = [&](const char* id, std::uint64_t sequence, const char* key) {
+        auto call = SubmitCo([&, id, sequence, key] {
+            return bbt_co_await a.client.Call(b.Target(), MakeCall(id, sequence, key), UntilMs(250ms));
+        });
+        CHECK(WaitUntil([&] { return a.client.Stats().service.queued == 1; }));
+        const auto outcome = Get(call);
+        CHECK(!outcome && outcome.error().code == ErrorCode::TimedOut);
+        CHECK(a.client.Stats().service.queued == 1 && HookState(hooks, point).in_flight == 1);
+    };
+
+    const auto ordered_pause = pause_writer("before-ordered");
+    time_out_queued_call("ordered", 1, "ord");
+    const auto before_write = a.client.Stats();
+    CHECK(before_write.service.finished == 1 && before_write.service.bytes_transferred == 0);
+    CHECK(hooks->Clear(point, ordered_pause));
+    CHECK(WaitUntil([&] { return a.client.Stats().service.bytes_transferred > 0 && b.calls.load() == 1; }));
+    CHECK(a.client.Stats().service.dropped == 0);
+    b.ProcessAdmitted(Echo);
+
+    (void)pause_writer("before-unordered");
+    time_out_queued_call("unordered", 0, "");
+    CHECK(a.client.Stats().service.dropped == 0);
+    CHECK(a.client.Close());
+    CHECK(WaitUntil([&] { return a.client.Stats().sessions == 0; }));
+    const auto retired = a.client.Stats();
+    CHECK(retired.service.dropped == 1 && retired.service.finished == 2);
+    CHECK(retired.timed_out_total == 2 && retired.failed_total == 2);
 }
 
 int RunCase(const std::string& mode)
@@ -6068,6 +6128,7 @@ int RunCase(const std::string& mode)
         OrderedCallCancelMiddle();
     } else if (mode == "v2s_unordered_queued_timeout") {
         UnorderedQueuedTimeoutPreservesLink();
+        OutboundDropAccounting();
     } else if (mode == "v2s_send_true_cancel_only_ends_wait") {
         SendTrueCancelOnlyEndsWait();
     } else if (mode == "v2s_settle_wait_then_cancel") {

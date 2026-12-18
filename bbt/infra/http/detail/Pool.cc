@@ -235,6 +235,14 @@ PoolStats ConnectionPool::Stats() const noexcept
     }
     stats.budget = state->entries.size();
     stats.waiting = state->waiters.size();
+    stats.max_connections = state->limits.max_connections;
+    stats.max_keepalive_connections = state->limits.max_keepalive_connections;
+    stats.max_queue = state->limits.max_queue;
+    stats.pool_reused_total = state->reused_total;
+    stats.pool_dialed_total = state->dialed_total;
+    stats.pool_queue_rejected_total = state->queue_rejected_total;
+    stats.pool_wait_timed_out_total = state->wait_timed_out_total;
+    stats.closed = state->phase != Phase::Open;
     return stats;
 }
 
@@ -425,6 +433,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
         state->SweepLocked();
         std::shared_ptr<Http11Connection> connection;
         if (state->TakeIdleLocked(origin, connection)) {
+            ++state->reused_total;
             return result<Lease>::ok(Lease(state, std::move(connection)));
         }
     }
@@ -462,6 +471,8 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
     for (;;) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= pool_deadline) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            ++state->wait_timed_out_total;
             return result<Lease>::err(MakeError(ErrorCode::TimedOut, "http pool: pool wait timeout"));
         }
         auto slice_end = now + std::chrono::milliseconds{20};
@@ -482,6 +493,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             state->SweepLocked();
             std::shared_ptr<Http11Connection> connection;
             if (state->TakeIdleLocked(origin, connection)) {
+                ++state->reused_total;
                 return result<Lease>::ok(Lease(state, std::move(connection)));
             }
             if (state->entries.size() >= state->limits.max_connections) {
@@ -498,6 +510,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
                 return DialReserved(state, dial_entry, deadlines);
             }
             if (state->waiters.size() >= state->limits.max_queue) {
+                ++state->queue_rejected_total;
                 return result<Lease>::err(MakeError(ErrorCode::Overloaded, "http pool: queue full"));
             }
             state->waiters.push_back(waiter);
@@ -537,6 +550,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             if (waiter->has_handed && status == bbt::coroutine::WaitStatus::Completed) {
                 auto connection = std::move(waiter->handed);
                 waiter->has_handed = false;
+                ++state->reused_total;
                 return result<Lease>::ok(Lease(state, std::move(connection)));
             }
             if (waiter->has_handed) {
@@ -552,6 +566,8 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
         }
         const auto now_after = std::chrono::steady_clock::now();
         if (now_after >= pool_deadline) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            ++state->wait_timed_out_total;
             return result<Lease>::err(MakeError(ErrorCode::TimedOut, "http pool: pool wait timeout"));
         }
         if (status != bbt::coroutine::WaitStatus::Completed && status != bbt::coroutine::WaitStatus::TimedOut) {
@@ -647,6 +663,7 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
             std::make_shared<Http11Connection>(dial_entry->connection, state->body_limit, state->header_limit);
         auto connection = dial_entry->http;
         dial_entry->phase = Entry::Phase::Active;
+        ++state->dialed_total;
         return result<Lease>::ok(Lease(state, std::move(connection)));
     } catch (const std::exception& error) {
         state->RetireLocked(*dial_entry);

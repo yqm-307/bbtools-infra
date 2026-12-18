@@ -29,6 +29,21 @@
 namespace bbt::infra::redis {
 
 /**
+ * @brief 客户端已发布的连接状态、成功建连数和命令计数。
+ * 命令计数以接纳为起点，流水线按项计数，不含建连握手或只读 Push 的等待。
+ */
+struct RedisCliStats {
+    bool connected{false};
+    bool broken{false};
+    bool busy{false};
+    bool closed{false};
+    std::uint64_t connects_total{0};
+    std::uint64_t commands_total{0};
+    std::uint64_t commands_failed_total{0};
+    std::uint64_t rejected_busy_total{0};
+};
+
+/**
  * @brief 单连接 Redis 客户端：至多一个活动操作，无后台队列或隐式重连。
  *
  * 所有等待入口要求协程域。source 须支持物理拨号记账；宿主拥有并推进其网络执行域。
@@ -231,6 +246,11 @@ public:
      * 未连接或连接故障不等于封口；物理回收由网络宿主等待 Engine::Run() 退出确认。
      */
     bool IsClosed() const noexcept override;
+
+    /**
+     * @brief 读取本地状态快照，不探测对端或等待活动操作结束。
+     */
+    RedisCliStats Stats() const noexcept;
 
     /**
      * @brief 返回最近一次关闭记录的错误原因；未关闭或未提供原因时为空。

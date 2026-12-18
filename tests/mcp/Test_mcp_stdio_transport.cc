@@ -926,6 +926,11 @@ std::size_t CalibrateBigFrameBytes()
     CHECK(frame_bytes > (1U << 20));
     CHECK(transport->Close());
     CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    const auto stats = transport->Stats();
+    CHECK(stats.closed_done && stats.reader_exited && stats.writer_exited);
+    CHECK(stats.frames_read_total >= 1 && stats.frames_read_total <= 2 && stats.frames_written_total == 0);
+    CHECK(stats.abandoned_frames >= 1);
+    CHECK(stats.pending_frames == 0 && stats.pending_bytes == 0 && !stats.writing);
     ::close(pipes.req[0]);
     ::close(pipes.req[1]);
     ::close(pipes.res[0]);

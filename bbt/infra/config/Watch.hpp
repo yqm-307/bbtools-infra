@@ -10,6 +10,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -60,6 +61,22 @@ struct WatchOptions {
  * @brief 消费者回调类型。
  */
 using WatchCallback = std::function<void(const WatchEvent&)>;
+
+/**
+ * @brief 轮询与回调快照；投递计数在回调获准执行时增加。
+ */
+struct WatchStats {
+    bool closed{false};
+    bool callback_inflight{false};
+    bool source_failing{false};
+    std::uint64_t polls_total{0};
+    std::uint64_t poll_failures_total{0};
+    std::uint64_t deliveries_total{0};
+    std::uint64_t initial_delivered{0};
+    std::uint64_t updates_delivered{0};
+    std::uint64_t failures_delivered{0};
+    std::uint64_t recoveries_delivered{0};
+};
 
 /**
  * @brief 轮询 watch 的句柄：拥有 source 与回调，在协程域内按 (version, revision) 去重后投递事件。
@@ -123,6 +140,11 @@ public:
      * 只表示不再接纳回调，不证明轮询任务已退出。
      */
     bool IsClosed() const noexcept;
+
+    /**
+     * @brief 读取诊断快照，不读源也不等待回调结束。
+     */
+    WatchStats Stats() const noexcept;
 
     /**
      * @brief 实现细节类型，在 .cc 中定义；此处仅前向声明，消费者不可使用其成员。

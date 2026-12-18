@@ -107,6 +107,10 @@ private:
      */
     asio::io_context& Ctx() { return m_driver->Context(); }
 
+    /**
+     * 关闭全部仍打开的 listener fd 并归还 listeners_active 计数；幂等。
+     */
+    void CloseListeners();
     void DoAccept(const std::shared_ptr<Listener>& listener, std::shared_ptr<HandoffReservation> reservation);
     void AdoptFdOnOwner(
         FdHandle fd,

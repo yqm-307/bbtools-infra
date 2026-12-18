@@ -1,4 +1,6 @@
-// owner 的连接复用、握手交接、路由选举和出站操作。
+/**
+ * owner 的连接复用、握手交接、路由选举和出站操作。
+ */
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 #include <bbt/infra/rpc/detail/SessionCodecInternal.hpp>
@@ -103,7 +105,10 @@ result<std::shared_ptr<SessionCore>> InstallSession(
         }
 
         const LinkLease lease{session};
-        // 所有可分配步骤先于发布；失败时原握手台账仍持有连接。
+
+        /**
+         * 所有可分配步骤先于发布；失败时原握手台账仍持有连接。
+         */
         owner->link_leases.reserve(owner->link_leases.size() + 1);
         if (inbound) {
             inbound->links.reserve(inbound->links.size() + 1);
@@ -116,7 +121,10 @@ result<std::shared_ptr<SessionCore>> InstallSession(
         if (session->outbound) {
             session->server = owner->inbound_server;
         }
-        // 发布后 Close 可立即 Kill；任务登记结束前也必须保留租约。
+
+        /**
+         * 发布后 Close 可立即 Kill；任务登记结束前也必须保留租约。
+         */
         session->responsibilities.store(2);
         owner->link_leases.push_back(lease);
         if (inbound) {
@@ -186,6 +194,7 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
             return R::err(Err(ErrorCode::Closed, "owner closed"));
         }
     }
+
     /**
      * 固定动作检查点：拨号已成功、额度已占，link 还没发布。Pause 在库内
      * 分片等待；失败/注入转成可见错误后，establishing 记录、额度与 conn 由
@@ -205,7 +214,7 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     const auto nonce = owner->NextNonce();
     SessionFrameDecoder decoder(owner->options.MaxFrameBytes());
     auto epoch = detail::OutboundHandshakeOnConnection(
-        *connection, owner->options, proposal, nonce, peer_identity, decoder, deadline);
+        *connection, owner->options, proposal, nonce, peer_identity, decoder, deadline, {owner->handshake_bytes});
     if (!epoch) {
         (void)connection->Close();
         return R::err(epoch.error());
@@ -304,7 +313,9 @@ result<std::shared_ptr<SessionCore>> GetSession(
     return *completion->outcome;
 }
 
-} // namespace
+// clang-format off
+}
+// clang-format on
 
 void detail::ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<net::IConnection> connection)
 {
@@ -323,7 +334,14 @@ void detail::ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<n
     const auto nonce = owner->NextNonce();
     SessionFrameDecoder decoder(owner->options.MaxFrameBytes());
     auto epoch = detail::InboundHandshakeOnConnection(
-        *connection, owner->options, proposal, nonce, peer_identity, decoder, deadline);
+        *connection,
+        owner->options,
+        proposal,
+        nonce,
+        peer_identity,
+        decoder,
+        deadline,
+        {owner->handshake_bytes, &server->bytes_transferred[LaneIndex(TrafficClass::System)]});
 
     if (!epoch) {
         return;
@@ -405,7 +423,8 @@ result<Response> CallImpl(
     const std::shared_ptr<SessionOwnerState>& owner,
     std::string_view target,
     Request request,
-    const CallOptions& options)
+    const CallOptions& options,
+    bool& reply_timed_out)
 {
     using R = result<Response>;
     if (!bbt::coroutine::IsInCoroutineContext())
@@ -500,7 +519,13 @@ result<Response> CallImpl(
         item.lane = request.Traffic();
         item.key = request_id;
         item.pending = pending;
-        item.deadline = options.deadline;
+
+        /**
+         * 有序帧入队后仍须写出以免留下序号缺口，由 writer 使用自己的有界写期限。
+         */
+        if (request.Sequence() == 0) {
+            item.deadline = options.deadline;
+        }
         auto enqueued = session->Enqueue(std::move(item));
         if (!enqueued) {
             {
@@ -535,13 +560,16 @@ result<Response> CallImpl(
             published.emplace(std::move(pending->outcome));
         } else {
             ErasePending(session->calls, request_id, pending);
-            // 有序帧须由 writer 结算，否则后继帧会在对端形成序号缺口。
+
+            /**
+             * 有序帧须由 writer 结算，否则后继帧会在对端形成序号缺口。
+             */
             if (!committed && withdraw) {
                 pending->phase = SessionCore::PendingWrite::Phase::Withdrawn;
             }
         }
     }
-    session->NoteOperationFinished(request.Traffic(), published.has_value());
+    session->NoteOperationFinished(request.Traffic());
     if (published) {
         return std::move(*published);
     }
@@ -563,6 +591,7 @@ result<Response> CallImpl(
         }
         return R::err(std::move(error));
     }
+    reply_timed_out = true;
     if (committed) {
         return R::err(
             ErrPhase(ErrorCode::OutcomeUnknown, "call timed out after commit", RequestPhase::RequestCommitted));
@@ -574,7 +603,8 @@ result<void> SendImpl(
     const std::shared_ptr<SessionOwnerState>& owner,
     std::string_view target,
     Request message,
-    const SendOptions& options)
+    const SendOptions& options,
+    bool& reply_timed_out)
 {
     using R = result<void>;
     if (!bbt::coroutine::IsInCoroutineContext())
@@ -608,7 +638,7 @@ result<void> SendImpl(
         return R::err(Err(ErrorCode::InvalidArgument, "invalid target address"));
     }
 
-    // 只在入队前的 fencing 竞态重选一次；已入队帧不重发。
+    /* 只在入队前的 fencing 竞态重选一次；已入队帧不重发。 */
     std::shared_ptr<SessionCore> session;
     std::shared_ptr<SessionCore::PendingSend> pending;
     bool inserted = false;
@@ -693,7 +723,7 @@ result<void> SendImpl(
     }
     const auto message_id = message.MessageId();
     if (!pending) {
-        session->NoteOperationFinished(message.Traffic(), true);
+        session->NoteOperationFinished(message.Traffic());
         return R::ok();
     }
 
@@ -708,11 +738,14 @@ result<void> SendImpl(
         if (pending->done) {
             published.emplace(std::move(pending->outcome));
         } else {
-            // 入队已经接纳发送，取消只解除确认等待。
+
+            /**
+             * 入队已经接纳发送，取消只解除确认等待。
+             */
             ErasePending(session->sends, message_id, pending);
         }
     }
-    session->NoteOperationFinished(message.Traffic(), published.has_value());
+    session->NoteOperationFinished(message.Traffic());
     if (published) {
         return std::move(*published);
     }
@@ -729,6 +762,7 @@ result<void> SendImpl(
         }
         return R::err(std::move(error));
     }
+    reply_timed_out = true;
     if (committed) {
         return R::err(ErrPhase(
             ErrorCode::OutcomeUnknown, "send acceptance timed out after commit", RequestPhase::RequestCommitted));
@@ -736,7 +770,18 @@ result<void> SendImpl(
     return R::err(Err(ErrorCode::TimedOut, "send acceptance timed out"));
 }
 
-} // namespace
+void NoteOperationFailure(SessionOwnerState& owner, const Error& error, bool reply_timed_out)
+{
+    std::lock_guard<std::mutex> lock(owner.mu);
+    ++owner.failed_total;
+    if (reply_timed_out || error.code == ErrorCode::TimedOut) {
+        ++owner.timed_out_total;
+    }
+}
+
+// clang-format off
+}
+// clang-format on
 
 result<Response> detail::SessionOwnerCall(
     const std::shared_ptr<SessionOwnerState>& owner,
@@ -744,8 +789,10 @@ result<Response> detail::SessionOwnerCall(
     Request request,
     const CallOptions& options)
 {
-    auto outcome = CallImpl(owner, target, std::move(request), options);
+    bool reply_timed_out = false;
+    auto outcome = CallImpl(owner, target, std::move(request), options, reply_timed_out);
     if (!outcome) {
+        NoteOperationFailure(*owner, outcome.error(), reply_timed_out);
         AttachOwnerCloseReason(owner, outcome.error());
     }
     return outcome;
@@ -757,8 +804,10 @@ result<void> detail::SessionOwnerSend(
     Request message,
     const SendOptions& options)
 {
-    auto outcome = SendImpl(owner, target, std::move(message), options);
+    bool reply_timed_out = false;
+    auto outcome = SendImpl(owner, target, std::move(message), options, reply_timed_out);
     if (!outcome) {
+        NoteOperationFailure(*owner, outcome.error(), reply_timed_out);
         AttachOwnerCloseReason(owner, outcome.error());
     }
     return outcome;
@@ -775,16 +824,22 @@ ClientStats detail::SessionOwnerStats(const std::shared_ptr<SessionOwnerState>& 
         std::lock_guard<std::mutex> lock(owner->mu);
         owner->ReapReleasedLocked();
         out.sessions = out.links = owner->link_leases.size();
-        for (const auto& [id, weak] : owner->by_identity) {
-            (void)id;
-            auto session = weak.lock();
-            if (!session) {
-                continue;
+        out.closed = owner->closed || owner->draining;
+        out.failed_total = owner->failed_total;
+        out.timed_out_total = owner->timed_out_total;
+        out.system = owner->retired_lanes[0];
+        out.service = owner->retired_lanes[1];
+        out.actor = owner->retired_lanes[2];
+        out.system.bytes_transferred += owner->handshake_bytes.load(std::memory_order_relaxed);
+        for (const auto& lease : owner->link_leases) {
+            if (auto session = lease.session.lock()) {
+                session->AccumulateOutboundStats(out);
             }
-            session->AccumulateOutboundStats(out);
         }
     }
     return out;
 }
 
-} // namespace bbt::infra::rpc
+// clang-format off
+}
+// clang-format on

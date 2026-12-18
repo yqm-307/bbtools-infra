@@ -14,10 +14,11 @@
 #include <string_view>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+#include <bbt/coroutine/object/interface/ICoObject.hpp>
 
 #include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/ObjectLifecycleStats.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -85,7 +86,7 @@ private:
  * 校验 options 并持有出站连接来源，不在装配时联网。
  * 创建、使用及最后一次释放均须在受管协程内；宿主只持有网络底座或控制请求。
  */
-class CoRpcClient : public bbt::coroutine::CoObject, public bbt::coroutine::CoRuntimeOnly {
+class CoRpcClient : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 会话 owner 装配：校验 options 并持有出站连接来源。
@@ -145,7 +146,18 @@ public:
      * 本结构不声称完整 AppSession 监控。
      */
     ClientStats Stats() const noexcept;
-    ~CoRpcClient() noexcept override;
+
+    /**
+     * @brief Returns the identity assigned when this client was created.
+     */
+    bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept;
+
+    /**
+     * @brief Returns process-lifetime counts of client creation and destruction, not logical closure.
+     */
+    static ObjectLifecycleStats LifecycleStats() noexcept;
+
+    ~CoRpcClient() noexcept;
     CoRpcClient(const CoRpcClient&) = delete;
     CoRpcClient& operator=(const CoRpcClient&) = delete;
 
@@ -179,6 +191,8 @@ private:
     friend class CoRpcServer;
     friend class detail::LinkReleaseProbe;
     std::shared_ptr<SessionOwnerState> m_owner;
+    bbt::coroutine::CoObjectInfo m_info;
+    bool m_counted{false};
 };
 
 // clang-format off
