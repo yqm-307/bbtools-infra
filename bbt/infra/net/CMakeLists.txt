@@ -5,7 +5,7 @@ add_library(bbt_infra_net STATIC
     Engine.cc detail/EngineState.cc detail/Reactor.cc
     detail/EngineTestAccess.cc detail/ReactorDriver.cc detail/DriverBinder.cc detail/OptionsNormalize.cc
     detail/TestAccess.cc detail/TestHooks.cc
-    Buffer.cc Error.cc ../NetError.cc IConnection.cc detail/SourceAddrHash.cc
+    Buffer.cc Error.cc NetError.cc IConnection.cc detail/SourceAddrHash.cc
     detail/EventRingBuffer.cc detail/OutboundQueue.cc
     detail/ReceiveRing.cc detail/WaitSet.cc detail/TlsConnectionHandle.cc)
 add_library(bbt::infra_net ALIAS bbt_infra_net)
@@ -15,46 +15,38 @@ target_compile_features(bbt_infra_net PUBLIC cxx_std_17)
 target_link_libraries(bbt_infra_net PUBLIC bbt_coroutine bbt::infra_common PRIVATE Boost::headers OpenSSL::SSL)
 target_compile_options(bbt_infra_net PRIVATE -Wall -Wextra -Wpedantic)
 
-# 白名单单头 C++17 自检；只覆盖 net 公共头。
-# Options/LB/Types/Error 是值类型；Connection、RawHandler、
-# IConnection、TcpConnectionHandle 是原始与 Co 薄封装公共头。detail/* 是内部部件
-# （含 NormalizeOptions、TestAccess、EngineTestAccess），不得仅因自检变成公开 API。
-# Udp.hpp 是高层 UDP 的编译拒绝入口（当前不提供高层 UDP 连接 API），
-# 其全部内容就是 #error，故**故意不列入** _headers；由
-# net.udp_high_level_compile_reject 做正/负编译对照验证。
-set(_headers Annotations.hpp ICoObject.hpp CoObject.hpp Address.hpp NativeSocket.hpp
-    Options.hpp LoadBalancing.hpp Types.hpp Connection.hpp RawHandler.hpp
-    Engine.hpp Error.hpp
-    Buffer.hpp IConnection.hpp
-    TcpConnectionHandle.hpp RoleDomain.hpp ISource.hpp IAcceptor.hpp TcpClient.hpp TcpServer.hpp
-    TlsSource.hpp TlsAcceptor.hpp)
-set(_selfcheck_sources "")
-foreach(_header IN LISTS _headers)
-    set(_source "${CMAKE_CURRENT_BINARY_DIR}/selfcheck/${_header}.cc")
-    file(WRITE "${_source}" "#include <bbt/infra/net/${_header}>\n")
-    if(_header STREQUAL "TlsSource.hpp" OR _header STREQUAL "TlsAcceptor.hpp")
-        file(APPEND "${_source}" [=[
+# 白名单单头 C++17 自检；detail/* 与 Udp.hpp（显式 #error 拒绝入口）不列入。
+bbt_add_header_selfcheck(
+    TARGET bbt_infra_net_header_selfcheck
+    LINK_TARGET bbt::infra_net
+    PREFIX "bbt/infra/net"
+    HEADERS net.hpp Annotations.hpp interface/ICoObject.hpp CoObject.hpp Address.hpp
+            NativeSocket.hpp Options.hpp LoadBalancing.hpp Types.hpp Connection.hpp
+            RawHandler.hpp Engine.hpp Error.hpp NetError.hpp Buffer.hpp
+            interface/IConnection.hpp TcpConnectionHandle.hpp RoleDomain.hpp
+            interface/ISource.hpp interface/IAcceptor.hpp TcpClient.hpp
+            TcpServer.hpp TlsSource.hpp TlsAcceptor.hpp)
+
+# 额外核验 TLS 角色头未泄漏 OpenSSL 头与基础类型契约。
+foreach(_tls_hdr IN ITEMS TlsSource.hpp TlsAcceptor.hpp)
+    set(_tls_tu "${CMAKE_CURRENT_BINARY_DIR}/header_selfcheck_bbt_infra_net_header_selfcheck/${_tls_hdr}.cc")
+    file(APPEND "${_tls_tu}" [=[
 #if defined(OPENSSL_SSL_H) || defined(OPENSSL_TYPES_H) || defined(HEADER_SSL_H) || defined(HEADER_OPENSSL_TYPES_H)
 #error TLS role headers must keep OpenSSL private
 #endif
 #include <type_traits>
 using namespace bbt::infra::net;
 ]=])
-        if(_header STREQUAL "TlsSource.hpp")
-            file(APPEND "${_source}" [=[
+    if(_tls_hdr STREQUAL "TlsSource.hpp")
+        file(APPEND "${_tls_tu}" [=[
 static_assert(std::is_base_of_v<ISource, TlsSource>);
 static_assert(std::is_same_v<decltype(TlsClientOptions::certificate_chain_file), std::string>);
 static_assert(std::is_same_v<decltype(TlsClientOptions::private_key_file), std::string>);
 ]=])
-        else()
-            file(APPEND "${_source}" [=[
+    else()
+        file(APPEND "${_tls_tu}" [=[
 static_assert(std::is_base_of_v<IAcceptor, TlsAcceptor>);
 static_assert(std::is_same_v<decltype(TlsServerOptions::client_ca_file), std::string>);
 ]=])
-        endif()
     endif()
-    list(APPEND _selfcheck_sources "${_source}")
 endforeach()
-add_library(bbt_infra_net_header_selfcheck STATIC ${_selfcheck_sources})
-target_link_libraries(bbt_infra_net_header_selfcheck PRIVATE bbt::infra_net)
-target_compile_options(bbt_infra_net_header_selfcheck PRIVATE -Wall -Wextra -Wpedantic)

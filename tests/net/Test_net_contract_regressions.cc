@@ -24,7 +24,7 @@
  */
 #include <bbt/infra/net/TcpConnectionHandle.hpp>
 #include <bbt/infra/net/Engine.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 #include "WriteProbe.hpp"
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/RawHandler.hpp>

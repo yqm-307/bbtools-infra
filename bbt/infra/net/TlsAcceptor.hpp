@@ -3,7 +3,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
-#include <bbt/infra/net/IAcceptor.hpp>
+#include <bbt/infra/net/interface/IAcceptor.hpp>
 
 namespace bbt::infra::net {
 

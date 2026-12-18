@@ -29,6 +29,6 @@
 | 再含内部 C++17 与静态分析整理（`a5fb29be..55642af0`，不含审查票据） | 204 | 3,258 / 5,734 | 2,476 |
 | 同上，仅生产代码 `bbt/` | 117 | 1,843 / 3,260 | 1,417 |
 
-**防回归。** [公开面契约测试](../../tests/Test_close_public_surface.cc) 用 `static_assert` 锁定八个模块涉关闭类型的入口分层，禁止无排空职责的类型暴露 `Shutdown`，禁止连接和监听公开物理回收查询；[网络负向编译探针](../../tests/net/consumers/public_surface_negative/) 新增 8 个。全仓词法检查 `nested-type-alias` 从 3 项降至 0；`clang-tidy 23.1.6` 扫描 97/97 个生产编译单元（含 `SchemaValidator.cc`），七类选定诊断从 30 项降至 0。
+**防回归。** [公开面契约测试](../../tests/common/Test_close_public_surface.cc) 用 `static_assert` 锁定八个模块涉关闭类型的入口分层，禁止无排空职责的类型暴露 `Shutdown`，禁止连接和监听公开物理回收查询；[网络负向编译探针](../../tests/net/consumers/public_surface_negative/) 新增 8 个。全仓词法检查 `nested-type-alias` 从 3 项降至 0；`clang-tidy 23.1.6` 扫描 97/97 个生产编译单元（含 `SchemaValidator.cc`），七类选定诊断从 30 项降至 0。
 
 **实测边界。** 四批本地 Release 非 `live`/`perf` 回归依次通过 525/525、527/527、525/525、525/525；另有重点并发重复回归和 MCP Schema 跨语言验证（1,300/1,300）通过。各批最终 GitHub Actions 的 `build-and-gates`（smoke 29/29 及各自选中的 focused）、`C++ lint coverage`、`docs-check` 均通过。Schema 数据来自本地，不计入 CI 覆盖；未验证真实后端 `live`、`perf` 或 `bbt-framework` 下游适配。

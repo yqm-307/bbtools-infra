@@ -1,4 +1,4 @@
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 
 namespace bbt::infra::net {
 

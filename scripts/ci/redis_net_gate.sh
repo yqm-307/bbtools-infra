@@ -10,7 +10,7 @@ set -euo pipefail
   "${COROUTINE_DIR:?need COROUTINE_DIR}" "${JOBS:?need JOBS}"
 LAUNCHER="${LAUNCHER:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COMPOSE_FILE="$REPO_DIR/tests/redis-live/compose.yml"
+COMPOSE_FILE="$REPO_DIR/tests/redis/live/compose.yml"
 
 command -v docker >/dev/null 2>&1 || { echo "FAIL: docker 不可用" >&2; exit 1; }
 docker compose version >/dev/null 2>&1 || { echo "FAIL: docker compose 不可用" >&2; exit 1; }
@@ -26,4 +26,4 @@ cmake -S "$REPO_DIR" -B "$BUILD_DIR" -G Ninja \
 cmake --build "$BUILD_DIR" --parallel "$JOBS" --target \
     bbt_infra_redis_net_header_selfcheck Test_redis_net_contract Test_redis_resp2 Test_redis_net_tls redis_net_example
 
-bash "$REPO_DIR/tests/redis-live/run.sh" "$BUILD_DIR"
+bash "$REPO_DIR/tests/redis/live/run.sh" "$BUILD_DIR"

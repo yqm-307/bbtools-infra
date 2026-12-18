@@ -9,4 +9,4 @@ for name in Test_redis_net_contract Test_redis_resp2 Test_redis_net_tls redis_ne
     esac
     test -x "$bin" || { echo "FAIL: 缺 live 产物 $bin" >&2; exit 1; }
 done
-bash "$REPO_DIR/tests/redis-live/run.sh" "$BUILD_DIR"
+bash "$REPO_DIR/tests/redis/live/run.sh" "$BUILD_DIR"

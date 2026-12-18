@@ -112,7 +112,7 @@ configure FATAL_ERROR。
 不发起网络），并断言 `ldd` 解析到的 hiredis/mongoc/mongocxx 全部落在本次前缀内：只取
 函数地址会被优化消掉，不构成「libhiredis 被实际链接」的证据。
 
-最小回归入口：`tests/resource-prefix/run.sh [--prefix <prefix-root>]`（fail-closed 路径 +
+最小回归入口：`tests/packaging/resource_prefix/run.sh [--prefix <prefix-root>]`（fail-closed 路径 +
 正向 / 异版负向，不重复三方依赖构建）。
 
 CI 接入：`.github/workflows/ci.yml` 中的资源前缀拒绝路径步骤只跑

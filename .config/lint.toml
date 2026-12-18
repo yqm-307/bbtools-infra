@@ -173,13 +173,13 @@ reason = "测试入口与辅助函数常在受控协程测试体内部执行"
 
 [[exclude]]
 rule = "await-in-non-async"
-path = "examples/mongo_client/main.cc"
+path = "examples/mongo/main.cc"
 symbol = "Crud"
 reason = "存量示例辅助函数在主协程体中演示调用，后续新增示例须按 R-408 声明 bbt_co_async"
 
 [[exclude]]
 rule = "await-in-non-async"
-path = "examples/mongo_client/main.cc"
+path = "examples/mongo/main.cc"
 symbol = "SessionAndStream"
 reason = "存量示例辅助函数在主协程体中演示调用，后续新增示例须按 R-408 声明 bbt_co_async"
 
@@ -198,7 +198,7 @@ reason = "测试夹具、fake 与类型萃取 struct 不适用生产封装评审
 
 [[exclude]]
 rule = "type-role"
-path = "examples/rpc_net/session_main.cc"
+path = "examples/rpc/session_main.cc"
 symbol = "Assembly"
 reason = "示例启停装配夹具 struct，不适用生产封装评审"
 

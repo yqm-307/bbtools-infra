@@ -4,12 +4,12 @@
 #pragma once
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/mongo/Aggregate.hpp>
 #include <bbt/infra/mongo/ChangeStream.hpp>
 #include <bbt/infra/mongo/Cursor.hpp>
 #include <bbt/infra/mongo/Index.hpp>
-#include <bbt/infra/mongo/MongoTypes.hpp>
+#include <bbt/infra/mongo/Types.hpp>
 
 namespace bbt::infra::mongo {
 

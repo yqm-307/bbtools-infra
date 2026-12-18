@@ -15,11 +15,11 @@ if ! docker compose version >/dev/null 2>&1; then
     echo "FAIL: docker compose 不可用（live 门禁要求真实容器，不得 skip 变绿）" >&2
     exit 1
 fi
-MONGO_BIN="$BUILD_DIR/tests/Test_mongo_live"
+MONGO_BIN="$BUILD_DIR/tests/mongo/Test_mongo_live"
 if [ ! -x "$MONGO_BIN" ]; then
     echo "FAIL: 缺 Release live 二进制 $MONGO_BIN（不得 skip 变绿）" >&2
     exit 1
 fi
-bash "$REPO_DIR/tests/mongo-live/run.sh" "$MONGO_BIN"
+bash "$REPO_DIR/tests/mongo/live/run.sh" "$MONGO_BIN"
 echo "=== live 容器镜像身份（复用现 compose mongo:7.0，未引入新镜像治理）==="
 docker image inspect mongo:7.0 --format 'mongo:7.0 id={{.Id}}' 2>/dev/null || true

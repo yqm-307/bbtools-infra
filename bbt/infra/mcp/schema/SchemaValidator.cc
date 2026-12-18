@@ -28,16 +28,16 @@
  *     metaschema 同为 schema 值位置），annotation/enum/const/未知扩展原样
  *     保留（不递归、不建 obligation、不误收集 $id/网络 ref）。
  */
-#include "mcp/schema/SchemaValidator.hpp"
+#include <bbt/infra/mcp/schema/SchemaValidator.hpp>
 
 /**
  * tools×Schema 显式装配（EnableToolsSchemaValidation）。唯一实现 TU；core
  * 闭包（bbt_infra_mcp_core）不含本符号，公共消费者只有显式链接本 adapter 目标
  * 才能启用。经内部 Server.hpp 访问 McpServer::Impl 的注册快照。
  */
-#include <bbt/infra/mcp/McpServer.hpp>
+#include <bbt/infra/mcp/Server.hpp>
 
-#include "mcp/detail/Server.hpp"
+#include <bbt/infra/mcp/detail/Server.hpp>
 
 #include <jsoncons/json.hpp>
 #include <jsoncons_ext/jsonschema/jsonschema.hpp>

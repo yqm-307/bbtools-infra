@@ -11,7 +11,7 @@
  * 只管理本进程启动的 Consul 与本次租用的 loopback socket；结束/失败均经析构
  * 收口（SIGTERM → 有界等待 → SIGKILL 只作用于自己的子进程），不 pkill。
  */
-#include "../http_net/TestSupport.hpp"
+#include "../http/TestSupport.hpp"
 #include "../net/ProcessRuntimeTestMain.hpp"
 
 #include <bbt/infra/consul/Client.hpp>

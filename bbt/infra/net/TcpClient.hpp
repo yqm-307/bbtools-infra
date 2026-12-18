@@ -6,7 +6,7 @@
  */
 #include <memory>
 
-#include <bbt/infra/net/ISource.hpp>
+#include <bbt/infra/net/interface/ISource.hpp>
 
 namespace bbt::infra::net {
 class Engine;

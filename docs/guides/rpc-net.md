@@ -1,6 +1,6 @@
 # RPC core 指南（bbt::infra_rpc_net）
 
-> 状态：**现行公共面（已落地）**。公共入口是 `bbt/infra/rpc/CoRpcClient.hpp` 与 `bbt/infra/rpc/CoRpcServer.hpp`，不保留旧路径转发头。分层、状态归属与线上格式见 [RPC 分层现状](../architecture/rpc-layered-protocol.md)。
+> 状态：**现行公共面（已落地）**。公共入口是 `bbt/infra/rpc/Client.hpp` 与 `bbt/infra/rpc/Server.hpp`，不保留旧路径转发头。分层、状态归属与线上格式见 [RPC 分层现状](../architecture/rpc-layered-protocol.md)。
 >
 > `rpc::CoRpcClient` 与 `rpc::CoRpcServer` 都是 `CoRuntimeOnly`。创建、使用、关闭以及最后一个公开句柄的释放均在受管协程内；网络物理回收由原生宿主负责。
 
@@ -12,7 +12,7 @@
 
 ## 公共接口
 
-`bbt/infra/rpc/CoRpcClient.hpp`：
+`bbt/infra/rpc/Client.hpp`：
 
 ```cpp
 static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
@@ -22,7 +22,7 @@ result<void>                   Close(std::optional<Error> reason = std::nullopt)
 bbt_co_async result<void> Shutdown(Deadline deadline, std::optional<Error> reason = std::nullopt);
 ```
 
-`bbt/infra/rpc/CoRpcServer.hpp`：
+`bbt/infra/rpc/Server.hpp`：
 
 ```cpp
 static result<std::shared_ptr<CoRpcServer>> Create(std::shared_ptr<net::IAcceptor> acceptor,
@@ -56,7 +56,7 @@ auto completed = bbt_co_await item.reply->Complete(std::move(response));
 
 改错关联字段仍会被判 `ProtocolError`，`FromRequest` 不能用来绕过校验（见 [ADR 0017](../decisions/0017-rpc-response-from-request.md)）。
 
-- payload 是不透明字节。需要位置参数编码时，直接包含 `bbt/infra/rpc/codec/PositionalCodec.hpp`。
+- payload 是不透明字节。需要位置参数编码时，直接包含 `bbt/infra/common/PositionalCodec.hpp`。
 - 错误语义：
   - 输入非法 → `InvalidArgument`；
   - 接纳前 deadline 已过期 → `TimedOut`，不发请求；
@@ -69,7 +69,7 @@ auto completed = bbt_co_await item.reply->Complete(std::move(response));
 ## 装配与启动
 
 - 宿主用同一个 Engine 装配 `TcpClient`（`ISource`）和 `TcpServer`（`IAcceptor`），分别注入 `CoRpcClient::Create` 和 `CoRpcServer::Create`。RPC 拒绝不同或无效的角色域身份；协议会话不持有具体 Engine 或 TCP 连接。
-- 在 `Engine::Run` 前由宿主配置监听地址和 `TcpServer::EnableAcceptHandoff(capacity)`。可沿用 `min(MaxConnections(), 64)` 作为交付队列容量；RPC 的 `MaxConnections()` 仍独立限制握手与已登记链的逻辑责任。见 [TCP 连接角色层](../architecture/tcp-role-layer.md)及 [RPC 示例](../../examples/rpc_net/session_main.cc)。
+- 在 `Engine::Run` 前由宿主配置监听地址和 `TcpServer::EnableAcceptHandoff(capacity)`。可沿用 `min(MaxConnections(), 64)` 作为交付队列容量；RPC 的 `MaxConnections()` 仍独立限制握手与已登记链的逻辑责任。见 [TCP 连接角色层](../architecture/tcp-role-layer.md)及 [RPC 示例](../../examples/rpc/session_main.cc)。
 - 在受管协程内调用 `Create`，待 acceptor 执行域就绪后在受管协程内调用 `CoRpcServer::Start()`。原生线程调用 `Create` 或 `Start` 返回 `InvalidContext`，不登记对象或启动接纳。
 - 启动先在状态锁内认领启动权并校验封口态，再在**锁外**创建 admission worker、登记 accept 任务。协程任务登记在 Co 域可能因栈池未命中而挂起，因此这段窗口不得持 server 状态锁；挂起期间 `Close`、`Shutdown` 和 `Stats` 都可进入。
 - 启动窗口内 `Close` 胜出时 `Start` 返回 `Closed`，不再发布新接纳；accept 任务若已登记仍计为收口责任，`Shutdown` 等其退出后才完成。
@@ -115,7 +115,7 @@ RPC 的本地设计检查见 [设计检查指南](design-lint.md)。
 
 ## 测试入口
 
-- 测试位于 `tests/rpc_net/`，CTest 名为 `rpc.net.*`。
+- 测试位于 `tests/rpc/`，CTest 名为 `rpc.net.*`。
 - 必选清单为 `scripts/ci/required_rpc_http_net.txt`（文件名沿用历史，内容是 `rpc.net.*` 注册名）。
 - 覆盖范围与最近一次运行结果见 [RPC 分层现状 §6](../architecture/rpc-layered-protocol.md)。
 

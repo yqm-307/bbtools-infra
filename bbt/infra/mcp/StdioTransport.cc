@@ -25,10 +25,10 @@
  *   - Close 对挂起在 Hook_Read 上的读协程用「自唤醒字节」收口（写端可能已
  *     关闭，写字节前按线程屏蔽 SIGPIPE，EPIPE 容忍）。
  */
-#include <bbt/infra/mcp/McpStdioTransport.hpp>
+#include <bbt/infra/mcp/StdioTransport.hpp>
 
-#include "mcp/detail/Server.hpp"
-#include "mcp/detail/StdioTestAccess.hpp"
+#include <bbt/infra/mcp/detail/Server.hpp>
+#include <bbt/infra/mcp/detail/StdioTestAccess.hpp>
 
 #include <fcntl.h>
 #include <csignal>
@@ -57,7 +57,7 @@
 /**
  * 关闭等待的执行域与协程分片
  */
-#include <bbt/infra/detail/CloseWait.hpp>
+#include <bbt/infra/common/detail/CloseWait.hpp>
 
 namespace bbt::infra::mcp {
 namespace {

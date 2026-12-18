@@ -32,7 +32,7 @@
 #include <memory>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 

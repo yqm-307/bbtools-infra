@@ -10,7 +10,7 @@
 #include <bbt/infra/net/Connection.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/Error.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 #include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/RawHandler.hpp>
 #include <bbt/infra/net/detail/EngineTestAccess.hpp>

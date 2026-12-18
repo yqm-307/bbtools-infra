@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <memory>
 
-#include <bbt/infra/net/IAcceptor.hpp>
+#include <bbt/infra/net/interface/IAcceptor.hpp>
 
 namespace bbt::infra::net {
 class Engine;

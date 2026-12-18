@@ -51,7 +51,7 @@
 | `release_gate.sh RELEASE_GATE_MODE=full` | Stable 非 live/perf 完整回归、新 Redis 独占容器全注册集、新 HTTP/RPC 契约、HTTP-only 与 RPC 缺前缀拒绝；Release 归档零 debug 观测符号及依赖来源核查 |
 | `debug_gate.sh` | `required_debug.txt` 的 8 项（contract/payload、新 HTTP 请求与关闭、新 Redis 分帧与关闭、Mongo worker）；Mongo Debug 归档含统一观测符号；另跑新 HTTP/RPC 完整契约集 |
 | `network_gate.sh` | net 严格闭包完整注册集与 JUnit 一致、零跳过；既有必选清单和 pingpong 复跑不放宽 |
-| `redis_net_gate.sh` | 新 Redis 独立构建，复用 `tests/redis-live/run.sh` 的独占后端门禁 |
+| `redis_net_gate.sh` | 新 Redis 独立构建，复用 `tests/redis/live/run.sh` 的独占后端门禁 |
 | `live_redis_gate.sh` | 校验新 Redis 测试和示例实际存在，复用同一 harness；不保留其它 Redis transport 链 |
 | `live_mongo_gate.sh` | 保留 Mongo 在线、停止态错误、重启恢复的真实容器验收 |
 
@@ -59,7 +59,7 @@ HTTP/Redis 新栈不使用 Mongo 的统一 debug 计数；它们由生产状态�
 
 ## 真实 Redis 与 label
 
-`tests/redis_net/CMakeLists.txt` 把命令、连接池、握手、宿主排空等需要真实 Redis 的用例标为 `live`；分帧、连接失败与关闭竞争的代表项（`fragmented_reply`、`connect_failure_owned`、`close_pending_command_once`）为 `smoke;unit`，使用独占原始对端，不依赖共享服务。`tests/redis-live/run.sh <build-dir>` 启动动态 project/端口的真实 Redis 容器，运行 **全部** `redis.net.*`（包含 unit/live/async 编译项）和公开消费示例，检查注册=执行、零跳过；trap 只清理本 project。缺 docker、compose、产物或健康超时直接失败。
+`tests/redis/CMakeLists.txt` 把命令、连接池、握手、宿主排空等需要真实 Redis 的用例标为 `live`；分帧、连接失败与关闭竞争的代表项（`fragmented_reply`、`connect_failure_owned`、`close_pending_command_once`）为 `smoke;unit`，使用独占原始对端，不依赖共享服务。`tests/redis/live/run.sh <build-dir>` 启动动态 project/端口的真实 Redis 容器，运行 **全部** `redis.net.*`（包含 unit/live/async 编译项）和公开消费示例，检查注册=执行、零跳过；trap 只清理本 project。缺 docker、compose、产物或健康超时直接失败。
 
 live workflow 显式开启新 Redis，只构建 `Test_redis_net_contract`、`redis_net_example`、`Test_mongo_live`，不重跑本地全量。普通 PR 不运行外部服务，深度入口不删除真实后端覆盖。
 

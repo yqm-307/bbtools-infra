@@ -2,9 +2,9 @@
 
 #include <utility>
 
-#include <bbt/infra/mongo/MongoClient.hpp>
-#include <bbt/infra/mongo/detail/MongoRuntime.hpp>
-#include <bbt/infra/mongo/detail/MongoSessionState.hpp>
+#include <bbt/infra/mongo/Client.hpp>
+#include <bbt/infra/mongo/detail/Runtime.hpp>
+#include <bbt/infra/mongo/detail/SessionState.hpp>
 
 namespace bbt::infra::mongo {
 

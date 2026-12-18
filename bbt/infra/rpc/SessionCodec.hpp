@@ -38,8 +38,8 @@
 #include <string>
 #include <vector>
 
-#include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/rpc/Request.hpp>
 #include <bbt/infra/rpc/Response.hpp>
 

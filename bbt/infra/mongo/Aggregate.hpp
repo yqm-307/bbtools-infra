@@ -5,7 +5,7 @@
 
 #include <variant>
 #include <vector>
-#include <bbt/infra/mongo/MongoTypes.hpp>
+#include <bbt/infra/mongo/Types.hpp>
 
 namespace bbt::infra::mongo {
 

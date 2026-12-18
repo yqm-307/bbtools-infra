@@ -4,9 +4,9 @@
 #pragma once
 
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/infra/Result.hpp>
-#include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/mongo/MongoTypes.hpp>
+#include <bbt/infra/common/Result.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/mongo/Types.hpp>
 
 #include <memory>
 #include <optional>

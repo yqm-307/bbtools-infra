@@ -11,7 +11,7 @@
 - `MongoTypes.hpp` 提供 `MongoClientOptions`、`WriteResult`、`FindOptions` 等值类型与 `kMongoLimits*` 上限。
 - 所有写操作返回 `WriteResult`；原始回执的保留范围见「原始回执边界」。
 - `bbt/infra/mongo/detail/` 是私有实现：`MongoRuntime`（worker、队列、pool lease、operation 注册与关闭排空）、`MongoCollImpl`（集合句柄实现）、`MongoDetail`（BSON 校验与错误转换）、`MongoProcess`（pool 域与回执捕获）。mongocxx/bsoncxx 类型只出现在这里。
-- 当前主要消费与验证面：`tests/Test_mongo_unit.cc`、`tests/Test_mongo_live.cc`、`examples/mongo_client/` 与 `tests/mongo-live/`。
+- 当前主要消费与验证面：`tests/mongo/Test_mongo_unit.cc`、`tests/mongo/Test_mongo_live.cc`、`examples/mongo/` 与 `tests/mongo/live/`。
 - `docs/decisions/0004-mongo-client-mongocxx-dependency.md` 固定 mongo-cxx-driver `r4.6.0`、mongo-c-driver `2.5.4` 与私有前缀接入方式，仍有效。
 - `docs/decisions/0007-mongo-owner-handles.md` 的资源归属结论（owner 集中资源、句柄轻量、同步 driver 加有界 worker bridge）仍有效；其中的公共类型名、兼容安排与增量 API 描述已被本文取代。
 
@@ -499,7 +499,7 @@ driver 类型只允许出现在 `bbt/infra/mongo/detail/` 内。成功回执在 
 
 | 任务 | 依赖 | 允许修改 | 完成检查 |
 |---|---|---|---|
-| T1 公共值与错误载荷 | 无 | `bbt/infra/Result.hpp`、`bbt/infra/mongo/Bson.*`、`bbt/infra/mongo/MongoTypes.*`、对应 unit | 编译 public header consumer，验证 BSON owning 往返、非法输入和 raw payload 生命周期 |
+| T1 公共值与错误载荷 | 无 | `bbt/infra/common/Result.hpp`、`bbt/infra/mongo/Bson.*`、`bbt/infra/mongo/MongoTypes.*`、对应 unit | 编译 public header consumer，验证 BSON owning 往返、非法输入和 raw payload 生命周期 |
 | T2 Client/Database/Collection 层级 | T1 | `bbt/infra/mongo/MongoClient.*`、`Collection.*`、新公共头、detail owner 文件、CMake | 编译并运行 owner/多句柄 unit，证明同一 client 共享 worker、不同 client 隔离、关闭后拒绝新句柄 |
 | T3 基础 CRUD Result | T1、T2 | `MongoRuntime.*`、`MongoDetail.*`、Collection 实现、CRUD unit/live、example | 真实 Mongo 验证 inserted id、matched zero、upserted id、deleted count、raw result 和 DuplicateKey raw error |
 | T4 Cursor、FindAll、Aggregate | T3 | Cursor 公共头与 detail、runtime operation、unit/live、async compile | 真实 Mongo 验证批次 range-for、单项 `Next`、getMore、limit、skip、projection、排序、耗尽、取消、关闭和资源回收 |
@@ -518,8 +518,8 @@ T1 到 T3 是第一可交付垂直切片。T4 到 T7 依次扩展能力。T8 必
 - 自动化覆盖：`mongo.unit`（owner、句柄、CRUD、游标、回执所有权与关闭语义的单元用例）、`mongo.async_compile`（静态校验协程入口顺序调用直接返回 `result<T>`）、`mongo.live`（真实 MongoDB 用例，包括 `t_owning_raw_replies_live`）。
 - `mongo.live` 需要 `BBT_TEST_MONGO_URI`。未注入时用例输出 `skip:` 并计为 Skipped，不计为通过。
 - 原始回执的真实后端证据来自单机（standalone）MongoDB 的 `BBT_MONGO_PHASE=A` 定向运行，只覆盖所选用例。
-- 尚未覆盖，不得据此宣称通过：副本集场景（事务、Change Stream 与 resume token 依赖副本集）；`tests/mongo-live/run.sh` 的 PHASE=B（停止态必须失败）与 PHASE=C（重启后新 client 恢复）；完整 live 验收。
-- 容器镜像以 `tests/mongo-live/compose.yml` 为准，当前为 `mongo:7.0`。历史 ADR 中的 `mongo:8.0` 只代表当时的本机临时容器。
+- 尚未覆盖，不得据此宣称通过：副本集场景（事务、Change Stream 与 resume token 依赖副本集）；`tests/mongo/live/run.sh` 的 PHASE=B（停止态必须失败）与 PHASE=C（重启后新 client 恢复）；完整 live 验收。
+- 容器镜像以 `tests/mongo/live/compose.yml` 为准，当前为 `mongo:7.0`。历史 ADR 中的 `mongo:8.0` 只代表当时的本机临时容器。
 
 ## 验收标准
 
@@ -548,9 +548,9 @@ T1 到 T3 是第一可交付垂直切片。T4 到 T7 依次扩展能力。T8 必
 
 - Issue #162，MongoDB 公共接口与 PyMongo 语义对齐。
 - Issue #160，单次 `MongoOp` 等待、取消、关闭和结果收口。
-- `bbt/infra/mongo/detail/MongoRuntime.hpp`，当前 owner、worker、queue、operation 和 finalizer 边界。
-- `bbt/infra/mongo/detail/MongoRuntime.cc`，当前提交、worker 执行、driver 调用和结果转换路径。
-- `bbt/infra/mongo/detail/MongoDetail.hpp`，当前 BSON 转换与错误分类边界。
+- `bbt/infra/mongo/detail/Runtime.hpp`，当前 owner、worker、queue、operation 和 finalizer 边界。
+- `bbt/infra/mongo/detail/Runtime.cc`，当前提交、worker 执行、driver 调用和结果转换路径。
+- `bbt/infra/mongo/detail/Detail.hpp`，当前 BSON 转换与错误分类边界。
 - `docs/architecture/close-options-contract.md`，统一关闭控制面。
 - `docs/decisions/0004-mongo-client-mongocxx-dependency.md`，driver 版本和私有前缀接入。
 - `docs/decisions/0007-mongo-owner-handles.md`，owner 与轻量集合句柄的资源归属。

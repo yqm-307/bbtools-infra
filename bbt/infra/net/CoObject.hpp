@@ -6,7 +6,7 @@
  */
 #include <string>
 
-#include <bbt/infra/net/ICoObject.hpp>
+#include <bbt/infra/net/interface/ICoObject.hpp>
 
 namespace bbt::infra::net {
 

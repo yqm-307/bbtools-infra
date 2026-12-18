@@ -1,7 +1,7 @@
 /**
  * 单条 link 的收发泵、写终态和退役。
  */
-#include <bbt/infra/rpc/detail/RpcSessionState.hpp>
+#include <bbt/infra/rpc/detail/SessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 
 #include <algorithm>

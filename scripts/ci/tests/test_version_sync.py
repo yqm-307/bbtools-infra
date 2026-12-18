@@ -14,10 +14,10 @@ REPO_ROOT = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 
 
 def write_tree(root: str, cmake_body: str, hpp_body: str, changelog: str) -> None:
-    os.makedirs(os.path.join(root, "bbt", "infra"), exist_ok=True)
+    os.makedirs(os.path.join(root, "bbt", "infra", "common"), exist_ok=True)
     with open(os.path.join(root, "CMakeLists.txt"), "w", encoding="utf-8") as fh:
         fh.write(cmake_body)
-    with open(os.path.join(root, "bbt", "infra", "Version.hpp"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(root, "bbt", "infra", "common", "Version.hpp"), "w", encoding="utf-8") as fh:
         fh.write(hpp_body)
     with open(os.path.join(root, "CHANGELOG.md"), "w", encoding="utf-8") as fh:
         fh.write(changelog)

@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <functional>
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/infra/redis/CoRedisPool.hpp>
+#include <bbt/infra/redis/Pool.hpp>
 
 namespace bbt::infra::redis {
 

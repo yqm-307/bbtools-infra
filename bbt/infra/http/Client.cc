@@ -10,7 +10,7 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/detail/Processer.hpp>
-#include <bbt/infra/detail/CloseWait.hpp>
+#include <bbt/infra/common/detail/CloseWait.hpp>
 #include <bbt/infra/net/Address.hpp>
 
 #include <bbt/infra/http/detail/Http11.hpp>

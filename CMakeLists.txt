@@ -170,51 +170,14 @@ endif()
 # Issue #27：最小真实消费示例（examples/）；不影响库目标与测试注册。
 add_subdirectory(examples)
 
-# 每个公共头单独编译 TU，验证头文件自给
-set(BBT_INFRA_PUBLIC_HEADERS
-    Version.hpp
-    Result.hpp
-    NetError.hpp
-    ICoObject.hpp
-    NetworkTypes.hpp
-    Codec.hpp
-    diagnostic/Diagnostics.hpp
-    mongo/Bson.hpp
-    mongo/MongoClient.hpp
-    mongo/Database.hpp
-    mongo/Collection.hpp
-    mongo/Index.hpp
-    mongo/Aggregate.hpp
-    mongo/Cursor.hpp
-    mongo/Concern.hpp
-    mongo/Session.hpp
-    mongo/ChangeStream.hpp
-    mongo/MongoTypes.hpp
-    config/Value.hpp
-    config/Snapshot.hpp
-    config/Source.hpp
-    config/MemorySource.hpp
-    config/FileSource.hpp
-    config/Watch.hpp
-    rpc/codec/PositionalCodec.hpp)
-
-set(_selfcheck_dir "${CMAKE_CURRENT_BINARY_DIR}/header_selfcheck")
-file(MAKE_DIRECTORY "${_selfcheck_dir}")
-set(_selfcheck_srcs "")
-foreach(_hdr IN LISTS BBT_INFRA_PUBLIC_HEADERS)
-    get_filename_component(_name "${_hdr}" NAME_WE)
-    set(_tu "${_selfcheck_dir}/${_name}.cc")
-    file(WRITE "${_tu}" "#include <bbt/infra/${_hdr}>\n")
-    list(APPEND _selfcheck_srcs "${_tu}")
-endforeach()
-add_library(bbt_infra_header_selfcheck STATIC ${_selfcheck_srcs})
-target_link_libraries(bbt_infra_header_selfcheck PRIVATE bbt::infra_common)
-# A5 接缝头 NetError.hpp 跨公共值层与 bbt/infra/net/ 原始错误码：
-# 自检只补编译期可见性（项目根 include 路径），不引入链接依赖。
-target_include_directories(bbt_infra_header_selfcheck PRIVATE
-    "${PROJECT_SOURCE_DIR}")
-target_compile_options(bbt_infra_header_selfcheck PRIVATE -Wall -Wextra)
-set_target_properties(bbt_infra_header_selfcheck PROPERTIES LINKER_LANGUAGE CXX)
+# 顶层入口头文件自检（公共底座头与模块各自头文件已由各模块 CMakeLists 独立自检）。
+bbt_add_header_selfcheck(
+    TARGET bbt_infra_header_selfcheck
+    LINK_TARGET bbt::infra_common
+    PREFIX "bbt/infra"
+    HEADERS infra.hpp
+    INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
+    COMPILE_OPTIONS -Wall -Wextra)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

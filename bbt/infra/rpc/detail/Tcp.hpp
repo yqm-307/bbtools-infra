@@ -10,9 +10,9 @@
 #include <utility>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
-#include <bbt/infra/NetError.hpp>
-#include <bbt/infra/NetworkTypes.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/net/NetError.hpp>
+#include <bbt/infra/common/NetworkTypes.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Error.hpp>
 

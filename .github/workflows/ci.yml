@@ -341,7 +341,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: "资源前缀拒绝路径回归（A/B，早停）"
-        run: bash infra/tests/resource-prefix/run.sh
+        run: bash infra/tests/packaging/resource_prefix/run.sh
       - name: "解析 ccache launcher（跨 run 复用由 restore/save 步骤承担）"
         id: cache-meta
         env:

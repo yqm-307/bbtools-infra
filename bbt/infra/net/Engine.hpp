@@ -43,8 +43,8 @@
 #include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
-#include <bbt/infra/ObjectLifecycleStats.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/ObjectLifecycleStats.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Connection.hpp>
 #include <bbt/infra/net/TcpConnectionHandle.hpp>

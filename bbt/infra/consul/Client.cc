@@ -24,7 +24,7 @@
 /**
  * 关闭等待的执行域与协程分片
  */
-#include <bbt/infra/detail/CloseWait.hpp>
+#include <bbt/infra/common/detail/CloseWait.hpp>
 
 namespace bbt::infra::consul {
 namespace {

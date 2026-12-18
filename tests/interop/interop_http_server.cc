@@ -21,11 +21,11 @@
  * 收口失败（transport Close 未成功）退出码 1，成功 0。
  */
 #include <bbt/coroutine/coroutine.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/mcp/JsonValue.hpp>
-#include <bbt/infra/mcp/McpHttpTransport.hpp>
-#include <bbt/infra/mcp/McpServer.hpp>
-#include <bbt/infra/mcp/McpTypes.hpp>
+#include <bbt/infra/mcp/HttpTransport.hpp>
+#include <bbt/infra/mcp/Server.hpp>
+#include <bbt/infra/mcp/Types.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
 

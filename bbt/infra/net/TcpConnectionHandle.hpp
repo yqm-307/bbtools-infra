@@ -15,7 +15,7 @@
 
 #include <bbt/infra/net/Buffer.hpp>
 #include <bbt/infra/net/Connection.hpp>
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 #include <bbt/infra/net/Types.hpp>
 
 namespace bbt::infra::net {

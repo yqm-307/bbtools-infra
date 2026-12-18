@@ -29,7 +29,7 @@ OWN_CASES = {
 OWN_TARGETS = {
     "net": ("Test_net_tcp", "Test_net_tls", "Test_net_contract_regressions", "Test_net_mixed_workload"),
     "http": ("Test_http_net_contract", "Test_http_net_server", "Test_http_net_tls"),
-    "rpc": ("Test_rpc_payload", "Test_rpc_v2_session", "Test_rpc_net_tls"),
+    "rpc": ("Test_positional_codec", "Test_rpc_v2_session", "Test_rpc_net_tls"),
     "redis": ("Test_redis_net_contract", "Test_redis_net_tls"),
     "mongo": ("Test_mongo_unit",),
     "config": ("Test_config_unit", "Test_config_watch", "Example_config_consume"),

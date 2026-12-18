@@ -6,7 +6,7 @@
  * 不覆盖（OPEN）：tools/handler 接线、注册表聚合、完整 JSON Schema Test Suite。
  * 私有实现头：仅测试目标可见（bbt/infra/mcp/schema/）
  */
-#include "mcp/schema/SchemaValidator.hpp"
+#include <bbt/infra/mcp/schema/SchemaValidator.hpp>
 
 #include <atomic>
 #include <cstdio>

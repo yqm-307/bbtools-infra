@@ -17,13 +17,13 @@ C++17 基础接入层：TCP 网络执行域、HTTP、Redis、RPC、Mongo 与基�
 | MCP | `bbt::infra_mcp_*` | **Experimental** | 不稳定，生产使用须慎重；可选模块（stdio / Streamable HTTP / JSON Schema 校验），不属于默认构建 |
 | 高层 UDP | 无 | — | 显式 include 拒绝；NativeSocket datagram 原语与测试保留 |
 
-旧 HTTP/TCP/UDP/transport/Redis 实现与旧扁平网络入口已移除，不保留转发兼容副本。`Close` 立即封口；有排空职责的上层类型另提供有限期限 `Shutdown`，Engine 的 `Shutdown()` 只停接纳，见 [关闭契约](docs/architecture/close-options-contract.md)。Mongo 公共入口为 `mongo/MongoClient.hpp`、`mongo/Database.hpp`、`mongo/Collection.hpp` 和 `mongo/MongoTypes.hpp`。
+旧 HTTP/TCP/UDP/transport/Redis 实现与旧扁平网络入口已移除，不保留转发兼容副本。`Close` 立即封口；有排空职责的上层类型另提供有限期限 `Shutdown`，Engine 的 `Shutdown()` 只停接纳，见 [关闭契约](docs/architecture/close-options-contract.md)。公共底座统一入口为 `<bbt/infra/infra.hpp>`，各模块分别提供 `<bbt/infra/<module>/<module>.hpp>` 统一入口头。
 
-执行域与入口告警：受管协程内不得阻塞 OS 线程、等待 native CV/join/`future`；阻塞型第三方调用只能留在 adapter 的 native 执行域。示例与消费骨架只写 `bbtco_main`（`BBTCO_MAIN*` 生成 native main），不得自行 `g_scheduler->Start`、建 runner 线程或 `future.wait/get`；Engine 只由应用入口 native host hook 在主线程调用一次 `Run`，主任务用 `Engine::CoWaitRunning` 等 Running，`EngineLifecycle` 与其 runner/join 路径已删除。`examples/http_net` 仍待迁移到该入口，其余示例仍是旧入口，新增代码不得以其为先例。规则详见 [代码约定 §11](docs/conventions.md)。
+执行域与入口告警：受管协程内不得阻塞 OS 线程、等待 native CV/join/`future`；阻塞型第三方调用只能留在 adapter 的 native 执行域。示例与消费骨架只写 `bbtco_main`（`BBTCO_MAIN*` 生成 native main），不得自行 `g_scheduler->Start`、建 runner 线程或 `future.wait/get`；Engine 只由应用入口 native host hook 在主线程调用一次 `Run`，主任务用 `Engine::CoWaitRunning` 等 Running，`EngineLifecycle` 与其 runner/join 路径已删除。`examples/http`、`examples/mcp/http` 已迁移到该入口，其余示例仍是旧入口，新增代码不得以其为先例。规则详见 [代码约定 §11](docs/conventions.md)。
 
 ## 构建与消费
 
-源码和公共头统一位于 `bbt/infra/`，私有头放模块 `detail/`。消费者只链接公开 target，include root 由 target 传播。依赖默认使用所选本地源码的当前内容；指定版本与设计要求见[依赖版本选择](docs/guides/development.md#依赖版本选择)。
+源码和公共头统一位于 `bbt/infra/`（`common/`、`net/`、`http/`、`redis/`、`rpc/`、`mongo/`、`config/`、`diagnostic/`、`consul/`、`mcp/`），接口放模块 `interface/`，私有头放模块 `detail/`。消费者只链接公开 target，include root 由 target 传播。依赖默认使用所选本地源码的当前内容；指定版本与设计要求见[依赖版本选择](docs/guides/development.md#依赖版本选择)。
 
 ```bash
 cmake -S . -B <build> -G Ninja \

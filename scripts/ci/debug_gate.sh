@@ -29,12 +29,12 @@ cmake -S "$REPO_DIR" -B "$DEBUG_BUILD_DIR" -G Ninja \
     -DBBT_MONGOC_PREFIX="$DEPS_PREFIX/mongoc"
 cmake --build "$DEBUG_BUILD_DIR" --parallel "$JOBS" --target \
     Test_contract_basics Test_http_net_contract Test_http_net_server \
-    Test_redis_net_contract Test_mongo_unit Test_rpc_payload
+    Test_redis_net_contract Test_mongo_unit Test_positional_codec
 
 # 只有 Mongo 使用统一 debug 观测层；新 HTTP/Redis 通过真实生命周期断言验收。
 python3 - "$DEBUG_BUILD_DIR" <<'PY'
 import pathlib, subprocess, sys
-archive = pathlib.Path(sys.argv[1]) / 'bbt/infra/libbbt_infra_mongo.a'
+archive = pathlib.Path(sys.argv[1]) / 'bbt/infra/mongo/libbbt_infra_mongo.a'
 if not archive.is_file():
     raise SystemExit(f'FAIL: 缺 Debug 归档 {archive}')
 symbols = subprocess.check_output(['nm', '-C', str(archive)], text=True)

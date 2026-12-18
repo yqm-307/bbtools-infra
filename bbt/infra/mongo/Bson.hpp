@@ -2,7 +2,7 @@
  * @file Bson.hpp
  * @brief Mongo 公共拥有型 BSON 文档和值，不暴露驱动视图。
  *
- * 数值保真（实测 libbson 2.5.4，见 tests/Test_mongo_unit.cc 的 mongo_bson 套件）：
+ * 数值保真（实测 libbson 2.5.4，见 tests/mongo/Test_mongo_unit.cc 的 mongo_bson 套件）：
  *   - 构造侧的裸整数字面量 `7` 只会得到 int32（JSON 字面量没有更细的类型信息）；
  *     需要 int64 必须写 {"$numberLong":"7"}；需要 double 写 7.0 或
  *     {"$numberDouble":"7.0"}；超 int64 的整数 → InvalidArgument（不静默转 double）。
@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/common/Result.hpp>
 
 namespace bbt::infra::mongo_detail {
 struct BsonAccess;

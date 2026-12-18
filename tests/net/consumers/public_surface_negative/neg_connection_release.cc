@@ -1,7 +1,7 @@
 /**
  * expect-error: IsReleased
  */
-#include <bbt/infra/net/IConnection.hpp>
+#include <bbt/infra/net/interface/IConnection.hpp>
 
 void Probe(bbt::infra::net::IConnection& target)
 {

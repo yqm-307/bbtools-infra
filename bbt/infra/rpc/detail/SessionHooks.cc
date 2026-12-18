@@ -2,7 +2,7 @@
  * RPC 检查点（SessionHooks）的实现：未注册直过、Pause 等待终态、ThrowOnce
  * 固定标签抛出。挂起只在库自己的 CoWaiter 上，不执行用户代码。
  */
-#include <bbt/infra/rpc/detail/RpcSessionState.hpp>
+#include <bbt/infra/rpc/detail/SessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 
 #include <algorithm>

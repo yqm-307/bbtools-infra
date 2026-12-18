@@ -37,10 +37,10 @@
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
-#include <bbt/infra/NetError.hpp>
-#include <bbt/infra/Result.hpp>
+#include <bbt/infra/net/NetError.hpp>
+#include <bbt/infra/common/Result.hpp>
 
-#include <bbt/infra/net/ISource.hpp>
+#include <bbt/infra/net/interface/ISource.hpp>
 
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
