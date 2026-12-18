@@ -4,7 +4,7 @@
  * 与 http_detail / redis_detail 的同名机制同构但独立副本——各模块实现互不
  * 引用，本头仅供 bbt/infra/mongo/detail/ 使用，不安装、不进公开面。
  *
- * 统一执行域：bbt::coroutine::io::GetExecutor() 返回的共享 executor
+ * 统一执行域：bbt::co::io::GetExecutor() 返回的共享 executor
  * 派生 strand，实际驱动线程是 Scheduler 现有 PollOnce 事件循环线程。
  * 本模块的阻塞 driver 调用不落在 io 域（worker 线程承担），io 域只用
  * 于完成回投——TryPost 是「发起型投递」的唯一入口，Seal 后一律拒绝。
@@ -41,7 +41,7 @@ using IoStrand = boost::asio::strand<boost::asio::any_io_executor>;
 class MongoIoEngine {
 public:
     /**
-     * 控制线程调用，幂等且至多生效一次：经 bbt::coroutine::io::GetExecutor()
+     * 控制线程调用，幂等且至多生效一次：经 bbt::co::io::GetExecutor()
      * 取得共享 executor 并建立 strand。executor 不可得/无效时返回
      * RuntimeUnavailable——infra 不接触原始 io_context，无法自治兜底。
      */
@@ -74,7 +74,7 @@ private:
 /**
  * WaitStatus → 请求侧 Error 的固定映射（Completed 不出现）。
  */
-Error WaitStatusToError(bbt::coroutine::WaitStatus status);
+Error WaitStatusToError(bbt::co::WaitStatus status);
 
 /**
  * 登记已占用等待位的 operation；每项 operation 有独立的 CoWaiter 和结果。
@@ -82,23 +82,23 @@ Error WaitStatusToError(bbt::coroutine::WaitStatus status);
  */
 class OperationWaiterRegistry {
 public:
-    bool Register(const bbt::coroutine::sync::CoWaiter::SPtr& waiter);
+    bool Register(const bbt::co::sync::CoWaiter::SPtr& waiter);
 
-    void Unregister(const bbt::coroutine::sync::CoWaiter* waiter) noexcept;
+    void Unregister(const bbt::co::sync::CoWaiter* waiter) noexcept;
 
     void Seal() noexcept;
 
 private:
     std::mutex m_mtx;
     bool m_sealed{false};
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> m_waiters;
+    std::vector<bbt::co::sync::CoWaiter::SPtr> m_waiters;
 };
 
 /**
  * CreateObjectInfo 的前置条件是「运行时已初始化」；
  * 抛出的 logic_error 统一映射为 RuntimeUnavailable。
  */
-result<bbt::coroutine::CoObjectInfo> NewObjectInfo(std::string kind);
+result<bbt::co::CoObjectInfo> NewObjectInfo(std::string kind);
 
 // clang-format off
 }

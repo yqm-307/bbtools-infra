@@ -115,7 +115,7 @@ public:
      * 封口并等待 native finalizer 完成 worker join 与 lease 归还，直到有限绝对期限。
      * 协程只等待完成信号；并发 Close 不打断此等待，首因固定。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询客户端是否已封口并完成 worker 与 lease 回收。

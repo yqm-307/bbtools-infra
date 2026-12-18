@@ -27,13 +27,13 @@
 #include <bbt/infra/rpc/SessionCodec.hpp>
 
 namespace rpc = bbt::infra::rpc;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 using bbt::infra::ErrorCode;
 using bbt::infra::result;
 
 namespace {
-static_assert(!std::is_base_of_v<bbt::coroutine::CoObject, rpc::CoRpcClient>);
-static_assert(!std::is_base_of_v<bbt::coroutine::CoObject, rpc::CoRpcServer>);
+static_assert(!std::is_base_of_v<bbt::co::CoObject, rpc::CoRpcClient>);
+static_assert(!std::is_base_of_v<bbt::co::CoObject, rpc::CoRpcServer>);
 
 struct Runtime {
     Runtime()

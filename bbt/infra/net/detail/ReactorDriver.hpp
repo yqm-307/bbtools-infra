@@ -39,7 +39,7 @@
 
 namespace bbt::infra::net {
 
-class ReactorDriver final : public bbt::coroutine::detail::IProcesserDriver {
+class ReactorDriver final : public bbt::co::detail::IProcesserDriver {
 public:
     static constexpr std::size_t kDefaultTickBudget = 16;
     static constexpr std::chrono::microseconds kDefaultTickTimeBudget{500};
@@ -52,8 +52,8 @@ public:
     ReactorDriver(const ReactorDriver&) = delete;
     ReactorDriver& operator=(const ReactorDriver&) = delete;
 
-    bbt::coroutine::detail::ProcesserDriverResult OnTick(bbt::coroutine::detail::ProcesserDriverPhase phase) override;
-    bbt::coroutine::detail::ProcesserDriverResult Wait(std::chrono::microseconds timeout) override;
+    bbt::co::detail::ProcesserDriverResult OnTick(bbt::co::detail::ProcesserDriverPhase phase) override;
+    bbt::co::detail::ProcesserDriverResult Wait(std::chrono::microseconds timeout) override;
     void Wake() noexcept override;
 
     /**
@@ -111,9 +111,7 @@ public:
     // clang-format on
 
 private:
-    bbt::coroutine::detail::ProcesserDriverResult RunBounded(
-        bool can_block,
-        std::chrono::steady_clock::duration budget);
+    bbt::co::detail::ProcesserDriverResult RunBounded(bool can_block, std::chrono::steady_clock::duration budget);
     void RecordUnhandledFailure(std::exception_ptr error);
 
     const std::size_t m_tick_budget;

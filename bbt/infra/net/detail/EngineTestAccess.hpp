@@ -13,7 +13,7 @@
 #include <system_error>
 #include <vector>
 
-namespace bbt::coroutine::sync {
+namespace bbt::co::sync {
 class CoWaiter;
 }
 
@@ -55,7 +55,7 @@ public:
     static std::size_t FillConnectHub(
         Engine& engine,
         std::uint64_t id,
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep);
+        std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>>& keep);
     static void SetCancelPostFailureOnce(Engine& engine);
     static void SetSealDelay(Engine& engine, std::chrono::milliseconds delay);
 
@@ -154,7 +154,7 @@ public:
 
     /**
      * 一次性注入：下一次 CoDial 领取在"等待返回"边界直接得到该 WaitStatus。
-     * 枚举取值来自上游 bbt::coroutine::WaitStatus，故以 int 传递（detail 头不拉
+     * 枚举取值来自上游 bbt::co::WaitStatus，故以 int 传递（detail 头不拉
      * 上游等待枚举进公共面）。Completed 不可注入（会退化为真实等待）；未武装
      * 传负数清除。注入后 claim 归还/取消投递/owner 回收全部走产品既有路径。
      */

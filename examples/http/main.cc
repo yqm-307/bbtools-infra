@@ -81,7 +81,7 @@ bbt::infra::result<http::Response> Handle(
     return bbt::infra::result<http::Response>::ok(std::move(response));
 }
 
-bbt::coroutine::Deadline Soon()
+bbt::co::Deadline Soon()
 {
     return std::chrono::steady_clock::now() + 3s;
 }
@@ -165,7 +165,7 @@ bbt_co_async int bbtco_main()
     return 0;
 }
 
-int bbtco_main_host_hook(bbt::coroutine::HostHookContext& ctx)
+int bbtco_main_host_hook(bbt::co::HostHookContext& ctx)
 {
 
     /**

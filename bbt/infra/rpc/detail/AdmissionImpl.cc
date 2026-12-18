@@ -22,7 +22,7 @@
 namespace bbt::infra::rpc {
 
 using namespace std::chrono_literals;
-using bbt::coroutine::WaitStatus;
+using bbt::co::WaitStatus;
 
 namespace {
 
@@ -100,7 +100,7 @@ detail::ReplyDiagSettlement::ReplyDiagSettlement(ReplyCompletionImpl& reply) noe
     m_diag(std::move(reply.diag))
 {
     if (m_diag) {
-        m_diag->MarkReplying(bbt::coroutine::GetLocalCoroutineId());
+        m_diag->MarkReplying(bbt::co::GetLocalCoroutineId());
     }
 }
 
@@ -304,7 +304,7 @@ result<void> AdmissionQueue::Admit(AdmissionItem item)
             resource_id,
             resource_id,
             item.local_attempt_id,
-            bbt::coroutine::GetLocalCoroutineId(),
+            bbt::co::GetLocalCoroutineId(),
             0,
             0,
             false,
@@ -409,7 +409,7 @@ bbt_co_async result<void> ReplyCompletion::Complete(Response response)
      * 副作用前拒绝——「无法等待」不得伪报成写成功（写责任唯一结算由
      * infra 完成，本条不产生任何写责任）。
      */
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
     }
     if (impl->terminal.exchange(true)) {
@@ -525,7 +525,7 @@ bbt_co_async result<void> ReplyCompletion::Fail(Error error)
     if (!impl) {
         return ErrV(ErrorCode::InvalidArgument, "reply completion invalid");
     }
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return ErrV(ErrorCode::InvalidContext, "reply completion requires coroutine context");
     }
     if (impl->terminal.exchange(true)) {

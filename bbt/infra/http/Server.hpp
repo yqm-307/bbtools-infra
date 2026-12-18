@@ -78,12 +78,12 @@ public:
      *
      * 必须在给定 WaitOptions 的 deadline 内产出；err 即未提交头、走普通错误响应。
      */
-    bbt_co_async virtual result<StreamStart> Start(const bbt::coroutine::WaitOptions&) = 0;
+    bbt_co_async virtual result<StreamStart> Start(const bbt::co::WaitOptions&) = 0;
 
     /**
      * @brief Chunked 模式下逐块拉取；nullopt 为正常 EOF（写 0-chunk 收尾）。
      */
-    bbt_co_async virtual result<std::optional<std::string>> Next(const bbt::coroutine::WaitOptions&) = 0;
+    bbt_co_async virtual result<std::optional<std::string>> Next(const bbt::co::WaitOptions&) = 0;
 
     /**
      * @brief 停止拉取；幂等，可在任意域调用，实现不得再交付后续结果。
@@ -173,7 +173,7 @@ class ServerTestAccess;
  * 与响应队列共用接纳预算，缓冲响应体的总上限为
  * `limits.max_inflight * limits.max_body_bytes`。
  */
-class Server : public bbt::coroutine::CoRuntimeOnly {
+class Server : public bbt::co::CoRuntimeOnly {
 public:
     ~Server() noexcept;
 
@@ -242,7 +242,7 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed
      * @return 成功表示逻辑排空，不表示物理回收；非法域和自等待返回 InvalidContext 且不封口
      */
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。

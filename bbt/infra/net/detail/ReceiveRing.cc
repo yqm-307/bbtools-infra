@@ -196,7 +196,7 @@ std::error_code ReceiveRing::TryRead(Buffer& out)
     return {};
 }
 
-std::error_code ReceiveRing::Read(Buffer& out, const bbt::coroutine::WaitOptions& options)
+std::error_code ReceiveRing::Read(Buffer& out, const bbt::co::WaitOptions& options)
 {
     for (;;) {
         /**
@@ -218,7 +218,7 @@ std::error_code ReceiveRing::Read(Buffer& out, const bbt::coroutine::WaitOptions
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
         diagnostic_detail::RelationScope relation;
         const auto coroutine_id =
-            m_ownerWake && diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+            m_ownerWake && diagnostic_detail::CaptureEnabled() ? bbt::co::GetLocalCoroutineId() : 0;
 #endif
         const auto wait = WaitChange(
             m_waiters,
@@ -238,7 +238,7 @@ std::error_code ReceiveRing::Read(Buffer& out, const bbt::coroutine::WaitOptions
         if (wait.problem != WaitProblem::None) {
             return std::make_error_code(std::errc::no_buffer_space);
         }
-        if (wait.status != bbt::coroutine::WaitStatus::Completed) {
+        if (wait.status != bbt::co::WaitStatus::Completed) {
             return WaitStatusError(wait.status);
         }
     }
@@ -403,22 +403,22 @@ void ReceiveRing::NotifyDataChanged()
     WakeOwnerOnly();
 }
 
-std::shared_ptr<bbt::coroutine::sync::CoWaiter> ReceiveRing::CreateDataWaiter()
+std::shared_ptr<bbt::co::sync::CoWaiter> ReceiveRing::CreateDataWaiter()
 {
     return CreateWaiter(m_testHooks);
 }
 
-bool ReceiveRing::AddDataWaiter(const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter)
+bool ReceiveRing::AddDataWaiter(const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter)
 {
     return m_waiters.Add(WaitLane::Data, waiter);
 }
 
-std::shared_ptr<bbt::coroutine::sync::CoWaiter> ReceiveRing::CreateReleaseWaiter()
+std::shared_ptr<bbt::co::sync::CoWaiter> ReceiveRing::CreateReleaseWaiter()
 {
     return CreateWaiter(m_testHooks);
 }
 
-bool ReceiveRing::AddReleaseWaiter(const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter)
+bool ReceiveRing::AddReleaseWaiter(const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter)
 {
     return m_waiters.Add(WaitLane::Release, waiter);
 }

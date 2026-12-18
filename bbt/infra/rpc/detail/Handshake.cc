@@ -55,7 +55,7 @@ struct HandshakeStash {
 result<SessionFrame> ReadHandshakeFrame(
     net::IConnection& channel,
     SessionFrameDecoder& decoder,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     HandshakeStash& stash,
     detail::HandshakeTraffic traffic)
 {
@@ -209,7 +209,7 @@ result<void> CommitStashAfterFinalAck(SessionFrameDecoder& decoder, HandshakeSta
 result<void> WriteHandshakeFrame(
     net::IConnection& channel,
     const SessionFrame& frame,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     std::size_t max_frame,
     detail::HandshakeTraffic traffic)
 {
@@ -264,7 +264,7 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
     std::uint64_t nonce,
     std::string& out_peer_identity,
     SessionFrameDecoder& out_decoder,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     HandshakeTraffic traffic)
 {
     using R = result<std::uint64_t>;
@@ -356,7 +356,7 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
     std::uint64_t nonce,
     std::string& out_peer_identity,
     SessionFrameDecoder& out_decoder,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     HandshakeTraffic traffic)
 {
     using R = result<std::uint64_t>;

@@ -22,7 +22,7 @@ Cursor::~Cursor()
 
 bbt_co_async result<CursorBatch> Cursor::NextBatch(const CursorOptions& options, const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
 
     /*
      * 读取期间单独保活客户端，避免等待期间最后一个句柄释放客户端。
@@ -44,7 +44,7 @@ bbt_co_async result<CursorBatch> Cursor::NextBatch(const CursorOptions& options,
 
 bbt_co_async result<std::optional<Document>> Cursor::Next(const CursorOptions& options, const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     CursorOptions single = options;
     single.batch_size = 1;
     auto batch = bbt_co_await NextBatch(single, call);

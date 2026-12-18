@@ -197,7 +197,7 @@ void TlsHandshakeExit(std::string_view mode)
     config.password = "auth-secret-marker";
     auto client = Client::Create(host.source, peer.address, std::move(config));
     CHECK(client);
-    std::atomic<bbt::coroutine::detail::Coroutine*> task{nullptr};
+    std::atomic<bbt::co::detail::Coroutine*> task{nullptr};
     const auto options = mode == "timeout" ? Until(180ms) : Until();
     auto pending = host.Submit([&] {
         task.store(g_bbt_tls_coroutine_co);

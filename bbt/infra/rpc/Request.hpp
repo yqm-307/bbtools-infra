@@ -6,7 +6,7 @@
  *
  * 契约来源：docs/decisions/0014-app-session.md §2.1 稳定签名。
  *
- * 本头只承载值类型：标准库 + bbt::infra::Result + bbt::coroutine::Deadline；
+ * 本头只承载值类型：标准库 + bbt::infra::Result + bbt::co::Deadline；
  * 不引用 framework、HTTP/net transport 或 protobuf 生成物。
  * wire 编解码见 bbt/infra/rpc/SessionCodec.hpp（SessionFrame profile 2）。
  *
@@ -70,7 +70,7 @@ struct RequestContext {
     /**
      * 入站时由 infra 按 min(wire remaining budget, 本地 handler 预算) 设置。
      */
-    bbt::coroutine::Deadline deadline{bbt::coroutine::Deadline::max()};
+    bbt::co::Deadline deadline{bbt::co::Deadline::max()};
 
     /**
      * 远端自报身份（非认证凭据）

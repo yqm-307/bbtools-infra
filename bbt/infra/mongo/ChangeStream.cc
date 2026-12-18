@@ -25,7 +25,7 @@ ChangeStream::~ChangeStream()
 
 bbt_co_async result<ChangeEvent> ChangeStream::Next(const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     const auto runtime = m_runtime;
     const auto state = m_state;

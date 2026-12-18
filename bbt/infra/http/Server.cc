@@ -318,7 +318,7 @@ public:
 
     result<void> Start();
     void StopAccepting() noexcept;
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, const std::optional<Error>& reason);
     void BeginClose(Error reason) noexcept;
     std::optional<Error> CloseReason() const noexcept;
     ServerStats Stats() noexcept;
@@ -331,7 +331,7 @@ private:
      */
     struct RequestRecord {
         std::uint64_t seq{0};
-        bbt::coroutine::Deadline deadline{};
+        bbt::co::Deadline deadline{};
         bool head{false};
         bool keep_alive{false};
 
@@ -378,8 +378,8 @@ private:
         /**
          * reader 等名额/封口，writer 等队首完成。CoWaiter 单等待位，故分两个。
          */
-        std::shared_ptr<bbt::coroutine::sync::CoWaiter> reader_wait = bbt::coroutine::sync::CoWaiter::Create();
-        std::shared_ptr<bbt::coroutine::sync::CoWaiter> writer_wait = bbt::coroutine::sync::CoWaiter::Create();
+        std::shared_ptr<bbt::co::sync::CoWaiter> reader_wait = bbt::co::sync::CoWaiter::Create();
+        std::shared_ptr<bbt::co::sync::CoWaiter> writer_wait = bbt::co::sync::CoWaiter::Create();
     };
 
     /**
@@ -412,7 +412,7 @@ private:
 
     private:
         std::shared_ptr<State> m_state;
-        bbt::coroutine::detail::CoroutineId m_id{0};
+        bbt::co::detail::CoroutineId m_id{0};
     };
 
     void NotifyLocked() noexcept;
@@ -427,7 +427,7 @@ private:
     void WriterExit(const std::shared_ptr<Session>& session);
 
     bbt_co_async void Accept();
-    bbt_co_async bool WaitAdmission(const std::shared_ptr<Session>& session, bbt::coroutine::Deadline deadline);
+    bbt_co_async bool WaitAdmission(const std::shared_ptr<Session>& session, bbt::co::Deadline deadline);
     bool IsSealed(const std::shared_ptr<Session>& session);
     bbt_co_async void ReaderLoop(const std::shared_ptr<Session>& session);
 
@@ -442,8 +442,8 @@ private:
         std::shared_ptr<ResponseBody> source);
 
     bbt_co_async bool WaitSession(
-        const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter,
-        bbt::coroutine::Deadline deadline,
+        const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+        bbt::co::Deadline deadline,
         const std::function<bool()>& ready_locked);
     bbt_co_async void WriterLoop(const std::shared_ptr<Session>& session);
     bbt_co_async bool WriteRecord(
@@ -452,7 +452,7 @@ private:
     bbt_co_async bool Write(
         const std::shared_ptr<Session>& session,
         const std::string& bytes,
-        bbt::coroutine::Deadline deadline,
+        bbt::co::Deadline deadline,
         std::chrono::milliseconds per_write);
     bbt_co_async bool WriteStream(
         const std::shared_ptr<Session>& session,
@@ -461,7 +461,7 @@ private:
     bbt_co_async bool WriteStreamChunk(
         const std::shared_ptr<Session>& session,
         std::string_view data,
-        bbt::coroutine::Deadline deadline);
+        bbt::co::Deadline deadline);
     void CancelSource(const std::shared_ptr<RequestRecord>& record);
 
     void SettleLocked(const std::shared_ptr<RequestRecord>& record);
@@ -482,10 +482,10 @@ private:
     StreamingOptions streaming{};
 
     mutable std::mutex mutex;
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::shared_ptr<bbt::co::sync::CoWaiter> close_signal = bbt::co::sync::CoWaiter::Create();
 
     /* 按协程 id 拒绝自等待，不依赖任务恢复在哪个 worker。 */
-    std::unordered_set<bbt::coroutine::detail::CoroutineId> admitted_tasks;
+    std::unordered_set<bbt::co::detail::CoroutineId> admitted_tasks;
     bool started{false};
     bool stopping{false};
     bool closing{false};
@@ -526,7 +526,7 @@ result<std::shared_ptr<Server>> Server::Create(
     ServerHandler handler,
     ServerOptions options)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<std::shared_ptr<Server>>::err(
             MakeError(ErrorCode::InvalidContext, "Server::Create requires coroutine context"));
     }
@@ -539,7 +539,7 @@ result<std::shared_ptr<Server>> Server::CreateStreaming(
     ServerOptions options,
     StreamingOptions streaming)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<std::shared_ptr<Server>>::err(
             MakeError(ErrorCode::InvalidContext, "Server::CreateStreaming requires coroutine context"));
     }
@@ -548,7 +548,7 @@ result<std::shared_ptr<Server>> Server::CreateStreaming(
 
 result<void> Server::Start()
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return Failure(ErrorCode::InvalidContext, "Server::Start requires coroutine context");
     }
     return m_state->Start();
@@ -561,7 +561,7 @@ void Server::StopAccepting() noexcept
 
 result<void> Server::Close(std::optional<Error> reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return Failure(ErrorCode::InvalidContext, "Server::Close requires coroutine context");
     }
     auto state = m_state;
@@ -569,7 +569,7 @@ result<void> Server::Close(std::optional<Error> reason)
     return result<void>::ok();
 }
 
-bbt_co_async result<void> Server::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Server::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
     auto state = m_state;
     return bbt_co_await state->Shutdown(deadline, reason);
@@ -677,15 +677,15 @@ void Server::State::StopAccepting() noexcept
     Stop(false);
 }
 
-bbt_co_async result<void> Server::State::Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason)
+bbt_co_async result<void> Server::State::Shutdown(bbt::co::Deadline deadline, const std::optional<Error>& reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
+    if (deadline == bbt::co::Deadline::max()) {
         return Failure(ErrorCode::InvalidArgument, "Server::Shutdown requires a finite deadline");
     }
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return Failure(ErrorCode::InvalidContext, "Server::Shutdown requires coroutine context");
     }
-    const auto self = bbt::coroutine::GetLocalCoroutineId();
+    const auto self = bbt::co::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(mutex);
 
@@ -792,8 +792,8 @@ void Server::State::TaskLease::CountLocked(
 
 Server::State::TaskLease::~TaskLease()
 {
-    static_assert(!bbt::coroutine::HasCoDomainRestriction_v<Server::State>);
-    static_assert(!bbt::coroutine::HasCoDomainRestriction_v<Server::State::TaskLease>);
+    static_assert(!bbt::co::HasCoDomainRestriction_v<Server::State>);
+    static_assert(!bbt::co::HasCoDomainRestriction_v<Server::State::TaskLease>);
     if (!m_state) {
         return;
     }
@@ -813,7 +813,7 @@ Server::State::TaskLease::~TaskLease()
 Server::State::TaskMark::TaskMark(std::shared_ptr<State> target) :
     m_state(std::move(target))
 {
-    m_id = bbt::coroutine::GetLocalCoroutineId();
+    m_id = bbt::co::GetLocalCoroutineId();
     if (m_id != 0) {
         std::lock_guard<std::mutex> lock(m_state->mutex);
         m_state->admitted_tasks.insert(m_id);
@@ -1046,9 +1046,7 @@ bbt_co_async void Server::State::Accept()
  * （一个已接纳请求恰好占一个名额）。名额不足时暂停读 socket 与解析，内核
  * 缓冲形成背压，不丢已读字节、也不越过额度继续解析。
  */
-bbt_co_async bool Server::State::WaitAdmission(
-    const std::shared_ptr<Session>& session,
-    bbt::coroutine::Deadline deadline)
+bbt_co_async bool Server::State::WaitAdmission(const std::shared_ptr<Session>& session, bbt::co::Deadline deadline)
 {
     for (;;) {
         {
@@ -1317,7 +1315,7 @@ bool Server::State::Dispatch(
                                         0,
                                         0,
                                         diagnostic_detail::NextAttemptId(),
-                                        bbt::coroutine::GetLocalCoroutineId(),
+                                        bbt::co::GetLocalCoroutineId(),
                                         0,
                                         0,
                                         false,
@@ -1405,7 +1403,7 @@ void Server::State::Publish(
         record->complete = true;
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
         if (!record->abandoned && !session->closed) {
-            record->diag.Update(diagnostic_detail::RelationPhase::Replying, bbt::coroutine::GetLocalCoroutineId());
+            record->diag.Update(diagnostic_detail::RelationPhase::Replying, bbt::co::GetLocalCoroutineId());
         }
 #endif
         if (record->abandoned || session->closed) {
@@ -1426,11 +1424,11 @@ void Server::State::Publish(
  * worker 并保证 50ms 内重新观察 stopping/deadline。
  */
 bbt_co_async bool Server::State::WaitSession(
-    const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter,
-    bbt::coroutine::Deadline deadline,
+    const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter,
+    bbt::co::Deadline deadline,
     const std::function<bool()>& ready_locked)
 {
-    using bbt::coroutine::WaitStatus;
+    using bbt::co::WaitStatus;
     if (!waiter) {
         return false;
     }
@@ -1604,7 +1602,7 @@ bbt_co_async bool Server::State::WriteRecord(
 bbt_co_async bool Server::State::Write(
     const std::shared_ptr<Session>& session,
     const std::string& bytes,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     std::chrono::milliseconds per_write)
 {
     deadline = std::min(deadline, Clock::now() + per_write);
@@ -1709,7 +1707,7 @@ bbt_co_async bool Server::State::WriteStream(
         std::lock_guard<std::mutex> lock(mutex);
         record->streaming = true;
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
-        record->diag.Update(diagnostic_detail::RelationPhase::Streaming, bbt::coroutine::GetLocalCoroutineId());
+        record->diag.Update(diagnostic_detail::RelationPhase::Streaming, bbt::co::GetLocalCoroutineId());
 #endif
     }
     const auto stream_deadline = std::min(Clock::now() + streaming.max_stream_lifetime, record->deadline);
@@ -1753,7 +1751,7 @@ bbt_co_async bool Server::State::WriteStream(
 bbt_co_async bool Server::State::WriteStreamChunk(
     const std::shared_ptr<Session>& session,
     std::string_view data,
-    bbt::coroutine::Deadline deadline)
+    bbt::co::Deadline deadline)
 {
     if (data.empty()) {
         return true;

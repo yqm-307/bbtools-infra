@@ -11,10 +11,10 @@ namespace bbt::infra::detail {
 
 CloseWaitDomain CurrentCloseWaitDomain() noexcept
 {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         return CloseWaitDomain::Co;
     }
-    if (bbt::coroutine::detail::Processer::TryGetLocalProcesser() == nullptr) {
+    if (bbt::co::detail::Processer::TryGetLocalProcesser() == nullptr) {
         return CloseWaitDomain::NativeHost;
     }
     return CloseWaitDomain::Invalid;
@@ -28,24 +28,22 @@ bool IsCurrentCoroutineCancelRequested() noexcept
 
 std::uint64_t CurrentRuntimeWorkerId() noexcept
 {
-    const auto local = bbt::coroutine::detail::Processer::TryGetLocalProcesser();
+    const auto local = bbt::co::detail::Processer::TryGetLocalProcesser();
     return local ? local->GetId() : 0;
 }
 
-bbt::coroutine::Deadline NextCloseSlice(bbt::coroutine::Deadline deadline) noexcept
+bbt::co::Deadline NextCloseSlice(bbt::co::Deadline deadline) noexcept
 {
     const auto now = std::chrono::steady_clock::now();
-    if (deadline == bbt::coroutine::Deadline::max()) {
+    if (deadline == bbt::co::Deadline::max()) {
         return now + std::chrono::milliseconds(50);
     }
     return std::min(deadline, now + std::chrono::milliseconds(50));
 }
 
-result<bool> WaitCloseSlice(
-    const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& signal,
-    bbt::coroutine::Deadline until)
+result<bool> WaitCloseSlice(const std::shared_ptr<bbt::co::sync::CoWaiter>& signal, bbt::co::Deadline until)
 {
-    using bbt::coroutine::WaitStatus;
+    using bbt::co::WaitStatus;
     if (!signal) {
         return result<bool>::err(MakeError(ErrorCode::RuntimeUnavailable, "close wait signal missing"));
     }
@@ -67,9 +65,9 @@ result<bool> WaitCloseSlice(
     return result<bool>::err(MakeError(ErrorCode::RuntimeUnavailable, "close wait unavailable"));
 }
 
-result<void> ValidateShutdownDeadline(bbt::coroutine::Deadline deadline, const char* message)
+result<void> ValidateShutdownDeadline(bbt::co::Deadline deadline, const char* message)
 {
-    if (deadline == bbt::coroutine::Deadline::max())
+    if (deadline == bbt::co::Deadline::max())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, message));
     return result<void>::ok();
 }

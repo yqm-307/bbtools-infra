@@ -44,7 +44,7 @@ ConnectionStatus TcpConnectionHandle::Status() const
     return status;
 }
 
-std::error_code TcpConnectionHandle::CoRead(Buffer& out, const bbt::coroutine::WaitOptions& options)
+std::error_code TcpConnectionHandle::CoRead(Buffer& out, const bbt::co::WaitOptions& options)
 {
     return CoAccess::Read(m_conn, out, options);
 }
@@ -56,7 +56,7 @@ std::error_code TcpConnectionHandle::AsyncWrite(std::string data)
 
 std::tuple<std::size_t, std::error_code> TcpConnectionHandle::CoWrite(
     std::string data,
-    const bbt::coroutine::WaitOptions& options)
+    const bbt::co::WaitOptions& options)
 {
     return CoAccess::Write(m_conn, std::move(data), options);
 }

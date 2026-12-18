@@ -87,7 +87,7 @@ public:
      * 唯一创建入口：finalizer 在 Start 成功前前置创建；删除器只投递收口请求，
      * 绝不在引用归零线程（可能是 Co worker）执行 join。
      */
-    static std::shared_ptr<MongoRuntime> Create(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info);
+    static std::shared_ptr<MongoRuntime> Create(mongo::MongoClientOptions config, bbt::co::CoObjectInfo info);
 
     /**
      * op 经 shared_ptr 保活 runtime；句柄不持 worker。~MongoRuntime 只会在
@@ -148,7 +148,7 @@ public:
     void RequestStreamClose(MongoChangeStreamState& stream) noexcept;
 
     result<void> Close(std::optional<Error> reason = std::nullopt);
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * 首个关闭原因；封口前为空，封口后固定。
@@ -165,7 +165,7 @@ public:
      */
     bool IsRunning() const noexcept { return m_state.load() == kRunning; }
 
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const;
+    bbt::co::CoObjectInfo GetObjectInfo() const;
 
     const mongo::MongoClientOptions& Config() const { return m_config; }
 
@@ -281,7 +281,7 @@ public:
     static FinalizerReclaimForTest ObservedFinalizerReclaimForTest() noexcept;
 
 private:
-    MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info);
+    MongoRuntime(mongo::MongoClientOptions config, bbt::co::CoObjectInfo info);
 
     /**
      * 非协程上下文/已关闭/未启动的公共前置校验。
@@ -381,7 +381,7 @@ private:
      * 只等前置 finalizer 的事实；没有 finalizer 上下文时封口已同步完成，
      * 不在调用线程执行 join，等待严格受 deadline 约束。
      */
-    result<void> WaitPhysicalClose(bbt::coroutine::Deadline deadline);
+    result<void> WaitPhysicalClose(bbt::co::Deadline deadline);
 
     /**
      * 自定义删除器：最后一个引用归零时只投递「收口 + delete」请求给前置
@@ -394,7 +394,7 @@ private:
     friend class MongoOp;
 
     mongo::MongoClientOptions m_config;
-    bbt::coroutine::CoObjectInfo m_info;
+    bbt::co::CoObjectInfo m_info;
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
 #endif
@@ -452,7 +452,7 @@ private:
      */
     mutable std::mutex m_publish_mtx;
     std::condition_variable m_publish_cv;
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> m_publish_waiters;
+    std::vector<bbt::co::sync::CoWaiter::SPtr> m_publish_waiters;
 
     /**
      * m_publish_mtx 保护：首个关闭原因
@@ -494,7 +494,7 @@ private:
      */
     std::mutex m_workers_mtx;
     std::condition_variable m_workers_cv;
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> m_workers_waiters;
+    std::vector<bbt::co::sync::CoWaiter::SPtr> m_workers_waiters;
     std::atomic<int> m_started_workers{0};
     std::mutex m_join_mtx;
 

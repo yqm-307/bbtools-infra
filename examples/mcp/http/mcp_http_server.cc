@@ -231,7 +231,7 @@ bbt_co_async int bbtco_main()
     return stopped ? 0 : 1;
 }
 
-int bbtco_main_host_hook(bbt::coroutine::HostHookContext& ctx)
+int bbtco_main_host_hook(bbt::co::HostHookContext& ctx)
 {
     ctx.OnMainTaskDone([] {
         std::shared_ptr<net::Engine> engine;
@@ -281,6 +281,6 @@ int main(int argc, char** argv)
         PrintUsage();
         return 2;
     }
-    return bbt::coroutine::RuntimeMain::RunWithSetupAndHostHook(&setup_runtime, &bbtco_main, &bbtco_main_host_hook, {})
+    return bbt::co::RuntimeMain::RunWithSetupAndHostHook(&setup_runtime, &bbtco_main, &bbtco_main_host_hook, {})
         .exit_code;
 }

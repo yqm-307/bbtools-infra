@@ -9,7 +9,7 @@ namespace bbt::infra::net {
 
 CoEnvironment ICoObject::GetEnvironment() const
 {
-    return {bbt::coroutine::GetLocalCoroutineId()};
+    return {bbt::co::GetLocalCoroutineId()};
 }
 
 std::error_code ICoObject::RequireCoroutine() const
@@ -18,11 +18,11 @@ std::error_code ICoObject::RequireCoroutine() const
 }
 
 CoObject::CoObject(std::string kind, std::string name) :
-    m_info(bbt::coroutine::CreateObjectInfo(std::move(kind), std::move(name)))
+    m_info(bbt::co::CreateObjectInfo(std::move(kind), std::move(name)))
 {
 }
 
-bbt::coroutine::CoObjectInfo CoObject::GetObjectInfo() const
+bbt::co::CoObjectInfo CoObject::GetObjectInfo() const
 {
     return m_info;
 }

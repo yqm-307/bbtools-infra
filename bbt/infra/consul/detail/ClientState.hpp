@@ -37,7 +37,7 @@ struct HealthDeliveryPause;
 /**
  * @brief 在飞台账与关闭状态机；操作经 OpScope 进入/离开，Shutdown 等待同一谓词。
  */
-class Client::State : public bbt::coroutine::CoRuntimeOnly {
+class Client::State : public bbt::co::CoRuntimeOnly {
 public:
     bbt_co_domain_only State(std::shared_ptr<bbt::infra::http::Client> client, Options opts);
 
@@ -86,7 +86,7 @@ private:
 
     std::weak_ptr<HealthDeliveryPause> health_delivery_pause;
 
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::shared_ptr<bbt::co::sync::CoWaiter> close_signal = bbt::co::sync::CoWaiter::Create();
     std::unordered_map<std::uint64_t, std::size_t> operation_tasks;
     std::size_t inflight{0};
 

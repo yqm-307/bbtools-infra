@@ -85,7 +85,7 @@ public:
     /**
      * @brief 在协程域内于有限截止时间前尝试排空并关闭租约；超时后租约保持关闭中，物理回收归属连接宿主。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief Execute one binary-safe command on this physical connection.
@@ -408,7 +408,7 @@ private:
     result<void> CheckPipelineAdmission() const;
     static result<void> CloseLease(
         std::shared_ptr<Lease> lease,
-        std::optional<bbt::coroutine::Deadline> deadline,
+        std::optional<bbt::co::Deadline> deadline,
         const std::optional<Error>& reason,
         const std::shared_ptr<RedisTransaction::State>& transaction = {});
     bbt_co_async static result<RedisPipelineResult> ExecutePipeline(

@@ -51,7 +51,7 @@ net::Address loopback::StartListener(const std::shared_ptr<net::Engine>& engine)
     return addresses.front();
 }
 
-std::string loopback::CoReadBytes(net::IConnection& conn, std::size_t size, const bbt::coroutine::WaitOptions& wait)
+std::string loopback::CoReadBytes(net::IConnection& conn, std::size_t size, const bbt::co::WaitOptions& wait)
 {
     std::string data;
     while (data.size() < size) {
@@ -69,7 +69,7 @@ void setup_runtime()
     g_bbt_coroutine_config->m_cfg_processer_auto_scale = false;
 }
 
-int bbtco_main_host_hook(bbt::coroutine::HostHookContext& ctx)
+int bbtco_main_host_hook(bbt::co::HostHookContext& ctx)
 {
     ctx.OnMainTaskDone([] {
         std::shared_ptr<net::Engine> engine;

@@ -106,10 +106,10 @@ private:
  */
 void CoSleep(milliseconds duration)
 {
-    auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+    auto waiter = bbt::co::sync::CoWaiter::Create();
     CHECK(waiter);
     const auto status = waiter->WaitWithCallback({std::chrono::steady_clock::now() + duration}, [] { return true; });
-    CHECK(status == bbt::coroutine::WaitStatus::TimedOut);
+    CHECK(status == bbt::co::WaitStatus::TimedOut);
 }
 
 /**
@@ -1123,7 +1123,7 @@ void CaseCloseContract(Host& host)
         std::atomic<long long> second_close_at{0};
         std::atomic<bool> close_in_coroutine{false};
         auto first = host.Submit([&] {
-            close_in_coroutine.store(bbt::coroutine::IsInCoroutineContext());
+            close_in_coroutine.store(bbt::co::IsInCoroutineContext());
             auto res = bbt_co_await client.Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
             first_close_at.store(NowMs());
             return static_cast<bool>(res);
@@ -1243,7 +1243,7 @@ void CaseCloseContract(Host& host)
          * 需要等待却没有有限绝对期限的两种组合都在副作用前拒绝——不封口、
          * 无首因；随后的合法关闭仍能工作。
          */
-        auto unbounded = bbt_co_await client.Shutdown(bbt::coroutine::Deadline::max());
+        auto unbounded = bbt_co_await client.Shutdown(bbt::co::Deadline::max());
         expect(
             !unbounded && unbounded.error().code == ErrorCode::InvalidArgument,
             "options: 无期限 Graceful → InvalidArgument");

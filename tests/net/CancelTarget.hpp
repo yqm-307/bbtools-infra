@@ -24,7 +24,7 @@ inline std::future<void> ObserveRegistration(bbt::infra::net::Engine& engine, bb
  * including exceptions. Destroying the controller breaks the release promise on failure.
  */
 class CancelTarget {
-    using Coroutine = bbt::coroutine::detail::Coroutine;
+    using Coroutine = bbt::co::detail::Coroutine;
     std::shared_ptr<std::promise<Coroutine*>> target_ = std::make_shared<std::promise<Coroutine*>>();
     std::future<Coroutine*> handle_ = target_->get_future();
     std::promise<void> release_;

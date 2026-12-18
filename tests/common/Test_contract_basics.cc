@@ -339,14 +339,14 @@ void TestCodec()
         CHECK(se.error().code == ErrorCode::ProtocolError);
 }
 
-struct FakeObject : bbt::coroutine::ICoObject {
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const override
+struct FakeObject : bbt::co::ICoObject {
+    bbt::co::CoObjectInfo GetObjectInfo() const override
     {
 
         /**
          * CoObjectInfo 无代际字段：{id, kind, name}
          */
-        return bbt::coroutine::CoObjectInfo{1, "fake", "fakeobj"};
+        return bbt::co::CoObjectInfo{1, "fake", "fakeobj"};
     }
 };
 
@@ -360,22 +360,20 @@ void TestInterfaces()
      * 的尺寸（多一个 token 成员即失败）。
      */
     static_assert(
-        std::is_same<decltype(CallOptions::deadline), bbt::coroutine::Deadline>::value,
-        "CallOptions 只应携带 deadline");
-    static_assert(sizeof(CallOptions) == sizeof(bbt::coroutine::Deadline), "CallOptions 不得保留 cancel/令牌字段");
+        std::is_same<decltype(CallOptions::deadline), bbt::co::Deadline>::value, "CallOptions 只应携带 deadline");
+    static_assert(sizeof(CallOptions) == sizeof(bbt::co::Deadline), "CallOptions 不得保留 cancel/令牌字段");
     static_assert(
-        std::is_same<decltype(IncomingCallContext::deadline), bbt::coroutine::Deadline>::value,
+        std::is_same<decltype(IncomingCallContext::deadline), bbt::co::Deadline>::value,
         "IncomingCallContext 只应携带 deadline");
     static_assert(
-        std::is_same<decltype(bbt::coroutine::WaitOptions::deadline), bbt::coroutine::Deadline>::value,
+        std::is_same<decltype(bbt::co::WaitOptions::deadline), bbt::co::Deadline>::value,
         "WaitOptions 只应携带 deadline");
-    static_assert(
-        sizeof(bbt::coroutine::WaitOptions) == sizeof(bbt::coroutine::Deadline), "WaitOptions 不得保留 cancel 字段");
+    static_assert(sizeof(bbt::co::WaitOptions) == sizeof(bbt::co::Deadline), "WaitOptions 不得保留 cancel 字段");
 
     /**
      * CallOptions / IncomingCallContext 聚合可构造（仅 deadline + 身份）。
      */
-    CallOptions opts{bbt::coroutine::Deadline{}};
+    CallOptions opts{bbt::co::Deadline{}};
     IncomingCallContext ctx{opts.deadline, "peer"};
     CHECK(ctx.peer_principal == "peer");
     CHECK(ctx.deadline == opts.deadline);

@@ -109,7 +109,7 @@ public:
             diagnostic_detail::RelationScope diag) noexcept :
             connection(std::move(http)),
             m_state(std::move(state)),
-            m_task(bbt::coroutine::GetLocalCoroutineId()),
+            m_task(bbt::co::GetLocalCoroutineId()),
             m_diag(std::move(diag))
         {
         }
@@ -117,7 +117,7 @@ public:
         Lease(std::shared_ptr<State> state, std::shared_ptr<Http11Connection> http) noexcept :
             connection(std::move(http)),
             m_state(std::move(state)),
-            m_task(bbt::coroutine::GetLocalCoroutineId())
+            m_task(bbt::co::GetLocalCoroutineId())
         {
         }
 #endif
@@ -157,7 +157,7 @@ public:
     /**
      * @brief 封口后等待在途责任结算；不等待物理回收。
      */
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, const std::optional<Error>& reason);
 
     /**
      * @brief 是否已封口（非 Open）。
@@ -196,7 +196,7 @@ private:
     };
 
     struct Waiter {
-        bbt::coroutine::sync::CoWaiter::SPtr gate;
+        bbt::co::sync::CoWaiter::SPtr gate;
         Origin origin;
 
         /**
@@ -232,7 +232,7 @@ private:
         mutable std::mutex mutex;
 
         /* 协程等待在途计数归零或被立即关闭打断。 */
-        std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
+        std::shared_ptr<bbt::co::sync::CoWaiter> close_signal = bbt::co::sync::CoWaiter::Create();
         Phase phase{Phase::Open};
 
         /* 测试在启动 Acquire 前设置：成功拨号已返回、尚未交回责任的锁外屏障。 */

@@ -69,7 +69,7 @@ public:
      * 耗尽后才返回 Eof 或 Error。options 只约束等待；超时、取消或内存不足都不消费数据，
      * 也不会自动 Close()。
      */
-    virtual std::error_code CoRead(Buffer& out, const bbt::coroutine::WaitOptions& options = {}) = 0;
+    virtual std::error_code CoRead(Buffer& out, const bbt::co::WaitOptions& options = {}) = 0;
 
     /**
      * @brief 等待读取并以 tuple 返回缓冲区和结果。
@@ -79,7 +79,7 @@ public:
      * @param options 本次等待的选项；deadline 只约束本次等待。
      * @return 包含读取缓冲区和错误码的 tuple；失败时缓冲区为空。
      */
-    std::tuple<Buffer, std::error_code> CoRead(const bbt::coroutine::WaitOptions& options = {});
+    std::tuple<Buffer, std::error_code> CoRead(const bbt::co::WaitOptions& options = {});
 
     /**
      * @brief 任意合法调用域；不等待、不校验协程上下文。
@@ -125,7 +125,7 @@ public:
      */
     virtual std::tuple<std::size_t, std::error_code> CoWrite(
         std::string data,
-        const bbt::coroutine::WaitOptions& options = {}) = 0;
+        const bbt::co::WaitOptions& options = {}) = 0;
 
     /**
      * @brief 立即封口、不挂起。首个原生原因固定，未发后缀由 owner 结算。

@@ -71,7 +71,7 @@ static void Check(bool value, const char* expression, int line)
 
 #define CHECK(expression) Check(static_cast<bool>(expression), #expression, __LINE__)
 
-static bbt::coroutine::WaitOptions Until(std::chrono::milliseconds duration)
+static bbt::co::WaitOptions Until(std::chrono::milliseconds duration)
 {
     return {std::chrono::steady_clock::now() + duration};
 }

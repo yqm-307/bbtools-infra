@@ -145,7 +145,7 @@ void SubscriptionFault(std::string_view fault)
     } else {
         CHECK(sub);
         if (fault == "cancel") {
-            std::promise<bbt::coroutine::detail::Coroutine*> current;
+            std::promise<bbt::co::detail::Coroutine*> current;
             auto owner = current.get_future();
             auto pending = host.Submit([&] {
                 current.set_value(g_bbt_tls_coroutine_co);
@@ -169,7 +169,7 @@ void SubscriptionFault(std::string_view fault)
             }
             ExpectCode(host.Call([&] { return bbt_co_await sub.value().NextPush(Until()); }), ErrorCode::Overloaded);
         } else if (fault == "cancel_read") {
-            std::promise<bbt::coroutine::detail::Coroutine*> current;
+            std::promise<bbt::co::detail::Coroutine*> current;
             auto owner = current.get_future();
             auto pending = host.Submit([&] {
                 current.set_value(g_bbt_tls_coroutine_co);

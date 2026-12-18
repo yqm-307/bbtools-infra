@@ -116,11 +116,11 @@ int bbtco_main()
     return evidence.eof && evidence.nonblock_restored ? 0 : 10;
 }
 
-bbt::coroutine::RuntimeOptions RuntimeOptions()
+bbt::co::RuntimeOptions RuntimeOptions()
 {
-    bbt::coroutine::RuntimeOptions options;
+    bbt::co::RuntimeOptions options;
     options.initial_workers = 2;
-    options.default_stack = bbt::coroutine::StackRequest{INTEROP_STDIO_STACK_BYTES, true};
+    options.default_stack = bbt::co::StackRequest{INTEROP_STDIO_STACK_BYTES, true};
     return options;
 }
 

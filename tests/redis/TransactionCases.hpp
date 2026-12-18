@@ -160,7 +160,7 @@ void TransactionExecLost(std::string_view scenario)
     ExpectCode(before_write, ErrorCode::TimedOut);
     CHECK(before_write.error().request_phase == RequestPhase::NotStarted);
 
-    std::atomic<bbt::coroutine::detail::Coroutine*> task{nullptr};
+    std::atomic<bbt::co::detail::Coroutine*> task{nullptr};
     auto pending = host.Submit([&] {
         task.store(g_bbt_tls_coroutine_co);
         return bbt_co_await tx.value().Exec(Until(scenario == "timeout" ? 500ms : 2s));

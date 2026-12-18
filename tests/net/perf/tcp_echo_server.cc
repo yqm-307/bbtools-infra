@@ -541,7 +541,7 @@ void CoServeConnection(std::shared_ptr<Connection> connection)
             return;
         }
         std::string data;
-        bbt::coroutine::WaitOptions opts;
+        bbt::co::WaitOptions opts;
         opts.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_read_timeout_ms);
         auto [read_data, read_error] = co_conn.CoRead(opts);
         if (bool(read_error) && read_error == std::make_error_code(std::errc::timed_out)) {
@@ -589,7 +589,7 @@ void CoServeConnection(std::shared_ptr<Connection> connection)
                 (void)connection->Close();
                 return;
             }
-            bbt::coroutine::WaitOptions wopts;
+            bbt::co::WaitOptions wopts;
             wopts.deadline = std::chrono::steady_clock::now() + 5000ms;
             const auto [sent, werr] = co_conn.CoWrite(frame, wopts);
             if (werr || sent != frame.size()) {
@@ -754,7 +754,7 @@ int RunServer(int argc, char** argv)
             65536,
             [&engine] {
                 while (!g_stop.load()) {
-                    bbt::coroutine::WaitOptions opts;
+                    bbt::co::WaitOptions opts;
                     opts.deadline = std::chrono::steady_clock::now() + 200ms;
                     const auto res = engine.CoAccept(opts);
                     if (res.error == std::make_error_code(std::errc::timed_out))

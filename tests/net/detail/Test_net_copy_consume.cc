@@ -198,7 +198,7 @@ std::future<void> Task(std::function<void()> callback)
     return future;
 }
 
-bbt::coroutine::WaitOptions Until(std::chrono::milliseconds duration)
+bbt::co::WaitOptions Until(std::chrono::milliseconds duration)
 {
     return {std::chrono::steady_clock::now() + duration};
 }

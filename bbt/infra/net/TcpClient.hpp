@@ -23,7 +23,7 @@ public:
      */
     explicit TcpClient(std::shared_ptr<Engine> engine);
 
-    ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
+    ConnectionResult Connect(const Address& address, const bbt::co::WaitOptions& options = {}) override;
 
     bool IsRunning() const noexcept override;
 

@@ -27,7 +27,7 @@ public:
     {
     }
 
-    std::error_code CoRead(net::Buffer& out, const bbt::coroutine::WaitOptions& options) override
+    std::error_code CoRead(net::Buffer& out, const bbt::co::WaitOptions& options) override
     {
         ++read_calls;
         return m_inner->CoRead(out, options);
@@ -37,9 +37,7 @@ public:
 
     std::error_code AsyncWrite(std::string data) override { return m_inner->AsyncWrite(std::move(data)); }
 
-    std::tuple<std::size_t, std::error_code> CoWrite(
-        std::string data,
-        const bbt::coroutine::WaitOptions& options) override
+    std::tuple<std::size_t, std::error_code> CoWrite(std::string data, const bbt::co::WaitOptions& options) override
     {
         return m_inner->CoWrite(std::move(data), options);
     }
@@ -69,7 +67,7 @@ public:
     {
     }
 
-    net::ConnectionResult Connect(const net::Address& address, const bbt::coroutine::WaitOptions& options) override
+    net::ConnectionResult Connect(const net::Address& address, const bbt::co::WaitOptions& options) override
     {
         auto [error, connection] = m_source->Connect(address, options);
         if (error) {

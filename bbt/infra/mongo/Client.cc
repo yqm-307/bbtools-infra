@@ -54,7 +54,7 @@ result<void> MongoClient::Close(std::optional<Error> reason)
     return m_runtime->Close(std::move(reason));
 }
 
-result<void> MongoClient::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+result<void> MongoClient::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
     return m_runtime->Shutdown(deadline, std::move(reason));
 }
@@ -96,7 +96,7 @@ bbt_co_async result<std::shared_ptr<Session>> MongoClient::StartSession(
     const SessionOptions& options,
     const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     auto client = shared_from_this();
     auto valid = ValidateConcernOptions(options.default_transaction);
     if (!valid)
@@ -123,7 +123,7 @@ bbt_co_async result<std::shared_ptr<ChangeStream>> MongoClient::Watch(
     const ChangeStreamOptions& options,
     const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     auto client = shared_from_this();
     auto ready = client->m_runtime->CheckHandleAdmission();
     if (!ready)

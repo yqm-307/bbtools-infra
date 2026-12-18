@@ -40,7 +40,7 @@
 
 using namespace bbt::infra::net;
 using namespace std::chrono_literals;
-using bbt::coroutine::detail::ProcesserDriverFailure;
+using bbt::co::detail::ProcesserDriverFailure;
 
 static void Check(bool value, const char* expression, int line)
 {
@@ -142,7 +142,7 @@ static void BindCase()
     std::atomic<int> business{0};
     auto task = Task([&business] {
         for (int i = 0; i < 50; ++i) {
-            bbt::coroutine::sync::CoWaiter waiter;
+            bbt::co::sync::CoWaiter waiter;
             CHECK(waiter.WaitWithTimeout(1) == 1);
             business.fetch_add(1);
         }
@@ -174,7 +174,7 @@ static void WakeCase()
      */
     driver.Wake();
     auto begin = std::chrono::steady_clock::now();
-    CHECK(driver.Wait(200ms) == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+    CHECK(driver.Wait(200ms) == bbt::co::detail::ProcesserDriverResult::Ok);
     CHECK(std::chrono::steady_clock::now() - begin < 100ms);
 
     /**
@@ -185,7 +185,7 @@ static void WakeCase()
         driver.Wake();
     });
     begin = std::chrono::steady_clock::now();
-    CHECK(driver.Wait(500ms) == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+    CHECK(driver.Wait(500ms) == bbt::co::detail::ProcesserDriverResult::Ok);
     const auto elapsed = std::chrono::steady_clock::now() - begin;
     waker.join();
     CHECK(elapsed < 300ms);
@@ -212,7 +212,7 @@ static void WakeCase()
      * 并发 Wake 后 latch 仍记忆：下一次 Wait 立即返回。
      */
     begin = std::chrono::steady_clock::now();
-    CHECK(driver.Wait(200ms) == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+    CHECK(driver.Wait(200ms) == bbt::co::detail::ProcesserDriverResult::Ok);
     CHECK(std::chrono::steady_clock::now() - begin < 100ms);
 
     /**
@@ -227,7 +227,7 @@ static void WakeCase()
         driver.Wake();
     });
     begin = std::chrono::steady_clock::now();
-    CHECK(driver.Wait(500ms) == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+    CHECK(driver.Wait(500ms) == bbt::co::detail::ProcesserDriverResult::Ok);
     const auto second_elapsed = std::chrono::steady_clock::now() - begin;
     const bool wake_sent_before_return = second_wake_sent.load();
     late_waker.join();
@@ -254,17 +254,17 @@ static void BudgetCase()
         boost::asio::post(driver.Context(), [&ran] { ran.fetch_add(1); });
     }
     CHECK(
-        driver.OnTick(bbt::coroutine::detail::ProcesserDriverPhase::BeforeSchedule)
-        == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+        driver.OnTick(bbt::co::detail::ProcesserDriverPhase::BeforeSchedule)
+        == bbt::co::detail::ProcesserDriverResult::Ok);
     CHECK(ran.load() == 4);
     CHECK(driver.LastTickHandlers() == 4);
     CHECK(
-        driver.OnTick(bbt::coroutine::detail::ProcesserDriverPhase::BeforeSchedule)
-        == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+        driver.OnTick(bbt::co::detail::ProcesserDriverPhase::BeforeSchedule)
+        == bbt::co::detail::ProcesserDriverResult::Ok);
     CHECK(ran.load() == 8);
 
     for (int i = 0; i < 40 && ran.load() < 100; ++i) {
-        driver.OnTick(bbt::coroutine::detail::ProcesserDriverPhase::BeforeSchedule);
+        driver.OnTick(bbt::co::detail::ProcesserDriverPhase::BeforeSchedule);
     }
     CHECK(ran.load() == 100);
 
@@ -273,12 +273,12 @@ static void BudgetCase()
      */
     boost::asio::post(driver.Context(), [&ran] { ran.fetch_add(1); });
     CHECK(
-        driver.OnTick(bbt::coroutine::detail::ProcesserDriverPhase::AfterSchedule)
-        == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+        driver.OnTick(bbt::co::detail::ProcesserDriverPhase::AfterSchedule)
+        == bbt::co::detail::ProcesserDriverResult::Ok);
     CHECK(ran.load() == 100);
     CHECK(
-        driver.OnTick(bbt::coroutine::detail::ProcesserDriverPhase::BeforeSchedule)
-        == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+        driver.OnTick(bbt::co::detail::ProcesserDriverPhase::BeforeSchedule)
+        == bbt::co::detail::ProcesserDriverResult::Ok);
     CHECK(ran.load() == 101);
 
     /**
@@ -295,8 +295,8 @@ static void BudgetCase()
     }
     const auto begin = std::chrono::steady_clock::now();
     CHECK(
-        slow.OnTick(bbt::coroutine::detail::ProcesserDriverPhase::BeforeSchedule)
-        == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+        slow.OnTick(bbt::co::detail::ProcesserDriverPhase::BeforeSchedule)
+        == bbt::co::detail::ProcesserDriverResult::Ok);
     const auto elapsed = std::chrono::steady_clock::now() - begin;
     CHECK(slow_ran.load() == 1);
     CHECK(elapsed >= 5ms);
@@ -362,11 +362,11 @@ static void UnbindCase()
      */
     std::atomic<int> self_status{-1};
     boost::asio::post(driver->Context(), [&self_status, &token] {
-        const auto status = bbt::coroutine::detail::Scheduler::GetInstance()->UnregisterProcesserDriver(token);
+        const auto status = bbt::co::detail::Scheduler::GetInstance()->UnregisterProcesserDriver(token);
         self_status.store(static_cast<int>(status));
     });
     CHECK(WaitUntil([&] { return self_status.load() >= 0; }, 3000ms));
-    CHECK(self_status.load() == static_cast<int>(bbt::coroutine::detail::ProcesserDriverStatus::SelfDetach));
+    CHECK(self_status.load() == static_cast<int>(bbt::co::detail::ProcesserDriverStatus::SelfDetach));
 
     const auto ticks_after_self = driver->TickCount();
     CHECK(WaitUntil([&] { return driver->TickCount() > ticks_after_self; }, 3000ms));
@@ -380,8 +380,8 @@ static void UnbindCase()
     /**
      * stale token 不能解绑新一代/已解绑代。
      */
-    const auto stale = bbt::coroutine::detail::Scheduler::GetInstance()->UnregisterProcesserDriver(token);
-    CHECK(stale == bbt::coroutine::detail::ProcesserDriverStatus::StaleToken);
+    const auto stale = bbt::co::detail::Scheduler::GetInstance()->UnregisterProcesserDriver(token);
+    CHECK(stale == bbt::co::detail::ProcesserDriverStatus::StaleToken);
 
     const auto ticks_at_unbind = driver->TickCount();
     std::this_thread::sleep_for(50ms);
@@ -401,23 +401,22 @@ static void FailedCase()
     CHECK(WaitUntil([&] { return driver->TickCount() > 0; }, 3000ms));
 
     driver->InjectTickFailureOnce();
-    bbt::coroutine::detail::ProcesserDriverSnapshot snapshot;
+    bbt::co::detail::ProcesserDriverSnapshot snapshot;
     CHECK(WaitUntil(
         [&] {
-            bbt::coroutine::detail::ProcesserDriverSnapshot current;
-            const auto status =
-                bbt::coroutine::detail::Scheduler::GetInstance()->QueryProcesserDriver(processer_id, current);
-            if (status != bbt::coroutine::detail::ProcesserDriverStatus::Ok) {
+            bbt::co::detail::ProcesserDriverSnapshot current;
+            const auto status = bbt::co::detail::Scheduler::GetInstance()->QueryProcesserDriver(processer_id, current);
+            if (status != bbt::co::detail::ProcesserDriverStatus::Ok) {
                 return false;
             }
-            if (current.m_state == bbt::coroutine::detail::ProcesserDriverState::Failed) {
+            if (current.m_state == bbt::co::detail::ProcesserDriverState::Failed) {
                 snapshot = current;
                 return true;
             }
             return false;
         },
         3000ms));
-    CHECK(snapshot.m_state == bbt::coroutine::detail::ProcesserDriverState::Failed);
+    CHECK(snapshot.m_state == bbt::co::detail::ProcesserDriverState::Failed);
     CHECK(snapshot.m_failure == ProcesserDriverFailure::Tick);
     CHECK(snapshot.m_token == slots[0].token);
 
@@ -474,8 +473,8 @@ static void UnbindRefusalCase()
      * 不存在的旧 token 不能解绑后续新代（另测）。
      */
     CHECK(
-        bbt::coroutine::detail::Scheduler::GetInstance()->UnregisterProcesserDriver(token)
-        == bbt::coroutine::detail::ProcesserDriverStatus::Ok);
+        bbt::co::detail::Scheduler::GetInstance()->UnregisterProcesserDriver(token)
+        == bbt::co::detail::ProcesserDriverStatus::Ok);
     CHECK(!DriverBinder::UnbindSlots(slots));
     CHECK(slots.empty());
 
@@ -491,8 +490,8 @@ static void ExceptionCase()
     ReactorDriver driver(4);
     boost::asio::post(driver.Context(), [] { throw std::runtime_error("escaped handler"); });
     CHECK(
-        driver.OnTick(bbt::coroutine::detail::ProcesserDriverPhase::BeforeSchedule)
-        == bbt::coroutine::detail::ProcesserDriverResult::Failed);
+        driver.OnTick(bbt::co::detail::ProcesserDriverPhase::BeforeSchedule)
+        == bbt::co::detail::ProcesserDriverResult::Failed);
     CHECK(driver.UnhandledFailureCount() == 1);
     CHECK(driver.LastFailure() != nullptr);
 
@@ -519,7 +518,7 @@ static void StopRestartCase()
      */
     driver.Wake();
     auto begin = std::chrono::steady_clock::now();
-    CHECK(driver.Wait(200ms) == bbt::coroutine::detail::ProcesserDriverResult::Ok);
+    CHECK(driver.Wait(200ms) == bbt::co::detail::ProcesserDriverResult::Ok);
     const auto elapsed = std::chrono::steady_clock::now() - begin;
 
     /**
@@ -537,7 +536,7 @@ static void StopRestartCase()
      */
     CHECK(WaitUntil(
         [&] {
-            driver.OnTick(bbt::coroutine::detail::ProcesserDriverPhase::BeforeSchedule);
+            driver.OnTick(bbt::co::detail::ProcesserDriverPhase::BeforeSchedule);
             return fired.load() > 0;
         },
         2000ms));

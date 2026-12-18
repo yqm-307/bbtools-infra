@@ -123,7 +123,7 @@ static void Check(bool value, const char* expression, int line)
 
 #define CHECK(expression) Check(static_cast<bool>(expression), #expression, __LINE__)
 
-static bbt::coroutine::WaitOptions Until(std::chrono::milliseconds duration)
+static bbt::co::WaitOptions Until(std::chrono::milliseconds duration)
 {
     return {std::chrono::steady_clock::now() + duration};
 }
@@ -404,8 +404,8 @@ static void CoContextGate()
     std::exception_ptr idle_thread_error;
     std::thread idle_thread([&] {
         try {
-            bbt::coroutine::detail::LocalThread::GetTLSInst()->SetEnableUseCo(true);
-            CHECK(bbt::coroutine::GetLocalCoroutineId() == 0);
+            bbt::co::detail::LocalThread::GetTLSInst()->SetEnableUseCo(true);
+            CHECK(bbt::co::GetLocalCoroutineId() == 0);
             CheckGateProbe(
                 RunAllCoEntries(connection, server, host, server_addresses[0]), "runtime_idle_thread_tls_enabled");
         } catch (...) {
@@ -1502,7 +1502,7 @@ static void ConnectFailureCleanup()
         EngineTestAccess::SetConnectDeliveryDelay(client, std::chrono::milliseconds(2000));
         std::uint64_t id = 0;
         CHECK(!CoAccess::SubmitConnect(client, address, id));
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> keep;
+        std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> keep;
         CHECK(EngineTestAccess::FillConnectHub(client, id, keep) == WaitSet::kMaxWaiters);
         std::atomic<int> full{-2};
         auto task = Task([&] {
@@ -1638,7 +1638,7 @@ static void ConnectFailureCleanup()
      * CoDial 可用。每条都有正对照（注入前 pending、注入后同上 Engine 成功）。
      */
     {
-        using bbt::coroutine::WaitStatus;
+        using bbt::co::WaitStatus;
 
         struct Injected {
             WaitStatus status;
@@ -1817,7 +1817,7 @@ static void ConnectFailureCleanup()
      * 只锁纯映射表（含 TimedOut/Cancelled/Completed），两者不可互相替代。
      */
     {
-        using bbt::coroutine::WaitStatus;
+        using bbt::co::WaitStatus;
 
         struct Mapping {
             WaitStatus status;
@@ -2142,7 +2142,7 @@ static void WaiterCreateFailure()
 
     {
         WaitSet set;
-        std::vector<bbt::coroutine::sync::CoWaiter::SPtr> keep;
+        std::vector<bbt::co::sync::CoWaiter::SPtr> keep;
         static_assert(WaitSet::kMaxWaiters == 256);
         for (std::size_t i = 0; i < WaitSet::kMaxWaiters; ++i) {
             auto waiter = CreateWaiter();

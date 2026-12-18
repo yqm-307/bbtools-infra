@@ -25,7 +25,7 @@ public:
      * @param options 本次建连共用的绝对期限和取消条件。
      * @return 成功时交付连接；失败时返回错误码和空指针。
      */
-    virtual ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) = 0;
+    virtual ConnectionResult Connect(const Address& address, const bbt::co::WaitOptions& options = {}) = 0;
 
     /**
      * @brief 观察出站域是否已发布 Running；未启动、收口或已停止均为 false。

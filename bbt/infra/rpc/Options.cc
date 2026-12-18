@@ -22,7 +22,7 @@ result<void> ClientOptions::Validate() const
 
 result<void> SendOptions::Validate() const
 {
-    if (m_deadline == bbt::coroutine::Deadline::max() || m_deadline <= std::chrono::steady_clock::now())
+    if (m_deadline == bbt::co::Deadline::max() || m_deadline <= std::chrono::steady_clock::now())
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "deadline must be finite and in the future"));
     return result<void>::ok();
 }

@@ -6,7 +6,7 @@ result<void> MongoIoEngine::Start()
 {
     boost::asio::any_io_executor ex;
     try {
-        ex = bbt::coroutine::io::GetExecutor();
+        ex = bbt::co::io::GetExecutor();
     } catch (...) {
         return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "coroutine shared io executor unavailable"));
     }
@@ -30,7 +30,7 @@ void MongoIoEngine::Seal() noexcept
     m_stopped = true;
 }
 
-bool OperationWaiterRegistry::Register(const bbt::coroutine::sync::CoWaiter::SPtr& waiter)
+bool OperationWaiterRegistry::Register(const bbt::co::sync::CoWaiter::SPtr& waiter)
 {
     std::lock_guard<std::mutex> lk(m_mtx);
     if (m_sealed)
@@ -39,7 +39,7 @@ bool OperationWaiterRegistry::Register(const bbt::coroutine::sync::CoWaiter::SPt
     return true;
 }
 
-void OperationWaiterRegistry::Unregister(const bbt::coroutine::sync::CoWaiter* waiter) noexcept
+void OperationWaiterRegistry::Unregister(const bbt::co::sync::CoWaiter* waiter) noexcept
 {
     std::lock_guard<std::mutex> lk(m_mtx);
     for (auto it = m_waiters.begin(); it != m_waiters.end(); ++it) {
@@ -57,9 +57,9 @@ void OperationWaiterRegistry::Seal() noexcept
     m_waiters.clear();
 }
 
-Error WaitStatusToError(bbt::coroutine::WaitStatus status)
+Error WaitStatusToError(bbt::co::WaitStatus status)
 {
-    using bbt::coroutine::WaitStatus;
+    using bbt::co::WaitStatus;
     switch (status) {
     case WaitStatus::TimedOut:
         return MakeError(ErrorCode::TimedOut, "request deadline exceeded");
@@ -77,12 +77,12 @@ Error WaitStatusToError(bbt::coroutine::WaitStatus status)
     return MakeError(ErrorCode::InternalError, "internal: unexpected wait status");
 }
 
-result<bbt::coroutine::CoObjectInfo> NewObjectInfo(std::string kind)
+result<bbt::co::CoObjectInfo> NewObjectInfo(std::string kind)
 {
     try {
-        return result<bbt::coroutine::CoObjectInfo>::ok(bbt::coroutine::CreateObjectInfo(std::move(kind), ""));
+        return result<bbt::co::CoObjectInfo>::ok(bbt::co::CreateObjectInfo(std::move(kind), ""));
     } catch (const std::logic_error&) {
-        return result<bbt::coroutine::CoObjectInfo>::err(
+        return result<bbt::co::CoObjectInfo>::err(
             MakeError(ErrorCode::RuntimeUnavailable, "coroutine runtime not initialized"));
     }
 }

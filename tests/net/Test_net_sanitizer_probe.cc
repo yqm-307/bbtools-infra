@@ -48,9 +48,9 @@ bool WaitForFlag(const std::atomic<bool>& flag, std::memory_order order, Clock::
 
 void SuspendAndResume()
 {
-    const auto id = bbt::coroutine::GetLocalCoroutineId();
+    const auto id = bbt::co::GetLocalCoroutineId();
     Check(id != 0, "not on a managed coroutine stack");
-    auto channel = std::make_shared<bbt::coroutine::sync::Chan<int, 0>>();
+    auto channel = std::make_shared<bbt::co::sync::Chan<int, 0>>();
 
     /**
      * One worker and no channel buffer: TryWrite can only deliver while this
@@ -59,7 +59,7 @@ void SuspendAndResume()
     bbt_co_fire bbt_co_bind([channel] { (void)channel->TryWrite(42); });
     int received = 0;
     Check(channel->TryRead(received, 2000) == 0 && received == 42, "no suspended-reader handoff");
-    Check(bbt::coroutine::GetLocalCoroutineId() == id, "resumed on a different coroutine");
+    Check(bbt::co::GetLocalCoroutineId() == id, "resumed on a different coroutine");
 }
 
 /**

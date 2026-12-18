@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 using namespace std::chrono_literals;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 namespace rpc = bbt::infra::rpc;
 namespace net = bbt::infra::net;
 using bbt::infra::CallOptions;

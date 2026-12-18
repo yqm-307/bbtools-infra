@@ -22,7 +22,7 @@
 
 namespace bbt::infra::net {
 namespace {
-using bbt::coroutine::WaitOptions;
+using bbt::co::WaitOptions;
 constexpr auto kPressure = std::errc::no_buffer_space;
 constexpr std::size_t kPlaintext = SSL3_RT_MAX_PLAIN_LENGTH;
 constexpr std::size_t kRecordHeader = SSL3_RT_HEADER_LENGTH;

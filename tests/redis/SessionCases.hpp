@@ -178,7 +178,7 @@ void SessionPoolHandoff()
     CHECK(first);
     ExpectCode(host.Call([&] { return bbt_co_await pool->AcquireSession(Until(30ms)); }), ErrorCode::TimedOut);
     CHECK(PoolAccess::Queued(*pool) == 0);
-    std::atomic<bbt::coroutine::detail::Coroutine*> cancelling{nullptr};
+    std::atomic<bbt::co::detail::Coroutine*> cancelling{nullptr};
     auto cancelled = host.Submit([&] {
         cancelling.store(g_bbt_tls_coroutine_co);
         return bbt_co_await pool->AcquireSession(Until());

@@ -87,7 +87,7 @@ private:
  * 校验 options 并持有出站连接来源，不在装配时联网。
  * 创建、使用及最后一次释放均须在受管协程内；宿主只持有网络底座或控制请求。
  */
-class CoRpcClient : public bbt::coroutine::CoRuntimeOnly {
+class CoRpcClient : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * @brief 会话 owner 装配：校验 options 并持有出站连接来源。
@@ -151,7 +151,7 @@ public:
     /**
      * @brief Returns the identity assigned when this client was created.
      */
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept;
+    bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
 
     /**
      * @brief Returns process-lifetime counts of client creation and destruction, not logical closure.
@@ -171,7 +171,7 @@ public:
     /**
      * 拒新后在受管协程内限时等待已接纳调用结算；超时不升级为立即关闭。
      */
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询当前是否已逻辑封口。
@@ -192,7 +192,7 @@ private:
     friend class CoRpcServer;
     friend class detail::LinkReleaseProbe;
     std::shared_ptr<SessionOwnerState> m_owner;
-    bbt::coroutine::CoObjectInfo m_info;
+    bbt::co::CoObjectInfo m_info;
     bool m_counted{false};
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     [[maybe_unused]] std::uint8_t m_diag_flag : 1;

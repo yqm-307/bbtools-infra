@@ -10,9 +10,9 @@ namespace bbt::infra::net {
 
 namespace {
 
-using bbt::coroutine::detail::ProcesserDriverStatus;
-using bbt::coroutine::detail::ProcesserDriverToken;
-using bbt::coroutine::detail::Scheduler;
+using bbt::co::detail::ProcesserDriverStatus;
+using bbt::co::detail::ProcesserDriverToken;
+using bbt::co::detail::Scheduler;
 
 Scheduler* SchedulerInstance()
 {
@@ -68,7 +68,7 @@ std::error_code DriverBinder::BindSlots(
         return std::make_error_code(std::errc::operation_not_supported);
     }
 
-    std::vector<bbt::coroutine::detail::ProcesserId> ids;
+    std::vector<bbt::co::detail::ProcesserId> ids;
     try {
         ids = scheduler->GetWorkerProcesserIds();
     } catch (const std::bad_alloc&) {

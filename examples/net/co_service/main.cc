@@ -5,7 +5,7 @@
 #include <bbt/infra/net/NativeSocket.hpp>
 
 namespace net = bbt::infra::net;
-namespace sync_co = bbt::coroutine::sync;
+namespace sync_co = bbt::co::sync;
 using loopback::Check;
 using loopback::Soon;
 

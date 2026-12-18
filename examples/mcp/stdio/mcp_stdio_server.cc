@@ -154,10 +154,10 @@ int main(int argc, char** argv)
      * 共享协程运行时（transport 的就绪等待与协程派发都落在它上面；与仓内测试同参）：
      * 纤程栈给到 256KB，避免深调用链撞默认栈保护页。
      */
-    auto* config = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+    auto* config = bbt::co::detail::GlobalConfig::GetInstance().get();
     config->m_cfg_static_thread_num = 2;
     config->m_cfg_stack_size = 1024 * 256;
-    bbt::coroutine::detail::Scheduler::GetInstance()->Start(bbt::coroutine::SCHE_START_OPT_SCHE_THREAD);
+    bbt::co::detail::Scheduler::GetInstance()->Start(bbt::co::SCHE_START_OPT_SCHE_THREAD);
 
     /**
      * server core：注册（Start 前）→ Start 一次冻结快照并开协议接纳。

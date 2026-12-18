@@ -13,7 +13,7 @@
 namespace bbt::infra::mcp {
 struct StdioTestPause {
     std::atomic<bool> reached{false};
-    bbt::coroutine::sync::CoWaiter::SPtr resume = bbt::coroutine::sync::CoWaiter::Create();
+    bbt::co::sync::CoWaiter::SPtr resume = bbt::co::sync::CoWaiter::Create();
 };
 
 struct StdioTestAccess {

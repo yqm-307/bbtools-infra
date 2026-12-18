@@ -40,7 +40,7 @@ public:
      * @param options 服务端证书链、私钥、客户端 CA 与握手超时配置
      */
     TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options);
-    ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
+    ConnectionResult Accept(const bbt::co::WaitOptions& options = {}) override;
 
     void Close() noexcept override { m_acceptor->Close(); }
 

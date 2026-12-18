@@ -35,7 +35,7 @@ struct CoEnvironment {
 /**
  * @brief 在上游 ICoObject 之上增加 infra 的执行环境查询。
  */
-class ICoObject : public bbt::coroutine::ICoObject {
+class ICoObject : public bbt::co::ICoObject {
 public:
     /**
      * @brief 读取当前执行环境。

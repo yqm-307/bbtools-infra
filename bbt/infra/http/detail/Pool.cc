@@ -36,10 +36,10 @@ bbt_co_async result<ConnectionPool::Lease> ConnectionPool::Acquire(
     const PhaseDeadlines& deadlines)
 {
     const auto state = m_state;
-    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+    if (bbt::co::GetLocalCoroutineId() == 0) {
         return result<Lease>::err(MakeError(ErrorCode::InvalidContext, "http pool: coroutine context required"));
     }
-    const auto coro_id = bbt::coroutine::GetLocalCoroutineId();
+    const auto coro_id = bbt::co::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->phase != Phase::Open) {
@@ -135,16 +135,14 @@ void ConnectionPool::RequestClose(Error reason) noexcept
     }
 }
 
-bbt_co_async result<void> ConnectionPool::Shutdown(
-    bbt::coroutine::Deadline deadline,
-    const std::optional<Error>& reason)
+bbt_co_async result<void> ConnectionPool::Shutdown(bbt::co::Deadline deadline, const std::optional<Error>& reason)
 {
     if (auto valid =
             bbt::infra::detail::ValidateShutdownDeadline(deadline, "http pool: Shutdown requires a finite deadline");
         !valid) {
         return valid;
     }
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "http pool: Shutdown requires coroutine context"));
     }
@@ -153,7 +151,7 @@ bbt_co_async result<void> ConnectionPool::Shutdown(
     bool already_closed;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->operation_tasks.count(bbt::coroutine::GetLocalCoroutineId()) != 0) {
+        if (state->operation_tasks.count(bbt::co::GetLocalCoroutineId()) != 0) {
             return result<void>::err(MakeError(ErrorCode::InvalidContext, "http pool: Shutdown waits on own lease"));
         }
         already_closed = state->phase == Phase::Closed;
@@ -342,9 +340,8 @@ bool ConnectionPool::State::AdmitToIdleLocked(Entry& entry)
     }
     if (idle < limits.max_keepalive_connections) {
         entry.phase = Entry::Phase::Idle;
-        entry.expire_at = limits.keepalive_expiry
-                              ? StageDeadline(*limits.keepalive_expiry, bbt::coroutine::Deadline::max())
-                              : std::chrono::steady_clock::time_point::max();
+        entry.expire_at = limits.keepalive_expiry ? StageDeadline(*limits.keepalive_expiry, bbt::co::Deadline::max())
+                                                  : std::chrono::steady_clock::time_point::max();
         NotifyLocked();
         return true;
     }
@@ -422,7 +419,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
 {
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     const bool capture = __builtin_expect(diagnostic_detail::CaptureEnabled(), false);
-    const auto diag_coro_id = capture ? bbt::coroutine::GetLocalCoroutineId() : 0;
+    const auto diag_coro_id = capture ? bbt::co::GetLocalCoroutineId() : 0;
     diagnostic_detail::RelationScope diag_relation;
     diagnostic_detail::RelationPhase diag_phase{diagnostic_detail::RelationPhase::Retired};
     const auto diag_update = [&](diagnostic_detail::RelationPhase phase) noexcept {
@@ -532,7 +529,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
         }
         auto waiter = std::make_shared<Waiter>();
         waiter->origin = origin;
-        waiter->gate = bbt::coroutine::sync::CoWaiter::Create();
+        waiter->gate = bbt::co::sync::CoWaiter::Create();
         if (!waiter->gate) {
             return result<Lease>::err(MakeError(ErrorCode::InternalError, "http pool: waiter alloc failed"));
         }
@@ -626,7 +623,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->DequeueLocked(waiter);
-            if (waiter->has_handed && status == bbt::coroutine::WaitStatus::Completed) {
+            if (waiter->has_handed && status == bbt::co::WaitStatus::Completed) {
                 handed_connection = std::move(waiter->handed);
                 waiter->has_handed = false;
                 ++state->reused_total;
@@ -647,7 +644,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             return result<Lease>::ok(Lease(state, std::move(handed_connection)));
 #endif
         }
-        if (status == bbt::coroutine::WaitStatus::Cancelled) {
+        if (status == bbt::co::WaitStatus::Cancelled) {
             return result<Lease>::err(MakeError(ErrorCode::Cancelled, "http pool: acquire cancelled"));
         }
         const auto now_after = std::chrono::steady_clock::now();
@@ -656,7 +653,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             ++state->wait_timed_out_total;
             return result<Lease>::err(MakeError(ErrorCode::TimedOut, "http pool: pool wait timeout"));
         }
-        if (status != bbt::coroutine::WaitStatus::Completed && status != bbt::coroutine::WaitStatus::TimedOut) {
+        if (status != bbt::co::WaitStatus::Completed && status != bbt::co::WaitStatus::TimedOut) {
             return result<Lease>::err(MakeError(ErrorCode::InternalError, "http pool: wait unavailable"));
         }
 
@@ -757,7 +754,7 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
         ++state->dialed_total;
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
         if (relation.Valid()) {
-            relation.Update(diagnostic_detail::RelationPhase::Active, bbt::coroutine::GetLocalCoroutineId(), 0, 0);
+            relation.Update(diagnostic_detail::RelationPhase::Active, bbt::co::GetLocalCoroutineId(), 0, 0);
         }
         return result<Lease>::ok(Lease(state, std::move(connection), std::move(relation)));
 #else

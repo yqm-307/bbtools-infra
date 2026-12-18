@@ -464,7 +464,7 @@ public:
     explicit RouteResponsibility(std::shared_ptr<ServerState> server) :
         m_server(std::move(server))
     {
-        m_id = bbt::coroutine::GetLocalCoroutineId();
+        m_id = bbt::co::GetLocalCoroutineId();
         if (m_id != 0) {
             std::lock_guard<std::mutex> lock(m_server->mu);
             m_server->responsibility_tasks.insert(m_id);
@@ -484,7 +484,7 @@ public:
 
 private:
     std::shared_ptr<ServerState> m_server;
-    bbt::coroutine::detail::CoroutineId m_id{0};
+    bbt::co::detail::CoroutineId m_id{0};
 };
 
 class RouteLeaseGuard {
@@ -514,7 +514,7 @@ bbt_co_async void RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::Rpc
     RouteLeaseGuard lease_guard(std::move(item.lease));
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     if (item.diag) {
-        item.diag->MarkHandling(bbt::coroutine::GetLocalCoroutineId());
+        item.diag->MarkHandling(bbt::co::GetLocalCoroutineId());
     }
 #endif
     try {

@@ -91,7 +91,7 @@ struct WatchStats {
  *   - 回调不得阻塞。
  *   - poll_interval 必须大于零，且不超过 std::numeric_limits<int>::max() 毫秒（协程定时器的 int 毫秒口径），否则 Create 返回 InvalidArgument。
  */
-class Watcher final : public std::enable_shared_from_this<Watcher>, public bbt::coroutine::CoRuntimeOnly {
+class Watcher final : public std::enable_shared_from_this<Watcher>, public bbt::co::CoRuntimeOnly {
 public:
     /**
      * @brief Watcher 的共享句柄类型。
@@ -117,7 +117,7 @@ public:
     /**
      * @brief 返回对象标识，用于运行时诊断。
      */
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const;
+    bbt::co::CoObjectInfo GetObjectInfo() const;
 
     /**
      * @brief 在受管协程内立即封口，不等待 callback。域外返回 InvalidContext，不封口。
@@ -129,7 +129,7 @@ public:
      * 域外调用与回调自等待均在封口前返回 InvalidContext。
      * 正在排空时被 Close 打断则返回首因。
      */
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。

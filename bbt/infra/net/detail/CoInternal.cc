@@ -30,27 +30,27 @@ std::error_code RequireCoroutineContext()
     /**
      * 与 ICoObject::RequireCoroutine 同源判定：不构造 CoObject、不缓存 TLS。
      */
-    return bbt::coroutine::IsInCoroutineContext() ? std::error_code{} : InvalidContext();
+    return bbt::co::IsInCoroutineContext() ? std::error_code{} : InvalidContext();
 }
 
-std::error_code WaitStatusError(bbt::coroutine::WaitStatus status)
+std::error_code WaitStatusError(bbt::co::WaitStatus status)
 {
     switch (status) {
-    case bbt::coroutine::WaitStatus::Completed:
+    case bbt::co::WaitStatus::Completed:
         return {};
-    case bbt::coroutine::WaitStatus::TimedOut:
+    case bbt::co::WaitStatus::TimedOut:
         return std::make_error_code(std::errc::timed_out);
-    case bbt::coroutine::WaitStatus::Cancelled:
+    case bbt::co::WaitStatus::Cancelled:
         return std::make_error_code(std::errc::operation_canceled);
-    case bbt::coroutine::WaitStatus::InvalidContext:
+    case bbt::co::WaitStatus::InvalidContext:
         return InvalidContext();
-    case bbt::coroutine::WaitStatus::AlreadyWaiting:
+    case bbt::co::WaitStatus::AlreadyWaiting:
 
         /**
          * 唯一等待位被占用：本地并发冲突，不是 I/O 结果。
          */
         return std::make_error_code(std::errc::device_or_resource_busy);
-    case bbt::coroutine::WaitStatus::RuntimeUnavailable:
+    case bbt::co::WaitStatus::RuntimeUnavailable:
         return std::make_error_code(std::errc::operation_not_supported);
     }
     return std::make_error_code(std::errc::operation_not_supported);
@@ -61,10 +61,7 @@ void CoTestAccess::SetDialBarrier(Engine& engine, std::function<void()> barrier)
     EngineTestAccess::ArmHook(engine, HookPoint::AfterDialSubmitBeforeAttach, std::move(barrier));
 }
 
-std::error_code CoAccess::Read(
-    std::shared_ptr<Connection> connection,
-    Buffer& out,
-    const bbt::coroutine::WaitOptions& options)
+std::error_code CoAccess::Read(std::shared_ptr<Connection> connection, Buffer& out, const bbt::co::WaitOptions& options)
 {
     if (auto gate = RequireCoroutineContext())
         return gate;
@@ -74,7 +71,7 @@ std::error_code CoAccess::Read(
 std::tuple<std::size_t, std::error_code> CoAccess::Write(
     std::shared_ptr<Connection> connection,
     std::string data,
-    const bbt::coroutine::WaitOptions& options)
+    const bbt::co::WaitOptions& options)
 {
     if (auto gate = RequireCoroutineContext())
         return {0, gate};
@@ -97,7 +94,7 @@ std::error_code CoAccess::WaitConnect(
     Engine& engine,
     std::uint64_t connect_id,
     std::shared_ptr<Connection>& out,
-    const bbt::coroutine::WaitOptions& options)
+    const bbt::co::WaitOptions& options)
 {
     if (engine.m_impl->Handler()) {
         return std::make_error_code(std::errc::operation_not_supported);
@@ -109,7 +106,7 @@ std::error_code CoAccess::WaitConnect(
 std::error_code CoAccess::WaitAccepted(
     Engine& engine,
     std::shared_ptr<Connection>& out,
-    const bbt::coroutine::WaitOptions& options)
+    const bbt::co::WaitOptions& options)
 {
     return engine.CoWaitAccepted(out, options);
 }

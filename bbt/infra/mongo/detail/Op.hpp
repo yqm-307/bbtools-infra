@@ -120,7 +120,7 @@ private:
     std::shared_ptr<MongoSessionState> m_session;
     std::shared_ptr<MongoChangeStreamState> m_stream;
     mongo::TransactionOptions m_transaction_options;
-    bbt::coroutine::sync::CoWaiter::SPtr m_sig;
+    bbt::co::sync::CoWaiter::SPtr m_sig;
     std::optional<result<MongoOpOutcome>> m_outcome;
     std::atomic<Phase> m_phase{Phase::kQueued};
 

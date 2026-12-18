@@ -25,7 +25,7 @@ struct CallOptions {
     /**
      * 绝对截止时刻（单调时钟）。
      */
-    bbt::coroutine::Deadline deadline;
+    bbt::co::Deadline deadline;
 };
 
 /**
@@ -110,7 +110,7 @@ struct IncomingCallContext {
     /**
      * 入站调用的绝对截止时刻。
      */
-    bbt::coroutine::Deadline deadline;
+    bbt::co::Deadline deadline;
 
     /**
      * 对端主体，由可信传输提供；trusted-network 模式下恒为空。

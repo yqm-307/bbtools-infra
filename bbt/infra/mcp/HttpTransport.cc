@@ -48,9 +48,9 @@
 namespace bbt::infra::mcp {
 namespace {
 
-using bbt::coroutine::sync::CombinedWaitOptions;
-using bbt::coroutine::sync::CombinedWaitStatus;
-using bbt::coroutine::sync::CoWaiter;
+using bbt::co::sync::CombinedWaitOptions;
+using bbt::co::sync::CombinedWaitStatus;
+using bbt::co::sync::CoWaiter;
 using http::Headers;
 using http::IncomingRequest;
 using http::Response;
@@ -298,7 +298,7 @@ public:
         });
     }
 
-    bbt_co_async result<StreamStart> Start(const bbt::coroutine::WaitOptions& options) override
+    bbt_co_async result<StreamStart> Start(const bbt::co::WaitOptions& options) override
     {
         auto chunk = NextChunk(options);
         if (!chunk) {
@@ -309,7 +309,7 @@ public:
         return result<StreamStart>::ok(MakeSseStart(std::move(chunk).value().value_or(std::string{})));
     }
 
-    bbt_co_async result<std::optional<std::string>> Next(const bbt::coroutine::WaitOptions& options) override
+    bbt_co_async result<std::optional<std::string>> Next(const bbt::co::WaitOptions& options) override
     {
         return NextChunk(options);
     }
@@ -421,7 +421,7 @@ private:
         }
     }
 
-    result<std::optional<std::string>> NextChunk(const bbt::coroutine::WaitOptions& options)
+    result<std::optional<std::string>> NextChunk(const bbt::co::WaitOptions& options)
     {
         using Chunk = result<std::optional<std::string>>;
         const auto tick = std::chrono::steady_clock::now() + m_keepalive;
@@ -527,7 +527,7 @@ std::shared_ptr<http::ResponseBody> MakeMcpEventBody(
     return body;
 }
 
-class McpHttpTransport::Impl : public bbt::coroutine::CoRuntimeOnly {
+class McpHttpTransport::Impl : public bbt::co::CoRuntimeOnly {
     friend class McpHttpTransport;
 
 public:
@@ -870,7 +870,7 @@ result<std::shared_ptr<McpHttpTransport>> McpHttpTransport::Create(
     McpHttpOptions options)
 {
     using R = result<std::shared_ptr<McpHttpTransport>>;
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return R::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.invalid_context"));
     }
     if (!server || !server->IsStarted())
@@ -934,7 +934,7 @@ McpHttpTransport::~McpHttpTransport()
 
 result<void> McpHttpTransport::Start()
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.invalid_context"));
     }
 
@@ -964,18 +964,18 @@ result<void> McpHttpTransport::Start()
 
 result<void> McpHttpTransport::Close(std::optional<Error> reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.invalid_context"));
     }
     return m_impl->m_http->Close(std::move(reason));
 }
 
-bbt_co_async result<void> McpHttpTransport::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> McpHttpTransport::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
+    if (deadline == bbt::co::Deadline::max()) {
         return result<void>::err(MakeMcpHttpError(ErrorCode::InvalidArgument, "mcp.http.invalid_deadline"));
     }
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.invalid_context"));
     }
     return bbt_co_await m_impl->m_http->Shutdown(deadline, std::move(reason));

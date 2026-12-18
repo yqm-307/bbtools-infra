@@ -50,16 +50,16 @@ Error ProtocolError(const std::string& message)
     return error;
 }
 
-bbt::coroutine::Deadline DeadlineAt(
+bbt::co::Deadline DeadlineAt(
     std::chrono::milliseconds phase,
-    bbt::coroutine::Deadline total,
+    bbt::co::Deadline total,
     std::chrono::steady_clock::time_point now)
 {
 
     /**
      * 先夹住可表示范围，避免调用方给超长毫秒档时溢出单调时钟。
      */
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(bbt::coroutine::Deadline::max() - now);
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(bbt::co::Deadline::max() - now);
     return phase >= remaining ? total : std::min(total, now + phase);
 }
 
@@ -67,14 +67,14 @@ bbt::coroutine::Deadline DeadlineAt(
 }
 // clang-format on
 
-bbt::coroutine::Deadline StageDeadline(std::chrono::milliseconds phase, bbt::coroutine::Deadline total)
+bbt::co::Deadline StageDeadline(std::chrono::milliseconds phase, bbt::co::Deadline total)
 {
     return DeadlineAt(phase, total, std::chrono::steady_clock::now());
 }
 
-std::error_code CheckCall(bbt::coroutine::Deadline deadline)
+std::error_code CheckCall(bbt::co::Deadline deadline)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return std::make_error_code(std::errc::operation_not_permitted);
     }
     if (bbt::infra::detail::IsCurrentCoroutineCancelRequested()) {
@@ -89,7 +89,7 @@ std::error_code CheckCall(bbt::coroutine::Deadline deadline)
 PhaseDeadlines ResolveDeadlines(
     const RequestOptions& options,
     const ClientOptions& defaults,
-    bbt::coroutine::Deadline total,
+    bbt::co::Deadline total,
     std::chrono::steady_clock::time_point now)
 {
     return {
@@ -129,7 +129,7 @@ result<std::string> SerializeRequest(const ClientRequest& request, const std::st
     }
 }
 
-result<void> Http11Connection::WriteRequest(const std::string& bytes, bbt::coroutine::Deadline deadline)
+result<void> Http11Connection::WriteRequest(const std::string& bytes, bbt::co::Deadline deadline)
 {
     if (const auto gate = CheckCall(deadline)) {
         return result<void>::err(CallError(gate, "write rejected before submission", false));

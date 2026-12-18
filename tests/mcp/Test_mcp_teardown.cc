@@ -1438,7 +1438,7 @@ int main()
     /**
      * 传输面：共享协程运行时（每进程一次）。
      */
-    auto* config = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+    auto* config = bbt::co::detail::GlobalConfig::GetInstance().get();
 
     /**
      * ≥2：跨连接 sink 唤醒需空闲 worker 即时 resume
@@ -1449,7 +1449,7 @@ int main()
      * 分派协程要跑 HandleFrame（大帧解析）
      */
     config->m_cfg_stack_size = 1024 * 256;
-    bbt::coroutine::detail::Scheduler::GetInstance()->Start(bbt::coroutine::SCHE_START_OPT_SCHE_THREAD);
+    bbt::co::detail::Scheduler::GetInstance()->Start(bbt::co::SCHE_START_OPT_SCHE_THREAD);
 
     TestStdioShutdownRetainsThenSettles(false);
     TestStdioShutdownRetainsThenSettles(true);

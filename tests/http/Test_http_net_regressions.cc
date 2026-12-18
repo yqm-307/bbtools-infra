@@ -22,7 +22,7 @@ public:
     {
     }
 
-    net::ConnectionResult Connect(const net::Address& address, const bbt::coroutine::WaitOptions& options) override
+    net::ConnectionResult Connect(const net::Address& address, const bbt::co::WaitOptions& options) override
     {
         ++plain_connect_calls;
         return m_source->Connect(address, options);
@@ -87,9 +87,7 @@ struct Fixture {
  */
 class RefusingSource final : public bbt::infra::net::ISource {
 public:
-    bbt::infra::net::ConnectionResult Connect(
-        const bbt::infra::net::Address&,
-        const bbt::coroutine::WaitOptions&) override
+    bbt::infra::net::ConnectionResult Connect(const bbt::infra::net::Address&, const bbt::co::WaitOptions&) override
     {
         ++connect_calls;
         return {std::make_error_code(std::errc::connection_refused), nullptr};
@@ -111,7 +109,7 @@ public:
     {
     }
 
-    net::ConnectionResult Connect(const net::Address& address, const bbt::coroutine::WaitOptions& options) override
+    net::ConnectionResult Connect(const net::Address& address, const bbt::co::WaitOptions& options) override
     {
         ++connect_calls;
         return m_source->Connect(address, options);
@@ -396,8 +394,8 @@ void InputBoundary(ClientHost& native)
     CHECK(http::detail::ResolveDeadlines(timing, defaults, total, now).pool == total);
     CHECK(http::detail::StageDeadline(std::chrono::milliseconds::max(), total) == total);
     CHECK(
-        http::detail::StageDeadline(std::chrono::milliseconds::max(), bbt::coroutine::Deadline::max())
-        == bbt::coroutine::Deadline::max());
+        http::detail::StageDeadline(std::chrono::milliseconds::max(), bbt::co::Deadline::max())
+        == bbt::co::Deadline::max());
     http::ClientOptions bad_defaults;
     bad_defaults.headers = {{"X-Test", "safe\r\nInjected: yes"}};
     CHECK(!http::Client::Create(f.host.source, bad_defaults));

@@ -336,7 +336,7 @@ public:
     /**
      * 封口并在有限期限内等待连接归还及建连结算；超时不会强制关闭。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 private:
     /**

@@ -14,17 +14,17 @@
 namespace loopback {
 namespace net = bbt::infra::net;
 
-inline bbt::coroutine::WaitOptions Soon()
+inline bbt::co::WaitOptions Soon()
 {
     return {std::chrono::steady_clock::now() + std::chrono::seconds(3)};
 }
 
 void Check(bool condition, const char* message);
 net::Address StartListener(const std::shared_ptr<net::Engine>& engine);
-std::string CoReadBytes(net::IConnection& conn, std::size_t size, const bbt::coroutine::WaitOptions& wait);
+std::string CoReadBytes(net::IConnection& conn, std::size_t size, const bbt::co::WaitOptions& wait);
 // clang-format off
 }
 // clang-format on
 
 void setup_runtime();
-int bbtco_main_host_hook(bbt::coroutine::HostHookContext& ctx);
+int bbtco_main_host_hook(bbt::co::HostHookContext& ctx);

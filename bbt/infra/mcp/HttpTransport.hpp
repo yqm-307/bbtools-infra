@@ -134,7 +134,7 @@ struct McpHttpOptions {
  * 创建、使用和最终释放均在受管协程内。持 server 强引用，core 对 transport 只经会话
  * sink 弱引用（无环）；收口与 http::Server 同一契约，不关闭共享网络执行域。
  */
-class McpHttpTransport : public bbt::coroutine::CoRuntimeOnly {
+class McpHttpTransport : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * @brief 校验 options（白名单/字节/期限全为正且有限）并创建内部 streaming http::Server。
@@ -178,7 +178,7 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed
      * @return HTTP 服务端排空结果；被 Close 打断时返回首因
      */
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。

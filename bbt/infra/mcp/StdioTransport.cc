@@ -63,12 +63,12 @@ namespace bbt::infra::mcp {
 namespace {
 
 /**
- * WaitTypes.hpp：Deadline 在 bbt::coroutine（sync 之外）
+ * WaitTypes.hpp：Deadline 在 bbt::co（sync 之外）
  */
-using bbt::coroutine::Deadline;
-using bbt::coroutine::sync::CombinedWaitOptions;
-using bbt::coroutine::sync::CombinedWaitStatus;
-using bbt::coroutine::sync::CoWaiter;
+using bbt::co::Deadline;
+using bbt::co::sync::CombinedWaitOptions;
+using bbt::co::sync::CombinedWaitStatus;
+using bbt::co::sync::CoWaiter;
 
 /**
  * 读缓冲（堆上自有，不借 Asio）
@@ -439,7 +439,7 @@ private:
 
     EnqueueResult Enqueue(std::string frame)
     {
-        bbt::coroutine::Deadline deadline = DeadlineAfter(m_options.write_deadline);
+        bbt::co::Deadline deadline = DeadlineAfter(m_options.write_deadline);
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             if (m_seal_deadline)
@@ -611,7 +611,7 @@ private:
         /**
          * 自等待判定依据
          */
-        m_reader_co_id.store(bbt::coroutine::GetLocalCoroutineId(), std::memory_order_release);
+        m_reader_co_id.store(bbt::co::GetLocalCoroutineId(), std::memory_order_release);
         std::string line;
         line.reserve(4096);
         bool oversized = false;
@@ -699,7 +699,7 @@ private:
         /**
          * 自等待判定依据
          */
-        m_writer_co_id.store(bbt::coroutine::GetLocalCoroutineId(), std::memory_order_release);
+        m_writer_co_id.store(bbt::co::GetLocalCoroutineId(), std::memory_order_release);
         for (;;) {
             std::string frame;
             bool exit_now = false;
@@ -824,7 +824,7 @@ private:
      * 队列。先入队再封：结束帧落在写协程排空路径上必然被写出，之后空队+已封才
      * 触发退出。sink 在锁外调用；等待只发生在 Enqueue 内，不持 m_mtx 挂起。
      */
-    bool BeginSeal(std::optional<bbt::coroutine::Deadline> seal_deadline)
+    bool BeginSeal(std::optional<bbt::co::Deadline> seal_deadline)
     {
         {
             std::lock_guard<std::mutex> life_lock(m_life_mtx);
@@ -994,7 +994,7 @@ private:
     }
 
     result<void> WaitTeardown(
-        bbt::coroutine::Deadline deadline,
+        bbt::co::Deadline deadline,
         bbt::infra::detail::CloseWaitDomain domain,
         bool already_immediate)
     {
@@ -1078,7 +1078,7 @@ result<std::shared_ptr<McpStdioTransport>> McpStdioTransport::Start(
         || options.close_drain_timeout <= std::chrono::milliseconds{0})
         return result<std::shared_ptr<McpStdioTransport>>::err(
             MakeError(ErrorCode::InvalidArgument, "mcp.stdio.bad_options"));
-    if (!bbt::coroutine::detail::Scheduler::GetInstance()->IsInitialized())
+    if (!bbt::co::detail::Scheduler::GetInstance()->IsInitialized())
         return result<std::shared_ptr<McpStdioTransport>>::err(
             MakeError(ErrorCode::RuntimeUnavailable, "mcp.stdio.runtime_not_running"));
 
@@ -1179,7 +1179,7 @@ result<void> McpStdioTransport::Close(std::optional<Error> reason)
     return result<void>::ok();
 }
 
-result<void> McpStdioTransport::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+result<void> McpStdioTransport::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
     if (auto valid =
             bbt::infra::detail::ValidateShutdownDeadline(deadline, "mcp.stdio: Shutdown requires a finite deadline");
@@ -1193,7 +1193,7 @@ result<void> McpStdioTransport::Shutdown(bbt::coroutine::Deadline deadline, std:
             MakeError(ErrorCode::InvalidContext, "mcp.stdio: Shutdown requires coroutine or native host"));
     }
     const auto impl = m_impl;
-    const auto id = bbt::coroutine::GetLocalCoroutineId();
+    const auto id = bbt::co::GetLocalCoroutineId();
     if (id != 0 && (id == impl->m_reader_co_id.load() || id == impl->m_writer_co_id.load())) {
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "mcp.stdio: Shutdown cannot wait on its own I/O task"));

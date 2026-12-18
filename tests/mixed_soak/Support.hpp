@@ -19,7 +19,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 using namespace bbt::infra;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;

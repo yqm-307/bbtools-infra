@@ -41,9 +41,9 @@ Error ErrPhase(ErrorCode code, std::string message, RequestPhase phase)
     return error;
 }
 
-Error WaitFailure(bbt::coroutine::WaitStatus status, const char* message)
+Error WaitFailure(bbt::co::WaitStatus status, const char* message)
 {
-    using bbt::coroutine::WaitStatus;
+    using bbt::co::WaitStatus;
     switch (status) {
     case WaitStatus::Cancelled:
         return Err(ErrorCode::Cancelled, message);
@@ -65,9 +65,9 @@ Error SettleCloseReason(const std::optional<Error>& reason, const char* default_
     return bbt::infra::detail::SettleCloseError(reason, default_message);
 }
 
-std::error_code CheckCall(bbt::coroutine::Deadline deadline)
+std::error_code CheckCall(bbt::co::Deadline deadline)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return std::make_error_code(std::errc::operation_not_permitted);
     }
     if (bbt::infra::detail::IsCurrentCoroutineCancelRequested()) {
@@ -79,7 +79,7 @@ std::error_code CheckCall(bbt::coroutine::Deadline deadline)
     return {};
 }
 
-result<std::uint32_t> Budget(bbt::coroutine::Deadline deadline)
+result<std::uint32_t> Budget(bbt::co::Deadline deadline)
 {
     const auto now = RpcClock::now();
     if (deadline <= now) {

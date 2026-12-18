@@ -25,7 +25,7 @@ Session::~Session()
 
 bbt_co_async result<void> Session::StartTransaction(const TransactionOptions& options, const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     (void)client;
     const auto runtime = m_runtime;
@@ -48,7 +48,7 @@ bbt_co_async result<Document> Session::RunCommand(
     const Document& command,
     const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     (void)client;
     const auto runtime = m_runtime;
@@ -71,7 +71,7 @@ bbt_co_async result<Document> Session::RunCommand(
 
 bbt_co_async result<CommitResult> Session::CommitTransaction(const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     (void)client;
     const auto runtime = m_runtime;
@@ -84,7 +84,7 @@ bbt_co_async result<CommitResult> Session::CommitTransaction(const CallOptions& 
 
 bbt_co_async result<void> Session::AbortTransaction(const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     (void)client;
     const auto runtime = m_runtime;

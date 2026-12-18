@@ -16,7 +16,7 @@ struct TlsDialHook {
     static ConnectionResult ConnectWithTransportHook(
         TlsSource& source,
         const Address& address,
-        const bbt::coroutine::WaitOptions& options,
+        const bbt::co::WaitOptions& options,
         const std::function<void(const std::shared_ptr<IConnection>&)>& on_transport);
 };
 

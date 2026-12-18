@@ -39,7 +39,7 @@ bbt_co_async result<mongo::WriteResult> MongoCollImpl::InsertOne(
     const mongo::Document& input_doc,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto doc = input_doc;
     const auto options = input_options;
@@ -61,7 +61,7 @@ bbt_co_async result<std::optional<mongo::Document>> MongoCollImpl::FindOne(
     const mongo::Document& input_filter,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto filter = input_filter;
     const auto options = input_options;
@@ -79,7 +79,7 @@ bbt_co_async result<mongo::WriteResult> MongoCollImpl::UpdateOne(
     const mongo::Document& input_update,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto filter = input_filter;
     auto update = input_update;
@@ -105,7 +105,7 @@ bbt_co_async result<mongo::WriteResult> MongoCollImpl::DeleteOne(
     const mongo::Document& input_filter,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto filter = input_filter;
     const auto options = input_options;
@@ -128,7 +128,7 @@ bbt_co_async result<mongo::WriteResult> MongoCollImpl::InsertMany(
     const std::vector<mongo::Document>& input_docs,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto docs = input_docs;
     const auto options = input_options;
@@ -176,7 +176,7 @@ bbt_co_async result<mongo::WriteResult> MongoCollImpl::UpdateMany(
     const mongo::Document& input_update,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto filter = input_filter;
     auto update = input_update;
@@ -212,7 +212,7 @@ bbt_co_async result<mongo::WriteResult> MongoCollImpl::DeleteMany(
     const mongo::Document& input_filter,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto filter = input_filter;
     const auto options = input_options;
@@ -236,7 +236,7 @@ bbt_co_async result<std::uint64_t> MongoCollImpl::CountDocuments(
     const mongo::Document& input_filter,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto filter = input_filter;
     const auto options = input_options;
@@ -258,7 +258,7 @@ bbt_co_async result<std::shared_ptr<mongo::Cursor>> MongoCollImpl::Find(
     const mongo::FindOptions& input_find_options,
     const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto filter = input_filter;
     auto find_options = input_find_options;
@@ -282,7 +282,7 @@ bbt_co_async result<std::shared_ptr<mongo::Cursor>> MongoCollImpl::Aggregate(
     const mongo::AggregateOptions& input_aggregate_options,
     const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto aggregate_options = input_aggregate_options;
     const auto call = input_call;
@@ -341,7 +341,7 @@ bbt_co_async result<std::shared_ptr<mongo::ChangeStream>> MongoCollImpl::Watch(
     const mongo::ChangeStreamOptions& input_options,
     const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     const auto options = input_options;
     const auto call = input_call;
@@ -364,7 +364,7 @@ bbt_co_async result<std::vector<mongo::Document>> MongoCollImpl::FindAll(
     const mongo::FindOptions& find_options,
     const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     const auto limit = find_options.limit;
     const auto call = input_call;

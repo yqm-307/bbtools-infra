@@ -51,9 +51,9 @@ result<void> SessionHookAccess::Checkpoint(SessionHooks& hooks, HookPoint point,
     }
     std::uint64_t generation = 0;
     HookAction action = HookAction::Pause;
-    bbt::coroutine::Deadline expires = bbt::coroutine::Deadline::max();
+    bbt::co::Deadline expires = bbt::co::Deadline::max();
     std::optional<SessionHooks::PauseWaits::iterator> pause;
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
+    std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
     {
         std::lock_guard<std::mutex> lock(hooks.m_mu);
         if (hooks.m_closed) {
@@ -74,7 +74,7 @@ result<void> SessionHookAccess::Checkpoint(SessionHooks& hooks, HookPoint point,
         action = state.action;
         expires = state.expires_at;
         if (action == HookAction::Pause) {
-            waiter = bbt::coroutine::sync::CoWaiter::Create();
+            waiter = bbt::co::sync::CoWaiter::Create();
             pause = state.pauses.insert(state.pauses.end(), {generation, gate.server, gate.session, waiter});
         }
         ++state.entered;
@@ -109,7 +109,7 @@ result<void> SessionHookAccess::Checkpoint(SessionHooks& hooks, HookPoint point,
 
 void SessionHookAccess::Close(SessionHooks& hooks) noexcept
 {
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> waiters;
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> waiters;
     {
         std::lock_guard<std::mutex> lock(hooks.m_mu);
         hooks.m_closed = true;
@@ -129,7 +129,7 @@ void SessionHookAccess::NotifyClosing(
     const ServerState* server,
     const SessionCore* session) noexcept
 {
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> waiters;
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> waiters;
     {
         std::lock_guard<std::mutex> lock(hooks.m_mu);
         for (const auto& state : hooks.m_points) {
@@ -158,8 +158,8 @@ result<void> SessionHookAccess::PauseUntil(
     SessionHooks& hooks,
     std::size_t index,
     std::uint64_t generation,
-    bbt::coroutine::Deadline expires,
-    bbt::coroutine::sync::CoWaiter& waiter,
+    bbt::co::Deadline expires,
+    bbt::co::sync::CoWaiter& waiter,
     const HookGate& gate)
 {
 
@@ -211,15 +211,15 @@ result<void> SessionHookAccess::PauseUntil(
             return true;
         });
         switch (status) {
-        case bbt::coroutine::WaitStatus::Completed:
-        case bbt::coroutine::WaitStatus::TimedOut:
+        case bbt::co::WaitStatus::Completed:
+        case bbt::co::WaitStatus::TimedOut:
             break;
-        case bbt::coroutine::WaitStatus::Cancelled:
+        case bbt::co::WaitStatus::Cancelled:
             return ErrV(ErrorCode::Cancelled, "hook pause: cancelled");
-        case bbt::coroutine::WaitStatus::InvalidContext:
+        case bbt::co::WaitStatus::InvalidContext:
             return ErrV(ErrorCode::InvalidContext, "hook pause requires coroutine context");
-        case bbt::coroutine::WaitStatus::AlreadyWaiting:
-        case bbt::coroutine::WaitStatus::RuntimeUnavailable:
+        case bbt::co::WaitStatus::AlreadyWaiting:
+        case bbt::co::WaitStatus::RuntimeUnavailable:
             return ErrV(ErrorCode::RuntimeUnavailable, "hook pause: wait unavailable");
         }
     }

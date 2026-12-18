@@ -23,7 +23,7 @@
 #include <bbt/infra/net/detail/TestAccess.hpp>
 
 namespace net = bbt::infra::net;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 using namespace std::chrono_literals;
 
 namespace {

@@ -64,7 +64,7 @@ public:
     /**
      * @brief 协程等待复制读取；契约见 IConnection::CoRead。
      */
-    std::error_code CoRead(Buffer& out, const bbt::coroutine::WaitOptions& options = {}) override;
+    std::error_code CoRead(Buffer& out, const bbt::co::WaitOptions& options = {}) override;
 
     /**
      * @brief 非挂起提交写；契约见 IConnection::AsyncWrite。
@@ -76,7 +76,7 @@ public:
      */
     std::tuple<std::size_t, std::error_code> CoWrite(
         std::string data,
-        const bbt::coroutine::WaitOptions& options = {}) override;
+        const bbt::co::WaitOptions& options = {}) override;
 
     /**
      * @brief 立即发起逻辑关闭，固定首个原因，不等待物理回收。

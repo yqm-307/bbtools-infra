@@ -21,7 +21,7 @@
 
 using namespace std::chrono_literals;
 namespace net = bbt::infra::net;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 
 static_assert(std::is_same_v<net::ConnectionResult, std::tuple<std::error_code, std::shared_ptr<net::IConnection>>>);
 
