@@ -59,19 +59,13 @@
 #include <string>
 #include <vector>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
+#include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/infra/Result.hpp>
+#include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/mcp/McpServer.hpp>
 #include <bbt/infra/net/IAcceptor.hpp>
-
-namespace bbt::infra {
-namespace http {
-class Server;
-}
-
-// clang-format off
-}
-// clang-format on
 
 namespace bbt::infra::mcp {
 
@@ -137,10 +131,10 @@ struct McpHttpOptions {
 /**
  * @brief MCP Streamable HTTP transport：POST /mcp 的 modern + legacy 路由。
  *
- * 持 server 强引用，core 对 transport 只经会话 sink 弱引用（无环）；收口与
- * http::Server 同一契约，不关闭 acceptor 背后的共享网络执行域。
+ * 创建、使用和最终释放均在受管协程内。持 server 强引用，core 对 transport 只经会话
+ * sink 弱引用（无环）；收口与 http::Server 同一契约，不关闭共享网络执行域。
  */
-class McpHttpTransport {
+class McpHttpTransport : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 校验 options（白名单/字节/期限全为正且有限）并创建内部 streaming http::Server。
@@ -170,14 +164,21 @@ public:
     result<void> Start();
 
     /**
-     * 立即封口并请求取消在途流；与 http::Server::Close 使用同一关闭状态。
+     * @brief 在受管协程内立即封口并请求取消在途流，与 HTTP 服务端共享关闭状态。
+     *
+     * @param reason 首次封口的原因；省略时用 Closed
+     * @return 成功或 InvalidContext（未封口）
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
-     * 委托 http::Server 限时排空，若被 Close 打断则返回首因。不等待 socket 或 listener 回收。
+     * @brief 在受管协程内委托 HTTP 服务端限时排空，不等待 socket 或 listener 回收。
+     *
+     * @param deadline 有限绝对期限
+     * @param reason 首次封口的原因；省略时用 Closed
+     * @return HTTP 服务端排空结果；被 Close 打断时返回首因
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。
@@ -188,6 +189,11 @@ public:
      * @brief 是否已封口。
      */
     bool IsClosed() const noexcept;
+
+    /**
+     * @brief 读取专属 HTTP 服务端的诊断快照，不另行统计连接。
+     */
+    bbt::infra::http::ServerStats HttpStats() const noexcept;
 
 private:
     class Impl;

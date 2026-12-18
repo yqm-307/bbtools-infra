@@ -9,14 +9,17 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
 
 #include <bbt/coroutine/syntax/Async.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
+#include <bbt/coroutine/object/interface/ICoObject.hpp>
 
 #include <bbt/infra/NetworkTypes.hpp>
+#include <bbt/infra/ObjectLifecycleStats.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 #include <bbt/infra/rpc/Request.hpp>
@@ -45,18 +48,53 @@ class LinkReleaseProbe;
 class SessionOwnerState;
 
 /**
+ * @brief 非拥有、可跨域保存的 RPC 出站调用转发句柄。
+ *
+ * 只弱引用底层会话 owner，不延长 CoRpcClient、Engine 或连接寿命，也不能创建、
+ * 关闭或销毁 CoRpcClient。仅提供受管协程内的 Call/Send 转发；底层 owner
+ * 释放后返回 Closed。
+ */
+class RpcInvoker {
+public:
+    RpcInvoker() noexcept = default;
+
+    /**
+     * @brief 通过底层 CoRpcClient 发起受管协程出站 Call；owner 已释放时返回 Closed。
+     * @throws std::logic_error 在受管协程外调用。
+     */
+    bbt_co_async result<Response> Call(std::string_view target, Request request, const CallOptions& options) const;
+
+    /**
+     * @brief 通过底层 CoRpcClient 发起受管协程出站 Send；owner 已释放时返回 Closed。
+     * @throws std::logic_error 在受管协程外调用。
+     */
+    bbt_co_async result<void> Send(std::string_view target, Request message, const SendOptions& options) const;
+
+    /**
+     * @brief 底层会话 owner 状态是否已全部销毁（只观测弱引用失效，不代表 CoRpcClient 门面或封口状态）。
+     */
+    bool Expired() const noexcept;
+
+private:
+    friend class CoRpcClient;
+    explicit RpcInvoker(std::weak_ptr<SessionOwnerState> owner) noexcept;
+    std::weak_ptr<SessionOwnerState> m_owner;
+};
+
+/**
  * @brief 双向 RPC 会话客户端。
  *
  * 校验 options 并持有出站连接来源，不在装配时联网。
+ * 创建、使用及最后一次释放均须在受管协程内；宿主只持有网络底座或控制请求。
  */
-class CoRpcClient : public bbt::coroutine::CoObject {
+class CoRpcClient : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 会话 owner 装配：校验 options 并持有出站连接来源。
      *
      * 只装配：不启动 Engine、不建线程、不监听、不拨号。未显式
      * SetTrustedNetworkPlaintext(true) 且当前没有 verifier API 时返回
-     * UnsupportedRoute。
+     * UnsupportedRoute。域外调用直接返回 InvalidContext，不登记对象。
      */
     static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
 
@@ -98,18 +136,35 @@ public:
     std::shared_ptr<SessionHooks> Hooks() const noexcept;
 
     /**
+     * @brief 获取非拥有出站转发句柄，供原生宿主与协程业务间传递调用能力而不延长 owner 寿命。
+     */
+    RpcInvoker Invoker() const noexcept;
+
+    /**
      * @brief 会话 owner 观测快照（owner 汇总）。
      *
      * 逐 peer/epoch/link 观测缺口见 docs/decisions/0014-app-session.md；
      * 本结构不声称完整 AppSession 监控。
      */
     ClientStats Stats() const noexcept;
-    ~CoRpcClient() noexcept override;
+
+    /**
+     * @brief Returns the identity assigned when this client was created.
+     */
+    bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept;
+
+    /**
+     * @brief Returns process-lifetime counts of client creation and destruction, not logical closure.
+     */
+    static ObjectLifecycleStats LifecycleStats() noexcept;
+
+    ~CoRpcClient() noexcept;
     CoRpcClient(const CoRpcClient&) = delete;
     CoRpcClient& operator=(const CoRpcClient&) = delete;
 
     /**
-     * @brief 任意线程立即封口并失败在途调用；保留首因，不等待物理回收。
+     * @brief 在受管协程内立即封口并失败在途调用；保留首因，不等待物理回收。
+     * 域外返回 InvalidContext，不改变状态。
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
@@ -137,6 +192,11 @@ private:
     friend class CoRpcServer;
     friend class detail::LinkReleaseProbe;
     std::shared_ptr<SessionOwnerState> m_owner;
+    bbt::coroutine::CoObjectInfo m_info;
+    bool m_counted{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 };
 
 // clang-format off

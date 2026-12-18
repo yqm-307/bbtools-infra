@@ -17,7 +17,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -25,6 +24,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 #include <bbt/infra/consul/Client.hpp>
@@ -35,11 +35,11 @@ namespace bbt::infra::consul {
 struct HealthDeliveryPause;
 
 /**
- * @brief 在飞台账与关闭状态机；操作经 OpScope 进入/离开，Close 等待同一谓词。
+ * @brief 在飞台账与关闭状态机；操作经 OpScope 进入/离开，Shutdown 等待同一谓词。
  */
-class Client::State {
+class Client::State : public bbt::coroutine::CoRuntimeOnly {
 public:
-    State(std::shared_ptr<bbt::infra::http::Client> client, Options opts);
+    bbt_co_domain_only State(std::shared_ptr<bbt::infra::http::Client> client, Options opts);
 
     State(const State&) = delete;
     State& operator=(const State&) = delete;
@@ -63,9 +63,9 @@ private:
      * 阻塞查询的读档必须容纳 Consul 允许的 wait/16 附加抖动，否则「阻塞返回」
      * 会先被读档超时打断；非阻塞快照使用整个 request_timeout。
      */
-    std::chrono::milliseconds ReadBudgetForQuery(bool blocking) const;
+    bbt_co_domain_only std::chrono::milliseconds ReadBudgetForQuery(bool blocking) const;
 
-    std::shared_ptr<HealthDeliveryPause> TakeHealthDeliveryPause();
+    bbt_co_domain_only std::shared_ptr<HealthDeliveryPause> TakeHealthDeliveryPause();
 
     bool SettledLocked() const noexcept { return closed.load() && inflight == 0; }
 
@@ -73,10 +73,10 @@ private:
      * Graceful 等已接纳操作离开后才关闭专属 HTTP Client；Immediate 立即中断交换，
      * 但操作的状态和 owner 仍保留到各自安全退出。
      */
-    bool BeginHttpCloseLocked();
+    bbt_co_domain_only bool BeginHttpCloseLocked();
 
-    void CompleteHttpClose() noexcept;
-    void NotifyClose() noexcept;
+    bbt_co_domain_only void CompleteHttpClose() noexcept;
+    bbt_co_domain_only void NotifyClose() noexcept;
 
     const std::shared_ptr<bbt::infra::http::Client> http;
     const Options options;
@@ -86,11 +86,12 @@ private:
 
     std::weak_ptr<HealthDeliveryPause> health_delivery_pause;
 
-    std::condition_variable idle;
-
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
     std::unordered_map<std::uint64_t, std::size_t> operation_tasks;
     std::size_t inflight{0};
+
+    /* 操作计数由 mutex 保护；HTTP 池快照不在此缓存。 */
+    ClientStats stats;
     std::atomic<bool> closed{false};
 
     bool http_closed{false};

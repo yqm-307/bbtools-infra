@@ -34,6 +34,7 @@
 #include <bbt/infra/NetworkTypes.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/ISource.hpp>
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
 namespace bbt::infra::http {
@@ -277,6 +278,14 @@ struct ClientRequest {
  *
  * active 是在飞请求占用；idle 空闲可复用；dialing 建连中；waiting 是排队等待者。
  * budget 为前三种连接之和，受 max_connections 约束。retiring 不再参与记账，恒为零。
+ * max_connections/max_keepalive_connections/max_queue 是装配限额快照。
+ * requests_* 累计协程内 Get/Post/Request/Send 已结束的请求，含构造或校验失败和
+ * 封口拒绝，不含非协程调用的 InvalidContext 和直接调用 BuildRequest。
+ * 有效响应（含 4xx/5xx）计为成功，timed_out/cancelled 是失败按对外错误码单列的子集。
+ * 每次快照均满足 requests_total == requests_succeeded_total + requests_failed_total。
+ * pool_* 是取连接路径累计：reused 复用既有连接（含等待者领取的转交连接）、
+ * dialed 新建连接、queue_rejected 满队拒绝、wait_timed_out 排队期限到点。
+ * closed 表示池已封口（非 Open）。
  */
 struct PoolStats {
     std::size_t active{0};
@@ -285,15 +294,28 @@ struct PoolStats {
     std::size_t retiring{0};
     std::size_t waiting{0};
     std::size_t budget{0};
+    std::size_t max_connections{0};
+    std::size_t max_keepalive_connections{0};
+    std::size_t max_queue{0};
+    std::size_t requests_total{0};
+    std::size_t requests_succeeded_total{0};
+    std::size_t requests_failed_total{0};
+    std::size_t requests_timed_out_total{0};
+    std::size_t requests_cancelled_total{0};
+    std::size_t pool_reused_total{0};
+    std::size_t pool_dialed_total{0};
+    std::size_t pool_queue_rejected_total{0};
+    std::size_t pool_wait_timed_out_total{0};
+    bool closed{false};
 };
 
 /**
  * @brief 单一有栈协程 HTTP 客户端，持有连接池与默认配置。
  *
- * 生命周期单向：Open → Draining → Closed，不可重开。Client 只关闭自己的池连接，
- * 物理回收由底层 owner 收口。
+ * 创建、使用和最终释放均在受管协程内。生命周期单向：Open → Draining → Closed，不可重开。
+ * Client 只关闭自己的池连接，物理回收由网络宿主收口。
  */
-class Client {
+class Client : public bbt::coroutine::CoRuntimeOnly {
 public:
     /**
      * @brief 只装配：校验 options、构造池；不联网。
@@ -398,14 +420,21 @@ public:
     // clang-format on
 
     /**
-     * @brief 任意线程立即封口、取消在途请求；不等待物理回收，不关闭连接来源。
+     * @brief 在受管协程内立即封口并取消在途请求，不等待物理回收或关闭连接来源。
+     *
+     * @param reason 首次封口的原因；省略时用 Closed
+     * @return 成功或 InvalidContext（未封口）
      */
     result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
-     * 封口后在有限期限内等待在途责任结算；超时不强制关闭。
+     * @brief 在受管协程内封口并限时等待在途责任结算；超时保留未结算责任。
+     *
+     * @param deadline 有限绝对期限
+     * @param reason 首次封口的原因；省略时用 Closed
+     * @return 成功表示逻辑排空；非法域和自等待返回 InvalidContext 且不封口
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 非 Open 即 true：优雅关闭置 Draining 后同样报已封口。

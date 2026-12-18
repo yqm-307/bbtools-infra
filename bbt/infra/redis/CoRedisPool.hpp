@@ -8,6 +8,9 @@
 
 #include <bbt/infra/redis/CoRedisCli.hpp>
 #include <bbt/infra/redis/interface/IRedisCli.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +29,34 @@
 #include <bbt/coroutine/syntax/Async.hpp>
 
 namespace bbt::infra::redis {
+
+/**
+ * @brief 连接池、借还与直接经池执行的命令快照。
+ * 活连接只计已发布的健康槽位；借出数含已经交接但尚未恢复的等待者。
+ * 命令计数不含借用失败或经独占 Session 执行的命令。
+ */
+struct RedisPoolStats {
+    std::size_t capacity{0};
+    std::size_t max_waiters{0};
+    std::size_t alive_connections{0};
+    std::size_t borrowed{0};
+    std::size_t idle{0};
+    std::size_t queued{0};
+    std::uint64_t generation{0};
+    bool ready{false};
+    bool connecting{false};
+    bool closed{false};
+    std::uint64_t acquire_immediate_total{0};
+    std::uint64_t acquire_queued_total{0};
+    std::uint64_t acquire_rejected_overloaded_total{0};
+    std::uint64_t acquire_rejected_closed_total{0};
+    std::uint64_t acquire_timed_out_total{0};
+    std::uint64_t acquire_cancelled_total{0};
+    std::uint64_t returned_total{0};
+    std::uint64_t retired_bad_total{0};
+    std::uint64_t commands_completed_total{0};
+    std::uint64_t commands_failed_total{0};
+};
 
 /**
  * @brief 固定大小连接池：命令内部借连接执行归还，业务无需手动 Acquire。
@@ -120,6 +151,9 @@ public:
          * 借出方协程 id（自等待拒绝用）
          */
         std::uint64_t borrower_{0};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope m_diag;
+#endif
         bool finished_{false};
     };
 
@@ -288,6 +322,11 @@ public:
      * @brief 是否已逻辑封口，不代表连接已物理回收。
      */
     bool IsClosed() const noexcept override;
+
+    /**
+     * @brief 读取连接池快照，不等待借用、建连或关闭结算。
+     */
+    RedisPoolStats Stats() const noexcept;
 
     /**
      * @brief 立即拒绝新借用并关闭持有连接，不等在途命令。

@@ -1,4 +1,6 @@
-// 单条 link 的收发泵、写终态和退役。
+/**
+ * 单条 link 的收发泵、写终态和退役。
+ */
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
 
@@ -30,9 +32,13 @@ std::size_t LaneCap(const ClientOptions& options, TrafficClass traffic)
     return options.ServiceQueueBytes();
 }
 
-} // namespace
+// clang-format off
+}
+// clang-format on
 
-// Only the task's exit (or failed registration) returns its responsibility.
+/**
+ * Only the task's exit (or failed registration) returns its responsibility.
+ */
 bool SessionCore::Submit(std::size_t stack, std::function<void()> fn)
 {
     auto session = shared_from_this();
@@ -110,6 +116,9 @@ void SessionCore::OutItem::Settle::Publish(result<void> outcome)
         }
         m_outcome.emplace(std::move(outcome));
     }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    m_reply_diag.Finish();
+#endif
     m_ready.Notify();
 }
 
@@ -131,7 +140,9 @@ result<void> SessionCore::OutItem::Settle::Wait(bbt::coroutine::Deadline deadlin
     }
 }
 
-/* 队列或 writer 中的写责任在真实终态归还一次。等待方超时不会代为出账。 */
+/**
+ * 队列或 writer 中的写责任在真实终态归还一次。等待方超时不会代为出账。
+ */
 void SessionCore::NoteWriteSettled(OutItem& item, result<void> outcome)
 {
     if (item.settle) {
@@ -247,7 +258,10 @@ void SessionCore::WriterLoop()
                 return;
             }
             if (status != WaitStatus::Completed) {
-                // 唯一 writer 无法继续等候，沿 link 终态路径归还队列和 pending。
+
+                /**
+                 * 唯一 writer 无法继续等候，沿 link 终态路径归还队列和 pending。
+                 */
                 Kill({});
                 return;
             }
@@ -284,6 +298,7 @@ void SessionCore::WriterLoop()
                     }
                 }
                 if (withdrawn) {
+                    NoteFrameDropped(item.lane);
                     NoteWriteSettled(item, ErrV(ErrorCode::Cancelled, "request withdrawn before write"));
                     continue;
                 }
@@ -292,10 +307,13 @@ void SessionCore::WriterLoop()
                 failure = gate.error();
             } else {
                 write_attempted = true;
+                const auto wire_bytes = item.bytes.size();
                 const auto settled =
                     detail::WriteFrameBytes(*connection, std::move(item.bytes), deadline, "frame write failed");
                 if (!settled) {
                     failure = settled.error();
+                } else {
+                    NoteFrameTransferred(item.lane, wire_bytes);
                 }
             }
         } catch (...) {
@@ -407,8 +425,24 @@ void SessionCore::Kill(std::error_code reason)
 
 bool SessionCore::ExitDone()
 {
-    if (responsibilities.fetch_sub(1) != 1) {
-        return false;
+    {
+
+        /**
+         * Keep owner snapshots and reaping on one side of the lane counter transfer.
+         */
+        std::lock_guard<std::mutex> owner_lock(owner->mu);
+        if (responsibilities.fetch_sub(1) != 1) {
+            return false;
+        }
+        std::lock_guard<std::mutex> out_lock(out_mu);
+        for (std::size_t i = 0; i != kLaneCount; ++i) {
+            auto& retired = owner->retired_lanes[i];
+            const auto& lane = out_lanes[i];
+            retired.dequeued += lane.dequeued;
+            retired.finished += lane.finished;
+            retired.dropped += lane.dropped;
+            retired.bytes_transferred += lane.bytes_transferred;
+        }
     }
     owner->close_signal->Notify();
     if (auto server = this->server.lock()) {
@@ -435,16 +469,18 @@ void SessionCore::NoteEnqueueFailed(TrafficClass traffic)
     --out_lanes[LaneIndex(traffic)].inflight;
 }
 
-void SessionCore::NoteOperationFinished(TrafficClass traffic, bool published)
+void SessionCore::NoteOperationFinished(TrafficClass traffic)
 {
-    std::lock_guard<std::mutex> lock(out_mu);
-    auto& lane = out_lanes[LaneIndex(traffic)];
-    --lane.inflight;
-    if (published) {
-        ++lane.finished;
-    } else {
-        ++lane.dropped;
-    }
+
+    /**
+     * The caller can settle after both pumps have returned their link responsibilities.
+     */
+    std::lock_guard<std::mutex> owner_lock(owner->mu);
+    std::lock_guard<std::mutex> out_lock(out_mu);
+    const auto i = LaneIndex(traffic);
+    --out_lanes[i].inflight;
+    auto& lane = responsibilities.load() == 0 ? owner->retired_lanes[i] : out_lanes[i];
+    ++lane.finished;
 }
 
 void SessionCore::AccumulateOutboundStats(ClientStats& stats) const
@@ -459,12 +495,34 @@ void SessionCore::AccumulateOutboundStats(ClientStats& stats) const
         dst.finished += src.finished;
         dst.dropped += src.dropped;
         dst.bytes_queued += src.bytes_queued;
+        dst.bytes_transferred += src.bytes_transferred;
+    }
+}
+
+void SessionCore::NoteFrameDropped(TrafficClass traffic)
+{
+    std::lock_guard<std::mutex> lock(out_mu);
+    ++out_lanes[LaneIndex(traffic)].dropped;
+}
+
+void SessionCore::NoteFrameTransferred(TrafficClass traffic, std::size_t bytes)
+{
+    const auto lane = LaneIndex(traffic);
+    {
+        std::lock_guard<std::mutex> lock(out_mu);
+        out_lanes[lane].bytes_transferred += bytes;
+    }
+    if (auto state = server.lock()) {
+        state->bytes_transferred[lane].fetch_add(bytes, std::memory_order_relaxed);
     }
 }
 
 WaitStatus SessionCore::WaitPending(const PendingWrite& pending, bbt::coroutine::Deadline deadline)
 {
-    // 登记后复查持久终态，补发早于 waiter 登记的通知。
+
+    /**
+     * 登记后复查持久终态，补发早于 waiter 登记的通知。
+     */
     return pending.waiter->WaitWithCallback({deadline}, [&] {
         std::lock_guard<std::mutex> lock(pending_mu);
         if (pending.done) {
@@ -485,6 +543,7 @@ void SessionCore::ReaderLoop()
          * 先耗 decoder 缓存（含握手移交的合包余帧），再阻塞 Read。
          */
         for (;;) {
+            const auto pending_bytes = decoder.PendingBytes();
             auto next = decoder.Next();
             if (!next) {
                 RejectProtocol("inbound frame decode rejected");
@@ -493,7 +552,7 @@ void SessionCore::ReaderLoop()
             if (!next.value().has_value()) {
                 break;
             }
-            DispatchInbound(*next.value());
+            DispatchInbound(*next.value(), pending_bytes - decoder.PendingBytes());
             if (dead.load()) {
                 return;
             }
@@ -518,4 +577,6 @@ void SessionCore::ReaderLoop()
     }
 }
 
-} // namespace bbt::infra::rpc
+// clang-format off
+}
+// clang-format on

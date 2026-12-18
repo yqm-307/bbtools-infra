@@ -46,14 +46,14 @@ extern "C" ssize_t __wrap_sendmsg(int fd, const msghdr* message, int flags)
 
 namespace {
 
-struct ServerHost {
-    std::shared_ptr<net::Engine> engine{net::Engine::Create(std::shared_ptr<net::RawHandler>{})};
+struct ServerFixture {
+    EngineHost& native;
+    const std::shared_ptr<net::Engine>& engine;
+    const net::Address& address;
     std::shared_ptr<http::Server> server;
-    std::thread runner;
-    std::error_code run_error;
-    net::Address address;
 
-    ServerHost(
+    ServerFixture(
+        EngineHosts& hosts,
         http::StreamingServerHandler handler,
         http::ServerOptions options = {},
         http::StreamingOptions streaming = {},
@@ -61,9 +61,12 @@ struct ServerHost {
         std::int64_t outbound = 1024 * 1024,
         unsigned loops = 1,
         int send_buffer = 4096,
-        bool ordinary = false)
+        bool ordinary = false) :
+        native(*hosts.emplace_back(std::make_unique<EngineHost>())),
+        engine(native.engine),
+        address(native.address)
     {
-        auto acceptor = MakeTcpAcceptor(engine);
+        const auto& acceptor = native.acceptor;
         auto made =
             ordinary ? http::Server::Create(
                            acceptor,
@@ -87,26 +90,13 @@ struct ServerHost {
         std::error_code error;
         config.listen_addresses = {net::Address::Ip("127.0.0.1", 0, error)};
         CHECK(!error);
-        runner = std::thread([this, config] { run_error = engine->Run(config); });
-        CHECK(WaitUntil([&] { return engine->Phase() == net::EnginePhase::Running; }));
-        std::vector<net::Address> addresses;
-        CHECK(!engine->LocalAddresses(addresses) && addresses.size() == 1);
-        address = addresses[0];
+        native.Start(std::move(config));
         if (start) {
             CHECK(server->Start());
         }
     }
 
-    ~ServerHost()
-    {
-        (void)server->Close();
-        (void)engine->Close();
-        if (runner.joinable()) {
-            runner.join();
-        }
-    }
-
-    void Finish()
+    bbt_co_async void Finish()
     {
         server->StopAccepting();
 
@@ -114,17 +104,15 @@ struct ServerHost {
          * 逻辑收尾：Shutdown 在有限期限内等本服务任务结算（Close 之后再调用同样
          * 合法），再显式 Close 封口；物理回收只由 Engine Run 返回 + Stopped 证明。
          */
-        CHECK(server->Shutdown(std::chrono::steady_clock::now() + 3s));
+        CHECK(bbt_co_await server->Shutdown(std::chrono::steady_clock::now() + 3s));
         (void)server->Close();
         auto stats = server->Stats();
         CHECK(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
         CHECK(engine->Phase() == net::EnginePhase::Running);
-        (void)engine->Close();
-        runner.join();
-        CHECK(!run_error && engine->Phase() == net::EnginePhase::Stopped);
-        CHECK(engine->CountConnections() == 0 && Access::FirstConnectionFd(*engine) == -1);
-        std::cout
-            << "server receipt http_tasks=0 sessions=0 inflight=0 listener_stopped=1 run_joined=1 connections=0\n";
+        server.reset();
+        native.RequestClose();
+        CHECK(WaitUntil([&] { return native.Returned(); }));
+        std::cout << "server receipt http_tasks=0 sessions=0 inflight=0\n";
     }
 };
 
@@ -259,13 +247,13 @@ struct Peer {
             if (left <= 0ms) {
                 break;
             }
-            pollfd pfd{fd, POLLIN, 0};
             const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
-            if (::poll(&pfd, 1, std::max(1, ms)) != 1) {
+            if (PollPeer(fd, POLLIN, std::chrono::milliseconds{std::max(1, ms)}) != 1) {
                 break;
             }
             char bytes[65536];
-            const auto n = ::recv(fd, bytes, sizeof(bytes), 0);
+            CHECK(PollPeer(fd, POLLIN, 5s) == 1);
+            const auto n = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
             if (n <= 0) {
                 break;
             }
@@ -287,13 +275,13 @@ struct Peer {
             if (left <= 0ms) {
                 break;
             }
-            pollfd pfd{fd, POLLIN, 0};
             const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
-            if (::poll(&pfd, 1, std::max(1, ms)) != 1) {
+            if (PollPeer(fd, POLLIN, std::chrono::milliseconds{std::max(1, ms)}) != 1) {
                 break;
             }
             char bytes[65536];
-            const auto n = ::recv(fd, bytes, sizeof(bytes), 0);
+            CHECK(PollPeer(fd, POLLIN, 5s) == 1);
+            const auto n = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
             if (n <= 0) {
                 break;
             }
@@ -325,14 +313,11 @@ struct Peer {
                 }
             }
             char bytes[32768];
-            if (deadline) {
-                const auto left =
-                    std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
-                CHECK(left > 0ms);
-                pollfd pfd{fd, POLLIN, 0};
-                CHECK(::poll(&pfd, 1, static_cast<int>(left.count())) == 1);
-            }
-            auto size = ::recv(fd, bytes, sizeof(bytes), deadline ? MSG_DONTWAIT : 0);
+            const auto left =
+                deadline ? std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now())
+                         : 5s;
+            CHECK(left > 0ms && PollPeer(fd, POLLIN, left) == 1);
+            auto size = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
             if (deadline && size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 continue;
             }
@@ -350,7 +335,8 @@ struct Peer {
     bool Eof()
     {
         char bytes[64];
-        const auto n = ::recv(fd, bytes, sizeof(bytes), 0);
+        CHECK(PollPeer(fd, POLLIN, 5s) == 1);
+        const auto n = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
         return n == 0 || (n < 0 && errno == ECONNRESET);
     }
 };
@@ -375,19 +361,19 @@ result<http::ServerReply> Stream(std::shared_ptr<http::ResponseBody> body)
 /**
  * chunked wire 字节证据：TE 头 + HEX 块边界 + 0 终止块；keep-alive 后连接复用。
  */
-void ChunkedWire()
+void ChunkedWire(EngineHosts& hosts)
 {
     std::atomic<unsigned> calls{0};
     auto body = ListBody::Make(
         {http::StreamStart::Mode::Chunked, 200, {{"X-Stream", "yes"}}, "", {}},
         {Chunk("hello-"), Chunk(std::string(300, 'x')), Eof()});
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest request) {
-        ++calls;
-        if (request.target == "/stream") {
-            return Stream(body);
-        }
-        return Buffered(200, "plain");
-    }));
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest request) {
+                           ++calls;
+                           if (request.target == "/stream") {
+                               return Stream(body);
+                           }
+                           return Buffered(200, "plain");
+                       }));
     Peer peer(host.address);
     peer.Send("GET /stream HTTP/1.1\r\nHost: a\r\n\r\n");
     const auto wire_bytes = peer.Drain(1500ms);
@@ -413,13 +399,13 @@ void ChunkedWire()
     CHECK(calls == 2);
     ::shutdown(peer.fd, SHUT_RDWR);
     CHECK(WaitUntil([&] { return host.server->Stats().sessions == 0; }));
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * ServerReply variant：Response 与 StreamStart::Buffered 均走普通 buffered 路径。
  */
-void VariantBuffered()
+void VariantBuffered(EngineHosts& hosts)
 {
 
     /**
@@ -428,15 +414,15 @@ void VariantBuffered()
     auto body = ListBody::Make(
         {http::StreamStart::Mode::Buffered, 201, {{"X-Mode", "buffered"}}, "body-from-start", ""},
         {Fail(ErrorCode::InternalError)});
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest request) {
-        if (request.target == "/buffered") {
-            return Stream(body);
-        }
-        if (request.target == "/direct") {
-            return Buffered(202, "direct-reply");
-        }
-        return Buffered(404, "missing");
-    }));
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest request) {
+                           if (request.target == "/buffered") {
+                               return Stream(body);
+                           }
+                           if (request.target == "/direct") {
+                               return Buffered(202, "direct-reply");
+                           }
+                           return Buffered(404, "missing");
+                       }));
     {
         Peer peer(host.address);
         peer.Send("GET /buffered HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
@@ -455,28 +441,28 @@ void VariantBuffered()
         CHECK(peer.Eof());
     }
     CHECK(body->starts == 1 && body->nexts == 0);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * HEAD/204/304 拒绝 chunked：Start 已调用但 commit 前协议拒绝、明确断开。
  */
-void ChunkedDisallowed()
+void ChunkedDisallowed(EngineHosts& hosts)
 {
     std::atomic<unsigned> calls{0};
     auto make_body = [&](int status) {
         return ListBody::Make({http::StreamStart::Mode::Chunked, status, {}, {}, "x"}, {Eof()});
     };
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest request) {
-        ++calls;
-        if (request.target == "/204") {
-            return Stream(make_body(204));
-        }
-        if (request.target == "/304") {
-            return Stream(make_body(304));
-        }
-        return Stream(make_body(200));
-    }));
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest request) {
+                           ++calls;
+                           if (request.target == "/204") {
+                               return Stream(make_body(204));
+                           }
+                           if (request.target == "/304") {
+                               return Stream(make_body(304));
+                           }
+                           return Stream(make_body(200));
+                       }));
     {
         Peer peer(host.address);
         peer.Send("HEAD /head HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -497,7 +483,7 @@ void ChunkedDisallowed()
         CHECK(peer.Eof());
     }
     CHECK(calls == 3);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
@@ -536,22 +522,22 @@ std::shared_ptr<http::ResponseBody> BodyStartFails(std::shared_ptr<ListBody> inn
 /**
  * commit 前后错误分界：Start err → 500；Next err（commit 后）→ 断连无终止块。
  */
-void CommitBoundary()
+void CommitBoundary(EngineHosts& hosts)
 {
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest request) {
-        if (request.target == "/start-fail") {
-            auto body = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, "", {}}, {Eof()});
-            body->start.status_code = 200;
-            return Stream(BodyStartFails(std::move(body)));
-        }
-        if (request.target == "/mid-fail") {
-            return Stream(
-                ListBody::Make(
-                    {http::StreamStart::Mode::Chunked, 200, {}, {}, "first"},
-                    {Chunk("second"), Fail(ErrorCode::InternalError)}));
-        }
-        return Buffered(200, "ok");
-    }));
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest request) {
+                           if (request.target == "/start-fail") {
+                               auto body = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, "", {}}, {Eof()});
+                               body->start.status_code = 200;
+                               return Stream(BodyStartFails(std::move(body)));
+                           }
+                           if (request.target == "/mid-fail") {
+                               return Stream(
+                                   ListBody::Make(
+                                       {http::StreamStart::Mode::Chunked, 200, {}, {}, "first"},
+                                       {Chunk("second"), Fail(ErrorCode::InternalError)}));
+                           }
+                           return Buffered(200, "ok");
+                       }));
     {
         Peer peer(host.address);
         peer.Send("GET /start-fail HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
@@ -577,17 +563,17 @@ void CommitBoundary()
         CHECK(bytes.find("0\r\n\r\n") == std::string::npos);
         CHECK(peer.Eof());
     }
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * peer FIN/RST：写路径失败即收口（不重发），连接关闭、源取消一次。
  */
-void PeerAbort()
+void PeerAbort(EngineHosts& hosts)
 {
     auto body = ListBody::Make(
         {http::StreamStart::Mode::Chunked, 200, {}, {}, "first"}, {Chunk("second"), Pause(), Chunk("never")});
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }));
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }));
     {
         Peer peer(host.address);
         peer.Send("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -611,7 +597,7 @@ void PeerAbort()
     }
     CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0 && host.server->Stats().sessions == 0; }, 5s));
     CHECK(body->cancels == 1);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
@@ -620,7 +606,7 @@ void PeerAbort()
  *    阶段证据：写超时计时从请求时刻起算，取消断言 ≥ 配置 timeout 才可通过；
  *    与 B3 的 max_chunk_bytes 守卫取消区分（守卫路径 elapsed < 1ms）。
  */
-void SlowReaderBackpressure()
+void SlowReaderBackpressure(EngineHosts& hosts)
 {
     const std::string big(512 * 1024, 'B');
     auto body = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, "", {}}, {Chunk(big), Chunk(big), Eof()});
@@ -636,7 +622,8 @@ void SlowReaderBackpressure()
     /**
      * 小 outbound/send buffer 放大背压
      */
-    ServerHost host(
+    ServerFixture host(
+        hosts,
         Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }),
         options,
         streaming,
@@ -664,7 +651,7 @@ void SlowReaderBackpressure()
     std::cout << "stage_evidence write_timeout_elapsed_ms=" << elapsed.count()
               << " configured_timeout_ms=" << streaming.stream_write_timeout.count() << "\n";
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 #if defined(BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY)
@@ -683,7 +670,7 @@ public:
  * 与写超时反例互补：真实 TCP 背压下仍占 inflight；撤压后完整结束流，
  * 同一会话能继续服务，而非把暂时的不可写当作取消或提前结算。
  */
-void SlowReaderRecovery()
+void SlowReaderRecovery(EngineHosts& hosts)
 {
     using Clock = std::chrono::steady_clock;
     constexpr unsigned chunk_count = 3;
@@ -701,7 +688,8 @@ void SlowReaderRecovery()
     http::StreamingOptions streaming;
     streaming.max_chunk_bytes = chunk_bytes;
     streaming.stream_write_timeout = 5s;
-    ServerHost host(
+    ServerFixture host(
+        hosts,
         Route([&](IncomingCallContext, http::IncomingRequest request) {
             ++calls;
             if (request.target == "/stream") {
@@ -744,7 +732,7 @@ void SlowReaderRecovery()
     CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0; }, 1s));
     CHECK(calls == 2 && accepted.IsOpen());
 
-    host.Finish();
+    bbt_co_await host.Finish();
     CHECK(accepted.IsClosed() && native_peer.IsOpen());
     CHECK(body->starts == 1 && body->nexts == chunk_count + 1 && body->cancels == 0);
     std::cout << "stage_evidence sendmsg_eagain=1 pre_read_inflight=1 stream_bytes=" << streamed.body.size()
@@ -755,17 +743,17 @@ void SlowReaderRecovery()
 /**
  * 生命周期收口：Shutdown(超时)→Close(取消源)→Shutdown(逻辑结算)→宿主回收。
  */
-void LifecycleDrain()
+void LifecycleDrain(EngineHosts& hosts)
 {
     auto body = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, {}, "head"}, {Pause("tail"), Eof()});
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }));
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }));
     Peer peer(host.address);
     peer.Send("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     CHECK(peer.ReadRaw(128).find("200") != std::string::npos);
     CHECK(WaitUntil([&] { return body->pauses.load() >= 1; }));
     CHECK(host.server->Stats().inflight == 1);
     host.server->StopAccepting();
-    ExpectCode(host.server->Shutdown(std::chrono::steady_clock::now() + 30ms), ErrorCode::TimedOut);
+    ExpectCode(bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 30ms), ErrorCode::TimedOut);
 
     /**
      * commit 后：取消源 + 关连接
@@ -774,22 +762,23 @@ void LifecycleDrain()
     CHECK(WaitUntil([&] { return body->cancels.load() >= 1; }));
     CHECK(peer.Eof());
     body->Release();
-    CHECK(host.server->Shutdown(std::chrono::steady_clock::now() + 3s));
+    CHECK(bbt_co_await host.server->Shutdown(std::chrono::steady_clock::now() + 3s));
     CHECK(host.server->Stats().tasks == 0 && host.server->Stats().sessions == 0);
     CHECK(body->cancels == 1);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * 流总期限：max_stream_lifetime 到期 → Next 内等待按传入 deadline 到期失败，
  *    提交后错误路径取消源并关连接。
  */
-void StreamLifetime()
+void StreamLifetime(EngineHosts& hosts)
 {
     auto body = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, {}, "x"}, {Chunk("y"), Pause(), Eof()});
     http::StreamingOptions streaming;
     streaming.max_stream_lifetime = 150ms;
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }), {}, streaming);
+    ServerFixture host(
+        hosts, Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }), {}, streaming);
     Peer peer(host.address);
     peer.Send("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     const auto bytes = peer.ReadRaw(256);
@@ -801,14 +790,14 @@ void StreamLifetime()
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
     CHECK(WaitUntil([&] { return body->cancels.load() >= 1; }, 2s));
     CHECK(WaitUntil([&] { return host.server->Stats().sessions == 0; }, 5s));
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * Start 遵守传入期限：超 incoming 总期限返回 err；此时总期限已尽、回复写
  *    不再可行，按「超限明确断开」收口（500 路径已由 commit_boundary/start-fail 覆盖）。
  */
-void StartDeadline()
+void StartDeadline(EngineHosts& hosts)
 {
     http::ServerOptions options;
     options.limits.incoming_timeout = 100ms;
@@ -841,7 +830,7 @@ void StartDeadline()
     };
 
     auto body = std::make_shared<SlowStartBody>();
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }), options);
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest) { return Stream(body); }), options);
     Peer peer(host.address);
     peer.Send("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
 
@@ -850,7 +839,7 @@ void StartDeadline()
      */
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
     CHECK(WaitUntil([&] { return host.server->Stats().sessions == 0; }, 5s));
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
@@ -859,7 +848,7 @@ void StartDeadline()
  * Next 等到期限届满才返回 EOF，服务端不得续期补发终止块；
  * 对照用例在期限内返回 EOF，恰好写一次终止块且连接仍可复用。
  */
-void EofDeadline()
+void EofDeadline(EngineHosts& hosts)
 {
 
     /**
@@ -912,7 +901,8 @@ void EofDeadline()
     http::StreamingOptions streaming;
     streaming.max_stream_lifetime = 250ms;
     streaming.stream_write_timeout = 3s;
-    ServerHost host(
+    ServerFixture host(
+        hosts,
         Route([&](IncomingCallContext, http::IncomingRequest request) {
             if (request.target == "/late-eof") {
                 return Stream(body);
@@ -937,11 +927,12 @@ void EofDeadline()
     CHECK(rest.find("0\r\n\r\n") == std::string::npos);
     CHECK(peer.Eof());
     CHECK(WaitUntil([&] { return host.server->Stats().sessions == 0; }, 5s));
-    host.Finish();
+    bbt_co_await host.Finish();
 
     /* 对照：期限内的 EOF 恰好写一次终止块，且连接仍可复用。 */
     auto normal = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, "", "first"}, {Chunk("second"), Eof()});
-    ServerHost control(
+    ServerFixture control(
+        hosts,
         Route([&](IncomingCallContext, http::IncomingRequest request) {
             if (request.target == "/normal-eof") {
                 return Stream(normal);
@@ -967,14 +958,14 @@ void EofDeadline()
     CHECK(plain.find("HTTP/1.1 200") == 0 && plain.find("plain") != std::string::npos);
     ::shutdown(peer2.fd, SHUT_RDWR);
     CHECK(WaitUntil([&] { return control.server->Stats().sessions == 0; }));
-    control.Finish();
+    bbt_co_await control.Finish();
 }
 
 /**
  * Close-during-handler：handler 内 Close 后返回 ResponseBody；source 注册时
  *     closing 已置位，ServeStream 检测后取消一次、不 Start、连接关闭。
  */
-void CloseDuringHandler()
+void CloseDuringHandler(EngineHosts& hosts)
 {
 
     /**
@@ -982,16 +973,16 @@ void CloseDuringHandler()
      */
     Gate gate;
     auto body = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, "", "x"}, {Eof()});
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest) {
-        // clang-format off
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest) {
+                           // clang-format off
 
         /**
          * 阻塞 handler 执行直到 Close 发生
          */
-        // clang-format on
-        gate.Pause();
-        return Stream(body);
-    }));
+                           // clang-format on
+                           gate.Pause();
+                           return Stream(body);
+                       }));
     Peer peer(host.address);
     peer.Send("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     CHECK(WaitUntil([&] { return gate.entered.load(); }));
@@ -1019,14 +1010,14 @@ void CloseDuringHandler()
      */
     CHECK(body->starts == 0);
     CHECK(body->nexts == 0);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 /**
  * 同表输入实际经过两种工厂与两种编码，非法头必须在任何字节提交前被拒绝；
  * X-Pad 行按 5 + 503 + 4 = 512 贴住 header 上限。
  */
-void ResponseHeaderParity()
+void ResponseHeaderParity(EngineHosts& hosts)
 {
     struct Case {
         http::Headers headers;
@@ -1077,7 +1068,8 @@ void ResponseHeaderParity()
     for (int path = 0; path != 4; ++path) {
         std::atomic<unsigned> calls{0};
         std::vector<std::shared_ptr<ListBody>> bodies(cases.size());
-        ServerHost host(
+        ServerFixture host(
+            hosts,
             Route([&](IncomingCallContext, http::IncomingRequest request) {
                 ++calls;
                 const auto index = static_cast<std::size_t>(std::stoul(request.target.substr(1)));
@@ -1126,7 +1118,7 @@ void ResponseHeaderParity()
         /**
          * Drain/WaitStopped 同时为源调用计数提供完成边界。
          */
-        host.Finish();
+        bbt_co_await host.Finish();
         if (path >= 2) {
             for (std::size_t index = 0; index != cases.size(); ++index) {
                 CHECK(bodies[index]);
@@ -1143,18 +1135,18 @@ void ResponseHeaderParity()
  * 流式前序 + buffered 后序：stream 未结束时后序已完成也不得抢写；流终止块
  * 先于后序响应上线，inflight 只在各自写终态结算。
  */
-void PipelineStreamOrder()
+void PipelineStreamOrder(EngineHosts& hosts)
 {
     auto body =
         ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, "", {}}, {Chunk("one-"), Pause("two-"), Eof()});
     std::atomic<bool> b_done{false};
-    ServerHost host(Route([&](IncomingCallContext, http::IncomingRequest request) {
-        if (request.target == "/stream") {
-            return Stream(body);
-        }
-        b_done = true;
-        return Buffered(200, "B");
-    }));
+    ServerFixture host(hosts, Route([&](IncomingCallContext, http::IncomingRequest request) {
+                           if (request.target == "/stream") {
+                               return Stream(body);
+                           }
+                           b_done = true;
+                           return Buffered(200, "B");
+                       }));
     Peer peer(host.address);
     peer.Send("GET /stream HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n");
     const auto first = peer.Drain(400ms);
@@ -1180,7 +1172,7 @@ void PipelineStreamOrder()
     CHECK(rest.find("0\r\n\r\n") < b_at);
     CHECK(WaitUntil([&] { return host.server->Stats().inflight == 0; }));
     ::shutdown(peer.fd, SHUT_RDWR);
-    host.Finish();
+    bbt_co_await host.Finish();
 }
 
 int Run(int argc, char** argv)
@@ -1194,38 +1186,44 @@ int Run(int argc, char** argv)
         g_scheduler->Start();
         const auto baseline = SocketCount();
         const std::string name = argv[1];
-        if (name == "stream_wire") {
-            ChunkedWire();
-        } else if (name == "response_header_parity") {
-            ResponseHeaderParity();
-        } else if (name == "stream_variant_buffered") {
-            VariantBuffered();
-        } else if (name == "stream_disallowed") {
-            ChunkedDisallowed();
-        } else if (name == "stream_commit_boundary") {
-            CommitBoundary();
-        } else if (name == "stream_peer_abort") {
-            PeerAbort();
-        } else if (name == "stream_slow_reader") {
-            SlowReaderBackpressure();
+        EngineHosts hosts;
+        RunCo([&] {
+            if (name == "stream_wire") {
+                ChunkedWire(hosts);
+            } else if (name == "response_header_parity") {
+                ResponseHeaderParity(hosts);
+            } else if (name == "stream_variant_buffered") {
+                VariantBuffered(hosts);
+            } else if (name == "stream_disallowed") {
+                ChunkedDisallowed(hosts);
+            } else if (name == "stream_commit_boundary") {
+                CommitBoundary(hosts);
+            } else if (name == "stream_peer_abort") {
+                PeerAbort(hosts);
+            } else if (name == "stream_slow_reader") {
+                SlowReaderBackpressure(hosts);
 #if defined(BBT_INFRA_HTTP_STREAM_SLOW_READER_RECOVERY)
-        } else if (name == "stream_slow_reader_recovery") {
-            SlowReaderRecovery();
+            } else if (name == "stream_slow_reader_recovery") {
+                SlowReaderRecovery(hosts);
 #endif
-        } else if (name == "stream_lifecycle") {
-            LifecycleDrain();
-        } else if (name == "stream_lifetime") {
-            StreamLifetime();
-        } else if (name == "stream_start_deadline") {
-            StartDeadline();
-        } else if (name == "stream_eof_deadline") {
-            EofDeadline();
-        } else if (name == "stream_close_in_handler") {
-            CloseDuringHandler();
-        } else if (name == "stream_pipeline_order") {
-            PipelineStreamOrder();
-        } else {
-            CHECK(false);
+            } else if (name == "stream_lifecycle") {
+                LifecycleDrain(hosts);
+            } else if (name == "stream_lifetime") {
+                StreamLifetime(hosts);
+            } else if (name == "stream_start_deadline") {
+                StartDeadline(hosts);
+            } else if (name == "stream_eof_deadline") {
+                EofDeadline(hosts);
+            } else if (name == "stream_close_in_handler") {
+                CloseDuringHandler(hosts);
+            } else if (name == "stream_pipeline_order") {
+                PipelineStreamOrder(hosts);
+            } else {
+                CHECK(false);
+            }
+        });
+        for (const auto& host : hosts) {
+            host->FinishNative();
         }
         CHECK(WaitUntil([&] { return SocketCount() == baseline; }));
         std::cout << "PASS " << name << " socket_baseline=" << baseline << " restored=1\n";

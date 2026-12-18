@@ -11,6 +11,10 @@
 
 #include <algorithm>
 #include <chrono>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <cstring>
+#include <string_view>
+#endif
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -24,6 +28,42 @@ namespace {
 
 constexpr auto kReplyWriteBudget = 30s;
 constexpr std::size_t kAdmissionWorkerStackBytes = 128 * 1024;
+
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+/**
+ * @brief 只从已注册路由名生成标签；未匹配时使用固定回退，避免回显请求内容。
+ */
+std::string_view SelectInboundTag(
+    const std::shared_ptr<ServerState>& server,
+    const Request& request,
+    char (&tag)[48]) noexcept
+{
+    constexpr std::string_view kFallback = "rpc-inbound";
+    if (!server || request.Reply() != ReplyMode::Required) {
+        std::memcpy(tag, kFallback.data(), kFallback.size());
+        return std::string_view(tag, kFallback.size());
+    }
+    const auto& service = request.Service();
+    const auto& method = request.Method();
+    std::lock_guard<std::mutex> lock(server->mu);
+    for (const auto& entry : server->routes) {
+        const auto& name = entry.first;
+        if (name.size() != service.size() + 1 + method.size()) {
+            continue;
+        }
+        if (name.compare(0, service.size(), service) != 0 || name[service.size()] != '/'
+            || name.compare(service.size() + 1, method.size(), method) != 0) {
+            continue;
+        }
+        const auto size = std::min(name.size(), sizeof(tag) - 1);
+        std::memcpy(tag, name.data(), size);
+        return std::string_view(tag, size);
+    }
+    std::memcpy(tag, kFallback.data(), kFallback.size());
+    return std::string_view(tag, kFallback.size());
+}
+#endif
 
 /**
  * 回复写终态前保持 server 的排空责任：admission lease 可能在回复入队后立即
@@ -54,6 +94,23 @@ private:
 // clang-format off
 }
 // clang-format on
+
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+detail::ReplyDiagSettlement::ReplyDiagSettlement(ReplyCompletionImpl& reply) noexcept :
+    m_diag(std::move(reply.diag))
+{
+    if (m_diag) {
+        m_diag->MarkReplying(bbt::coroutine::GetLocalCoroutineId());
+    }
+}
+
+void detail::ReplyDiagSettlement::Finish() noexcept
+{
+    if (const auto diag = std::move(m_diag)) {
+        diag->FinishReply();
+    }
+}
+#endif
 
 bbt_co_async void detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueueImpl> impl)
 {
@@ -96,7 +153,10 @@ bbt_co_async void detail::AdmissionQueueImpl::Work(std::shared_ptr<AdmissionQueu
                 return true;
             });
             if (status != WaitStatus::Completed) {
-                // 无法继续等待时拒新，但已进 FIFO 的项仍由本 worker 归还。
+
+                /**
+                 * 无法继续等待时拒新，但已进 FIFO 的项仍由本 worker 归还。
+                 */
                 std::lock_guard<std::mutex> lock(impl->mu);
                 impl->closed = true;
             }
@@ -232,6 +292,26 @@ result<void> AdmissionQueue::Admit(AdmissionItem item)
     if (!m_impl) {
         return ErrV(ErrorCode::Closed, "admission queue invalid");
     }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false) && item.diag) {
+        auto server = m_impl->server.lock();
+        char tag[48]{};
+        const auto tag_view = SelectInboundTag(server, item.request, tag);
+        const auto resource_id = server ? server->m_diagId : 0;
+        const auto token = diagnostic_detail::RecordRelationBegin(
+            diagnostic_detail::RelationKind::RpcInboundAttempt,
+            diagnostic_detail::RelationPhase::Queued,
+            resource_id,
+            resource_id,
+            item.local_attempt_id,
+            bbt::coroutine::GetLocalCoroutineId(),
+            0,
+            0,
+            false,
+            tag_view);
+        item.diag->Begin(token, static_cast<bool>(item.reply));
+    }
+#endif
     const auto lane = LaneIndex(item.request.Traffic());
     const auto bytes = detail::AdmissionQueueImpl::ItemBytes(item);
     bool over_cap = false;
@@ -335,6 +415,7 @@ bbt_co_async result<void> ReplyCompletion::Complete(Response response)
     if (impl->terminal.exchange(true)) {
         return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
     }
+    detail::ReplyDiagSettlement reply_diag{*impl};
     OpenReplyGuard reply_guard{impl->server};
     auto session = impl->session.lock();
     if (!session || session->dead.load()) {
@@ -382,7 +463,7 @@ bbt_co_async result<void> ReplyCompletion::Complete(Response response)
                 item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
                 item.lane = impl->lane;
                 item.deadline = write_deadline;
-                item.settle = std::make_shared<SessionCore::OutItem::Settle>();
+                item.settle = std::make_shared<SessionCore::OutItem::Settle>(std::move(reply_diag));
                 auto settle = item.settle;
 
                 /*
@@ -420,7 +501,7 @@ bbt_co_async result<void> ReplyCompletion::Complete(Response response)
     item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
     item.lane = frame.traffic;
     item.deadline = write_deadline;
-    item.settle = std::make_shared<SessionCore::OutItem::Settle>();
+    item.settle = std::make_shared<SessionCore::OutItem::Settle>(std::move(reply_diag));
     auto settle = item.settle;
     auto enqueued = session->Enqueue(std::move(item));
     if (!enqueued) {
@@ -450,6 +531,7 @@ bbt_co_async result<void> ReplyCompletion::Fail(Error error)
     if (impl->terminal.exchange(true)) {
         return ErrV(ErrorCode::InvalidArgument, "reply completion already terminal");
     }
+    detail::ReplyDiagSettlement reply_diag{*impl};
     OpenReplyGuard reply_guard{impl->server};
     auto session = impl->session.lock();
     if (!session || session->dead.load()) {
@@ -500,7 +582,7 @@ bbt_co_async result<void> ReplyCompletion::Fail(Error error)
     item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
     item.lane = frame.traffic;
     item.deadline = write_deadline;
-    item.settle = std::make_shared<SessionCore::OutItem::Settle>();
+    item.settle = std::make_shared<SessionCore::OutItem::Settle>(std::move(reply_diag));
     auto settle = item.settle;
     auto enqueued = session->Enqueue(std::move(item));
     if (!enqueued) {
@@ -545,6 +627,9 @@ bool AdmissionLease::Release() noexcept
         server->NoteInflight(LaneIndex(impl->lane), -1);
         ++server->finished[LaneIndex(impl->lane)];
     }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    impl->diag.FinishLease();
+#endif
     return true;
 }
 

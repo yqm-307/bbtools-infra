@@ -11,6 +11,12 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <algorithm>
+#include <bbt/coroutine/coroutine.hpp>
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
+
 namespace bbt::infra::net {
 namespace {
 constexpr std::size_t kMaxViews = 4;
@@ -104,10 +110,15 @@ Connection::Connection(
     std::shared_ptr<TestHooks> hooks,
     std::weak_ptr<Reactor> owner,
     std::unique_ptr<ConnectionSocket> socket,
-    std::shared_ptr<RawHandler> handler) :
+    std::shared_ptr<RawHandler> handler,
+    std::shared_ptr<EngineMetrics> metrics) :
     m_id(id),
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    m_diag_conn_gen(diagnostic_detail::NextResourceGen()),
+#endif
     m_owner(std::move(owner)),
     m_testHooks(std::move(hooks)),
+    m_metrics(std::move(metrics)),
     m_owner_released(!socket),
     m_service_sealed(std::move(sealed)),
     m_waiters(std::make_unique<WaitSet>()),
@@ -115,6 +126,9 @@ Connection::Connection(
     m_outbound_max(outbound),
     m_max_ops(max_ops),
     m_writes(std::make_unique<WriteLedger>(outbound, max_ops)),
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    m_diag_flag(0),
+#endif
     m_socket(std::move(socket)),
     m_observedFd(m_socket ? m_socket->descriptor.native_handle() : -1),
     m_handler(std::move(handler))
@@ -188,6 +202,26 @@ std::error_code Connection::Read(Buffer& out, const bbt::coroutine::WaitOptions&
     return m_receive->Read(out, options);
 }
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+diagnostic_detail::RelationScope Connection::CaptureIoWait(
+    std::uint64_t coroutine_id,
+    std::size_t bytes_pending,
+    std::string_view tag) const noexcept
+{
+    return diagnostic_detail::RelationScope{diagnostic_detail::RecordRelationBegin(
+        diagnostic_detail::RelationKind::NetIoWait,
+        diagnostic_detail::RelationPhase::Active,
+        m_diag_conn_gen,
+        m_diag_conn_gen,
+        0,
+        coroutine_id,
+        0,
+        bytes_pending,
+        false,
+        tag)};
+}
+#endif
+
 std::tuple<Buffer, std::error_code> Connection::TryRead()
 {
     Buffer out;
@@ -221,6 +255,10 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
             return {0, no_buffer};
         if (Closed())
             return {0, make_error_code(NetErrc::Closed)};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope relation;
+        const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+#endif
         const auto wait = WaitChange(
             *m_waiters,
             WaitLane::Write,
@@ -228,6 +266,10 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
             [&] {
                 WriteGuard lock(*this);
                 const auto admission = WriteAdmissionLocked(wanted, false);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                if (coroutine_id != 0 && (admission == no_buffer || admission == settling))
+                    relation = CaptureIoWait(coroutine_id, wanted, "write_admission");
+#endif
                 return admission != no_buffer && admission != settling;
             },
             m_testHooks,
@@ -250,11 +292,31 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
             const auto sample = QueryWrite(result);
             if (sample.result)
                 return {sample.result->sent, sample.result->error};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            diagnostic_detail::RelationScope relation;
+            const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+#endif
             const auto wait = WaitChange(
                 *m_waiters,
                 WaitLane::Write,
                 options,
-                [&] { return QueryWrite(result).result.has_value(); },
+                [&] {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                    if (coroutine_id != 0) {
+                        WriteGuard lock(*this);
+                        if (result.result)
+                            return true;
+                        const auto entry = std::find_if(
+                            m_writes->intervals.begin(), m_writes->intervals.end(), [id](const auto& write) {
+                                return write.id == id;
+                            });
+                        if (entry != m_writes->intervals.end())
+                            relation = CaptureIoWait(coroutine_id, entry->size - entry->sent, "write");
+                        return false;
+                    }
+#endif
+                    return QueryWrite(result).result.has_value();
+                },
                 m_testHooks,
                 [&] {
                     if (m_testHooks)
@@ -344,13 +406,18 @@ std::error_code Connection::SubmitWrite(
     bool tls_record)
 {
     WriteGuard lock(*this);
-    if (const auto error = WriteAdmissionLocked(data.size(), tls_record))
+    const auto reject = [this](std::error_code error) {
+        if (m_metrics)
+            m_metrics->write_rejected_total.fetch_add(1, std::memory_order_relaxed);
         return error;
+    };
+    if (const auto error = WriteAdmissionLocked(data.size(), tls_record))
+        return reject(error);
     try {
         if (const auto error = m_writes->queue.Append(data))
-            return error;
+            return reject(error);
     } catch (const std::bad_alloc&) {
-        return std::make_error_code(std::errc::not_enough_memory);
+        return reject(std::make_error_code(std::errc::not_enough_memory));
     }
     WriteEntry entry{m_next_op++, data.size(), 0, waiter, tls_record};
     out_id = entry.id;
@@ -360,6 +427,8 @@ std::error_code Connection::SubmitWrite(
         CompleteLocked(entry, {});
     } else {
         m_writes->intervals.push_back(entry);
+        if (m_metrics)
+            m_metrics->pending_write_bytes.fetch_add(data.size(), std::memory_order_relaxed);
     }
     lock.Unlock();
     if (data.empty())
@@ -397,7 +466,10 @@ std::tuple<std::size_t, std::error_code> Connection::CancelWrite(
             std::size_t offset = 0;
             for (auto it = m_writes->intervals.begin(); it != entry; ++it)
                 offset += it->size - it->sent;
-            m_writes->queue.Erase(offset, entry->size - entry->sent);
+            const auto remaining = entry->size - entry->sent;
+            m_writes->queue.Erase(offset, remaining);
+            if (m_metrics)
+                m_metrics->pending_write_bytes.fetch_sub(remaining, std::memory_order_relaxed);
             if (entry->tls_record)
                 RequestCloseLocked(error);
             CompleteLocked(*entry, error);
@@ -476,11 +548,22 @@ std::error_code Connection::WaitTlsAdmission(std::size_t bytes, const bbt::corou
     for (;;) {
         if (const auto error = TlsAdmission(bytes); error != pressure || bytes > MaxOutboundBytes())
             return error;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope relation;
+        const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+#endif
         const auto wait = WaitChange(
             *m_waiters,
             WaitLane::Write,
             options,
-            [&] { return TlsAdmission(bytes) != pressure; },
+            [&] {
+                const bool ready = TlsAdmission(bytes) != pressure;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                if (!ready && coroutine_id != 0)
+                    relation = CaptureIoWait(coroutine_id, bytes, "tls_admission");
+#endif
+                return ready;
+            },
             m_testHooks,
             [&] {
                 if (m_testHooks)
@@ -497,6 +580,11 @@ void Connection::RequestCloseLocked(std::error_code reason)
 {
     if (!m_close_requested) {
         m_close_reason = reason;
+        m_retire_counted.store(true, std::memory_order_relaxed);
+        if (m_metrics) {
+            m_metrics->connections_active.fetch_sub(1, std::memory_order_relaxed);
+            m_metrics->connections_retiring.fetch_add(1, std::memory_order_relaxed);
+        }
         m_close_requested.store(true, std::memory_order_release);
     }
     if (m_acceptance == AcceptanceState::Open)
@@ -543,10 +631,20 @@ void Connection::FailCurrentLocked(std::error_code error)
         CompleteLocked(entry, error);
         m_writes->intervals.pop_front();
     }
-    m_writes->queue.ConsumeSent(m_writes->queue.TotalBytes());
+    DiscardPendingWritesLocked();
     if (!m_close_requested) {
         const bool sealed = m_service_sealed && m_service_sealed->load(std::memory_order_acquire);
         m_acceptance = sealed ? AcceptanceState::Closed : AcceptanceState::Open;
+    }
+}
+
+void Connection::DiscardPendingWritesLocked()
+{
+    const auto bytes = m_writes->queue.TotalBytes();
+    if (bytes) {
+        m_writes->queue.ConsumeSent(bytes);
+        if (m_metrics)
+            m_metrics->pending_write_bytes.fetch_sub(bytes, std::memory_order_relaxed);
     }
 }
 
@@ -568,6 +666,22 @@ void Connection::RequestClose(std::error_code reason)
         WakeOwner();
 }
 
+void Connection::NoteReclaimed()
+{
+    if (!m_metrics)
+        return;
+    if (m_retire_counted.exchange(false, std::memory_order_relaxed)) {
+        m_metrics->connections_retiring.fetch_sub(1, std::memory_order_relaxed);
+    } else {
+
+        /**
+         * 未经 RequestCloseLocked 迁入即摘除：补齐在册侧，保证 active 不透支。
+         */
+        m_metrics->connections_active.fetch_sub(1, std::memory_order_relaxed);
+    }
+    m_metrics->connections_reclaimed_total.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool Connection::PublishClose(std::error_code reason, bool owner)
 {
     if (m_receive->ReadClosed())
@@ -586,7 +700,7 @@ bool Connection::PublishClose(std::error_code reason, bool owner)
         CompleteLocked(entry, error);
     }
     m_writes->intervals.clear();
-    m_writes->queue.ConsumeSent(m_writes->queue.TotalBytes());
+    DiscardPendingWritesLocked();
     m_acceptance = AcceptanceState::Closed;
     lock.Unlock();
     m_receive->MarkClosed();
@@ -676,6 +790,8 @@ void Connection::DoReadsOwner()
     for (int i = 0; i < kReadBudget && !m_close_requested; ++i) {
         const auto result = m_receive->Receive(Fd(), kReadChunk);
         if (result.status == ReadStatus::Ok) {
+            if (m_metrics)
+                m_metrics->bytes_read_total.fetch_add(result.bytes, std::memory_order_relaxed);
             changed = true;
             m_owner.lock()->InvokeReceiveCommitHook();
             continue;
@@ -684,10 +800,13 @@ void Connection::DoReadsOwner()
         m_read_full = result.status == ReadStatus::WouldBlock && result.error == std::errc::no_buffer_space;
         if (result.status == ReadStatus::Error || result.status == ReadStatus::Eof) {
             m_read_stopped = true;
-            if (result.error)
+            if (result.error) {
+                if (m_metrics)
+                    m_metrics->read_errors_total.fetch_add(1, std::memory_order_relaxed);
                 m_receive->MarkError(result.error);
-            else
+            } else {
                 m_receive->MarkEof();
+            }
             changed = true;
         }
         break;
@@ -713,6 +832,8 @@ void Connection::ArmReadOwner()
                 return;
             }
             self->m_read_stopped = true;
+            if (self->m_metrics)
+                self->m_metrics->read_errors_total.fetch_add(1, std::memory_order_relaxed);
             self->m_receive->MarkError(FromBoost(error));
             self->NotifyReadOwner();
             return;
@@ -740,6 +861,8 @@ void Connection::ArmWriteOwner()
             if (error == asio::error::operation_aborted) {
                 return;
             }
+            if (self->m_metrics)
+                self->m_metrics->write_errors_total.fetch_add(1, std::memory_order_relaxed);
             self->ShutdownOwner(FromBoost(error));
             return;
         }
@@ -815,6 +938,8 @@ void Connection::PumpWritesOwner()
             break;
         }
         if (sent <= 0) {
+            if (m_metrics)
+                m_metrics->write_errors_total.fetch_add(1, std::memory_order_relaxed);
             FailCurrentLocked(
                 sent < 0 ? std::error_code(errno, std::system_category()) : std::make_error_code(std::errc::io_error));
             lock.Unlock();
@@ -824,6 +949,10 @@ void Connection::PumpWritesOwner()
         }
         const auto bytes = static_cast<std::size_t>(sent);
         m_writes->queue.ConsumeSent(bytes);
+        if (m_metrics) {
+            m_metrics->pending_write_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+            m_metrics->bytes_written_total.fetch_add(bytes, std::memory_order_relaxed);
+        }
         AttributeSentLocked(bytes);
         budget -= bytes;
         lock.Unlock();

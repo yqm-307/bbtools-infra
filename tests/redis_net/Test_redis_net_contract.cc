@@ -907,7 +907,13 @@ void PoolConnect()
      */
     CHECK(host.Call([&] { return bbt_co_await pool->Connect(Until()); }));
     CHECK(host.Call([&] { return bbt_co_await pool->Ping(Until()); }));
+    const auto ready = pool->Stats();
+    CHECK(ready.ready && !ready.closed);
+    CHECK(ready.capacity == 2 && ready.alive_connections == 2);
+    CHECK(ready.idle == 2 && ready.borrowed == 0 && ready.queued == 0);
+    CHECK(ready.commands_completed_total == 1 && ready.returned_total == 1);
     (void)pool->Close();
+    CHECK(pool->Stats().closed);
     ExpectCode(host.Call([&] { return bbt_co_await pool->Connect(Until()); }), ErrorCode::Closed);
     pool.reset();
     host.Finish();
@@ -1095,8 +1101,13 @@ void CloseShutdownCase()
                 if (::recv(fd, &byte, 1, MSG_PEEK) == 0) {
                     return;
                 }
-                CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"PING"}));
-                CHECK(Peer::Send(fd, "+PONG\r\n"));
+                const auto command = Peer::ReadCommand(fd);
+                if (command == std::vector<std::string>({"GET", "wrong-type"})) {
+                    CHECK(Peer::Send(fd, "-WRONGTYPE not a string\r\n"));
+                } else {
+                    CHECK(command == std::vector<std::string>({"PING"}));
+                    CHECK(Peer::Send(fd, "+PONG\r\n"));
+                }
             }
         },
         2);
@@ -1114,6 +1125,23 @@ void CloseShutdownCase()
     ExpectCode(pool->Shutdown(Until().deadline), ErrorCode::InvalidContext);
     CHECK(!pool->IsClosed());
     CHECK(host.Call([&] { return bbt_co_await pool->Ping(Until()); }));
+
+    const auto before = pool->Stats();
+    auto queued = [&] {
+        auto held = host.Call([&] { return bbt_co_await redis::PoolTestAccess::Take(*pool, Until()); });
+        CHECK(held);
+        auto pending = host.Submit([&] { return bbt_co_await pool->Get("wrong-type", Until()); });
+        CHECK(WaitUntil([&] { return pool->Stats().queued == 1; }));
+        const auto waiting = pool->Stats();
+        CHECK(waiting.acquire_queued_total == before.acquire_queued_total + 1);
+        CHECK(waiting.commands_failed_total == before.commands_failed_total);
+        return pending;
+    }();
+    ExpectCode(Get(queued), ErrorCode::RemoteError);
+    const auto after = pool->Stats();
+    CHECK(after.queued == 0 && after.acquire_queued_total == before.acquire_queued_total + 1);
+    CHECK(after.commands_failed_total == before.commands_failed_total + 1);
+    CHECK(after.commands_completed_total == before.commands_completed_total);
 
     /**
      * 借出连接的协程内 Shutdown 是自等待：副作用前 InvalidContext。

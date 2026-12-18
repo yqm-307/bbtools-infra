@@ -25,7 +25,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -45,6 +44,9 @@
 
 #include <bbt/infra/http/Client.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 
 namespace bbt::infra::http {
 namespace detail {
@@ -100,15 +102,31 @@ public:
     private:
         friend class ConnectionPool;
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        Lease(
+            std::shared_ptr<State> state,
+            std::shared_ptr<Http11Connection> http,
+            diagnostic_detail::RelationScope diag) noexcept :
+            connection(std::move(http)),
+            m_state(std::move(state)),
+            m_task(bbt::coroutine::GetLocalCoroutineId()),
+            m_diag(std::move(diag))
+        {
+        }
+#else
         Lease(std::shared_ptr<State> state, std::shared_ptr<Http11Connection> http) noexcept :
             connection(std::move(http)),
             m_state(std::move(state)),
             m_task(bbt::coroutine::GetLocalCoroutineId())
         {
         }
+#endif
 
         std::shared_ptr<State> m_state;
         std::uint64_t m_task{0};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diagnostic_detail::RelationScope m_diag;
+#endif
     };
 
     ConnectionPool(
@@ -139,7 +157,7 @@ public:
     /**
      * @brief 封口后等待在途责任结算；不等待物理回收。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
+    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason);
 
     /**
      * @brief 是否已封口（非 Open）。
@@ -208,11 +226,12 @@ private:
         const PoolLimits limits;
         const std::uint64_t body_limit;
         const std::optional<std::uint64_t> header_limit;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
         mutable std::mutex mutex;
 
-        /* 宿主与协程分别等待同一在途计数归零，成对唤醒。 */
-        std::condition_variable cv;
-
+        /* 协程等待在途计数归零或被立即关闭打断。 */
         std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
         Phase phase{Phase::Open};
 
@@ -244,6 +263,12 @@ private:
          */
         std::deque<std::shared_ptr<Waiter>> waiters;
 
+        /* 取连接路径的累计计数；与上方状态同受 mutex 保护。 */
+        std::size_t reused_total{0};
+        std::size_t dialed_total{0};
+        std::size_t queue_rejected_total{0};
+        std::size_t wait_timed_out_total{0};
+
         /**
          * 状态变化后统一唤醒 native 与 Co 等待者。
          */
@@ -269,7 +294,7 @@ private:
         /**
          * 连接回空闲（封口/预算外则退役）。
          */
-        void AdmitToIdleLocked(Entry& entry);
+        bool AdmitToIdleLocked(Entry& entry);
 
         /**
          * 孤儿 handoff 回池：封口即退役；否则交下一个同 origin 等待者或回空闲。
@@ -304,7 +329,12 @@ private:
     static result<Lease> DialReserved(
         const std::shared_ptr<State>& state,
         Entry* dial_entry,
-        const PhaseDeadlines& deadlines);
+        const PhaseDeadlines& deadlines
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        ,
+        diagnostic_detail::RelationScope& relation
+#endif
+    );
 
     std::shared_ptr<State> m_state;
 };

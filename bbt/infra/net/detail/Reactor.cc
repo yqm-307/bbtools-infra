@@ -251,12 +251,10 @@ std::error_code Reactor::InstallOnOwner(const std::vector<Address>& addresses)
             break;
         }
         m_listeners.push_back(std::move(listener));
+        m_impl->Metrics()->listeners_active.fetch_add(1, std::memory_order_relaxed);
     }
     if (first) {
-        boost::system::error_code ignored;
-        for (auto& listener : m_listeners) {
-            listener->desc.close(ignored);
-        }
+        CloseListeners();
         m_listeners.clear();
         return first;
     }
@@ -267,15 +265,24 @@ std::error_code Reactor::InstallOnOwner(const std::vector<Address>& addresses)
          * Run 前/安装中已封口：本次安装不得留存监听，把已打开的 fd 关闭、
          * 返回错误，由 Run 走安装失败收口、不发布 Running。
          */
-        boost::system::error_code ignored;
-        for (auto& listener : m_listeners) {
-            listener->desc.close(ignored);
-        }
+        CloseListeners();
         m_listeners.clear();
         return std::make_error_code(std::errc::operation_canceled);
     }
     ArmAcceptAll();
     return {};
+}
+
+void Reactor::CloseListeners()
+{
+    boost::system::error_code ignored;
+    for (auto& listener : m_listeners) {
+        if (!listener->desc.is_open())
+            continue;
+        listener->desc.cancel(ignored);
+        listener->desc.close(ignored);
+        m_impl->Metrics()->listeners_active.fetch_sub(1, std::memory_order_relaxed);
+    }
 }
 
 std::vector<Address> Reactor::LocalAddresses() const
@@ -372,6 +379,7 @@ void Reactor::DoAccept(const std::shared_ptr<Listener>& listener, std::shared_pt
         return;
     }
     FdHandle handle(fd);
+    m_impl->Metrics()->accept_total.fetch_add(1, std::memory_order_relaxed);
     if (m_impl->AcceptStopRequested()) {
 
         /**
@@ -406,6 +414,7 @@ void Reactor::DoAccept(const std::shared_ptr<Listener>& listener, std::shared_pt
 
 void Reactor::RecordAcceptError(std::error_code error)
 {
+    m_impl->Metrics()->accept_failed_total.fetch_add(1, std::memory_order_relaxed);
     m_impl->RecordError(error);
 }
 
@@ -446,8 +455,6 @@ void Reactor::AdoptFdOnOwner(
         }
         return;
     }
-    m_impl->AddConnection();
-
     if (op) {
 
         op->AuthorizeDelivery();
@@ -541,9 +548,11 @@ std::error_code Reactor::RegisterConnectionOnOwner(FdHandle& fd, std::shared_ptr
         m_impl->Hooks(),
         weak_from_this(),
         std::make_unique<ConnectionSocket>(std::move(descriptor)),
-        m_impl->Handler()));
+        m_impl->Handler(),
+        m_impl->Metrics()));
     std::lock_guard<std::mutex> lock(m_membersMutex);
     m_conns.emplace(id, DispatchEntry{connection});
+    m_impl->AddConnection();
     out = std::move(connection);
     return {};
 }
@@ -679,6 +688,7 @@ void Reactor::DeliverConnectOnOwner(FdHandle fd, const std::shared_ptr<ConnectOp
 void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::error_code error)
 {
     auto handler = m_impl->Handler();
+    (void)op->Complete({}, error, handler != nullptr);
     if (handler) {
 
         /**
@@ -687,7 +697,6 @@ void Reactor::FailConnectOnOwner(const std::shared_ptr<ConnectOp>& op, std::erro
         RemoveConnect(op->Id());
         SafeHandler([&] { handler->OnConnect(nullptr, error, op->Id()); });
     }
-    (void)op->Complete({}, error, handler != nullptr);
     FinishConnectCallback(op);
 }
 
@@ -818,6 +827,7 @@ void Reactor::RemoveConn(const std::shared_ptr<Connection>& core)
         InvokeRemoveBarrier();
         m_conns.erase(it);
     }
+    core->NoteReclaimed();
     m_impl->RemoveConnection();
 }
 
@@ -872,11 +882,7 @@ bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
      * 幂等：重试/重复调用仍完成剩余 conns 与 pending 收口（ShutdownOwner 幂等），
      * 不因第一次中途异常而丢掉未兑现责任。
      */
-    boost::system::error_code ignored;
-    for (auto& listener : m_listeners) {
-        listener->desc.cancel(ignored);
-        listener->desc.close(ignored);
-    }
+    CloseListeners();
     {
         std::lock_guard<std::mutex> lock(m_connect_mutex);
         for (const auto& entry : m_connects) {
@@ -915,6 +921,7 @@ bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
             }
         }
         if (erased) {
+            core->NoteReclaimed();
             m_impl->RemoveConnection();
         }
     }
@@ -938,11 +945,7 @@ void Reactor::StopAcceptingOnOwner()
      * pending async_wait 以 operation_aborted 返回（arm 时已复位 armed，不再
      * 重挂），close 即物理停用；失败不抛，fd 关闭责任在此兑现。
      */
-    boost::system::error_code ignored;
-    for (auto& listener : m_listeners) {
-        listener->desc.cancel(ignored);
-        listener->desc.close(ignored);
-    }
+    CloseListeners();
 
     /**
      * 保留不可变地址元数据，避免与启动控制线程读取地址快照并发擦除；
@@ -955,10 +958,7 @@ void Reactor::StopAcceptingOnOwner()
 std::error_code Reactor::FinalizeControl()
 {
     _SealMembers();
-    boost::system::error_code ignored;
-    for (auto& listener : m_listeners) {
-        listener->desc.close(ignored);
-    }
+    CloseListeners();
     m_listeners.clear();
 
     /**
@@ -1000,6 +1000,7 @@ std::error_code Reactor::FinalizeControl()
             erased = m_conns.erase(id) > 0;
         }
         if (erased) {
+            core->NoteReclaimed();
             m_impl->RemoveConnection();
         }
     }
@@ -1020,6 +1021,8 @@ void Reactor::TrackConnect(const std::shared_ptr<ConnectOp>& op)
 {
     std::lock_guard<std::mutex> lock(m_connect_mutex);
     m_connects.emplace(op->Id(), op);
+    m_impl->Metrics()->dial_started_total.fetch_add(1, std::memory_order_relaxed);
+    m_impl->Metrics()->dial_inflight.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Reactor::RemoveConnect(std::uint64_t id)

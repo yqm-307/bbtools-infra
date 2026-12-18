@@ -1,4 +1,6 @@
-// 入站帧按关联表或接纳路径分发；接纳项再按服务路由调度。
+/**
+ * 入站帧按关联表或接纳路径分发；接纳项再按服务路由调度。
+ */
 #include <bbt/infra/rpc/CoRpcServer.hpp>
 #include <bbt/infra/rpc/detail/RpcSessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
@@ -19,14 +21,12 @@ namespace {
  * reader 上的 admission 拒绝路径——唯一 reader 不能调用会挂起等写终态
  * 的 Complete/Fail（背压会阻塞 reader，无法继续解后续 Response/System 帧）。
  * 本函数直接构造错误终态帧入队，不等待写终态：写责任仍由 WriterLoop/Kill
- * 在真实终态唯一结算，reader 立即返回继续 Read。terminal 已在本路径
- * 置位（调用方先取 IsTerminal），这里不再二次判定。
+ * 在真实终态唯一结算，reader 立即返回继续 Read。调用方已认领 terminal。
  */
-void PostReplyErrorNoWait(
-    const std::shared_ptr<SessionCore>& session,
-    const detail::ReplyCompletionImpl& impl,
-    Error error)
+void PostReplyErrorNoWait(detail::ReplyCompletionImpl& impl, Error error)
 {
+    detail::ReplyDiagSettlement reply_diag{impl};
+    const auto session = impl.session.lock();
     if (!session || session->dead.load()) {
         return;
     }
@@ -58,7 +58,7 @@ void PostReplyErrorNoWait(
     item.bytes.assign(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
     item.lane = frame.traffic;
     item.deadline = RpcClock::now() + 5s;
-    item.settle = std::make_shared<SessionCore::OutItem::Settle>();
+    item.settle = std::make_shared<SessionCore::OutItem::Settle>(std::move(reply_diag));
 
     /**
      * 不挂 reader：写终态由 settle/WriterLoop 结算，不入队失败也只是
@@ -67,7 +67,9 @@ void PostReplyErrorNoWait(
     (void)session->Enqueue(std::move(item));
 }
 
-} // namespace
+// clang-format off
+}
+// clang-format on
 
 void SessionCore::PostSessionError(const Error& error)
 {
@@ -146,6 +148,12 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
     auto lease_impl = std::make_shared<detail::AdmissionLeaseImpl>();
     lease_impl->server = server;
     lease_impl->lane = item.request.Traffic();
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    item.local_attempt_id = diagnostic_detail::NextAttemptId();
+    if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+        item.diag = std::shared_ptr<detail::InboundDiagState>(lease_impl, &lease_impl->diag);
+    }
+#endif
     item.lease = detail::AdmissionAccess::MakeLease(lease_impl);
     if (frame.kind == FrameKind::Call
         || (frame.kind == FrameKind::Send && frame.acceptance_requested.has_value()
@@ -155,6 +163,9 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
         impl->server = server;
         impl->lane = item.request.Traffic();
         impl->reply_deadline = item.request.Context().deadline;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        impl->diag = item.diag;
+#endif
         if (frame.kind == FrameKind::Call) {
             impl->kind = FrameKind::Response;
             impl->request_id = frame.request_id;
@@ -207,10 +218,7 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
          */
         if (item.reply) {
             if (auto impl = detail::AdmissionAccess::ClaimTerminal(*item.reply)) {
-                auto session = impl->session.lock();
-                if (session) {
-                    PostReplyErrorNoWait(session, *impl, Err(ErrorCode::Overloaded, "inflight limit reached"));
-                }
+                PostReplyErrorNoWait(*impl, Err(ErrorCode::Overloaded, "inflight limit reached"));
             }
         }
 
@@ -237,10 +245,7 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
          */
         if (reply) {
             if (auto impl = detail::AdmissionAccess::ClaimTerminal(*reply)) {
-                auto session = impl->session.lock();
-                if (session) {
-                    PostReplyErrorNoWait(session, *impl, admitted.error());
-                }
+                PostReplyErrorNoWait(*impl, admitted.error());
             }
         }
 
@@ -269,8 +274,9 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
     }
 }
 
-void SessionCore::DispatchInbound(const SessionFrame& frame)
+void SessionCore::DispatchInbound(const SessionFrame& frame, std::size_t wire_bytes)
 {
+    NoteFrameTransferred(frame.traffic, wire_bytes);
     if (frame.session_epoch != 0 && frame.session_epoch != epoch) {
 
         /**
@@ -287,7 +293,10 @@ void SessionCore::DispatchInbound(const SessionFrame& frame)
         {
             std::lock_guard<std::mutex> lock(pending_mu);
             auto it = calls.find(frame.request_id);
-            // 同名的新调用可能仍在队列中，此时收到的回复不属于它。
+
+            /**
+             * 同名的新调用可能仍在队列中，此时收到的回复不属于它。
+             */
             if (it != calls.end() && it->second->phase == PendingWrite::Phase::Committed) {
                 pending = it->second;
             }
@@ -320,7 +329,10 @@ void SessionCore::DispatchInbound(const SessionFrame& frame)
         }();
         {
             std::lock_guard<std::mutex> lock(pending_mu);
-            // 解码期间等待方或关闭方可能已结算，发布时再认领原登记。
+
+            /**
+             * 解码期间等待方或关闭方可能已结算，发布时再认领原登记。
+             */
             if (!ErasePending(calls, frame.request_id, pending)) {
                 return;
             }
@@ -500,6 +512,11 @@ bbt_co_async void RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::Rpc
 {
     RouteResponsibility responsibility(std::move(server));
     RouteLeaseGuard lease_guard(std::move(item.lease));
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    if (item.diag) {
+        item.diag->MarkHandling(bbt::coroutine::GetLocalCoroutineId());
+    }
+#endif
     try {
         auto response = bbt_co_await handler(std::move(item.request));
         if (item.reply) {
@@ -521,7 +538,9 @@ bbt_co_async void RunRoute(std::shared_ptr<ServerState> server, CoRpcServer::Rpc
     return;
 }
 
-} // namespace
+// clang-format off
+}
+// clang-format on
 
 result<void> detail::DispatchAdmission(const std::shared_ptr<ServerState>& server, AdmissionItem item)
 {
@@ -529,6 +548,7 @@ result<void> detail::DispatchAdmission(const std::shared_ptr<ServerState>& serve
     AdmissionHandler fallback;
     {
         std::lock_guard<std::mutex> lock(server->mu);
+        ++server->dequeued[LaneIndex(item.request.Traffic())];
         const auto it = server->routes.find(RouteKey(item.request));
         if (it == server->routes.end()) {
             fallback = server->framework_handler;
@@ -547,6 +567,11 @@ result<void> detail::DispatchAdmission(const std::shared_ptr<ServerState>& serve
             return ErrV(ErrorCode::Unavailable, "rpc server has no admission handler");
         }
         RouteResponsibility responsibility(server);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        if (item.diag) {
+            item.diag->MarkHandoff();
+        }
+#endif
         return fallback(std::move(item));
     }
 
@@ -565,4 +590,6 @@ result<void> detail::DispatchAdmission(const std::shared_ptr<ServerState>& serve
     return result<void>::ok();
 }
 
-} // namespace bbt::infra::rpc
+// clang-format off
+}
+// clang-format on

@@ -31,10 +31,12 @@ Engine 向受管协程只暴露「运行状态等待」，不暴露 native 控�
 namespace bbt::infra::net {
 class Engine {
 public:
-    // 受管协程内等待本代进入 Running；不是 EngineLifecycle，也不是自由函数。
+    /**
+     * @brief 在受管协程内等待本代进入 Running。
+     */
     result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& wait);
 };
-} // namespace bbt::infra::net
+}
 ```
 
 - 持久谓词是 `Phase()`：`Running` 返回 ok；`Stopped` 先于 `Running` 出现时返回 `LastError()` 映射的错误（无错误为 `Closed`），不得伪造 Ready；期限必须有限，到期返回 `TimedOut` 且不清任何状态；非受管协程调用返回 `InvalidContext` 且无副作用。
@@ -46,10 +48,13 @@ public:
 ## 4. 关闭与回收
 
 - 组件只关闭自己拥有的对象，按[关闭控制面契约](close-options-contract.md)封口或限时排空；不会关闭共享 Engine。
-- 应用 `CoStop` 在 Engine 仍 Running 时收口组件与业务对象。主任务返回后由 host hook 请求 `Close()`。
+- 应用 `CoStop` 在 Engine 仍 Running 时收口组件与业务对象。`http::Server`、`http::Client`、`rpc::CoRpcServer`、`rpc::CoRpcClient`、`mcp::McpHttpTransport`、`consul::Client` 和 `config::Watcher` 的创建、使用、关闭及最后一个公开引用的释放均留在受管协程内。Consul 适配器负责关闭并释放其专属 HTTP Client；Watcher 的在途轮询可保活实现至本拍退出。原生宿主只传递停止请求和接收结果，不接手这些句柄。主任务返回后由 host hook 请求 Engine `Close()`。
 - `Run` 返回后，宿主检查 `Phase()`。`Stopped` 确认本代物理收口。若仍为 `Closing`，保留本代引擎、报告首因，并由原生宿主按[网络执行域的重试契约](gnet-network-execution.md)调用 `FinalizeNative()`。
 - 网络组件的 `Shutdown(deadline)` 不证明 socket 已释放；网络物理收口由宿主等待 Engine。同理，Engine 停止也不能代替业务排空或 Mongo 的线程收口。`MongoClient::Shutdown(deadline)` 等 native finalizer 完成 worker join；Co 调用者挂起等信号，不在 Co worker 或析构中 join。
 - `Run` 提前失败、主任务异常、hook 失败都保留首因与 owner；同一次停止不换模式、不续预算、不自动重试；下一次显式关闭才可给新的绝对期限。
+- 阶段 3 暂不把 Redis 的 `redis::CoRedisCli`、`redis::CoRedisPool`、`redis::RedisSession`、`redis::RedisSubscription` 迁为 `CoRuntimeOnly`。调用方仍按各类型契约释放公开句柄；已核对命令、池借还及逻辑排空的等待路径，等待使用协程原语，域外不回落到原生等待。网络资源仍由宿主收口。
+
+正例：协程创建并启动 `rpc::CoRpcServer`，停止时用 `bbt_co_await server->Shutdown(deadline)` 结算再释放；原生主线程运行 Engine 并确认其回收。反例：原生 hook 直接调用 `CoRpcServer::Start` 或 `consul::Client::Close`，或代持最后一个协议引用；入口返回 `InvalidContext`，转移最终释放也不符合契约。不得在受管协程中 `join` 原生 Engine/worker 线程。
 
 ## 5. 单 Engine 可行性核对结论
 

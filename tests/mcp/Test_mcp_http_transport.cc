@@ -27,6 +27,9 @@
  * 无第三方测试框架；经 ${PROJECT_SOURCE_DIR}/bbt 消费内部面
  * （detail/Server.hpp 的 CreateSession/ProtocolLimits）。
  */
+#include "../http_net/TestSupport.hpp"
+#undef CHECK
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -78,8 +81,8 @@ std::shared_ptr<http::ResponseBody> MakeMcpEventBody(
 
 namespace {
 
-int g_checks = 0;
-int g_failures = 0;
+std::atomic<int> g_checks{0};
+std::atomic<int> g_failures{0};
 
 void Check(bool ok, const char* expr, int line)
 {
@@ -102,7 +105,7 @@ bool WaitUntil(const std::function<bool()>& pred, std::chrono::milliseconds time
     while (!pred()) {
         if (std::chrono::steady_clock::now() >= end)
             return false;
-        std::this_thread::sleep_for(1ms);
+        http_net_test::TestPause(1ms);
     }
     return true;
 }
@@ -112,8 +115,7 @@ bool WaitUntil(const std::function<bool()>& pred, std::chrono::milliseconds time
  */
 bool Readable(int fd, std::chrono::milliseconds patience)
 {
-    pollfd pfd{fd, POLLIN, 0};
-    return ::poll(&pfd, 1, static_cast<int>(patience.count())) == 1;
+    return http_net_test::PollPeer(fd, POLLIN, patience) == 1;
 }
 
 /**
@@ -130,8 +132,8 @@ std::string LongResourceUri()
 }
 
 struct McpHost {
-    std::shared_ptr<net::Engine> engine{net::Engine::Create(std::shared_ptr<net::RawHandler>{})};
-    std::shared_ptr<net::TcpServer> acceptor{std::make_shared<net::TcpServer>(engine)};
+    http_net_test::EngineHost& host;
+    const std::shared_ptr<net::Engine>& engine;
     std::shared_ptr<mcp::McpServer> server;
     std::shared_ptr<mcp::McpHttpTransport> transport;
 
@@ -147,11 +149,6 @@ struct McpHost {
     };
 
     std::shared_ptr<SelfCloseProbe> self_close{std::make_shared<SelfCloseProbe>()};
-    std::thread runner;
-    std::mutex run_mutex;
-    std::condition_variable run_cv;
-    std::error_code run_error;
-    bool run_finished = false;
     net::Address address;
     std::uint16_t port = 0;
 
@@ -159,10 +156,13 @@ struct McpHost {
      * socket_send_buffer > 0 时映射为引擎的 SO_SNDBUF（0 = 不设置，用系统默认）。
      */
     McpHost(
+        http_net_test::EngineHosts& hosts,
         std::function<mcp::McpHttpOptions(std::uint16_t)> options_factory,
         bool start = true,
         const char* listen_ip = "127.0.0.1",
-        std::int64_t socket_send_buffer = 0)
+        std::int64_t socket_send_buffer = 0) :
+        host(*hosts.emplace_back(std::make_unique<http_net_test::EngineHost>())),
+        engine(host.engine)
     {
         mcp::ServerOptions server_options;
         auto made = mcp::McpServer::Create(std::move(server_options));
@@ -212,9 +212,9 @@ struct McpHost {
             return bbt::infra::result<mcp::PromptResult>::ok(std::move(out));
         }));
 
-        /**
+        /*
          * 自等待探针资源：handler 在真实请求分发内、handler 协程上同步调用
-         * transport->Close；transport 在下面 Create 后才赋值，但 handler 只在
+         * transport->Shutdown；transport 在下面 Create 后才赋值，但 handler 只在
          * Engine Run 后执行。
          */
         mcp::ResourceDefinition self_close_resource;
@@ -222,7 +222,8 @@ struct McpHost {
         self_close_resource.name = "self-close";
         self_close_resource.mime_type = "text/plain";
         CHECK(server->AddResource(std::move(self_close_resource), [this](const auto&, const std::string& uri) {
-            const auto outcome = transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
+            const auto outcome =
+                bbt_co_await transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
             self_close->called = true;
             self_close->code = outcome ? 0 : static_cast<int>(outcome.error().code);
             self_close->closed_after = transport->IsClosed();
@@ -247,27 +248,12 @@ struct McpHost {
         std::error_code bind_error;
         config.listen_addresses = {net::Address::Ip(listen_ip, 0, bind_error)};
         CHECK(!bind_error);
-        CHECK(!acceptor->EnableAcceptHandoff(16));
-        auto made_transport = mcp::McpHttpTransport::Create(server, acceptor, options_factory(0));
+        auto made_transport = mcp::McpHttpTransport::Create(server, host.acceptor, options_factory(0));
         CHECK(made_transport);
         transport = std::move(made_transport).value();
 
-        runner = std::thread([this, config] {
-            std::error_code error = engine->Run(config);
-            std::lock_guard<std::mutex> lock(run_mutex);
-            run_error = error;
-            run_finished = true;
-            run_cv.notify_all();
-        });
-        CHECK(WaitUntil([&] { return engine->Phase() == net::EnginePhase::Running || run_finished; }));
-        if (run_finished) {
-            std::lock_guard<std::mutex> lock(run_mutex);
-            std::fprintf(stderr, "engine Run failed early: %s\n", run_error.message().c_str());
-        }
-        CHECK(engine->Phase() == net::EnginePhase::Running);
-        std::vector<net::Address> addresses;
-        CHECK(!acceptor->LocalAddresses(addresses) && addresses.size() == 1);
-        address = addresses[0];
+        host.Start(std::move(config));
+        address = host.address;
         port = address.Port();
 
         if (start)
@@ -276,19 +262,16 @@ struct McpHost {
 
     ~McpHost()
     {
-
-        /**
-         * 只请求封口：析构不等待在途请求；Engine 关闭前不需要物理排空。
-         */
-        (void)transport->Close(bbt::infra::MakeError(bbt::infra::ErrorCode::Closed, "test host teardown"));
-        StopEngine();
+        transport.reset();
+        host.RequestClose();
     }
 
     void StopEngine()
     {
-        (void)engine->Close();
-        if (runner.joinable())
-            runner.join();
+        transport.reset();
+        host.RequestClose();
+        CHECK(WaitUntil([&] { return host.Returned(); }));
+        CHECK(engine->Phase() == net::EnginePhase::Stopped && engine->CountConnections() == 0);
     }
 
     std::string HostHeader() const { return "127.0.0.1:" + std::to_string(port); }
@@ -357,9 +340,8 @@ struct Peer {
             const auto left = end - std::chrono::steady_clock::now();
             if (left <= 0ms)
                 break;
-            pollfd pfd{fd, POLLIN, 0};
             const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
-            if (::poll(&pfd, 1, std::max(1, ms)) != 1)
+            if (http_net_test::PollPeer(fd, POLLIN, std::chrono::milliseconds{std::max(1, ms)}) != 1)
                 break;
             char buf[65536];
             const auto n = ::recv(fd, buf, sizeof(buf), 0);
@@ -396,9 +378,8 @@ struct Peer {
             const auto left = end - std::chrono::steady_clock::now();
             if (left <= 0ms)
                 break;
-            pollfd pfd{fd, POLLIN, 0};
             const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
-            if (::poll(&pfd, 1, std::max(1, ms)) != 1)
+            if (http_net_test::PollPeer(fd, POLLIN, std::chrono::milliseconds{std::max(1, ms)}) != 1)
                 break;
             char buf[65536];
             const auto n = ::recv(fd, buf, sizeof(buf), 0);
@@ -418,9 +399,8 @@ struct Peer {
             const auto left = end - std::chrono::steady_clock::now();
             if (left <= 0ms)
                 break;
-            pollfd pfd{fd, POLLIN, 0};
             const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
-            if (::poll(&pfd, 1, std::max(1, ms)) != 1)
+            if (http_net_test::PollPeer(fd, POLLIN, std::chrono::milliseconds{std::max(1, ms)}) != 1)
                 break;
             char buf[65536];
             const auto n = ::recv(fd, buf, sizeof(buf), 0);
@@ -442,9 +422,8 @@ struct Peer {
             const auto left = end - std::chrono::steady_clock::now();
             if (left <= 0ms)
                 return false;
-            pollfd pfd{fd, POLLIN, 0};
             const auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
-            if (::poll(&pfd, 1, std::max(1, ms)) != 1)
+            if (http_net_test::PollPeer(fd, POLLIN, std::chrono::milliseconds{std::max(1, ms)}) != 1)
                 return false;
             char buf[65536];
             const auto n = ::recv(fd, buf, sizeof(buf), 0);
@@ -499,7 +478,9 @@ struct Peer {
     bool Eof()
     {
         char buf[64];
-        const auto n = ::recv(fd, buf, sizeof(buf), 0);
+        if (!Readable(fd, 100ms))
+            return false;
+        const auto n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         return n == 0 || (n < 0 && errno == ECONNRESET);
     }
 };
@@ -625,14 +606,14 @@ bool HasHeader(const std::string& response, std::string name, std::string_view n
  *
  * 1) 头/安全矩阵：方法/路径/Accept/Origin/Host/体上限。
  */
-void HeaderSecurityMatrix()
+void HeaderSecurityMatrix(http_net_test::EngineHosts& hosts)
 {
-    McpHost host{[](std::uint16_t port) {
-        mcp::McpHttpOptions options = DefaultOptions(port);
-        options.allowed_origins = {"https://allowed.example"};
-        options.max_body_bytes = 64;
-        return options;
-    }};
+    McpHost host{hosts, [](std::uint16_t port) {
+                     mcp::McpHttpOptions options = DefaultOptions(port);
+                     options.allowed_origins = {"https://allowed.example"};
+                     options.max_body_bytes = 64;
+                     return options;
+                 }};
     const std::string body = "{}";
 
     /**
@@ -731,9 +712,9 @@ void HeaderSecurityMatrix()
 /**
  * 2) modern 路由头矩阵：三件套校验 + -32020 body + id 原值。
  */
-void ModernHeaderMatrix()
+void ModernHeaderMatrix(http_net_test::EngineHosts& hosts)
 {
-    McpHost host{DefaultOptions};
+    McpHost host{hosts, DefaultOptions};
     auto discover = Request("d1", "server/discover", "");
 
     auto post = [&](std::vector<std::pair<std::string, std::string>> headers, const std::string& b) {
@@ -802,9 +783,9 @@ void ModernHeaderMatrix()
 /**
  * 3) Mcp-Name 矩阵：named 方法必需 + 解码匹配（含 base64 sentinel 与非 ASCII）。
  */
-void McpNameMatrix()
+void McpNameMatrix(http_net_test::EngineHosts& hosts)
 {
-    McpHost host{DefaultOptions};
+    McpHost host{hosts, DefaultOptions};
     const std::string read_alpha = Request("r1", "resources/read", R"("uri":"mem://alpha")");
     const std::string read_zh = Request("r2", "resources/read", R"("uri":"mem://资源")");
 
@@ -905,12 +886,12 @@ void McpNameMatrix()
 /**
  * 4) 通知 → 202；parse error → 200 -32700；超在途 → 503；未知方法 → 404 -32601。
  */
-void ResponseMatrix()
+void ResponseMatrix(http_net_test::EngineHosts& hosts)
 {
-    McpHost host{[](std::uint16_t port) {
-        auto options = DefaultOptions(port);
-        return options;
-    }};
+    McpHost host{hosts, [](std::uint16_t port) {
+                     auto options = DefaultOptions(port);
+                     return options;
+                 }};
 
     /**
      * notifications/cancelled（无 id、legacy 无路由头）→ 202 空体。
@@ -1042,7 +1023,7 @@ void SseWaitTerminals()
                 && !second && second.error().code == ErrorCode::Closed);
         };
         CHECK(submitted);
-        if (submitted && outcome.wait_for(3s) == std::future_status::ready) {
+        if (submitted && http_net_test::Ready(outcome, 3s)) {
             CHECK(outcome.get());
             CHECK(!session->CopyNotificationSink(sink));
         } else {
@@ -1054,9 +1035,9 @@ void SseWaitTerminals()
 /**
  * subscriptions/listen SSE：ack/事件/keepalive/断连收口（真实 chunked wire）。
  */
-void SseSubscription()
+void SseSubscription(http_net_test::EngineHosts& hosts)
 {
-    McpHost host{DefaultOptions};
+    McpHost host{hosts, DefaultOptions};
     Peer peer(host.port);
     const std::string listen = Request(
         "L1", "subscriptions/listen", R"("notifications":{"resourceSubscriptions":["mem://alpha","mem://nope"]})");
@@ -1143,9 +1124,10 @@ void SseSubscription()
  *     队列为空），再连发 6 帧（> 容量 4）：4 帧入队、2 帧在入队处丢弃。最终
  *     wire 上恰好 1 + 4 = 5 帧——这是容量的判据，无界实现会给出 1 + 6 = 7 帧。
  */
-void SseBoundedQueueAndClose()
+void SseBoundedQueueAndClose(http_net_test::EngineHosts& hosts)
 {
     McpHost host{
+        hosts,
         [](std::uint16_t port) {
             auto options = DefaultOptions(port);
 
@@ -1246,20 +1228,19 @@ void SseBoundedQueueAndClose()
      */
     (void)host.transport->Close();
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
-    const auto stopped = host.transport->Shutdown(std::chrono::steady_clock::now() + 5s);
+    const auto stopped = bbt_co_await host.transport->Shutdown(std::chrono::steady_clock::now() + 5s);
     CHECK(stopped);
     const auto late = host.server->PublishResourceChanged(uri);
     CHECK(late && late.value() == 0);
     host.StopEngine();
-    CHECK(!host.run_error && host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
 }
 
 /**
  * 6) legacy sessionless：版本头门禁 + 业务方法直通（无 initialize）。
  */
-void LegacySessionless()
+void LegacySessionless(http_net_test::EngineHosts& hosts)
 {
-    McpHost host{DefaultOptions};
+    McpHost host{hosts, DefaultOptions};
     const std::string legacy_read =
         R"({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"mem://alpha"}})";
 
@@ -1352,14 +1333,14 @@ void LegacySessionless()
  *    allowed_hosts/allowed_origins 是头白名单（防 Host 头伪造），不能当 bind
  *    安全——本用例证明默认下 0.0.0.0 绑定被 Start 拦住，而非靠配置自觉。
  */
-void BindPolicy()
+void BindPolicy(http_net_test::EngineHosts& hosts)
 {
 
     /**
      * 0.0.0.0 监听 + 默认（false）opt-in：Start 必须拒。
      */
     {
-        McpHost host{DefaultOptions, false, "0.0.0.0"};
+        McpHost host{hosts, DefaultOptions, false, "0.0.0.0"};
         const auto r = host.transport->Start();
         CHECK(!r);
         if (!r) {
@@ -1373,6 +1354,7 @@ void BindPolicy()
      */
     {
         McpHost host{
+            hosts,
             [](std::uint16_t port) {
                 auto options = DefaultOptions(port);
                 options.allow_non_loopback = true;
@@ -1400,9 +1382,9 @@ void BindPolicy()
 /**
  * 7) 生命周期：SSE 进行中 Close 取消源 + peer EOF；Shutdown 有界。
  */
-void Lifecycle()
+void Lifecycle(http_net_test::EngineHosts& hosts)
 {
-    McpHost host{DefaultOptions};
+    McpHost host{hosts, DefaultOptions};
     Peer peer(host.port);
     peer.Send(PostModern(
         host,
@@ -1410,11 +1392,14 @@ void Lifecycle()
         {{"MCP-Protocol-Version", "2026-07-28"}, {"Mcp-Method", "subscriptions/listen"}}));
     const auto head = peer.ReadUntil("acknowledged");
     CHECK(head.find("acknowledged") != std::string::npos);
+    const auto streaming = host.transport->HttpStats();
+    CHECK(streaming.accepting && !streaming.closed);
+    CHECK(streaming.requests >= 1 && streaming.streaming_active == 1);
 
     /**
      * Graceful 短期限（流仍挂起）→ TimedOut 且保留流责任与封口。
      */
-    const auto drained = host.transport->Shutdown(std::chrono::steady_clock::now() + 30ms);
+    const auto drained = bbt_co_await host.transport->Shutdown(std::chrono::steady_clock::now() + 30ms);
     CHECK(!drained && drained.error().code == bbt::infra::ErrorCode::TimedOut);
     CHECK(host.transport->IsClosed());
     CHECK(host.transport->CloseReason().has_value());
@@ -1424,19 +1409,20 @@ void Lifecycle()
      */
     CHECK(static_cast<bool>(host.transport->Close()));
     CHECK(WaitUntil([&] { return peer.Eof(); }, 5s));
-    const auto stopped = host.transport->Shutdown(std::chrono::steady_clock::now() + 5s);
+    const auto stopped = bbt_co_await host.transport->Shutdown(std::chrono::steady_clock::now() + 5s);
     CHECK(stopped);
+    const auto closed = host.transport->HttpStats();
+    CHECK(closed.closed && !closed.accepting && closed.streaming_active == 0);
     host.StopEngine();
-    CHECK(!host.run_error && host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
 }
 
 /**
  * 8) 无在途责任时 Shutdown 成功；封口后新请求不再被服务；
  *    Shutdown 只等逻辑收尾，物理回收在宿主停止后验证。
  */
-void CloseAndShutdown()
+void CloseAndShutdown(http_net_test::EngineHosts& hosts)
 {
-    McpHost host{DefaultOptions};
+    McpHost host{hosts, DefaultOptions};
 
     /**
      * 先证明在服务（真实 TCP + 真实 handler）。
@@ -1456,7 +1442,7 @@ void CloseAndShutdown()
      * 需要等待却没有有限绝对期限的两种组合都在任何副作用之前拒绝：不封口、
      * 不发布首因。随后真实请求仍被服务，证明失败调用没有污染关闭位。
      */
-    const auto unbounded = host.transport->Shutdown(bbt::coroutine::Deadline::max());
+    const auto unbounded = bbt_co_await host.transport->Shutdown(bbt::coroutine::Deadline::max());
     CHECK(!unbounded && unbounded.error().code == bbt::infra::ErrorCode::InvalidArgument);
     CHECK(!host.transport->IsClosed());
     CHECK(!host.transport->CloseReason().has_value());
@@ -1497,7 +1483,8 @@ void CloseAndShutdown()
     /**
      * 无在途请求：Graceful 在期限内排空成功（不假报 TimedOut）。
      */
-    const auto graceful = host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2});
+    const auto graceful =
+        bbt_co_await host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2});
     CHECK(graceful);
     CHECK(host.transport->IsClosed());
     const auto reason = host.transport->CloseReason();
@@ -1507,22 +1494,23 @@ void CloseAndShutdown()
      * Close 后的 Shutdown 在有限期限内完成逻辑收尾，不改写首因。
      */
     auto immediate_release = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    CHECK(static_cast<bool>(host.transport->Shutdown(immediate_release)));
+    CHECK(static_cast<bool>(bbt_co_await host.transport->Shutdown(immediate_release)));
     CHECK(host.transport->CloseReason().value().message == reason.value().message);
 
     /**
      * 重复等待只观察逻辑结算，不要求 listener 或 socket 已物理回收。
      */
-    const auto stopped = host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+    const auto stopped =
+        bbt_co_await host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
     CHECK(stopped);
-    const auto stopped_again = host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    const auto stopped_again =
+        bbt_co_await host.transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
 
     /**
      * 幂等：逻辑已结算即返回成功。
      */
     CHECK(stopped_again);
     host.StopEngine();
-    CHECK(!host.run_error && host.engine->Phase() == net::EnginePhase::Stopped && host.engine->CountConnections() == 0);
 }
 
 // clang-format off
@@ -1547,31 +1535,40 @@ int main(int argc, char** argv)
 
     const std::string name = argv[1];
 
-    if (name == "headers")
-        HeaderSecurityMatrix();
-    else if (name == "modern_headers")
-        ModernHeaderMatrix();
-    else if (name == "mcp_name")
-        McpNameMatrix();
-    else if (name == "responses")
-        ResponseMatrix();
-    else if (name == "sse") {
-        SseWaitTerminals();
-        SseSubscription();
-    } else if (name == "sse_queue")
-        SseBoundedQueueAndClose();
-    else if (name == "legacy")
-        LegacySessionless();
-    else if (name == "bind")
-        BindPolicy();
-    else if (name == "lifecycle")
-        Lifecycle();
-    else if (name == "close_options")
-        CloseAndShutdown();
-    else {
-        std::fprintf(stderr, "unknown case %s\n", name.c_str());
-        return 2;
+    http_net_test::EngineHosts hosts;
+    const auto result = http_net_test::RunCo([&] {
+        if (name == "headers")
+            HeaderSecurityMatrix(hosts);
+        else if (name == "modern_headers")
+            ModernHeaderMatrix(hosts);
+        else if (name == "mcp_name")
+            McpNameMatrix(hosts);
+        else if (name == "responses")
+            ResponseMatrix(hosts);
+        else if (name == "sse") {
+            SseWaitTerminals();
+            SseSubscription(hosts);
+        } else if (name == "sse_queue")
+            SseBoundedQueueAndClose(hosts);
+        else if (name == "legacy")
+            LegacySessionless(hosts);
+        else if (name == "bind")
+            BindPolicy(hosts);
+        else if (name == "lifecycle")
+            Lifecycle(hosts);
+        else if (name == "close_options")
+            CloseAndShutdown(hosts);
+        else {
+            std::fprintf(stderr, "unknown case %s\n", name.c_str());
+            return 2;
+        }
+        return 0;
+    });
+    for (const auto& host : hosts) {
+        host->FinishNative();
     }
-    std::printf("case=%s checks=%d failures=%d\n", name.c_str(), g_checks, g_failures);
+    if (result != 0)
+        return result;
+    std::printf("case=%s checks=%d failures=%d\n", name.c_str(), g_checks.load(), g_failures.load());
     return g_failures == 0 ? 0 : 1;
 }

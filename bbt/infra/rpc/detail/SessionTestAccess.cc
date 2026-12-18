@@ -31,7 +31,7 @@ bool detail::LinkReleaseProbe::Released() const
     return tcp && tcp->Raw() && net::ConnectionTestAccess::OwnerReclaimed(*tcp->Raw());
 }
 
-std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForPeer(
+bbt_co_domain_only std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForPeer(
     const CoRpcClient& client,
     const std::string& peer)
 {
@@ -46,7 +46,7 @@ std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForPeer(
     return std::nullopt;
 }
 
-std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForEstablishing(
+bbt_co_domain_only std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForEstablishing(
     const CoRpcClient& client,
     const std::string& endpoint)
 {
@@ -59,7 +59,8 @@ std::optional<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForEstablishin
     return std::nullopt;
 }
 
-std::vector<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForHandshakes(const CoRpcClient& client)
+bbt_co_domain_only std::vector<detail::LinkReleaseProbe> detail::LinkReleaseProbe::ForHandshakes(
+    const CoRpcClient& client)
 {
     const auto& owner = client.m_owner;
     std::shared_ptr<ServerState> server;
@@ -127,7 +128,7 @@ void detail::RunAttemptIdBarrierForTest(std::string_view id)
 }
 #endif
 
-detail::ServerLedger detail::ServerLedgerForTest(const CoRpcServer& server) noexcept
+bbt_co_domain_only detail::ServerLedger detail::ServerLedgerForTest(const CoRpcServer& server) noexcept
 {
     const auto& state = server.m_state;
     detail::ServerLedger out;

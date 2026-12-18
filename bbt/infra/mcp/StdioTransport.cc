@@ -139,8 +139,10 @@ private:
      */
     bool m_writing = false;
     std::size_t m_peak_queue_bytes = 0;
-    std::size_t m_dropped_frames = 0;
-    std::size_t m_abandoned_frames = 0;
+    std::uint64_t m_frames_read_total{0};
+    std::uint64_t m_frames_written_total{0};
+    std::uint64_t m_dropped_frames{0};
+    std::uint64_t m_abandoned_frames{0};
     int m_drop_diag_sent = 0;
 
     /**
@@ -527,6 +529,7 @@ private:
             std::lock_guard<std::mutex> lock(m_mtx);
             if (m_input_sealed || m_output_sealed)
                 return false;
+            ++m_frames_read_total;
             ++m_admitted;
         }
 
@@ -788,6 +791,8 @@ private:
                 std::lock_guard<std::mutex> lock(m_mtx);
                 if (offset < frame.size())
                     ++m_abandoned_frames;
+                else
+                    ++m_frames_written_total;
                 m_writing = false;
             }
             if (cancelled) {
@@ -1245,6 +1250,29 @@ std::size_t McpStdioTransport::PendingOutputBytes() const noexcept
 {
     std::lock_guard<std::mutex> lock(m_impl->m_mtx);
     return m_impl->m_queue_bytes;
+}
+
+StdioStats McpStdioTransport::Stats() const noexcept
+{
+    std::lock_guard<std::mutex> lock(m_impl->m_mtx);
+    std::lock_guard<std::mutex> life_lock(m_impl->m_life_mtx);
+    StdioStats stats;
+    stats.input_sealed = m_impl->m_input_sealed;
+    stats.output_sealed = m_impl->m_output_sealed;
+    stats.closed_done = m_impl->m_closed_done;
+    stats.reader_exited = m_impl->m_reader_exited;
+    stats.writer_exited = m_impl->m_writer_exited;
+    stats.writing = m_impl->m_writing;
+    stats.admitted_inflight = m_impl->m_admitted;
+    stats.pending_frames = m_impl->m_queue.size();
+    stats.pending_bytes = m_impl->m_queue_bytes;
+    stats.max_pending_bytes = m_impl->m_options.max_pending_bytes;
+    stats.peak_pending_bytes = m_impl->m_peak_queue_bytes;
+    stats.frames_read_total = m_impl->m_frames_read_total;
+    stats.frames_written_total = m_impl->m_frames_written_total;
+    stats.dropped_frames = m_impl->m_dropped_frames;
+    stats.abandoned_frames = m_impl->m_abandoned_frames;
+    return stats;
 }
 
 std::size_t McpStdioTransport::DroppedOutputFrames() const noexcept

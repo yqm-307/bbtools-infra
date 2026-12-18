@@ -15,6 +15,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -31,6 +32,7 @@
 #include <boost/asio/steady_timer.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
+#include <bbt/coroutine/object/CoObject.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
 
 #include <bbt/infra/net/LoadBalancing.hpp>
@@ -43,12 +45,32 @@
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
 namespace bbt::infra::net {
+namespace {
+
+/**
+ * 计数桶必须活过静态析构期间释放的 Engine。
+ */
+bbt::infra::detail::LifecycleCounterBucket& EngineLifecycle() noexcept
+{
+    using Bucket = bbt::infra::detail::LifecycleCounterBucket;
+    alignas(Bucket) static unsigned char storage[sizeof(Bucket)];
+    static auto* const bucket = ::new (storage) Bucket;
+    return *bucket;
+}
+
+// clang-format off
+}
+// clang-format on
 
 /**
  * ---- Engine ----
  */
 Engine::Engine(std::shared_ptr<RawHandler> handler) :
     m_impl(std::make_shared<EngineImpl>(std::move(handler)))
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ,
+    m_diag_flag(0)
+#endif
 {
 }
 
@@ -60,6 +82,26 @@ Engine::~Engine()
      * 同代同步解绑 + 冻结收口；成功才释放责任，失败则无 reaper 可再保证。
      */
     (void)FinalizeNative();
+    if (m_counted) {
+        EngineLifecycle().OnDestroy();
+    }
+}
+
+void Engine::_CommitCreated()
+{
+    m_info = bbt::coroutine::CreateObjectInfo("infra.net.Engine", "");
+    m_counted = true;
+    EngineLifecycle().OnCreate();
+}
+
+bbt::coroutine::CoObjectInfo Engine::GetObjectInfo() const noexcept
+{
+    return m_info;
+}
+
+bbt::infra::ObjectLifecycleStats Engine::LifecycleStats() noexcept
+{
+    return EngineLifecycle().Snapshot();
 }
 
 std::error_code Engine::Close() noexcept
@@ -75,6 +117,11 @@ void Engine::Shutdown() noexcept
 EnginePhase Engine::Phase() const noexcept
 {
     return m_impl->Phase();
+}
+
+EngineStats Engine::Stats() const noexcept
+{
+    return m_impl->Metrics()->Snapshot(m_impl->Phase());
 }
 
 std::error_code Engine::LastError() const

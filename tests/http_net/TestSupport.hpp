@@ -62,6 +62,15 @@ inline CallOptions Until(std::chrono::milliseconds duration = 2s)
     return {std::chrono::steady_clock::now() + duration};
 }
 
+inline void TestPause(std::chrono::milliseconds duration)
+{
+    if (bbt::coroutine::IsInCoroutineContext()) {
+        bbt_co_await bbtco_sleep(duration.count());
+    } else {
+        std::this_thread::sleep_for(duration);
+    }
+}
+
 inline bool WaitUntil(const std::function<bool()>& predicate, std::chrono::milliseconds timeout = 3s)
 {
     const auto end = std::chrono::steady_clock::now() + timeout;
@@ -69,14 +78,25 @@ inline bool WaitUntil(const std::function<bool()>& predicate, std::chrono::milli
         if (std::chrono::steady_clock::now() >= end) {
             return false;
         }
-        std::this_thread::sleep_for(1ms);
+        TestPause(1ms);
     }
     return true;
 }
 
+/**
+ * 测试驱动也可能在受管任务内；等待兄弟任务时不能占住它要恢复的 worker。
+ */
+template <class Future> bool Ready(const Future& future, std::chrono::milliseconds timeout)
+{
+    if (bbt::coroutine::IsInCoroutineContext()) {
+        return WaitUntil([&] { return future.wait_for(0ms) == std::future_status::ready; }, timeout);
+    }
+    return future.wait_for(timeout) == std::future_status::ready;
+}
+
 template <class T> T Get(std::future<T>& future)
 {
-    CHECK(future.wait_for(5s) == std::future_status::ready);
+    CHECK(Ready(future, 5s));
     return future.get();
 }
 
@@ -164,6 +184,100 @@ struct Ledger {
     std::atomic<unsigned> completed{0};
 };
 
+/**
+ * 测试用结果桥只回传普通值或异常；任务捕获先在受管协程内释放。
+ */
+template <class F> auto SubmitCo(F fn, std::shared_ptr<Ledger> counts = {}) -> std::future<decltype(fn())>
+{
+    using T = decltype(fn());
+    static_assert(!bbt::coroutine::HasCoDomainRestriction_v<T>);
+    auto promise = std::make_shared<std::promise<T>>();
+    auto future = promise->get_future();
+    std::function<T()> callback = std::move(fn);
+    if (!counts) {
+        counts = std::make_shared<Ledger>();
+    }
+    counts->submitted.fetch_add(1);
+    bool registered = false;
+    // NOLINTNEXTLINE(coroutine-sugar) -- explicit 128 KiB stack; bbtco has no stack-size form
+    g_scheduler->RegistCoroutineTask(
+        128 * 1024,
+        [promise, callback = std::move(callback), counts]() mutable {
+            try {
+                if constexpr (std::is_void_v<T>) {
+                    callback();
+                    callback = {};
+                    counts->completed.fetch_add(1);
+                    promise->set_value();
+                } else {
+                    auto value = callback();
+                    callback = {};
+                    counts->completed.fetch_add(1);
+                    promise->set_value(std::move(value));
+                }
+            } catch (...) {
+                callback = {};
+                counts->completed.fetch_add(1);
+                promise->set_exception(std::current_exception());
+            }
+        },
+        registered);
+    if (!registered) {
+        counts->completed.fetch_add(1);
+        promise->set_exception(std::make_exception_ptr(std::runtime_error("task registration failed")));
+    }
+    return future;
+}
+
+template <class F> auto RunCo(F fn) -> decltype(fn())
+{
+    auto future = SubmitCo(std::move(fn));
+    CHECK(Ready(future, 120s));
+    return future.get();
+}
+
+/**
+ * 原生宿主执行探针；协程仅借出对象、挂起等待探针结果，不持有原生线程。
+ */
+class NativeProbe {
+public:
+    template <class F> void Call(F fn)
+    {
+        std::packaged_task<void()> task(std::move(fn));
+        auto done = task.get_future();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            CHECK(!m_pending.valid());
+            m_pending = std::move(task);
+        }
+        while (done.wait_for(0ms) != std::future_status::ready) {
+            TestPause(1ms);
+        }
+        done.get();
+    }
+
+    template <class F> static bbt_co_native_only void Run(F fn)
+    {
+        NativeProbe probe;
+        auto done = SubmitCo([&] { fn(probe); });
+        while (done.wait_for(1ms) != std::future_status::ready) {
+            std::packaged_task<void()> task;
+            {
+                std::lock_guard<std::mutex> lock(probe.m_mutex);
+                task = std::move(probe.m_pending);
+            }
+            if (task.valid()) {
+                task();
+            }
+        }
+        done.get();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::packaged_task<void()> m_pending;
+};
+
 inline std::shared_ptr<net::TcpServer> MakeTcpAcceptor(
     const std::shared_ptr<net::Engine>& engine,
     std::size_t handoff_capacity = 16)
@@ -171,6 +285,81 @@ inline std::shared_ptr<net::TcpServer> MakeTcpAcceptor(
     auto acceptor = std::make_shared<net::TcpServer>(engine);
     CHECK(!acceptor->EnableAcceptHandoff(handoff_capacity));
     return acceptor;
+}
+
+/**
+ * 只持有原生网络角色。协议所有者先排空并释放服务，再请求关闭；调用方在原生侧 join。
+ */
+class EngineHost {
+public:
+    const std::shared_ptr<net::Engine> engine;
+    const std::shared_ptr<net::TcpServer> acceptor;
+    net::Address address;
+
+    explicit EngineHost(std::size_t handoff_capacity = 16) :
+        engine(net::Engine::Create(handoff_capacity == 0 ? std::make_shared<net::RawHandler>() : nullptr)),
+        acceptor(std::make_shared<net::TcpServer>(engine))
+    {
+        Access::ClearConnectInjection(*engine);
+        if (handoff_capacity != 0) {
+            CHECK(!acceptor->EnableAcceptHandoff(handoff_capacity));
+        }
+    }
+
+    void Start(net::EngineConfig config)
+    {
+        CHECK(engine->Phase() == net::EnginePhase::Idle && !runner.joinable());
+        runner = std::thread([this, config = std::move(config)] {
+            run_error = engine->Run(config);
+            if (engine->Phase() == net::EnginePhase::Closing) {
+                finalize_error = engine->FinalizeNative();
+            }
+            returned = true;
+        });
+        CHECK(WaitUntil([&] { return engine->Phase() == net::EnginePhase::Running || returned.load(); }));
+        CHECK(engine->Phase() == net::EnginePhase::Running);
+        std::vector<net::Address> addresses;
+        CHECK(!engine->LocalAddresses(addresses) && addresses.size() == 1);
+        address = addresses.front();
+    }
+
+    void RequestClose() noexcept { (void)engine->Close(); }
+
+    bool Returned() const noexcept { return returned.load(); }
+
+    void FinishNative()
+    {
+        CHECK(!bbt::coroutine::IsInCoroutineContext());
+        StopNative();
+        CHECK(Returned() && !run_error && !finalize_error && engine->Phase() == net::EnginePhase::Stopped);
+        CHECK(engine->CountConnections() == 0 && Access::FirstConnectionFd(*engine) == -1);
+        std::cout << "engine receipt listener_stopped=1 run_joined=1 connections=0 first_fd=-1\n";
+    }
+
+    ~EngineHost() { StopNative(); }
+
+private:
+    void StopNative()
+    {
+        if (runner.joinable()) {
+            RequestClose();
+            runner.join();
+        }
+    }
+
+    std::thread runner;
+    std::atomic<bool> returned{false};
+    std::error_code run_error, finalize_error;
+};
+
+using EngineHosts = std::vector<std::unique_ptr<EngineHost>>;
+
+inline int PollPeer(int fd, short events, std::chrono::milliseconds timeout)
+{
+    pollfd pfd{fd, events, 0};
+    int ready;
+    WaitUntil([&] { return (ready = ::poll(&pfd, 1, 0)) != 0; }, timeout);
+    return ready;
 }
 
 inline bool Drained(bool run_returned, net::EnginePhase phase, unsigned submitted, unsigned completed)
@@ -207,44 +396,7 @@ public:
 
     ~Host() { Stop(); }
 
-    template <class F> auto Submit(F fn) -> std::future<decltype(fn())>
-    {
-        using T = decltype(fn());
-        auto promise = std::make_shared<std::promise<T>>();
-        auto future = promise->get_future();
-        std::function<T()> callback = std::move(fn);
-        auto counts = ledger;
-        counts->submitted.fetch_add(1);
-        bool registered = false;
-        // bbt-lint: ignore-next-line coroutine-sugar -- explicit 128 KiB stack; bbtco has no stack-size form
-        g_scheduler->RegistCoroutineTask(
-            128 * 1024,
-            [promise, callback = std::move(callback), counts]() mutable {
-                try {
-                    if constexpr (std::is_void_v<T>) {
-                        callback();
-                        callback = {};
-                        counts->completed.fetch_add(1);
-                        promise->set_value();
-                    } else {
-                        auto value = callback();
-                        callback = {};
-                        counts->completed.fetch_add(1);
-                        promise->set_value(std::move(value));
-                    }
-                } catch (...) {
-                    callback = {};
-                    counts->completed.fetch_add(1);
-                    promise->set_exception(std::current_exception());
-                }
-            },
-            registered);
-        if (!registered) {
-            counts->completed.fetch_add(1);
-            promise->set_exception(std::make_exception_ptr(std::runtime_error("task registration failed")));
-        }
-        return future;
-    }
+    template <class F> auto Submit(F fn) -> std::future<decltype(fn())> { return SubmitCo(std::move(fn), ledger); }
 
     template <class F> auto Call(F fn) -> decltype(fn())
     {
@@ -336,11 +488,7 @@ public:
         m_thread = std::thread([this] { AcceptLoop(); });
     }
 
-    ~HttpPeer()
-    {
-        Stop();
-        ::close(m_listener);
-    }
+    ~HttpPeer() { Stop(); }
 
     /**
      * hook 复用入口：读完整 HTTP 请求（header+\r\n\r\n+Content-Length body）与发送。
@@ -383,7 +531,7 @@ public:
         m_canned = std::move(canned);
     }
 
-    void Stop()
+    void RequestStop() noexcept
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -396,21 +544,22 @@ public:
             }
         }
         ::shutdown(m_listener, SHUT_RDWR);
+    }
+
+    bbt_co_native_only void Stop() noexcept
+    {
+        RequestStop();
         if (m_thread.joinable()) {
             m_thread.join();
         }
-
-        /**
-         * 活跃连接线程的 fd 由 shutdown 触发收尾；等待全部线程退出与 fd 关闭。
-         */
-        CHECK(WaitUntil([this] {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            return m_conns.empty();
-        }));
         for (auto& thread : m_threads) {
             thread.join();
         }
         m_threads.clear();
+        if (m_listener >= 0) {
+            ::close(m_listener);
+            m_listener = -1;
+        }
     }
 
 private:
@@ -434,6 +583,10 @@ private:
             m_accept_total.fetch_add(1);
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_stopped) {
+                    ::close(fd);
+                    return;
+                }
                 m_conns.push_back(fd);
             }
             m_threads.emplace_back([this, fd] { ServeConnection(fd); });
@@ -456,10 +609,6 @@ private:
         }
         if (hook) {
             hook(fd);
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                ::close(fd);
-            }
             RetireFd(fd);
             return;
         }
@@ -487,16 +636,13 @@ private:
                 break;
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            ::close(fd);
-        }
         RetireFd(fd);
     }
 
     void RetireFd(int fd)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        ::close(fd);
         for (auto it = m_conns.begin(); it != m_conns.end(); ++it) {
             if (*it == fd) {
                 m_conns.erase(it);

@@ -24,7 +24,7 @@
  */
 #include <bbt/infra/mcp/McpHttpTransport.hpp>
 
-#include "mcp/detail/Server.hpp"
+#include <bbt/infra/mcp/detail/Server.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -527,7 +527,7 @@ std::shared_ptr<http::ResponseBody> MakeMcpEventBody(
     return body;
 }
 
-class McpHttpTransport::Impl {
+class McpHttpTransport::Impl : public bbt::coroutine::CoRuntimeOnly {
     friend class McpHttpTransport;
 
 public:
@@ -870,6 +870,9 @@ result<std::shared_ptr<McpHttpTransport>> McpHttpTransport::Create(
     McpHttpOptions options)
 {
     using R = result<std::shared_ptr<McpHttpTransport>>;
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return R::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.invalid_context"));
+    }
     if (!server || !server->IsStarted())
         return R::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.server_not_started"));
     if (options.allowed_hosts.empty() || options.max_body_bytes == 0 || options.max_chunk_bytes == 0
@@ -931,6 +934,9 @@ McpHttpTransport::~McpHttpTransport()
 
 result<void> McpHttpTransport::Start()
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.invalid_context"));
+    }
 
     /**
      * Loopback 默认（architecture §8.4 Security）：未显式 opt-in 时，任一非
@@ -958,12 +964,21 @@ result<void> McpHttpTransport::Start()
 
 result<void> McpHttpTransport::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.invalid_context"));
+    }
     return m_impl->m_http->Close(std::move(reason));
 }
 
-result<void> McpHttpTransport::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> McpHttpTransport::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
-    return m_impl->m_http->Shutdown(deadline, std::move(reason));
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return result<void>::err(MakeMcpHttpError(ErrorCode::InvalidArgument, "mcp.http.invalid_deadline"));
+    }
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(MakeMcpHttpError(ErrorCode::InvalidContext, "mcp.http.invalid_context"));
+    }
+    return bbt_co_await m_impl->m_http->Shutdown(deadline, std::move(reason));
 }
 
 std::optional<Error> McpHttpTransport::CloseReason() const noexcept
@@ -974,6 +989,11 @@ std::optional<Error> McpHttpTransport::CloseReason() const noexcept
 bool McpHttpTransport::IsClosed() const noexcept
 {
     return m_impl->m_http->CloseReason().has_value();
+}
+
+bbt::infra::http::ServerStats McpHttpTransport::HttpStats() const noexcept
+{
+    return m_impl->m_http->Stats();
 }
 
 // clang-format off

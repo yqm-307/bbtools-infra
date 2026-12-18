@@ -178,6 +178,7 @@ set(BBT_INFRA_PUBLIC_HEADERS
     ICoObject.hpp
     NetworkTypes.hpp
     Codec.hpp
+    diagnostic/Diagnostics.hpp
     mongo/Bson.hpp
     mongo/MongoClient.hpp
     mongo/Database.hpp

@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,6 +23,40 @@ class MongoRuntime;
 // clang-format on
 
 namespace bbt::infra::mongo {
+
+/**
+ * @brief 单个客户端的 worker、队列和操作统计。
+ *
+ * `submitted_total` 只计成功入队的操作。结果计数来自执行域返回给调用者的结果，
+ * 不含执行域外的参数或句柄校验。过载及入队前关闭单独计数；超时和取消也计入失败。
+ */
+struct MongoStats {
+    std::size_t configured_workers{0};
+    std::size_t live_workers{0};
+
+    /* 正在执行操作或处理其 driver 收尾的 worker 数。 */
+    std::size_t busy_workers{0};
+    std::size_t queue_capacity{0};
+    std::size_t queued_ops{0};
+
+    /* worker 已接手且逻辑终态尚未被认领的操作数。 */
+    std::size_t inflight_ops{0};
+
+    /* 逻辑终态已被认领，队列或 worker 尚未释放的操作数。 */
+    std::size_t pending_reclaim_ops{0};
+    bool running{false};
+    bool closed{false};
+    std::uint64_t submitted_total{0};
+    std::uint64_t completed_total{0};
+    std::uint64_t failed_total{0};
+    std::uint64_t timed_out_total{0};
+    std::uint64_t cancelled_total{0};
+    std::uint64_t rejected_overloaded_total{0};
+    std::uint64_t rejected_closed_total{0};
+
+    /* worker 完成 driver 收尾时，逻辑终态已被其他路径认领的操作数。 */
+    std::uint64_t late_driver_reclaimed_total{0};
+};
 
 /**
  * @brief 一个客户端拥有一个执行域，所有库和集合句柄共享其接纳与关闭状态。
@@ -82,7 +118,7 @@ public:
     result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
-     * @brief 只读查询客户端是否已逻辑封口。
+     * @brief 查询客户端是否已封口并完成 worker 与 lease 回收。
      */
     bool IsClosed() const noexcept;
 
@@ -90,6 +126,13 @@ public:
      * @brief 返回首个发布的关闭原因；尚未关闭时为空。
      */
     std::optional<Error> CloseReason() const noexcept;
+
+    /**
+     * @brief 在任意线程采样；字段独立读取，不用于关闭或准入仲裁。
+     *
+     * @return 本实例的实时用量及单调累计计数；closed 与 IsClosed() 同义。
+     */
+    MongoStats Stats() const noexcept;
 
 private:
     friend class Database;

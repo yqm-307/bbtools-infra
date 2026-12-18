@@ -8,6 +8,7 @@
  */
 #define BOOST_TEST_NO_MAIN
 #define BOOST_TEST_ALTERNATIVE_INIT_API
+#include "TestSupport.hpp"
 #include <boost/test/included/unit_test.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -130,65 +131,6 @@ std::optional<std::string> HeaderValue(const http::Headers& headers, const std::
     return std::nullopt;
 }
 
-bool WaitUntil(const std::function<bool()>& predicate, std::chrono::milliseconds timeout = 3s)
-{
-    const auto end = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < end) {
-        if (predicate()) {
-            return true;
-        }
-        std::this_thread::yield();
-    }
-    return predicate();
-}
-
-/**
- * 真实 loopback Server 宿主：Engine 独立 Run 线程 + 动态端口 + 收口断言，
- * 与 Test_http_net_server.cc 的 ServerHost 同形态，仅保留单次请求所需最小面。
- */
-struct ServerHost {
-    std::shared_ptr<net::Engine> engine{net::Engine::Create(std::shared_ptr<net::RawHandler>{})};
-    std::shared_ptr<http::Server> server;
-    std::thread runner;
-    std::error_code run_error;
-    net::Address address;
-
-    explicit ServerHost(http::ServerHandler handler)
-    {
-        auto acceptor = std::make_shared<net::TcpServer>(engine);
-        BOOST_REQUIRE(!acceptor->EnableAcceptHandoff(16));
-        auto made = http::Server::Create(acceptor, std::move(handler));
-        BOOST_REQUIRE(made);
-        server = std::move(made).value();
-        BOOST_REQUIRE(engine->Phase() == net::EnginePhase::Idle);
-        net::EngineConfig config;
-        config.runtime_progress = net::RuntimeProgress::Independent;
-        config.options.num_event_loop = 1;
-        std::error_code error;
-        config.listen_addresses = {net::Address::Ip("127.0.0.1", 0, error)};
-        BOOST_REQUIRE(!error);
-        runner = std::thread([this, config] { run_error = engine->Run(config); });
-        BOOST_REQUIRE(WaitUntil([this] { return engine->Phase() == net::EnginePhase::Running; }));
-        std::vector<net::Address> addresses;
-        BOOST_REQUIRE(!engine->LocalAddresses(addresses) && addresses.size() == 1);
-        address = addresses[0];
-        BOOST_REQUIRE(server->Start());
-    }
-
-    void Finish()
-    {
-        BOOST_REQUIRE(server->Close());
-        BOOST_REQUIRE(server->Shutdown(std::chrono::steady_clock::now() + 3s));
-        const auto stats = server->Stats();
-        BOOST_REQUIRE(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
-
-        (void)engine->Close();
-        runner.join();
-        BOOST_REQUIRE(!run_error && engine->Phase() == net::EnginePhase::Stopped);
-        BOOST_REQUIRE(engine->CountConnections() == 0);
-    }
-};
-
 /**
  * 原生 socket 客户端：发送原始请求字节并读回完整响应（header + Content-Length body）。
  */
@@ -227,7 +169,8 @@ struct RawPeer {
         char chunk[8192];
         ParsedResponse parsed;
         while (!ParseResponse(received, parsed)) {
-            const auto n = ::recv(fd, chunk, sizeof(chunk), 0);
+            BOOST_REQUIRE(http_net_test::PollPeer(fd, POLLIN, 5s) == 1);
+            const auto n = ::recv(fd, chunk, sizeof(chunk), MSG_DONTWAIT);
             BOOST_REQUIRE(n > 0);
             received.append(chunk, static_cast<std::size_t>(n));
         }
@@ -919,14 +862,32 @@ BOOST_AUTO_TEST_CASE(round_trip)
     auto built = router.Build();
     BOOST_REQUIRE(built);
 
-    ServerHost host(std::move(built).value());
-    {
-        RawPeer peer(host.address);
-        const auto response = peer.Exchange("GET /hello/router HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        BOOST_CHECK_EQUAL(response.status, 200);
-        BOOST_CHECK_EQUAL(response.body, "Hello, router!");
-    }
-    host.Finish();
+    http_net_test::EngineHost host;
+    net::EngineConfig config;
+    config.runtime_progress = net::RuntimeProgress::Independent;
+    config.options.num_event_loop = 1;
+    std::error_code error;
+    config.listen_addresses = {net::Address::Ip("127.0.0.1", 0, error)};
+    BOOST_REQUIRE(!error);
+    host.Start(std::move(config));
+
+    const auto response = http_net_test::RunCo([&] {
+        auto server = http::Server::Create(host.acceptor, std::move(built).value());
+        BOOST_REQUIRE(server && server.value()->Start());
+        ParsedResponse response;
+        {
+            RawPeer peer(host.address);
+            response = peer.Exchange("GET /hello/router HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        }
+        BOOST_REQUIRE(server.value()->Close());
+        BOOST_REQUIRE(bbt_co_await server.value()->Shutdown(std::chrono::steady_clock::now() + 3s));
+        const auto stats = server.value()->Stats();
+        BOOST_REQUIRE(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0);
+        return response;
+    });
+    host.FinishNative();
+    BOOST_CHECK_EQUAL(response.status, 200);
+    BOOST_CHECK_EQUAL(response.body, "Hello, router!");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

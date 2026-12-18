@@ -1,6 +1,8 @@
 #pragma once
 
-// 会话私有状态：单 link、共享连接的 owner 和服务端接纳各持一份台账。
+/**
+ * 会话私有状态：单 link、共享连接的 owner 和服务端接纳各持一份台账。
+ */
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -38,6 +40,9 @@
 #include <bbt/infra/rpc/SessionCodec.hpp>
 #include <bbt/infra/rpc/Stats.hpp>
 #include <bbt/infra/rpc/detail/Tcp.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/DiagHooks.hpp>
+#endif
 
 namespace bbt::infra::rpc {
 
@@ -115,6 +120,33 @@ struct HookGate {
     bbt::coroutine::Deadline deadline{bbt::coroutine::Deadline::max()};
 };
 
+namespace detail {
+
+/**
+ * 回复认领后持有诊断责任；入队时转交给写终态凭据，等待超时不归还这份责任。
+ */
+class ReplyDiagSettlement {
+public:
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ReplyDiagSettlement() = default;
+    explicit ReplyDiagSettlement(ReplyCompletionImpl& reply) noexcept;
+    ReplyDiagSettlement(ReplyDiagSettlement&&) noexcept = default;
+
+    ~ReplyDiagSettlement() { Finish(); }
+
+    void Finish() noexcept;
+
+private:
+    std::shared_ptr<InboundDiagState> m_diag;
+#else
+    explicit ReplyDiagSettlement(ReplyCompletionImpl&) noexcept {}
+#endif
+};
+
+// clang-format off
+}
+// clang-format on
+
 /**
  * SessionCore：单 link 的会话状态——收发缓存、拆包、pending、顺序与关闭。
  */
@@ -145,6 +177,15 @@ public:
          */
         class Settle {
         public:
+            Settle() = default;
+            explicit Settle([[maybe_unused]] detail::ReplyDiagSettlement&& reply_diag)
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+                :
+                m_reply_diag(std::move(reply_diag))
+#endif
+            {
+            }
+
             void Publish(result<void> outcome);
             result<void> Wait(bbt::coroutine::Deadline deadline);
 
@@ -152,6 +193,9 @@ public:
             std::mutex m_mutex;
             std::optional<result<void>> m_outcome;
             bbt::coroutine::sync::CoSignal m_ready;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            detail::ReplyDiagSettlement m_reply_diag;
+#endif
         };
 
         std::shared_ptr<Settle> settle;
@@ -175,7 +219,7 @@ public:
     void TakeHandshakeDecoder(SessionFrameDecoder&& handshake_decoder);
     void NoteOperationStarted(TrafficClass traffic);
     void NoteEnqueueFailed(TrafficClass traffic);
-    void NoteOperationFinished(TrafficClass traffic, bool published);
+    void NoteOperationFinished(TrafficClass traffic);
     void AccumulateOutboundStats(ClientStats& stats) const;
     bbt::coroutine::WaitStatus WaitPending(const PendingWrite& pending, bbt::coroutine::Deadline deadline);
 
@@ -217,7 +261,9 @@ private:
      */
     void FailItemPending(const OutItem& item, const Error& error);
     void FailPendingOnLinkLoss();
-    void DispatchInbound(const SessionFrame& frame);
+    void NoteFrameDropped(TrafficClass traffic);
+    void NoteFrameTransferred(TrafficClass traffic, std::size_t bytes);
+    void DispatchInbound(const SessionFrame& frame, std::size_t wire_bytes);
     void AdmitInbound(const SessionFrame& frame, Request request);
     void PostSessionError(const Error& error);
 
@@ -371,8 +417,17 @@ public:
     std::unordered_map<std::string, std::weak_ptr<SessionCore>> by_identity;
     std::vector<LinkLease> link_leases;
 
+    /* Cumulative fields only; retirement and late Call/Send settlement hold mu. */
+    TrafficStats retired_lanes[kLaneCount];
+    std::uint64_t failed_total{0};
+    std::uint64_t timed_out_total{0};
+    std::atomic<std::uint64_t> handshake_bytes{0};
+
     std::unordered_map<std::string, std::shared_ptr<Establishing>> establishing;
     std::weak_ptr<ServerState> inbound_server;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
 
 private:
     std::uint64_t epoch_counter{0};
@@ -420,6 +475,8 @@ public:
     void NoteReplyOpenedLocked();
     void NoteReplySettledLocked();
 
+    std::uint64_t OpenRepliesLocked() const noexcept { return open_replies; }
+
     std::shared_ptr<net::IAcceptor> acceptor;
     std::shared_ptr<SessionOwnerState> owner;
     AdmissionHandler handler;
@@ -466,9 +523,11 @@ private:
     std::uint64_t open_replies{0};
 
 public:
+    std::uint64_t dequeued[kLaneCount] = {0, 0, 0};
     std::uint64_t inflight[kLaneCount] = {0, 0, 0};
     std::uint64_t finished[kLaneCount] = {0, 0, 0};
     std::uint64_t dropped[kLaneCount] = {0, 0, 0};
+    std::atomic<std::uint64_t> bytes_transferred[kLaneCount] = {0, 0, 0};
     std::vector<LinkLease> links;
 
     /* 空值表示连接已移交 link；握手责任仍登记到任务退账。 */
@@ -479,6 +538,9 @@ public:
      * 刚 accept 出 conn、尚未登记 handshakes，谓词不能以「台账空」放行。
      */
     bool accept_loop_exited{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
 };
 
 /**
@@ -486,10 +548,118 @@ public:
  */
 namespace detail {
 
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+/**
+ * @brief 单次入站接纳的共享采集状态；跨 reader、worker、回复与租约更新。
+ */
+struct InboundDiagState {
+
+    /**
+     * @brief 在发布接纳项前固定采集凭据和排队起点。
+     */
+    void Begin(diagnostic_detail::RelationToken token, bool expects_reply) noexcept
+    {
+        if (!token.valid()) {
+            return;
+        }
+        relation = token;
+        pending_responsibilities.store(
+            expects_reply ? (kLeasePending | kReplyPending) : kLeasePending, std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief 进入实际处理阶段；排队时长由采集器按入队时戳计算。
+     */
+    void MarkHandling(std::uint64_t coroutine_id, std::uint64_t worker_or_slot_id = 0) noexcept
+    {
+        if (!relation.valid()) {
+            return;
+        }
+        diagnostic_detail::RecordRelationUpdate(
+            relation, diagnostic_detail::RelationPhase::Handling, coroutine_id, worker_or_slot_id, 0, false);
+    }
+
+    /**
+     * @brief 移交给 framework，不将接纳 worker 记作业务 handler。
+     */
+    void MarkHandoff() noexcept { MarkHandling(0); }
+
+    /**
+     * @brief 回复进入终态结算阶段。
+     */
+    void MarkReplying(std::uint64_t coroutine_id) noexcept
+    {
+        if (relation.valid()) {
+            diagnostic_detail::RecordRelationUpdate(
+                relation, diagnostic_detail::RelationPhase::Replying, coroutine_id, 0, 0, false);
+        }
+    }
+
+    /**
+     * @brief 幂等结清回复责任；若租约仍持有，关系保持活跃。
+     */
+    void FinishReply() noexcept
+    {
+        if (!relation.valid()) {
+            return;
+        }
+        const auto pending = pending_responsibilities.fetch_and(~kReplyPending, std::memory_order_acq_rel);
+        if ((pending & kReplyPending) == 0) {
+            return;
+        }
+        if (pending & kLeasePending) {
+            diagnostic_detail::RecordRelationUpdate(
+                relation, diagnostic_detail::RelationPhase::LeaseHeld, 0, 0, 0, false);
+        } else {
+            diagnostic_detail::RecordRelationEnd(relation, diagnostic_detail::RelationPhase::Completed);
+        }
+    }
+
+    /**
+     * @brief 幂等结清租约责任；未结的回复可在调用方退出后继续。
+     */
+    void FinishLease() noexcept
+    {
+        if (!relation.valid()) {
+            return;
+        }
+        const auto pending = pending_responsibilities.fetch_and(~kLeasePending, std::memory_order_acq_rel);
+        if ((pending & kLeasePending) == 0) {
+            return;
+        }
+        if (pending & kReplyPending) {
+            diagnostic_detail::RecordRelationUpdate(
+                relation, diagnostic_detail::RelationPhase::Replying, 0, 0, 0, true);
+        } else {
+            diagnostic_detail::RecordRelationEnd(relation, diagnostic_detail::RelationPhase::Completed);
+        }
+    }
+
+private:
+    static constexpr unsigned kLeasePending = 1u;
+    static constexpr unsigned kReplyPending = 2u;
+
+    /* 发布接纳项后，关系凭据不再修改。 */
+    diagnostic_detail::RelationToken relation;
+
+    std::atomic<unsigned> pending_responsibilities{0};
+};
+#endif
+
 /**
  * Admission 的私有实现与单 FIFO worker。
  */
 struct ReplyCompletionImpl {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ~ReplyCompletionImpl()
+    {
+        if (diag) {
+            diag->FinishReply();
+        }
+    }
+#endif
+
     std::weak_ptr<SessionCore> session;
     std::weak_ptr<ServerState> server;
 
@@ -512,12 +682,24 @@ struct ReplyCompletionImpl {
      */
     bbt::coroutine::Deadline reply_deadline{bbt::coroutine::Deadline::max()};
     std::atomic<bool> terminal{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+
+    /* 与接纳租约实现共用控制块；认领回复终态后转交 ReplyDiagSettlement。 */
+    std::shared_ptr<InboundDiagState> diag;
+#endif
 };
 
 struct AdmissionLeaseImpl {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ~AdmissionLeaseImpl() { diag.FinishLease(); }
+#endif
+
     std::weak_ptr<ServerState> server;
     TrafficClass lane{TrafficClass::Service};
     std::atomic<bool> released{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    InboundDiagState diag;
+#endif
 };
 
 class AdmissionQueueImpl final : public std::enable_shared_from_this<AdmissionQueueImpl> {

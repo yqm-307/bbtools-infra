@@ -27,11 +27,6 @@ Error ClosedError()
     return MakeError(ErrorCode::Closed, "redis: client closed");
 }
 
-Error BusyError()
-{
-    return MakeError(ErrorCode::Overloaded, "redis: operation already active");
-}
-
 Error ContextError()
 {
     return MakeError(ErrorCode::InvalidContext, "redis: coroutine context required");
@@ -458,6 +453,9 @@ class CoRedisCli::State {
      * 这一个位置同时串行化 Connect 与五个命令，锁永不跨 Connect/Write/Read。
      */
     std::mutex mutex;
+
+    /* 命令接纳、结算与忙拒绝都由 mutex 保护。 */
+    RedisCliStats stats;
     const std::shared_ptr<net::ISource> source;
     const net::Address address;
     const RedisHandshake handshake;
@@ -493,18 +491,22 @@ public:
 private:
     class Active {
     public:
-        explicit Active(State& state, std::shared_ptr<Lease> lease = {}) :
+        explicit Active(State& state, std::shared_ptr<Lease> lease = {}, std::uint64_t commands = 0) :
             state(state),
-            lease(std::move(lease))
+            lease(std::move(lease)),
+            unsuccessful(commands)
         {
         }
 
         Active(const Active&) = delete;
         Active& operator=(const Active&) = delete;
 
+        void CommandSucceeded() noexcept { --unsuccessful; }
+
         ~Active()
         {
             std::unique_lock<std::mutex> lock(state.mutex);
+            state.stats.commands_failed_total += unsuccessful;
             state.busy = false;
             if (state.closed || state.broken) {
                 state.ResetStream();
@@ -522,7 +524,14 @@ private:
     private:
         State& state;
         std::shared_ptr<Lease> lease;
+        std::uint64_t unsuccessful;
     };
+
+    Error RejectBusyLocked()
+    {
+        ++stats.rejected_busy_total;
+        return MakeError(ErrorCode::Overloaded, "redis: operation already active");
+    }
 
     void CloseConnectionLocked()
     {
@@ -659,13 +668,13 @@ private:
          * 已健康连接的幂等 Connect 不触碰 reader，也不占活动位置。
          */
             if (!session.expired()) {
-                return result<void>::err(BusyError());
+                return result<void>::err(RejectBusyLocked());
             }
             if (!broken && connection && !connection->IsClosed()) {
                 return result<void>::ok();
             }
             if (busy) {
-                return result<void>::err(BusyError());
+                return result<void>::err(RejectBusyLocked());
             }
             if (tls_configuration_error) {
                 auto error = NetError(tls_configuration_error, false);
@@ -775,6 +784,7 @@ private:
                 return result<void>::err(ClosedError());
             }
             broken = false;
+            ++stats.connects_total;
         }
         return result<void>::ok();
     }
@@ -1137,18 +1147,18 @@ private:
                 return result<RespValue>::err(ClosedError());
             }
             if (busy || (!lease && !session.expired())) {
-                return result<RespValue>::err(BusyError());
+                return result<RespValue>::err(RejectBusyLocked());
             }
             if (lease) {
                 if (!lease->subscriptions.empty() && (!subscription_owner || command != TransactionCommand::Other)) {
-                    return result<RespValue>::err(BusyError());
+                    return result<RespValue>::err(RejectBusyLocked());
                 }
                 const auto current = lease->transaction.lock();
                 if (transaction && current != transaction) {
                     return result<RespValue>::err(ClosedError());
                 }
                 if (current && !transaction) {
-                    return result<RespValue>::err(BusyError());
+                    return result<RespValue>::err(RejectBusyLocked());
                 }
                 if (transaction) {
                     using Step = RedisTransaction::Step;
@@ -1172,13 +1182,14 @@ private:
                 return result<RespValue>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis: not connected"));
             }
             busy = true;
+            ++stats.commands_total;
             if (lease) {
                 lease->status = LeaseState::Executing;
                 lease->executor = bbt::coroutine::GetLocalCoroutineId();
             }
             local = connection;
         }
-        Active active{*this, lease};
+        Active active{*this, lease, 1};
         std::size_t reply_bytes = 0;
         auto reply = bbt_co_await RedisRoundtrip(
             std::move(args),
@@ -1191,10 +1202,14 @@ private:
             nullptr,
             true,
             effect == CommandEffect::ChangesContext ? lease.get() : nullptr);
-        if (!reply || !lease) {
+        if (!reply) {
             return reply;
         }
         const auto& value = WithoutAttributes(reply.value());
+        if (!lease) {
+            active.CommandSucceeded();
+            return reply;
+        }
         if (transaction) {
             using Step = RedisTransaction::Step;
             if (IsErrorReply(value) && step != Step::Exec) {
@@ -1213,6 +1228,9 @@ private:
             }
         }
         ApplyTransactionReply(*lease, command, value);
+        if (!IsErrorReply(value)) {
+            active.CommandSucceeded();
+        }
         return reply;
     }
 
@@ -1243,7 +1261,7 @@ private:
             return result<void>::err(ClosedError());
         }
         if (busy || !lease->transaction.expired() || lease->transaction_phase != TransactionPhase::Clean) {
-            return result<void>::err(BusyError());
+            return result<void>::err(RejectBusyLocked());
         }
         if (!resp3) {
             return result<void>::err(MakeError(ErrorCode::InvalidArgument, "redis: subscriptions require RESP3"));
@@ -1267,6 +1285,7 @@ private:
         args.insert(args.end(), topics.begin(), topics.end());
 
         busy = true;
+        ++stats.commands_total;
         lease->status = LeaseState::Executing;
         lease->executor = executor;
         if (subscribing) {
@@ -1274,9 +1293,12 @@ private:
         }
         const auto local = connection;
         lock.unlock();
-        Active active{*this, lease};
+        Active active{*this, lease, 1};
 
         auto reply = bbt_co_await RedisRoundtrip(std::move(args), options, false, local, false, nullptr, {}, &acks);
+        if (reply) {
+            active.CommandSucceeded();
+        }
         if (!subscribing) {
             std::lock_guard<std::mutex> guard(mutex);
             if (reply && !closed && !broken && !local->IsClosed() && !resp3->HasPending()) {
@@ -1309,7 +1331,7 @@ private:
             return result<RespValue>::err(ClosedError());
         }
         if (busy || !lease->transaction.expired() || (!lease->subscriptions.empty() && !subscription_owner)) {
-            return result<RespValue>::err(BusyError());
+            return result<RespValue>::err(RejectBusyLocked());
         }
         if (!resp3) {
             return result<RespValue>::err(MakeError(ErrorCode::InvalidArgument, "redis: Push requires RESP3"));
@@ -1406,7 +1428,7 @@ private:
             return result<RedisPipelineResult>::err(ClosedError());
         }
         if (busy || !lease->transaction.expired() || !lease->subscriptions.empty()) {
-            return result<RedisPipelineResult>::err(BusyError());
+            return result<RedisPipelineResult>::err(RejectBusyLocked());
         }
         if (broken || !connection || connection->IsClosed()) {
             SettleLease(lock, lease);
@@ -1417,11 +1439,12 @@ private:
             return result<RedisPipelineResult>::ok(std::move(output));
         }
         busy = true;
+        stats.commands_total += commands.size();
         lease->status = LeaseState::Executing;
         lease->executor = executor;
         const auto local = connection;
         lock.unlock();
-        Active active{*this, lease};
+        Active active{*this, lease, commands.size()};
         const auto item_size = [&](std::size_t index) {
             return offsets[index + 1] - offsets[index];
         };
@@ -1485,6 +1508,7 @@ private:
                 item.error = std::move(error);
             } else {
                 item.state = RedisPipelineItem::State::Reply;
+                active.CommandSucceeded();
             }
             item.reply = std::move(decoded.value());
         }
@@ -1589,6 +1613,17 @@ bool CoRedisCli::IsClosed() const noexcept
     return state->closed;
 }
 
+RedisCliStats CoRedisCli::Stats() const noexcept
+{
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    auto stats = state_->stats;
+    stats.connected = !state_->closed && !state_->broken && bool(state_->connection);
+    stats.broken = state_->broken;
+    stats.busy = state_->busy;
+    stats.closed = state_->closed;
+    return stats;
+}
+
 bbt_co_async result<void> CoRedisCli::Connect(const CallOptions& options)
 {
     bbt::coroutine::RequireCoroutineContext();
@@ -1612,7 +1647,7 @@ result<RedisSession> CoRedisCli::LeaseConnection(
         return result<RedisSession>::err(MakeError(ErrorCode::TimedOut, "redis: session acquisition deadline expired"));
     }
     if (state->busy || !state->session.expired()) {
-        return result<RedisSession>::err(BusyError());
+        return result<RedisSession>::err(state->RejectBusyLocked());
     }
     if (state->broken || (state->connection && state->connection->IsClosed())) {
         state->RetireStreamLocked();
@@ -1660,8 +1695,10 @@ result<void> RedisSession::CheckPipelineAdmission() const
     if (lease_->owner->closed || (lease_->status != State::Leased && lease_->status != State::Executing)) {
         return result<void>::err(ClosedError());
     }
-    return lease_->transaction.expired() && lease_->subscriptions.empty() ? result<void>::ok()
-                                                                          : result<void>::err(BusyError());
+    if (!lease_->transaction.expired() || !lease_->subscriptions.empty()) {
+        return result<void>::err(lease_->owner->RejectBusyLocked());
+    }
+    return result<void>::ok();
 }
 
 result<RedisTransaction> RedisSession::BeginTransaction()
@@ -1677,7 +1714,7 @@ result<RedisTransaction> RedisSession::BeginTransaction()
     }
     if (owner.busy || !lease->transaction.expired() || lease->transaction_phase != TransactionPhase::Clean
         || !lease->subscriptions.empty()) {
-        return result<RedisTransaction>::err(BusyError());
+        return result<RedisTransaction>::err(owner.RejectBusyLocked());
     }
     if (owner.broken || !owner.connection || owner.connection->IsClosed()) {
         owner.SettleLease(lock, lease);

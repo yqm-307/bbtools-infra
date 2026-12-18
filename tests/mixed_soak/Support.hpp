@@ -161,14 +161,16 @@ public:
     std::shared_ptr<net::Engine> engine = net::Engine::Create(nullptr);
     std::shared_ptr<net::TcpClient> source = std::make_shared<net::TcpClient>(engine);
 
-    void Start(bool listen, int socket_send_buffer = 0)
+    bbt_co_native_only void Start(int socket_send_buffer = 0)
     {
+        Check(!co::IsInCoroutineContext(), "engine_start_requires_native_host");
+        acceptor_ = std::make_shared<net::TcpServer>(engine);
+        Check(!acceptor_->EnableAcceptHandoff(32), "accept_handoff");
         net::EngineConfig config;
         config.runtime_progress = net::RuntimeProgress::Independent;
         config.options.num_event_loop = 1;
         config.options.socket_send_buffer = socket_send_buffer;
-        if (listen)
-            config.listen_addresses = {Loopback()};
+        config.listen_addresses = {Loopback()};
         runner_ = std::thread([this, config] { error_ = engine->Run(config); });
         const auto end = Clock::now() + 3s;
         while (engine->Phase() != net::EnginePhase::Running) {
@@ -180,12 +182,7 @@ public:
         }
     }
 
-    auto Acceptor()
-    {
-        auto acceptor = std::make_shared<net::TcpServer>(engine);
-        Check(!acceptor->EnableAcceptHandoff(32), "accept_handoff");
-        return acceptor;
-    }
+    auto Acceptor() const { return acceptor_; }
 
     unsigned Port()
     {
@@ -194,7 +191,7 @@ public:
         return addresses[0].Port();
     }
 
-    void Close()
+    bbt_co_native_only void Close()
     {
         if (runner_.joinable()) {
             (void)engine->Close();
@@ -214,6 +211,7 @@ public:
     ~EngineHost() { Close(); }
 
 private:
+    std::shared_ptr<net::TcpServer> acceptor_;
     std::error_code error_;
     std::thread runner_;
 };

@@ -4,8 +4,9 @@
 
 ## 1. 输入与执行域
 
-- `Close` 拒绝新工作，可主动中断在途责任，不等待 handler 或 worker。合法线程均可调用；重复调用不改首因，也不重开。
+- `Close` 拒绝新工作，可主动中断在途责任，不等待 handler 或 worker。只在对象支持的执行域调用；重复调用不改首因，也不重开。
 - `Shutdown` 在任何副作用前校验有限绝对期限、执行域与自等待。无有限期限返回 `InvalidArgument`；不允许等待的域或等待自身返回 `InvalidContext`。Co 域挂起等待，不退回阻塞 native worker 的方式；明确支持的 native 宿主域可做有界等待。
+- `http::Server`、`http::Client`、`rpc::CoRpcServer`、`rpc::CoRpcClient`、`config::Watcher`、`consul::Client` 和 `mcp::McpHttpTransport` 是 `CoRuntimeOnly`：创建、使用、关闭和释放最后一个公开句柄均在受管协程内。原生宿主只发布停止请求，不持有这些对象。`Shutdown` 可能挂起，调用处用 `bbt_co_await`。
 - 两个入口都发布首因。省略 `reason` 由模块补默认 `Closed`；显式提供的原因原样保留。逻辑排空到期只返回 `TimedOut`，保留封口与未结算责任，不自动升级。排空中被 `Close` 打断返回首因；`Close` 之后新发起的 `Shutdown` 仍可限时等待剩余责任。
 
 ## 2. 三种事实
@@ -22,11 +23,13 @@
 
 | 对象 | `Shutdown` / 等待责任 | 物理回收与支持域 |
 |---|---|---|
-| HTTP、RPC、Redis | 等待本对象逻辑责任结算；仅有排空职责的类型提供 `Shutdown` | 网络由宿主收口；RPC 的 `Shutdown` 需要协程消费 |
-| config::Watcher | 只等待已获准的回调完成；Co/native | `IsClosed()` 只表明封口；不等待源读取或轮询协程退出 |
-| consul::Client | 等已登记操作和专属 HTTP Client 的逻辑结算；Co/native | 不等待 socket 回收 |
-| MCP HTTP transport | 完全委托 `http::Server` | 不关闭共享 Engine |
-| MCP stdio transport | 等待已接纳请求和输出结算；Co/native | 成功也确认本 transport 的 reader/writer 收尾、sink 卸载和 fd 标志还原，不关闭调用方 fd |
+| `http::Server` / `http::Client` | 受管协程内停接纳、等待本对象逻辑责任结算；不支持原生 `Close` / `Shutdown` | 句柄由协程所有者释放，网络由宿主收口 |
+| `rpc::CoRpcServer` / `rpc::CoRpcClient` | 受管协程内等各自的逻辑责任结算；原生 `Create` / 服务端 `Start` / `Close` / `Shutdown` 返回 `InvalidContext` | 句柄由协程所有者释放，网络由宿主收口 |
+| `redis::CoRedisCli` / `redis::CoRedisPool` / `redis::RedisSession` / `redis::RedisSubscription` | 阶段 3 暂未迁为 `CoRuntimeOnly`；只有池、会话、订阅提供 `Shutdown`，需要受管协程，域外拒绝，不回落到原生等待 | 句柄按各自契约释放；网络由宿主收口 |
+| `config::Watcher` | 只在受管协程内等待已获准的回调完成；原生 `Create` / `Close` / `Shutdown` 返回 `InvalidContext` | 协程所有者释放句柄；在途轮询持有本拍的实现，`IsClosed()` 不证明轮询已退出 |
+| `consul::Client` | 等已登记操作和专属 HTTP Client 的逻辑结算；原生 `Close` / `Shutdown` 返回 `InvalidContext` | 协程所有者释放 Consul 句柄，它负责关闭并释放专属 HTTP Client；不等待 socket 回收 |
+| `mcp::McpHttpTransport` | 受管协程内委托 `http::Server` | 协程所有者释放 transport，网络由宿主收口 |
+| `mcp::McpStdioTransport` | 等待已接纳请求和输出结算；Co/native | 调用方释放 transport；`Shutdown` 成功也确认其 reader/writer 收尾、sink 卸载和 fd 标志还原，fd 仍由调用方关闭 |
 | mongo::MongoClient | 封口、通知 worker 退出并限时等待 native finalizer；Co/native | 成功确认 worker 已 join、lease 已归还；重复 `Close` 不打断此等待，等待取消不会取消回收 |
 | mongo::Cursor / Session / ChangeStream | 只提供 `Close(reason)`，异步请求所属 worker 释放句柄 | 不等待释放 |
 | mongo::Collection | `Close()` 只封本句柄；新操作在准入检查时返回 `Closed`，不取消已提交的操作 | 不影响同集合的其他句柄或客户端，不等待 worker |
@@ -52,3 +55,6 @@ RPC 拨号与握手在逻辑任务收尾时撤销登记：未移交的连接先�
 ## 5. 验证与消费
 
 分别验证封口、用户责任结算和物理回收。上层排空覆盖非法期限、域拒绝、自等待、首因、并发打断与超时保留责任；网络最终回收在宿主确认 `Stopped` 后验证。真实后端未运行时不可标为通过。
+
+- 正例：受管协程内 `bbt_co_await rpc_server->Shutdown(deadline)` 后，由同一执行域释放 server 句柄；原生宿主随后收口 Engine。`Watcher` 也在协程中排空并释放，但在途读取可以继续到本拍退出。
+- 反例：从原生宿主调用 `rpc_server->Close()`、`watcher->Shutdown(deadline)` 或 `consul_client->Close()`；这些调用在封口前返回 `InvalidContext`。从配置回调内调用所属 `Watcher::Shutdown` 同样先拒绝，不能等待自己。

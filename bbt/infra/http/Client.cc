@@ -5,6 +5,7 @@
 #include <charconv>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -422,10 +423,33 @@ public:
     State(std::shared_ptr<net::ISource> source, ClientOptions options_arg) :
         options(std::move(options_arg)),
         pool(std::move(source), options.limits, options.max_body_bytes, options.max_header_bytes)
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        ,
+        m_diag_flag(0)
+#endif
     {
     }
 
     bbt_co_async static result<Response> Send(std::shared_ptr<State> state, ClientRequest request, CallOptions call);
+
+    /**
+     * 记录一次发送终态并原样透传结果；分类按对外错误码（Close 封口替换后）。
+     */
+    result<Response> RecordOutcome(result<Response> outcome) noexcept
+    {
+        std::lock_guard<std::mutex> lock(outcome_mu);
+        if (outcome) {
+            ++requests_succeeded_total;
+            return outcome;
+        }
+        ++requests_failed_total;
+        if (outcome.error().code == ErrorCode::TimedOut) {
+            ++requests_timed_out_total;
+        } else if (outcome.error().code == ErrorCode::Cancelled) {
+            ++requests_cancelled_total;
+        }
+        return outcome;
+    }
 
     State(const State&) = delete;
     State& operator=(const State&) = delete;
@@ -433,10 +457,24 @@ public:
 private:
     const ClientOptions options;
     detail::ConnectionPool pool;
+
+    /* 请求终态一起更新和采样，不与连接池锁嵌套。 */
+    std::mutex outcome_mu;
+    std::size_t requests_succeeded_total{0};
+    std::size_t requests_failed_total{0};
+    std::size_t requests_timed_out_total{0};
+    std::size_t requests_cancelled_total{0};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 };
 
 result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<net::ISource> source, ClientOptions options)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<std::shared_ptr<Client>>::err(
+            MakeError(ErrorCode::InvalidContext, "http client: Create requires coroutine context"));
+    }
     if (!source || source->IsStopped()) {
         return result<std::shared_ptr<Client>>::err(InvalidArgument("a non-stopped connection source is required"));
     }
@@ -548,9 +586,12 @@ bbt_co_async result<Response> Client::Post(
     const RequestOptions& options,
     const CallOptions& call)
 {
+    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+        return result<Response>::err(MakeError(ErrorCode::InvalidContext, "http client: coroutine context required"));
+    }
     auto request = BuildRequest("POST", url, options);
     if (!request) {
-        return result<Response>::err(std::move(request.error()));
+        return m_state->RecordOutcome(result<Response>::err(std::move(request.error())));
     }
 
     auto& headers = request.value().options.headers;
@@ -567,9 +608,12 @@ bbt_co_async result<Response> Client::Request(
     const RequestOptions& options,
     const CallOptions& call)
 {
+    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+        return result<Response>::err(MakeError(ErrorCode::InvalidContext, "http client: coroutine context required"));
+    }
     auto request = BuildRequest(method, url, options);
     if (!request) {
-        return result<Response>::err(std::move(request.error()));
+        return m_state->RecordOutcome(result<Response>::err(std::move(request.error())));
     }
     return bbt_co_await State::Send(m_state, std::move(request).value(), call);
 }
@@ -586,9 +630,9 @@ bbt_co_async result<Response> Client::State::Send(std::shared_ptr<State> state, 
     }
     if (state->pool.IsClosed()) {
         if (const auto reason = state->pool.CloseReason()) {
-            return result<Response>::err(*reason);
+            return state->RecordOutcome(result<Response>::err(*reason));
         }
-        return result<Response>::err(MakeError(ErrorCode::Closed, "http client: closed"));
+        return state->RecordOutcome(result<Response>::err(MakeError(ErrorCode::Closed, "http client: closed")));
     }
 
     /**
@@ -609,15 +653,17 @@ bbt_co_async result<Response> Client::State::Send(std::shared_ptr<State> state, 
     try {
         auto valid = ValidateRequest(request);
         if (!valid) {
-            return result<Response>::err(std::move(valid.error()));
+            return state->RecordOutcome(result<Response>::err(std::move(valid.error())));
         }
         if (const auto gate = detail::CheckCall(call.deadline)) {
-            return result<Response>::err(MakeError(
-                gate == std::errc::operation_canceled ? ErrorCode::Cancelled : ErrorCode::TimedOut,
-                "http client: call ended before submission"));
+            return state->RecordOutcome(
+                result<Response>::err(MakeError(
+                    gate == std::errc::operation_canceled ? ErrorCode::Cancelled : ErrorCode::TimedOut,
+                    "http client: call ended before submission")));
         }
         if (state->options.max_request_body_bytes && request.body.size() > *state->options.max_request_body_bytes) {
-            return result<Response>::err(InvalidArgument("request body exceeds max_request_body_bytes"));
+            return state->RecordOutcome(
+                result<Response>::err(InvalidArgument("request body exceeds max_request_body_bytes")));
         }
         const auto& url = valid.value();
         if (!HasHeader(request.options.headers, "Host")) {
@@ -625,22 +671,23 @@ bbt_co_async result<Response> Client::State::Send(std::shared_ptr<State> state, 
         }
         auto serialized = detail::SerializeRequest(request, RequestTarget(url, request.options.params));
         if (!serialized) {
-            return result<Response>::err(std::move(serialized.error()));
+            return state->RecordOutcome(result<Response>::err(std::move(serialized.error())));
         }
         const auto deadlines =
             detail::ResolveDeadlines(request.options, state->options, call.deadline, std::chrono::steady_clock::now());
         auto leased = bbt_co_await state->pool.Acquire(url.origin, url.address, deadlines);
         if (!leased) {
-            return fail(std::move(leased.error()));
+            return state->RecordOutcome(fail(std::move(leased.error())));
         }
         auto exchanged = bbt_co_await leased.value().connection->Exchange(request, serialized.value(), deadlines);
         if (!exchanged) {
-            return fail(std::move(exchanged.error()));
+            return state->RecordOutcome(fail(std::move(exchanged.error())));
         }
         leased.value().Release(exchanged.value().keep_alive);
-        return result<Response>::ok(std::move(exchanged.value().response));
+        return state->RecordOutcome(result<Response>::ok(std::move(exchanged.value().response)));
     } catch (const std::exception& error) {
-        return result<Response>::err(MakeError(ErrorCode::InternalError, "http client: " + std::string(error.what())));
+        return state->RecordOutcome(
+            result<Response>::err(MakeError(ErrorCode::InternalError, "http client: " + std::string(error.what()))));
     }
 }
 
@@ -662,6 +709,9 @@ void Client::_BeginClose(Error reason) noexcept
 
 result<void> Client::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(MakeError(ErrorCode::InvalidContext, "http client: Close requires coroutine context"));
+    }
     _BeginClose(bbt::infra::detail::SettleCloseError(reason, "http client: closed by owner"));
     return result<void>::ok();
 }
@@ -678,19 +728,36 @@ std::optional<Error> Client::CloseReason() const noexcept
     return state ? state->pool.CloseReason() : std::nullopt;
 }
 
-result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
+    if (deadline == bbt::coroutine::Deadline::max()) {
+        return result<void>::err(InvalidArgument("Shutdown requires a finite deadline"));
+    }
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "http client: Shutdown requires coroutine context"));
+    }
     const auto state = m_state;
     if (!state) {
         return result<void>::err(MakeError(ErrorCode::Closed, "http client: closed"));
     }
-    return state->pool.Shutdown(deadline, reason);
+    return bbt_co_await state->pool.Shutdown(deadline, reason);
 }
 
 PoolStats Client::Stats() const noexcept
 {
     const auto state = m_state;
-    return state ? state->pool.Stats() : PoolStats{};
+    if (!state) {
+        return PoolStats{};
+    }
+    PoolStats stats = state->pool.Stats();
+    std::lock_guard<std::mutex> lock(state->outcome_mu);
+    stats.requests_succeeded_total = state->requests_succeeded_total;
+    stats.requests_failed_total = state->requests_failed_total;
+    stats.requests_timed_out_total = state->requests_timed_out_total;
+    stats.requests_cancelled_total = state->requests_cancelled_total;
+    stats.requests_total = stats.requests_succeeded_total + stats.requests_failed_total;
+    return stats;
 }
 
 // clang-format off

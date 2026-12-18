@@ -29,9 +29,13 @@ extern "C" ssize_t __wrap_sendmsg(int fd, const msghdr* msg, int flags)
 
 class Neutral {
 public:
-    explicit Neutral(const Args& args) :
+    Neutral(const Args& args, EngineHost& web_host, EngineHost& rpc_host, EngineHost& tcp, EngineHost& tls) :
         args_(args),
-        log_(args.evidence / "operations.tsv")
+        log_(args.evidence / "operations.tsv"),
+        tcp_(tcp),
+        tls_(tls),
+        web_host_(web_host),
+        rpc_host_(rpc_host)
     {
         Check(log_.good(), "neutral_evidence_open");
     }
@@ -43,8 +47,6 @@ public:
         auto key = (args_.evidence / "loopback.key").string();
         tls_accept_ = std::make_shared<net::TlsAcceptor>(tls_.Acceptor(), net::TlsServerOptions{pem, key});
         tls_source_ = std::make_shared<net::TlsSource>(tls_.source, net::TlsClientOptions{"127.0.0.1", pem});
-        tcp_.Start(true, 4096);
-        tls_.Start(true);
         web_ = Take(
             http::Server::Create(
                 web_host_.Acceptor(),
@@ -55,7 +57,6 @@ public:
                 },
                 {}),
             "neutral_http_server");
-        web_host_.Start(true);
         Take(web_->Start(), "neutral_http_start");
         http_long_ = HttpClient(web_host_, web_host_.Port());
         http_short_ = HttpClient(web_host_, web_host_.Port(), true);
@@ -70,7 +71,6 @@ public:
                     return Reply(req, std::string(bytes.begin(), bytes.end()));
                 }),
             "neutral_rpc_route");
-        rpc_host_.Start(true);
         Take(rpc_server_->Start(), "neutral_rpc_start");
         endpoint_ = "tcp://127.0.0.1:" + std::to_string(Take(rpc_server_->LocalAddress(), "neutral_rpc_port").Port());
         redis_ = Redis(web_host_, args_.redis_port, 1, 0);
@@ -155,7 +155,7 @@ public:
     {
         tcp_link_.Close();
         tls_link_.Close();
-        Take(watcher_->Shutdown(Until().deadline), "neutral_watch_shutdown");
+        Take(bbt_co_await watcher_->Shutdown(Until().deadline), "neutral_watch_shutdown");
         auto weak = std::weak_ptr(source_);
         watcher_.reset();
         source_.reset();
@@ -164,9 +164,9 @@ public:
             std::lock_guard lock(config_mu_);
             Check(!config_bad_ && config_events_ == sequence_ + 1, "neutral_config_exhaustive");
         }
-        Take(http_long_->Shutdown(Until().deadline), "neutral_http_long_shutdown");
-        Take(http_short_->Shutdown(Until().deadline), "neutral_http_short_shutdown");
-        Take(web_->Shutdown(Until().deadline), "neutral_http_server_shutdown");
+        Take(bbt_co_await http_long_->Shutdown(Until().deadline), "neutral_http_long_shutdown");
+        Take(bbt_co_await http_short_->Shutdown(Until().deadline), "neutral_http_short_shutdown");
+        Take(bbt_co_await web_->Shutdown(Until().deadline), "neutral_http_server_shutdown");
         Take(bbt_co_await rpc_server_->Shutdown(Until().deadline), "neutral_rpc_shutdown");
         Take(bbt_co_await rpc_client_->Shutdown(Until().deadline), "neutral_rpc_client_shutdown");
         Take(bbt_co_await rpc_owner_->Shutdown(Until().deadline), "neutral_rpc_owner_shutdown");
@@ -180,14 +180,6 @@ public:
                 && r.service.queued == 0 && r.service.inflight == 0,
             "neutral_responsibilities_zero");
         std::cout << "SETTLED neutral http=0 rpc=0 config_source=0 redis_shutdown=ok mongo_shutdown=ok\n";
-    }
-
-    void Finish()
-    {
-        tcp_.VerifyClosed();
-        tls_.VerifyClosed();
-        web_host_.VerifyClosed();
-        rpc_host_.VerifyClosed();
     }
 
 private:
@@ -543,7 +535,7 @@ private:
     std::vector<std::array<std::size_t, 7>> windows_;
     Clock::time_point start_, end_;
     std::size_t sequence_{0}, pressure_hits_{0}, rejected_{0}, reconnects_{0}, mismatches_{0};
-    EngineHost tcp_, tls_, web_host_, rpc_host_;
+    EngineHost &tcp_, &tls_, &web_host_, &rpc_host_;
     std::shared_ptr<net::IAcceptor> tcp_accept_, tls_accept_;
     std::shared_ptr<net::TlsSource> tls_source_;
     Pair tcp_link_, tls_link_;

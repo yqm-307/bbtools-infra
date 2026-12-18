@@ -4,7 +4,7 @@
 >
 > 应用根持有共享 Engine，入口 native host hook 在主线程调用一次 `Engine::Run`，主任务用 `Engine::CoWaitRunning` 等 Running。Engine 的共享、关闭与两向退出见 [Engine 主线程宿主与共享所有权契约](../architecture/native-lifecycle-seam-contract.md) 与 coroutine `core-runtime-contract.md` §12.2。
 >
-> HTTP 的 `Close(reason)` 立即封口；`Shutdown(deadline, reason)` 限时排空逻辑责任。请求级派发、响应顺序与 inflight 结算见[关闭控制面契约](../architecture/close-options-contract.md) §4。
+> `http::Client` 和 `http::Server` 是 `CoRuntimeOnly`：在受管协程内创建、使用和释放，不把协议对象交给原生宿主。`Close(reason)` 立即封口；`bbt_co_await Shutdown(deadline, reason)` 限时排空逻辑责任。请求级派发、响应顺序与 inflight 结算见[关闭控制面契约](../architecture/close-options-contract.md) §4。
 
 ## 定位
 
@@ -85,7 +85,7 @@ int bbtco_main()
     // ... 消费 ...
     return 0;
 }
-BBTCO_MAIN_WITH_SETUP()
+BBTCO_MAIN_WITH_SETUP_AND_HOST_HOOK()
 
 // 2) Client 只装配：Create 不联网。
 auto created = http::Client::Create(
@@ -112,7 +112,7 @@ if (!response) {
 
 // 4) 收口：先选 Shutdown 排空，或直接 Close 封口。
 //    Shutdown 拒新并限时排空；到期只返回 TimedOut，不自动升级。
-auto drained = client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+auto drained = bbt_co_await client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
 //    Close 只封口并请求取消，不等待业务完成。
 client->Close();
 //    Engine 的收口：主任务结束后由 host hook 的 OnMainTaskDone 调用一次
@@ -143,19 +143,19 @@ auto server = std::move(made).value();
 // Create 只装配 HTTP；引擎由应用入口的 native host hook 调用一次 Engine::Run，
 // 配置 Independent、listen_addresses={127.0.0.1:0}，主任务用 CoWaitRunning 确认 Running 后：
 auto started = server->Start(); // 必须检查；一次性，登记失败显式回滚并封口
-// 原生控制域或受管协程中收口（每个 result 均须检查）：
+/* 在受管协程内收口；每个 result 均须检查。 */
 // 优雅：封口 + 排空已授权请求；到期只报 TimedOut，不自动升级。
-auto drained = server->Shutdown(deadline);
+auto drained = bbt_co_await server->Shutdown(deadline);
 // 立即：server->Close(reason) 封口、取消流源，不等 handler。
 // 最后由 host hook 在 OnMainTaskDone 中调用 engine->Close()；
 // Run 返回后由宿主检查 Phase() 是否为 Stopped。
 ```
 
-- `IAcceptor` 的接纳队列专用于本 Server；不得并置第二个消费者或 raw reader。`Create` 不启动底座、监听或创建线程；`Start` 只要求调度器已初始化且 acceptor 能提供绑定地址，接纳执行失败由 `Accept` 返回。需要 source 和 acceptor 共用同一执行域时，宿主用 `source->GetDomain().SameDomain(acceptor->GetDomain())` 校验装配。应用 handler 是 `std::function<result<Response>(IncomingCallContext, IncomingRequest)>`，request 全部 owning；未认证 `peer_principal` 恒空，不用 IP 冒充身份。
+- `IAcceptor` 的接纳队列专用于本 Server；不得并置第二个消费者或 raw reader。`Create` 不启动底座、监听或创建线程；`Start` 要求当前在受管协程内且 acceptor 能提供绑定地址，接纳执行失败由 `Accept` 返回。需要 source 和 acceptor 共用同一执行域时，宿主用 `source->GetDomain().SameDomain(acceptor->GetDomain())` 校验装配。应用 handler 是 `std::function<result<Response>(IncomingCallContext, IncomingRequest)>`，request 全部 owning；未认证 `peer_principal` 恒空，不用 IP 冒充身份。
 - 一 accept 协程；每连接固定 **reader/parser + 请求执行任务 + 单 writer/sequencer**，不同连接并发。reader 唯一解析并按读顺序分配连接内序号；请求任务重叠执行 handler；writer 是唯一写 socket、唯一调用流式 `ResponseBody::Start/Next` 的角色，按序号升序写，前序未完成时后续已完成响应只能在有界队列等待。writer 是独立受管协程，不占用 handler 执行身份。网络只用公开 `IAcceptor::Accept` 与 `IConnection::CoRead`/`CoWrite`；支持分片、chunked、HEAD、204/304、对端 FIN 后完整请求回复。HTTP/1.1 origin-form；路由分派由独立的 `http::Router` 承担（见下节），Server 本身不做路径匹配。响应顺序=请求顺序，handler 执行顺序不保证（pipeline 中后序请求可能先产生副作用）。
 - StopAccepting 与请求接纳在同一短锁内仲裁；不持锁调用 handler 或挂起。封口后 reader 停止接纳（封口后到达的 pipeline 请求不再授权），已接纳序号继续由 writer 排空；无已接纳责任的 idle/半包连接立即关闭，并通过 `IAcceptor::Close()` 停止接纳，不关闭共享 Engine。
-- `Shutdown(deadline, reason)` 封口并限时等在途序号全部写完或明确放弃。已接纳的 pipeline 响应仍按序写，只有最后一条宣告 connection close。到期返回 `TimedOut`，责任保留，不自动升级；已接纳的 reader/writer/handler 自等待在副作用前返回 `InvalidContext`。若排空中被 `Close` 打断，本次 `Shutdown` 返回首因；在 `Close` 后新发起的 `Shutdown` 仍可限时等任务结算。
-- `Close(reason)` 可从任意线程立即封口，强封连接、取消活动流源，不等 handler；可打断正在进行的优雅排空。首因固定，`CloseReason()` 在封口后可读。强杀任意 C++ handler 不在承诺内，关闭不撤销远端副作用。响应字节/头上限在入队前校验，超限结果不入队，整条连接按协议放弃。
+- `Shutdown(deadline, reason)` 封口并限时等在途序号全部写完或明确放弃。已接纳的 pipeline 响应仍按序写，只有最后一条宣告 connection close。无有限期限先返回 `InvalidArgument`，非法域在封口前返回 `InvalidContext`。到期返回 `TimedOut`，责任保留，不自动升级；已接纳的 reader/writer/handler 自等待在副作用前返回 `InvalidContext`。若排空中被 `Close` 打断，本次 `Shutdown` 返回首因；在 `Close` 后新发起的 `Shutdown` 仍可限时等任务结算。
+- `Close(reason)` 在受管协程内立即封口，强封连接、取消活动流源，不等 handler；可打断正在进行的优雅排空。首因固定，`CloseReason()` 在封口后可读。强杀任意 C++ handler 不在承诺内，关闭不撤销远端副作用。响应字节/头上限在入队前校验，超限结果不入队，整条连接按协议放弃。
 - `Shutdown` 只等 accept、session 和请求任务的逻辑结算。连接名额在相应任务退出后复用，不依赖 fd 回收。需验证物理回收时，由宿主关闭 Engine 并等待 `Run()` 返回、状态为 `Stopped`。
 - ServerOptions 复用 NetworkLimits；连接/header/body/target 有界；TCP handoff 容量由宿主单独配置。每个已接纳请求恰好占一个全局 `max_inflight` 名额（连接内待处理槽与全局额度共用同一预算），额度不足时 reader 暂停读 socket 与解析（TCP 背压），不丢已读字节、不越过额度继续解析。已完成未写响应数因此不超过 `max_inflight`，缓冲字节上界为 `max_inflight × max_body_bytes`（每个响应体另有单响应上限），流式每 chunk 受 `max_chunk_bytes` 限制。incoming_timeout/write_timeout 都有限且至多 24h；总期限从每个请求开始解析前起算，覆盖读取、handler 与回复写终态。超时或坏流明确断开，不承诺生成 4xx。
 - handler 异常或错误 result 隔离为 500（仍算一个响应）；非法状态（仅接受 200–599）、CR/LF/控制字节头及用户 Content-Length/Transfer-Encoding/Connection/Upgrade/Trailer 明确断开。Beast 负责 framing；HEAD 保留表示长度但不发 body，204/304 不发 body。大响应以有界块 `conn.Write`，只有 `err == no_buffer_space && n == 0` 才减半重试，不重放已发前缀；每块复查期限与 Close 并让出。
@@ -192,7 +192,7 @@ auto drained = server->Shutdown(deadline);
 上层宿主组件（framework 的 `HttpServerComponent`）按以下时序使用本节接口，infra 不再为其改动：
 
 - **组件按值持有 Router**：Router 默认可拷贝/可移动，装配完成的 Router 可直接移入组件 Options；OnInstall 校验 Options 后调用 `Build()` 取得 `ServerHandler`，随即 `Server::Create` 并保留 owner。Build 快照自拥有路由表，原 Router 之后销毁或继续装配均不影响在线 handler。
-- **启动/关闭由宿主编排**：宿主负责网络角色的配置与唯一一次 `Run`；组件在 Engine Running 且有监听后调用 `Server::Start`，成功后立即返回，不阻塞后续启动。`OnStop` 按宿主策略调用 `Server::Close(reason)` 或 `Server::Shutdown(deadline, reason)`；组件不 Run，也不关闭 source/acceptor 背后的共享网络执行域。
+- **启动/关闭由宿主编排**：宿主负责网络角色的配置与唯一一次 `Run`；组件在 Engine Running 且有监听后调用 `Server::Start`，成功后立即返回，不阻塞后续启动。`OnStop` 按宿主策略调用 `Server::Close(reason)` 或 `bbt_co_await server->Shutdown(deadline, reason)`；组件不 Run，也不关闭 source/acceptor 背后的共享网络执行域。
 - **同一接纳队列只存在一个消费者**：`Server::Create` 要求独占接纳消费（Server.hpp 的 Create 契约）；接入默认宿主时须把既有 HTTP Server 所有权迁入组件，不能并行创建第二个 Server 抢同一 accept 队列。
 - **业务门走外层中间件 + Include**：未就绪/停止中的拒绝逻辑注册为外层 Router 的 `Use` 中间件（先于路由匹配运行，覆盖 Router 生成的 404），受管业务路由经 `Include` 挂入；Router 只认识 `Request/Reply`，不承载 App 状态或 Service 类型。后续 framework 可在组件边界组装自己的 dependency provider，不需要把 App/Service 反向引入 infra。
 
@@ -204,8 +204,16 @@ auto drained = server->Shutdown(deadline);
 - **租借责任**：内部 Lease 不可复制、可移动，独占一次在途归还责任；移动源和重复归还不结算。完整响应后显式确认可复用才回池，早退、异常和未确认健康的析构默认退役；析构不挂起。Lease 持有共享池状态而非池句柄引用，等待者只持有待领取连接，领取成功才生成 Lease，避免复制归还责任和形成状态引用环。
 - **排队**：有界 `max_queue`，满即 `Overloaded`；CoWaiter 登记→锁内复查→Notify，锁永不跨挂起；Notify 不等于获得，恢复后锁内领取，孤儿 handoff 回池。优先复用同 origin 空闲连接；预算被异 origin 空闲连接占满时，退役一条即可拨号，不等物理回收。不承诺严格 FIFO。归还、逻辑名额释放和封口均可唤醒等待者，等待者也按有界切片复查。
 - **错误面**：沿用 `bbt::infra::ErrorCode`——未提交前的排队/连接/期限超时 `TimedOut`、排队满 `Overloaded`、建连失败 `TransportError`、坏流 `ProtocolError`、封口 `Closed`、协程取消 `Cancelled`（保留请求阶段事实）；请求字节完整写出后的读超时/连接中断按 `OutcomeUnknown`（`Error.request_phase=RequestCommitted`，请求可能已生效）。底层写返回最终 `(n, err)`：n=0 按未提交映射，部分发送按未知结果（取消保留原码）；失败连接仍退役，不自动重试。
-- **关闭**：`Shutdown(deadline, reason)` 封口、拒新并限时排空已借出 Lease 和在途操作；`Close(reason)` 立即封口并请求取消，不等在途完成。超时不自动升级；`Close` 打断正在排空的 `Shutdown` 时，后者返回首因。`Close` 后新发起的 `Shutdown` 仍可限时等逻辑结算。析构只发起 `Close()`。
+- **关闭**：`Shutdown(deadline, reason)` 封口、拒新并限时排空已借出 Lease 和在途操作；`Close(reason)` 立即封口并请求取消，不等在途完成。超时不自动升级；`Close` 打断正在排空的 `Shutdown` 时，后者返回首因。`Close` 后新发起的 `Shutdown` 仍可限时等逻辑结算。析构只请求封口，不等待排空或物理回收。
 - 两个入口都不关闭共享网络执行域，也不等待 socket 物理回收。
+
+## 诊断统计
+
+`http::Client::Stats()` 和 `http::Server::Stats()` 返回值快照，可在受管协程内读取，也可由原生线程在借用有效对象时采样。池占用按连接数、排队按等待者数、`streaming_active` 按当前流数；请求、池事件和完成的响应流单调累计。`McpHttpTransport::HttpStats()` 透传专属 HTTP Server 的同一口径，不重复计连接；`McpStdioTransport::Stats()` 则累计接纳和完整写出的帧数，当前输出队列按帧和字节计，不含 writer 正在写的帧，原生线程或协程均可采样。
+
+客户端 `PoolStats::requests_*` 只累计协程内 `Get`、`Post`、`Request`、`Send` 已结束的请求，包含请求构造或校验失败以及已关闭客户端的拒绝，不包含非协程调用返回的 `InvalidContext` 或直接调用 `BuildRequest`。每次快照均满足 `requests_total == requests_succeeded_total + requests_failed_total`，有请求在途时也成立。超时和取消是失败的子集。
+
+底层 `net::Engine::Stats()` 可从任意线程读取：监听器和连接的当前用量按个数计，待写量按字节计；接纳、拨号、连接回收和实际读写量在本代内单调累计，TLS 的网络读写量按密文字节计。`net::Engine::LifecycleStats()` 在进程内累计成功创建数、实际销毁数和峰值，`alive` 是当前存活对象数。这些快照不用于关闭仲裁，物理收口仍以 `Run()` 返回且为 `Stopped` 为准。
 
 ## 输入边界与协议覆盖
 

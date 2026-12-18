@@ -707,6 +707,79 @@ BOOST_AUTO_TEST_CASE(t_server_unreachable)
     CloseClientDrained(cli);
 }
 
+BOOST_AUTO_TEST_CASE(t_client_stats_tracks_backpressure_and_reclaim)
+{
+    auto cli = NewOwner(MakeRtCfg(1, 1, 4000));
+    auto selected = GetCollection(cli, "bbt_ut", "c");
+    BOOST_REQUIRE(selected);
+    const auto coll = selected.value();
+    const auto started = cli->Stats();
+    BOOST_CHECK(started.running);
+    BOOST_CHECK(!started.closed);
+    BOOST_CHECK_EQUAL(started.configured_workers, 1U);
+    BOOST_CHECK_EQUAL(started.live_workers, 1U);
+    BOOST_CHECK_EQUAL(started.queue_capacity, 1U);
+    BOOST_CHECK_EQUAL(started.busy_workers, 0U);
+
+    auto submit = [coll](int budget_ms) {
+        auto promise = std::make_shared<std::promise<result<std::optional<Document>>>>();
+        auto future = promise->get_future();
+        bool submitted = false;
+        bbtco_noexcept(&submitted) [coll, promise, budget_ms]() {
+            promise->set_value(bbt_co_await coll->FindOne(EmptyDoc(), Opt(budget_ms)));
+        };
+        BOOST_REQUIRE(submitted);
+        return future;
+    };
+    auto timed = submit(1500);
+    BOOST_REQUIRE(WaitUntil([&] { return cli->Stats().inflight_ops == 1; }, 1500));
+    auto queued = submit(15000);
+    BOOST_REQUIRE(WaitUntil([&] { return cli->Stats().queued_ops == 1; }, 1500));
+    const auto full = cli->Stats();
+    BOOST_CHECK_EQUAL(full.busy_workers, 1U);
+    BOOST_CHECK_EQUAL(full.queued_ops, 1U);
+    BOOST_CHECK_EQUAL(full.submitted_total, 2U);
+
+    auto overloaded = submit(15000);
+    BOOST_REQUIRE(overloaded.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto overloaded_result = overloaded.get();
+    BOOST_REQUIRE(!overloaded_result && overloaded_result.error().code == ErrorCode::Overloaded);
+    BOOST_CHECK_EQUAL(cli->Stats().rejected_overloaded_total, 1U);
+
+    BOOST_REQUIRE(timed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto timed_result = timed.get();
+    BOOST_REQUIRE(!timed_result && timed_result.error().code == ErrorCode::TimedOut);
+    const auto pending = cli->Stats();
+    BOOST_CHECK_EQUAL(pending.timed_out_total, 1U);
+    BOOST_CHECK_EQUAL(pending.busy_workers, 1U);
+    BOOST_CHECK_EQUAL(pending.pending_reclaim_ops, 1U);
+
+    BOOST_REQUIRE(queued.wait_for(std::chrono::seconds(12)) == std::future_status::ready);
+    const auto queued_result = queued.get();
+    BOOST_REQUIRE(!queued_result && queued_result.error().code == ErrorCode::Unavailable);
+    CloseClientDrained(cli);
+
+    auto closed = submit(3000);
+    BOOST_REQUIRE(closed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto closed_result = closed.get();
+    BOOST_REQUIRE(!closed_result && closed_result.error().code == ErrorCode::Closed);
+    const auto stopped = cli->Stats();
+    BOOST_CHECK(stopped.closed);
+    BOOST_CHECK(!stopped.running);
+    BOOST_CHECK_EQUAL(stopped.submitted_total, 2U);
+    BOOST_CHECK_EQUAL(stopped.completed_total, 0U);
+    BOOST_CHECK_EQUAL(stopped.failed_total, 2U);
+    BOOST_CHECK_EQUAL(stopped.timed_out_total, 1U);
+    BOOST_CHECK_EQUAL(stopped.rejected_overloaded_total, 1U);
+    BOOST_CHECK_EQUAL(stopped.rejected_closed_total, 1U);
+    BOOST_CHECK_EQUAL(stopped.late_driver_reclaimed_total, 1U);
+    BOOST_CHECK_EQUAL(stopped.queued_ops, 0U);
+    BOOST_CHECK_EQUAL(stopped.inflight_ops, 0U);
+    BOOST_CHECK_EQUAL(stopped.pending_reclaim_ops, 0U);
+    BOOST_CHECK_EQUAL(stopped.busy_workers, 0U);
+    BOOST_CHECK_EQUAL(stopped.live_workers, 0U);
+}
+
 BOOST_AUTO_TEST_CASE(t_capacity_overloaded)
 {
 
@@ -3806,6 +3879,59 @@ BOOST_AUTO_TEST_CASE(t_watch_lifecycle_no_server)
     BOOST_CHECK(stream->IsClosed());
 
     BOOST_REQUIRE(stream->Close());
+
+    BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
+    BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);
+}
+
+/**
+ * 协程域调用 MongoClient::Start() 等待 worker 登记时必须让出，不得阻塞无关协程推进。
+ */
+BOOST_AUTO_TEST_CASE(coroutine_start_does_not_block_unrelated_coroutine_during_delayed_worker_registration)
+{
+    auto options = MakeRtCfg(1, 4, 2000);
+    auto created = mongo::MongoClient::Create(options);
+    BOOST_REQUIRE(created);
+    auto client = created.value();
+    RuntimeOf(client)->SetWorkerRegisterDelayForTest(std::chrono::milliseconds{250});
+
+    std::atomic<bool> start_entered{false};
+    std::atomic<bool> start_finished{false};
+    std::atomic<int> sibling_ticks{0};
+    std::promise<result<void>> start_promise;
+    auto start_future = start_promise.get_future();
+    std::promise<bool> sibling_promise;
+    auto sibling_future = sibling_promise.get_future();
+
+    bool reg1 = false;
+    bbtco_noexcept(&reg1) [client, &start_entered, &start_finished, &start_promise]() {
+        start_entered.store(true, std::memory_order_release);
+        auto res = client->Start();
+        start_finished.store(true, std::memory_order_release);
+        start_promise.set_value(std::move(res));
+    };
+    BOOST_REQUIRE(reg1);
+
+    bool reg2 = false;
+    bbtco_noexcept(&reg2) [&start_entered, &start_finished, &sibling_ticks, &sibling_promise]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        while (!start_entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+            bbt_co_await bbtco_sleep(5);
+        bool progressed_while_starting = false;
+        while (!start_finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            if (sibling_ticks.fetch_add(1, std::memory_order_acq_rel) >= 2)
+                progressed_while_starting = true;
+            bbt_co_await bbtco_sleep(10);
+        }
+        sibling_promise.set_value(progressed_while_starting);
+    };
+    BOOST_REQUIRE(reg2);
+
+    BOOST_REQUIRE(start_future.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+    BOOST_REQUIRE(sibling_future.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+    BOOST_CHECK(start_future.get());
+    BOOST_CHECK(sibling_future.get());
+    BOOST_CHECK_GE(sibling_ticks.load(std::memory_order_acquire), 3);
 
     BOOST_REQUIRE(client->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{8}));
     BOOST_CHECK(RuntimeOf(client)->LiveWorkersForTest() == 0);

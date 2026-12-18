@@ -3,8 +3,6 @@
 #include <bbt/infra/mongo/detail/MongoSupport.hpp>
 #include <bbt/infra/mongo/detail/MongoCursorState.hpp>
 
-#include <bbt/infra/detail/CloseWait.hpp>
-
 #include <limits>
 #include <utility>
 

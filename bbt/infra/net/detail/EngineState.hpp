@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -29,6 +30,49 @@ class EngineImpl;
 class HandoffReservation;
 
 void DetailNoteHandlerError(EngineImpl* impl);
+
+/**
+ * Engine 拥有计数；连接句柄可在物理回收后继续报告写入拒绝，不延长 Engine 的寿命。
+ */
+struct EngineMetrics {
+
+    /**
+     * 以给定阶段与当前计数拼装公共快照；逐字段 relaxed 采样，不持锁。
+     */
+    EngineStats Snapshot(EnginePhase phase) const noexcept;
+
+    /**
+     * 拨号到达终态记账一次：按 error 分桶 succeeded/failed/cancelled 并退出 inflight。
+     */
+    void FinishDial(std::error_code error) noexcept;
+
+    std::atomic<std::uint64_t> listeners_active{0};
+    std::atomic<std::uint64_t> accept_total{0};
+    std::atomic<std::uint64_t> accept_failed_total{0};
+    std::atomic<std::uint64_t> accept_handoff_queued{0};
+    std::atomic<std::uint64_t> accept_handoff_capacity{0};
+    std::atomic<std::uint64_t> accept_handoff_rejected_total{0};
+    std::atomic<std::uint64_t> dial_started_total{0};
+    std::atomic<std::uint64_t> dial_succeeded_total{0};
+    std::atomic<std::uint64_t> dial_failed_total{0};
+    std::atomic<std::uint64_t> dial_cancelled_total{0};
+
+    /* 已登记、尚未到达终态的拨号。 */
+    std::atomic<std::uint64_t> dial_inflight{0};
+    std::atomic<std::uint64_t> connections_created_total{0};
+
+    /* 已登记、尚未请求关闭的连接；retiring 在请求关闭时迁入。 */
+    std::atomic<std::uint64_t> connections_active{0};
+    std::atomic<std::uint64_t> connections_retiring{0};
+    std::atomic<std::uint64_t> connections_reclaimed_total{0};
+    std::atomic<std::uint64_t> bytes_read_total{0};
+    std::atomic<std::uint64_t> bytes_written_total{0};
+    std::atomic<std::uint64_t> pending_write_bytes{0};
+    std::atomic<std::uint64_t> write_rejected_total{0};
+    std::atomic<std::uint64_t> read_errors_total{0};
+    std::atomic<std::uint64_t> write_errors_total{0};
+    std::atomic<std::uint64_t> handler_errors_total{0};
+};
 
 struct Listener {
     explicit Listener(asio::io_context& context) :
@@ -103,8 +147,6 @@ public:
     void NotifyPhaseWaiters() noexcept;
     void RecordError(std::error_code error);
     void RecordErrorLocked(const Guard&, std::error_code error);
-    void NoteHandlerError();
-    std::size_t HandlerErrorCount() const;
     std::error_code LastError() const;
     std::error_code LastErrorLocked(const Guard&) const;
     void RecordControlFailure(std::exception_ptr failure);
@@ -125,7 +167,6 @@ private:
     std::exception_ptr control_failure;
     std::vector<Address> local_addresses;
     std::atomic<bool> seal_error{false};
-    std::atomic<std::size_t> handler_errors{0};
 };
 
 class DriverBindings {
@@ -174,7 +215,12 @@ private:
 
 class ConnectOp : public std::enable_shared_from_this<ConnectOp> {
 public:
-    ConnectOp(std::uint64_t id, std::weak_ptr<Reactor> owner, bool awaitable, const std::shared_ptr<TestHooks>& hooks);
+    ConnectOp(
+        std::uint64_t id,
+        std::weak_ptr<Reactor> owner,
+        bool awaitable,
+        const std::shared_ptr<TestHooks>& hooks,
+        const std::shared_ptr<EngineMetrics>& metrics);
 
     std::uint64_t Id() const noexcept { return m_id; }
 
@@ -186,6 +232,7 @@ public:
         bool allow_retry = false);
 
 private:
+    friend class EngineImpl;
     friend class Reactor;
     void Seal(bool owner_stopped = false);
     void AuthorizeDelivery();
@@ -194,6 +241,7 @@ private:
     const std::uint64_t m_id;
     const std::weak_ptr<Reactor> m_reactor;
     const std::shared_ptr<TestHooks> m_testHooks;
+    const std::shared_ptr<EngineMetrics> m_metrics;
 
     std::mutex m_mutex;
     bool m_done{false};
@@ -238,6 +286,11 @@ public:
     std::error_code WaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
 
 private:
+    /**
+     * 在 handoff_mutex 下弹出一条已排队连接并同步 queued 计数；空队列返回空。
+     */
+    std::shared_ptr<Connection> PopHandoffLocked();
+
     EngineImpl* m_engine;
     enum class StopStage { Open, Requested, Posted, Done };
     std::atomic<StopStage> m_stopStage{StopStage::Open};
@@ -279,11 +332,13 @@ public:
 
     std::shared_ptr<TestHooks> Hooks() const { return test_hooks; }
 
+    const std::shared_ptr<EngineMetrics>& Metrics() const noexcept { return metrics; }
+
     std::shared_ptr<std::atomic<bool>> SealToken() const { return control.SealToken(); }
 
     std::uint64_t NextConnectionId() { return next_conn_id.fetch_add(1, std::memory_order_relaxed); }
 
-    void AddConnection() { conn_count.fetch_add(1, std::memory_order_relaxed); }
+    void AddConnection();
 
     void RemoveConnection();
 
@@ -311,9 +366,9 @@ public:
 
     void RecordError(std::error_code error) { control.RecordError(error); }
 
-    void NoteHandlerError() { control.NoteHandlerError(); }
+    void NoteHandlerError() { metrics->handler_errors_total.fetch_add(1, std::memory_order_relaxed); }
 
-    std::size_t HandlerErrorCount() const { return control.HandlerErrorCount(); }
+    std::size_t HandlerErrorCount() const { return metrics->handler_errors_total.load(std::memory_order_relaxed); }
 
     std::error_code LastError() const { return control.LastError(); }
 
@@ -338,6 +393,7 @@ private:
     std::error_code SealOwnersNative();
     std::error_code ReclaimNative();
     std::shared_ptr<RawHandler> handler;
+    const std::shared_ptr<EngineMetrics> metrics = std::make_shared<EngineMetrics>();
     EngineControl control;
     bool finalize_active{false}; // 由 control 保护。
     // Run 和 FinalizeNative 串行消费同一批回执。解绑后不再投递 owner 工作。

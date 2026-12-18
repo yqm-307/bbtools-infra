@@ -1,6 +1,10 @@
 #pragma once
 
-// RPC 会话和接纳的私有入口。
+/**
+ * RPC 会话和接纳的私有入口。
+ */
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -14,7 +18,7 @@
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/rpc/Admission.hpp>
 #include <bbt/infra/rpc/Stats.hpp>
-#include <bbt/infra/rpc/detail/SessionTestAccess.hpp> // Existing private tests include Session.hpp.
+#include <bbt/infra/rpc/detail/SessionTestAccess.hpp>
 #include <bbt/infra/rpc/SessionCodec.hpp>
 #include <bbt/infra/rpc/Options.hpp>
 
@@ -61,6 +65,34 @@ public:
 };
 
 /**
+ * Counts system-lane wire bytes before the link has a session ledger.
+ */
+struct HandshakeTraffic {
+    std::atomic<std::uint64_t>* owner{nullptr};
+    std::atomic<std::uint64_t>* server{nullptr};
+
+    HandshakeTraffic() noexcept = default;
+
+    HandshakeTraffic(
+        std::atomic<std::uint64_t>& owner_counter,
+        std::atomic<std::uint64_t>* server_counter = nullptr) noexcept :
+        owner(&owner_counter),
+        server(server_counter)
+    {
+    }
+
+    void Add(std::size_t bytes) const noexcept
+    {
+        if (owner) {
+            owner->fetch_add(bytes, std::memory_order_relaxed);
+        }
+        if (server) {
+            server->fetch_add(bytes, std::memory_order_relaxed);
+        }
+    }
+};
+
+/**
  * @brief 在借用的连接上跑一次 RPC 握手。
  *
  * 调用方须在受管协程内保持连接存活，并负责关闭。返回选定的 epoch，
@@ -73,7 +105,8 @@ result<std::uint64_t> InboundHandshakeOnConnection(
     std::uint64_t nonce,
     std::string& out_peer_identity,
     SessionFrameDecoder& out_decoder,
-    bbt::coroutine::Deadline deadline);
+    bbt::coroutine::Deadline deadline,
+    HandshakeTraffic traffic = {});
 
 result<std::uint64_t> OutboundHandshakeOnConnection(
     net::IConnection& connection,
@@ -82,7 +115,8 @@ result<std::uint64_t> OutboundHandshakeOnConnection(
     std::uint64_t nonce,
     std::string& out_peer_identity,
     SessionFrameDecoder& out_decoder,
-    bbt::coroutine::Deadline deadline);
+    bbt::coroutine::Deadline deadline,
+    HandshakeTraffic traffic = {});
 
 /**
  * @brief owner 逻辑封口：幂等、不可重开，发布首个关闭原因。
@@ -135,7 +169,7 @@ result<void> ServerShutdown(
  *
  * 校验 options、接纳角色域身份，构造 ServerState 并把
  * 完成握手的入站 link 挂回同一 session_owner（inbound_server）。CoRpcServer
- * 的公共 Create 负责从 CoRpcClient 取 owner 并做 CoObject 包装。
+ * 的公共 Create 负责从 CoRpcClient 取 owner 并为服务端分配对象身份。
  */
 result<std::shared_ptr<ServerState>> ServerCreate(
     std::shared_ptr<net::IAcceptor> acceptor,

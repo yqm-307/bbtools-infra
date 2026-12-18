@@ -51,13 +51,57 @@ std::unique_lock<std::mutex> EngineControl::Lock() const
     return std::unique_lock<std::mutex>(m_mutex);
 }
 
+EngineStats EngineMetrics::Snapshot(EnginePhase phase) const noexcept
+{
+    EngineStats stats;
+    stats.phase = phase;
+    stats.listeners_active = listeners_active.load(std::memory_order_relaxed);
+    stats.accept_total = accept_total.load(std::memory_order_relaxed);
+    stats.accept_failed_total = accept_failed_total.load(std::memory_order_relaxed);
+    stats.accept_handoff_queued = accept_handoff_queued.load(std::memory_order_relaxed);
+    stats.accept_handoff_capacity = accept_handoff_capacity.load(std::memory_order_relaxed);
+    stats.accept_handoff_rejected_total = accept_handoff_rejected_total.load(std::memory_order_relaxed);
+    stats.dial_started_total = dial_started_total.load(std::memory_order_relaxed);
+    stats.dial_succeeded_total = dial_succeeded_total.load(std::memory_order_relaxed);
+    stats.dial_failed_total = dial_failed_total.load(std::memory_order_relaxed);
+    stats.dial_cancelled_total = dial_cancelled_total.load(std::memory_order_relaxed);
+    stats.dial_inflight = dial_inflight.load(std::memory_order_relaxed);
+    stats.connections_created_total = connections_created_total.load(std::memory_order_relaxed);
+    stats.connections_active = connections_active.load(std::memory_order_relaxed);
+    stats.connections_retiring = connections_retiring.load(std::memory_order_relaxed);
+    stats.connections_reclaimed_total = connections_reclaimed_total.load(std::memory_order_relaxed);
+    stats.bytes_read_total = bytes_read_total.load(std::memory_order_relaxed);
+    stats.bytes_written_total = bytes_written_total.load(std::memory_order_relaxed);
+    stats.pending_write_bytes = pending_write_bytes.load(std::memory_order_relaxed);
+    stats.write_rejected_total = write_rejected_total.load(std::memory_order_relaxed);
+    stats.read_errors_total = read_errors_total.load(std::memory_order_relaxed);
+    stats.write_errors_total = write_errors_total.load(std::memory_order_relaxed);
+    stats.handler_errors_total = handler_errors_total.load(std::memory_order_relaxed);
+    return stats;
+}
+
+void EngineMetrics::FinishDial(std::error_code error) noexcept
+{
+    if (!error) {
+        dial_succeeded_total.fetch_add(1, std::memory_order_relaxed);
+    } else if (error == std::errc::operation_canceled) {
+        dial_cancelled_total.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        dial_failed_total.fetch_add(1, std::memory_order_relaxed);
+    }
+    dial_inflight.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void EngineImpl::AddConnection()
+{
+    metrics->connections_created_total.fetch_add(1, std::memory_order_relaxed);
+    metrics->connections_active.fetch_add(1, std::memory_order_relaxed);
+    conn_count.fetch_add(1, std::memory_order_relaxed);
+}
+
 void EngineImpl::RemoveConnection()
 {
-    std::size_t current = conn_count.load(std::memory_order_relaxed);
-    while (current > 0
-           && !conn_count.compare_exchange_weak(
-               current, current - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-    }
+    conn_count.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void EngineImpl::InvokeHook(HookPoint point) const
@@ -355,21 +399,6 @@ void EngineControl::RecordErrorLocked(const Guard&, std::error_code error)
         last_error = error;
 }
 
-void EngineControl::NoteHandlerError()
-{
-
-    /**
-         * 用户原始回调异常：隔离并计数，不升级为 engine/ driver 故障，
-         * 不影响其它终态/关闭回调兑现。
-         */
-    handler_errors.fetch_add(1, std::memory_order_relaxed);
-}
-
-std::size_t EngineControl::HandlerErrorCount() const
-{
-    return handler_errors.load(std::memory_order_relaxed);
-}
-
 std::error_code EngineControl::LastError() const
 {
     auto guard = Acquire();
@@ -534,10 +563,12 @@ ConnectOp::ConnectOp(
     std::uint64_t id,
     std::weak_ptr<Reactor> owner,
     bool awaitable,
-    const std::shared_ptr<TestHooks>& hooks) :
+    const std::shared_ptr<TestHooks>& hooks,
+    const std::shared_ptr<EngineMetrics>& metrics) :
     m_id(id),
     m_reactor(std::move(owner)),
     m_testHooks(hooks),
+    m_metrics(metrics),
     m_receive_pending(awaitable)
 {
 }
@@ -551,6 +582,7 @@ void ConnectOp::Seal(bool owner_stopped)
         }
         m_done = true;
         m_error = std::make_error_code(std::errc::operation_canceled);
+        m_metrics->FinishDial(m_error);
     }
     m_hub.Notify(WaitLane::Connect);
 }
@@ -598,6 +630,7 @@ bool ConnectOp::Complete(std::shared_ptr<Connection> connection, std::error_code
         } else {
             m_error = std::make_error_code(std::errc::operation_canceled);
         }
+        m_metrics->FinishDial(m_error);
     }
     m_hub.Notify(WaitLane::Connect);
     return delivered;
@@ -728,6 +761,7 @@ void AcceptQueue::EnableLocked(const EngineControl::Guard&, std::size_t capacity
 {
     handoff_capacity = capacity;
     handoff_enabled = true;
+    m_engine->Metrics()->accept_handoff_capacity.store(capacity, std::memory_order_relaxed);
 }
 
 bool AcceptQueue::EnabledLocked(const EngineControl::Guard&) const
@@ -790,6 +824,7 @@ void AcceptQueue::Seal()
         handoff_closed = true;
         handoff_reserved = 0;
         undelivered.swap(handoff);
+        m_engine->Metrics()->accept_handoff_queued.store(0, std::memory_order_relaxed);
     }
     for (auto& connection : undelivered)
         (void)connection->Close(std::make_error_code(std::errc::operation_canceled));
@@ -812,11 +847,10 @@ void AcceptQueue::SealForStop()
         std::shared_ptr<Connection> connection;
         {
             std::lock_guard<std::mutex> lock(handoff_mutex);
-            if (handoff.empty())
-                break;
-            connection = std::move(handoff.front());
-            handoff.pop_front();
+            connection = PopHandoffLocked();
         }
+        if (!connection)
+            break;
         (void)connection->Close(std::make_error_code(std::errc::operation_canceled));
     }
 }
@@ -851,7 +885,8 @@ std::shared_ptr<HandoffReservation> AcceptQueue::TryReserveHandoff()
         auto reservation = std::shared_ptr<HandoffReservation>(new HandoffReservation(*this, false));
         return reservation;
     }
-    if (handoff_closed || handoff.size() + handoff_reserved >= handoff_capacity) {
+    if (handoff.size() + handoff_reserved >= handoff_capacity) {
+        m_engine->Metrics()->accept_handoff_rejected_total.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     ++handoff_reserved;
@@ -879,24 +914,29 @@ bool AcceptQueue::CommitHandoff(
 {
     {
         std::lock_guard<std::mutex> lock(handoff_mutex);
-        if (!handoff_enabled || handoff_closed) {
+        const auto& metrics = m_engine->Metrics();
+        if (!handoff_enabled || handoff_closed || (reservation && !reservation->ConsumeCredit())) {
+            metrics->accept_handoff_rejected_total.fetch_add(1, std::memory_order_relaxed);
             return false;
-        }
-        if (reservation) {
-
-            /**
-                 * 只扣减一次
-                 */
-            if (!reservation->ConsumeCredit())
-                return false;
         }
         if (handoff_reserved > 0) {
             --handoff_reserved;
         }
         handoff.push_back(std::move(connection));
+        metrics->accept_handoff_queued.store(handoff.size(), std::memory_order_relaxed);
     }
     accept_hub.Notify(WaitLane::Accept);
     return true;
+}
+
+std::shared_ptr<Connection> AcceptQueue::PopHandoffLocked()
+{
+    if (handoff.empty())
+        return {};
+    auto connection = std::move(handoff.front());
+    handoff.pop_front();
+    m_engine->Metrics()->accept_handoff_queued.store(handoff.size(), std::memory_order_relaxed);
+    return connection;
 }
 
 std::error_code AcceptQueue::WaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options)
@@ -907,8 +947,7 @@ std::error_code AcceptQueue::WaitAccepted(std::shared_ptr<Connection>& out, cons
         {
             std::lock_guard<std::mutex> lock(handoff_mutex);
             if (!handoff_closed && !handoff.empty()) {
-                popped = handoff.front();
-                handoff.pop_front();
+                popped = PopHandoffLocked();
             } else {
                 sealed = m_engine->IsSealed() || StopRequested();
             }
@@ -1828,7 +1867,7 @@ std::error_code EngineImpl::StartConnect(const Address& address, std::shared_ptr
         if (connect_count.load() >= connect_limit) {
             return std::make_error_code(std::errc::no_buffer_space);
         }
-        op = std::make_shared<ConnectOp>(next_connect_id++, reactor, awaitable, test_hooks);
+        op = std::make_shared<ConnectOp>(next_connect_id++, reactor, awaitable, test_hooks, metrics);
 
         /**
          * 先登记再提交。封口必须看见已接纳但尚未执行到 owner 的操作。
@@ -1840,6 +1879,7 @@ std::error_code EngineImpl::StartConnect(const Address& address, std::shared_ptr
     auto impl = shared_from_this();
     if (TakeFault(FaultPoint::ConnectPost)
         || !reactor->TryPost([impl, reactor, address, op] { reactor->BeginConnectOnOwner(address, op); })) {
+        op->Seal();
         reactor->RemoveConnect(op->Id());
         return std::make_error_code(std::errc::operation_canceled);
     }

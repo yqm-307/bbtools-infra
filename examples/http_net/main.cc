@@ -92,7 +92,7 @@ bbt::coroutine::Deadline Soon()
 }
 // clang-format on
 
-int bbtco_main()
+bbt_co_async int bbtco_main()
 {
 
     /**
@@ -155,8 +155,8 @@ int bbtco_main()
     std::cout << "new Client -> new Server accepted=" << stats.accepted << " requests=" << stats.requests
               << " peer_requests=" << peer_requests->load() << " GET=200,404 POST=echo reuse=1\n";
 
-    Check(static_cast<bool>(client->Shutdown(Soon())), "client shutdown");
-    Check(static_cast<bool>(server->Shutdown(Soon())), "drain includes replies");
+    Check(static_cast<bool>(bbt_co_await client->Shutdown(Soon())), "client shutdown");
+    Check(static_cast<bool>(bbt_co_await server->Shutdown(Soon())), "drain includes replies");
     stats = server->Stats();
     Check(stats.tasks == 0 && stats.sessions == 0 && stats.inflight == 0, "HTTP logical drain");
     std::cout << "HTTP drained tasks=0 sessions=0 inflight=0\n";

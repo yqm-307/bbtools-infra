@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -15,6 +14,9 @@
 #include <bbt/coroutine/coroutine.hpp>
 
 #include <bbt/infra/detail/CloseWait.hpp>
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+#include <bbt/infra/diagnostic/detail/RelationScope.hpp>
+#endif
 
 namespace bbt::infra::config {
 
@@ -22,7 +24,14 @@ class Watcher::Impl {
     friend class Watcher;
 
 public:
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    Impl() :
+        m_diag_flag(0)
+    {
+    }
+#else
     Impl() = default;
+#endif
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
 
@@ -33,6 +42,10 @@ private:
     WatchCallback callback;
     std::chrono::milliseconds poll_interval{100};
     bool deliver_initial{true};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+    const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
 
     bbt::coroutine::CoObjectInfo info;
 
@@ -49,6 +62,9 @@ private:
     /* 在途回调（同一时刻最多一个，轮询协程内联执行）；Shutdown 等它归零。 */
     bool callback_inflight{false};
 
+    /* 轮询结果与投递计数由 gate 保护；不在持锁时调用源或回调。 */
+    WatchStats stats;
+
     /* 由 gate 保护；用于拒绝回调自等待。 */
     std::uint64_t poll_co_id{0};
 
@@ -60,9 +76,6 @@ private:
 
     /* 协程等待回调结算或中止；多个等待者通过同一谓词分片复查。 */
     std::shared_ptr<bbt::coroutine::sync::CoWaiter> callback_signal = bbt::coroutine::sync::CoWaiter::Create();
-
-    /* native 宿主的在途回调归零通知，gate 保护。 */
-    std::condition_variable callback_done;
 
     /*
      * 关闭是一次性事实，轮询任务持有信号，在 Impl 释放后仍能安全完成等待。
@@ -77,7 +90,7 @@ private:
             immediate |= interrupted;
         }
         close_signal->Notify();
-        NotifyCallback();
+        callback_signal->Notify();
     }
 
     void SealLocked(Error close_reason) noexcept
@@ -90,17 +103,28 @@ private:
 
     void PollTick()
     {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        auto relation = CapturePoll(diagnostic_detail::RelationPhase::Active, "poll");
+#endif
         auto read = source->Read();
+        bool was_failing;
+        {
+            std::lock_guard<std::mutex> lk(gate);
+            ++stats.polls_total;
+            was_failing = stats.source_failing;
+            stats.source_failing = !read;
+            if (!read)
+                ++stats.poll_failures_total;
+        }
         if (!read) {
             WatchEvent event;
             event.kind = WatchEventKind::Failed;
             event.error = std::move(read).error();
-            if (!failed) {
+            if (!was_failing) {
 
                 /**
                  * 失败去重：持续失败期间不重复通知。
                  */
-                failed = true;
                 Deliver(event);
             }
             return;
@@ -110,9 +134,8 @@ private:
         WatchEvent event;
         event.snapshot = snapshot;
 
-        if (failed) {
+        if (was_failing) {
             event.kind = WatchEventKind::Recovered;
-            failed = false;
             has_last = true;
             last_version = snapshot.version;
             last_revision = snapshot.revision;
@@ -142,6 +165,27 @@ private:
     }
 
 private:
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    diagnostic_detail::RelationScope CapturePoll(diagnostic_detail::RelationPhase phase, std::string_view tag)
+        const noexcept
+    {
+        if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+            return diagnostic_detail::RelationScope{diagnostic_detail::RecordRelationBegin(
+                diagnostic_detail::RelationKind::ConfigWatchPoll,
+                phase,
+                m_diagId,
+                m_diagId,
+                0,
+                bbt::coroutine::GetLocalCoroutineId(),
+                0,
+                0,
+                false,
+                tag)};
+        }
+        return {};
+    }
+#endif
+
     /**
      * 投递与封口的线性化：open 检查与置在途标记在 gate 内完成，见 gate 不变量。
      * 回调本身在 gate 外执行：封口不等用户代码，等待归 Shutdown。
@@ -153,7 +197,25 @@ private:
             if (closed.load())
                 return;
             callback_inflight = true;
+            ++stats.deliveries_total;
+            switch (event.kind) {
+            case WatchEventKind::Initial:
+                ++stats.initial_delivered;
+                break;
+            case WatchEventKind::Updated:
+                ++stats.updates_delivered;
+                break;
+            case WatchEventKind::Failed:
+                ++stats.failures_delivered;
+                break;
+            case WatchEventKind::Recovered:
+                ++stats.recoveries_delivered;
+                break;
+            }
         }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        auto relation = CapturePoll(diagnostic_detail::RelationPhase::Handling, "deliver");
+#endif
         try {
             callback(event);
         } catch (...) {
@@ -169,12 +231,6 @@ private:
             std::lock_guard<std::mutex> lk(gate);
             callback_inflight = false;
         }
-        NotifyCallback();
-    }
-
-    void NotifyCallback() noexcept
-    {
-        callback_done.notify_all();
         callback_signal->Notify();
     }
 
@@ -182,7 +238,6 @@ private:
     bool has_last{false};
     std::uint64_t last_version{0};
     std::string last_revision;
-    bool failed{false};
 };
 
 void Watcher::Impl::RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal)
@@ -240,14 +295,14 @@ Watcher::Watcher(std::shared_ptr<Impl> impl) :
 {
 }
 
-Watcher::~Watcher()
+Watcher::~Watcher() noexcept
 {
 
     /**
      * 句柄析构只请求封口；若轮询仍在执行本拍，Impl 由该拍暂时保活。
      */
     if (m_impl)
-        (void)Close();
+        m_impl->BeginClose(MakeError(ErrorCode::Closed, "config watcher: closed by owner"), true);
 }
 
 bbt::coroutine::CoObjectInfo Watcher::GetObjectInfo() const
@@ -257,6 +312,10 @@ bbt::coroutine::CoObjectInfo Watcher::GetObjectInfo() const
 
 result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, WatchOptions options)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<SPtr>::err(
+            MakeError(ErrorCode::InvalidContext, "config watcher: Create requires coroutine context"));
+    }
     if (!source)
         return result<SPtr>::err(MakeError(ErrorCode::InvalidArgument, "config watcher: null source"));
     if (!callback)
@@ -321,6 +380,10 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
 
 result<void> Watcher::Close(std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "config watcher: Close requires coroutine context"));
+    }
     m_impl->BeginClose(detail::SettleCloseError(reason, "config watcher: closed by owner"), true);
     return result<void>::ok();
 }
@@ -334,17 +397,16 @@ std::optional<Error> Watcher::CloseReason() const noexcept
     return impl->reason;
 }
 
-result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
 {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
+        return result<void>::err(
+            MakeError(ErrorCode::InvalidContext, "config watcher: Shutdown requires coroutine context"));
+    }
     if (auto valid = bbt::infra::detail::ValidateShutdownDeadline(
             deadline, "config watcher: Shutdown requires a finite deadline");
         !valid) {
         return valid;
-    }
-    const auto domain = detail::CurrentCloseWaitDomain();
-    if (domain == detail::CloseWaitDomain::Invalid) {
-        return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "config watcher: Shutdown requires coroutine or native host"));
     }
     const auto impl = m_impl;
     std::unique_lock<std::mutex> lk(impl->gate);
@@ -365,16 +427,12 @@ result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<
         if (std::chrono::steady_clock::now() >= deadline) {
             return result<void>::err(MakeError(ErrorCode::TimedOut, "config watcher: Shutdown deadline expired"));
         }
-        if (domain == detail::CloseWaitDomain::NativeHost) {
-            impl->callback_done.wait_until(lk, deadline);
-        } else {
-            lk.unlock();
-            auto waited = detail::WaitCloseSlice(impl->callback_signal, detail::NextCloseSlice(deadline));
-            if (!waited) {
-                return result<void>::err(std::move(waited).error());
-            }
-            lk.lock();
+        lk.unlock();
+        auto waited = detail::WaitCloseSlice(impl->callback_signal, detail::NextCloseSlice(deadline));
+        if (!waited) {
+            return result<void>::err(std::move(waited).error());
         }
+        lk.lock();
     }
 }
 
@@ -382,6 +440,15 @@ bool Watcher::IsClosed() const noexcept
 {
     auto* impl = m_impl.get();
     return impl == nullptr || impl->closed.load();
+}
+
+WatchStats Watcher::Stats() const noexcept
+{
+    std::lock_guard<std::mutex> lk(m_impl->gate);
+    auto stats = m_impl->stats;
+    stats.closed = m_impl->closed.load();
+    stats.callback_inflight = m_impl->callback_inflight;
+    return stats;
 }
 
 // clang-format off

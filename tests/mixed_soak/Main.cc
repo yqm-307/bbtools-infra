@@ -7,56 +7,75 @@
 #include <optional>
 
 static Args args;
-static std::optional<Ecommerce> ecommerce;
-static std::optional<Neutral> neutral;
+
+/**
+ * 宿主只保有网络引擎；场景及其协议对象在 Work 退栈前释放。
+ */
+static std::optional<EngineHost> web, rpc_host, tcp, tls;
 static std::pair<std::size_t, std::size_t> baseline;
 
-static int Init()
+static int StartHosts()
+{
+
+    /* 先预热运行时 timer/poller，再记录不含网络宿主的资源基线。 */
+    auto warmed = std::make_shared<std::promise<void>>();
+    auto ready = warmed->get_future();
+    bbtco [warmed]() {
+        bbt_co_await Pause(1ms);
+        warmed->set_value();
+    };
+    Check(ready.wait_for(3s) == std::future_status::ready, "runtime_warmup");
+    baseline = Resources();
+    web.emplace().Start();
+    rpc_host.emplace().Start();
+    if (args.mode == "neutral") {
+        tcp.emplace().Start(4096);
+        tls.emplace().Start();
+    }
+    return 0;
+}
+
+template <class Scenario> static bbt_co_async int RunScenario(Scenario& scenario)
 {
     try {
-
-        /* 采集适配器资源基线前，先触发协程运行时惰性初始化的 timer/poller。 */
-        auto warm = std::make_shared<std::promise<void>>();
-        auto ready = warm->get_future();
-        bbtco [warm]() {
-            bbt_co_await Pause(1ms);
-            warm->set_value();
-        };
-        Check(ready.wait_for(2s) == std::future_status::ready, "runtime_warmup");
-
-        baseline = Resources();
-        if (args.mode == "ecommerce") {
-            ecommerce.emplace(args);
-            ecommerce->Setup();
-        } else {
-            neutral.emplace(args);
-            neutral->Setup();
-        }
-        return 0;
+        scenario.Setup();
     } catch (const std::exception& e) {
         std::cerr << "SETUP_FAIL " << e.what() << '\n';
         return 1;
     }
-}
 
-static int Work()
-{
     int rc = 1;
     try {
-        rc = ecommerce ? bbt_co_await ecommerce->Run() : bbt_co_await neutral->Run();
+        rc = bbt_co_await scenario.Run();
     } catch (const std::exception& e) {
         std::cerr << "FAIL " << e.what() << '\n';
     }
     try {
-        if (ecommerce)
-            bbt_co_await ecommerce->Shutdown();
-        else
-            bbt_co_await neutral->Shutdown();
+        bbt_co_await scenario.Shutdown();
     } catch (const std::exception& e) {
         std::cerr << "SHUTDOWN_FAIL " << e.what() << '\n';
         return 1;
     }
     return rc;
+}
+
+static int Work()
+{
+    if (args.mode == "ecommerce") {
+        Ecommerce scenario(args, *web, *rpc_host);
+        return bbt_co_await RunScenario(scenario);
+    }
+    Neutral scenario(args, *web, *rpc_host, *tcp, *tls);
+    return bbt_co_await RunScenario(scenario);
+}
+
+static void ReleaseHosts(bool verify)
+{
+    for (auto* host : {&web, &rpc_host, &tcp, &tls}) {
+        if (*host && verify)
+            (*host)->VerifyClosed();
+        host->reset();
+    }
 }
 
 template <class T> static T Number(std::string_view text)
@@ -91,19 +110,17 @@ static int RunApp(int argc, char** argv)
         co::RuntimeOptions options;
         options.initial_workers = args.mode == "ecommerce" ? 4 : 8;
         options.default_stack = co::StackRequest{256 * 1024, true};
-        auto end = co::RuntimeMain::Run(Work, Init, options);
+        auto end = co::RuntimeMain::Run(Work, StartHosts, options);
         if (end.terminal != co::RuntimeMain::Terminal::MainReturned) {
             std::cerr << "RUNTIME_FAIL terminal=" << static_cast<int>(end.terminal) << '\n';
-            ecommerce.reset();
-            neutral.reset();
+            ReleaseHosts(false);
             return 1;
         }
-        if (ecommerce)
-            ecommerce->Finish();
-        else
-            neutral->Finish();
-        ecommerce.reset();
-        neutral.reset();
+        if (end.exit_code != 0 && end.exit_code != 17) {
+            ReleaseHosts(false);
+            return end.exit_code;
+        }
+        ReleaseHosts(true);
         auto [fd, threads] = Resources();
         std::cout << "RESOURCES fd=" << fd << " baseline_fd=" << baseline.first << " threads=" << threads
                   << " baseline_threads=" << baseline.second << '\n';
@@ -115,8 +132,7 @@ static int RunApp(int argc, char** argv)
         return end.exit_code;
     } catch (const std::exception& e) {
         std::cerr << "FAIL " << e.what() << '\n';
-        ecommerce.reset();
-        neutral.reset();
+        ReleaseHosts(false);
         return 1;
     }
 }

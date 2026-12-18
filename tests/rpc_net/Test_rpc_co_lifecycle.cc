@@ -12,9 +12,11 @@
 #include <functional>
 #include <exception>
 #include <memory>
+#include <type_traits>
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/object/CoObject.hpp>
+#include <bbt/coroutine/sync/CoSignal.hpp>
 #include <bbt/infra/net/Engine.hpp>
 #include <bbt/infra/net/TcpClient.hpp>
 #include <bbt/infra/net/TcpServer.hpp>
@@ -30,6 +32,9 @@ using bbt::infra::ErrorCode;
 using bbt::infra::result;
 
 namespace {
+static_assert(!std::is_base_of_v<bbt::coroutine::CoObject, rpc::CoRpcClient>);
+static_assert(!std::is_base_of_v<bbt::coroutine::CoObject, rpc::CoRpcServer>);
+
 struct Runtime {
     Runtime()
     {
@@ -38,7 +43,7 @@ struct Runtime {
     }
 };
 
-void OnCo(std::function<void()> action)
+std::future<void> SubmitCo(std::function<void()> action)
 {
     auto done = std::make_shared<std::promise<void>>();
     auto future = done->get_future();
@@ -52,14 +57,33 @@ void OnCo(std::function<void()> action)
         }
     };
     BOOST_REQUIRE(submitted);
+    return future;
+}
+
+template <class T> T Take(std::future<T>& future)
+{
     if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
         std::terminate();
-    future.get();
+    return future.get();
+}
+
+void OnCo(std::function<void()> action)
+{
+    auto done = SubmitCo(std::move(action));
+    Take(done);
 }
 
 template <class T> void ExpectCode(const result<T>& value, ErrorCode code)
 {
     BOOST_CHECK(!value && value.error().code == code);
+}
+
+void ExpectUnchangedStats(const bbt::infra::ObjectLifecycleStats& before, const bbt::infra::ObjectLifecycleStats& after)
+{
+    BOOST_CHECK_EQUAL(after.created_total, before.created_total);
+    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
+    BOOST_CHECK_EQUAL(after.alive, before.alive);
+    BOOST_CHECK_EQUAL(after.peak_alive, before.peak_alive);
 }
 
 // clang-format off
@@ -77,10 +101,36 @@ BOOST_AUTO_TEST_CASE(non_co_session_call_send_do_not_create_pending_work)
     auto engine = bbt::infra::net::Engine::Create(nullptr);
     rpc::ClientOptions options;
     options.SetLocalIdentity("gate-test").SetTrustedNetworkPlaintext(true);
-    auto created = rpc::CoRpcClient::Create(std::make_shared<bbt::infra::net::TcpClient>(engine), options);
-    BOOST_REQUIRE(created);
-    auto client = std::move(created).value();
-    for (int closed = 0; closed != 2; ++closed) {
+    for (const bool closed : {false, true}) {
+        std::promise<rpc::CoRpcClient*> published;
+        auto borrowed = published.get_future();
+        co::sync::CoSignal tested;
+        auto done = SubmitCo([&] {
+            auto created = rpc::CoRpcClient::Create(std::make_shared<bbt::infra::net::TcpClient>(engine), options);
+            if (!created)
+                published.set_value(nullptr);
+            BOOST_REQUIRE(created);
+            auto client = std::move(created).value();
+            if (closed) {
+                const auto sealed = client->Close();
+                if (!sealed)
+                    published.set_value(nullptr);
+                BOOST_REQUIRE(sealed);
+                rpc::Request request("echo", "call");
+                request.SetReply(rpc::ReplyMode::Required);
+                bbt::infra::CallOptions call;
+                call.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                ExpectCode(bbt_co_await client->Call("tcp://127.0.0.1:1", request, call), ErrorCode::Closed);
+            }
+            published.set_value(client.get());
+            if (bbt_co_await tested.Wait({co::Deadline::max()}) != co::WaitStatus::Completed)
+                std::terminate();
+        });
+        auto* client = Take(borrowed);
+        if (!client) {
+            Take(done);
+            BOOST_FAIL("RPC client was not published");
+        }
 
         /**
          * Call/Send 在进入会话处理前抛 std::logic_error，而不是返回
@@ -90,6 +140,9 @@ BOOST_AUTO_TEST_CASE(non_co_session_call_send_do_not_create_pending_work)
         BOOST_CHECK_THROW(
             (void)(bbt_co_await client->Send("invalid", rpc::Request{}, rpc::SendOptions{})), std::logic_error);
         const auto stats = client->Stats();
+        BOOST_CHECK_EQUAL(stats.closed, closed);
+        BOOST_CHECK_EQUAL(stats.service.dequeued, 0U);
+        BOOST_CHECK_EQUAL(stats.service.bytes_transferred, 0U);
         BOOST_CHECK_EQUAL(stats.sessions, 0U);
         BOOST_CHECK_EQUAL(stats.links, 0U);
         BOOST_CHECK_EQUAL(stats.remote_acceptance_pending, 0U);
@@ -97,81 +150,80 @@ BOOST_AUTO_TEST_CASE(non_co_session_call_send_do_not_create_pending_work)
         BOOST_CHECK_EQUAL(stats.actor.inflight, 0U);
         BOOST_CHECK_EQUAL(engine->CountConnections(), 0U);
         BOOST_CHECK(engine->Phase() == bbt::infra::net::EnginePhase::Idle);
-        (void)client->Close();
+        tested.Notify();
+        Take(done);
     }
-    OnCo([&] {
-        rpc::Request request("echo", "call");
-        request.SetReply(rpc::ReplyMode::Required);
-        bbt::infra::CallOptions call;
-        call.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        ExpectCode(bbt_co_await client->Call("tcp://127.0.0.1:1", request, call), ErrorCode::Closed);
+}
+
+/**
+ * Close 幂等，生命周期统计不延长 Server 寿命（弱引用与创建/销毁计数）。
+ */
+BOOST_AUTO_TEST_CASE(close_callback_once_and_observation_does_not_retain_server)
+{
+    OnCo([] {
+        const auto before = rpc::CoRpcServer::LifecycleStats();
+        auto engine = bbt::infra::net::Engine::Create(nullptr);
+        rpc::ClientOptions client_options;
+        client_options.SetLocalIdentity("close-observer").SetTrustedNetworkPlaintext(true);
+        auto made_client =
+            rpc::CoRpcClient::Create(std::make_shared<bbt::infra::net::TcpClient>(engine), client_options);
+        BOOST_REQUIRE(made_client);
+        auto client = std::move(made_client).value();
+
+        rpc::ServerOptions server_options;
+        std::error_code address_error;
+        server_options.SetListenAddress(bbt::infra::net::Address::Ip("127.0.0.1", 0, address_error));
+        BOOST_REQUIRE(!address_error);
+        rpc::AdmissionHandler handler = [](rpc::AdmissionItem&& item) {
+            (void)item;
+            return result<void>::err(bbt::infra::MakeError(ErrorCode::Unavailable, "not started"));
+        };
+        auto created = rpc::CoRpcServer::Create(
+            std::make_shared<bbt::infra::net::TcpServer>(engine), client, std::move(handler), server_options);
+        BOOST_REQUIRE(created);
+        auto server = std::move(created).value();
+        std::weak_ptr<rpc::CoRpcServer> weak = server;
+        const auto identity = server->GetObjectInfo();
+        BOOST_CHECK(identity.id != 0);
+        BOOST_CHECK(!server->Stats().closed);
+        BOOST_CHECK(server->Close());
+        BOOST_CHECK(server->Close());
+        BOOST_CHECK(server->IsClosed());
+        const auto stats = server->Stats();
+        BOOST_CHECK(stats.closed);
+        BOOST_CHECK_EQUAL(stats.open_replies, 0U);
+        BOOST_CHECK_EQUAL(stats.service.dequeued, 0U);
+        BOOST_CHECK_EQUAL(stats.service.bytes_transferred, 0U);
+        const auto live = rpc::CoRpcServer::LifecycleStats();
+        BOOST_CHECK_EQUAL(live.alive, before.alive + 1);
+        BOOST_CHECK_EQUAL(live.destroyed_total, before.destroyed_total);
+        server.reset();
+        BOOST_CHECK(weak.expired());
+        const auto after = rpc::CoRpcServer::LifecycleStats();
+        BOOST_CHECK_EQUAL(after.alive, before.alive);
+        BOOST_CHECK_EQUAL(after.created_total, before.created_total + 1);
+        BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total + 1);
     });
 }
 
 /**
- * 统一关闭入口（Shutdown）幂等、IsClosed 只读、Co 对象观测不延长 Server
- * 寿命（弱引用与 created/destroyed 台账收口）。旧 inbound transport 的 close
- * 计数随该接口删除，收口凭据改为 Co 对象台账与弱引用。
- */
-BOOST_AUTO_TEST_CASE(close_callback_once_and_observation_does_not_retain_server)
-{
-    const auto before = co::GetCoObjectStats("infra.rpc.CoRpcServer");
-    auto engine = bbt::infra::net::Engine::Create(nullptr);
-    rpc::ClientOptions client_options;
-    client_options.SetLocalIdentity("close-observer").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(std::make_shared<bbt::infra::net::TcpClient>(engine), client_options);
-    BOOST_REQUIRE(made_client);
-    auto client = std::move(made_client).value();
-
-    rpc::ServerOptions server_options;
-    std::error_code address_error;
-    server_options.SetListenAddress(bbt::infra::net::Address::Ip("127.0.0.1", 0, address_error));
-    BOOST_REQUIRE(!address_error);
-    rpc::AdmissionHandler handler = [](rpc::AdmissionItem&& item) {
-        (void)item;
-        return result<void>::err(bbt::infra::MakeError(ErrorCode::Unavailable, "not started"));
-    };
-    auto created = rpc::CoRpcServer::Create(
-        std::make_shared<bbt::infra::net::TcpServer>(engine), client, std::move(handler), server_options);
-    BOOST_REQUIRE(created);
-    auto server = std::move(created).value();
-    std::weak_ptr<rpc::CoRpcServer> weak = server;
-    const auto identity = server->GetObjectInfo();
-    BOOST_CHECK(identity.id != 0);
-    BOOST_REQUIRE(co::GetCoObjectManager()->GetObjectInfo(identity.id));
-    (void)server->Close();
-    (void)server->Close();
-    BOOST_CHECK(server->IsClosed());
-    BOOST_CHECK_EQUAL(co::GetCoObjectStats("infra.rpc.CoRpcServer").alive, before.alive + 1);
-    server.reset();
-    BOOST_CHECK(weak.expired());
-    BOOST_CHECK(!co::GetCoObjectManager()->GetObjectInfo(identity.id));
-    const auto after = co::GetCoObjectStats("infra.rpc.CoRpcServer");
-    BOOST_CHECK_EQUAL(after.alive, before.alive);
-    BOOST_CHECK_EQUAL(after.created_total, before.created_total + 1);
-    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total + 1);
-}
-
-/**
- * Create 失败不得提交 Co 对象观测：以 source 缺失与空 identity
- * 为拒绝面（旧 IRpcTransport 空 seam 已随接口删除）。
+ * Create 因 source 缺失或 identity 为空失败时不得更新生命周期统计。
  */
 BOOST_AUTO_TEST_CASE(failed_create_has_no_committed_observation)
 {
-    const auto before = co::GetCoObjectStats("infra.rpc.CoRpcClient");
-    rpc::ClientOptions options;
-    options.SetLocalIdentity("create-gate").SetTrustedNetworkPlaintext(true);
-    ExpectCode(rpc::CoRpcClient::Create(nullptr, options), ErrorCode::InvalidArgument);
-    rpc::ClientOptions empty_identity;
-    empty_identity.SetTrustedNetworkPlaintext(true);
-    ExpectCode(
-        rpc::CoRpcClient::Create(
-            std::make_shared<bbt::infra::net::TcpClient>(bbt::infra::net::Engine::Create(nullptr)), empty_identity),
-        ErrorCode::InvalidArgument);
-    const auto after = co::GetCoObjectStats("infra.rpc.CoRpcClient");
-    BOOST_CHECK_EQUAL(after.created_total, before.created_total);
-    BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total);
-    BOOST_CHECK_EQUAL(after.alive, before.alive);
+    OnCo([] {
+        const auto before = rpc::CoRpcClient::LifecycleStats();
+        rpc::ClientOptions options;
+        options.SetLocalIdentity("create-gate").SetTrustedNetworkPlaintext(true);
+        ExpectCode(rpc::CoRpcClient::Create(nullptr, options), ErrorCode::InvalidArgument);
+        rpc::ClientOptions empty_identity;
+        empty_identity.SetTrustedNetworkPlaintext(true);
+        ExpectCode(
+            rpc::CoRpcClient::Create(
+                std::make_shared<bbt::infra::net::TcpClient>(bbt::infra::net::Engine::Create(nullptr)), empty_identity),
+            ErrorCode::InvalidArgument);
+        ExpectUnchangedStats(before, rpc::CoRpcClient::LifecycleStats());
+    });
 }
 
 BOOST_AUTO_TEST_CASE(wire_terminal_error_survives_move_and_valid_followup)
@@ -229,17 +281,13 @@ BOOST_AUTO_TEST_CASE(wire_budget_and_acceptance_presence_boundaries)
 }
 
 /**
- * Native Close 不需要协程；重复关闭不覆盖首因。
+ * 原生 Create/Close 在副作用前拒绝；受管协程关闭且重复关闭不覆盖首因。
  */
-BOOST_AUTO_TEST_CASE(close_from_native_keeps_first_reason)
+BOOST_AUTO_TEST_CASE(native_lifecycle_is_rejected_and_co_close_keeps_first_reason)
 {
     auto engine = bbt::infra::net::Engine::Create(nullptr);
     rpc::ClientOptions client_options;
     client_options.SetLocalIdentity("close-immediate").SetTrustedNetworkPlaintext(true);
-    auto made_client = rpc::CoRpcClient::Create(std::make_shared<bbt::infra::net::TcpClient>(engine), client_options);
-    BOOST_REQUIRE(made_client);
-    auto client = std::move(made_client).value();
-
     rpc::AdmissionHandler handler = [](rpc::AdmissionItem&& item) {
         (void)item;
         return result<void>::err(bbt::infra::MakeError(ErrorCode::Unavailable, "not started"));
@@ -248,10 +296,32 @@ BOOST_AUTO_TEST_CASE(close_from_native_keeps_first_reason)
     std::error_code address_error;
     server_options.SetListenAddress(bbt::infra::net::Address::Ip("127.0.0.1", 0, address_error));
     BOOST_REQUIRE(!address_error);
-    auto made_server = rpc::CoRpcServer::Create(
-        std::make_shared<bbt::infra::net::TcpServer>(engine), client, std::move(handler), server_options);
+    auto source = std::make_shared<bbt::infra::net::TcpClient>(engine);
+    auto acceptor = std::make_shared<bbt::infra::net::TcpServer>(engine);
+    const auto clients = rpc::CoRpcClient::LifecycleStats();
+    const auto servers = rpc::CoRpcServer::LifecycleStats();
+    ExpectCode(rpc::CoRpcClient::Create(source, client_options), ErrorCode::InvalidContext);
+    ExpectCode(rpc::CoRpcServer::Create(acceptor, nullptr, handler, server_options), ErrorCode::InvalidContext);
+    ExpectUnchangedStats(clients, rpc::CoRpcClient::LifecycleStats());
+    ExpectUnchangedStats(servers, rpc::CoRpcServer::LifecycleStats());
+
+    std::promise<std::pair<rpc::CoRpcClient*, rpc::CoRpcServer*>> published;
+    auto borrowed = published.get_future();
+    co::sync::CoSignal tested;
+    auto done = SubmitCo([&] {
+    auto made_client = rpc::CoRpcClient::Create(source, client_options);
+    if (!made_client)
+        published.set_value({});
+    BOOST_REQUIRE(made_client);
+    auto client = std::move(made_client).value();
+    auto made_server = rpc::CoRpcServer::Create(acceptor, client, handler, server_options);
+    if (!made_server)
+        published.set_value({});
     BOOST_REQUIRE(made_server);
     auto server = std::move(made_server).value();
+    published.set_value({client.get(), server.get()});
+    if (bbt_co_await tested.Wait({co::Deadline::max()}) != co::WaitStatus::Completed)
+        std::terminate();
 
     const auto client_closed = client->Close(bbt::infra::MakeError(ErrorCode::Unavailable, "qa: client immediate"));
     BOOST_CHECK(client_closed);
@@ -279,6 +349,93 @@ BOOST_AUTO_TEST_CASE(close_from_native_keeps_first_reason)
     if (repeated) {
         BOOST_CHECK_EQUAL(repeated->message, "qa: client immediate");
     }
+    });
+    const auto [client, server] = Take(borrowed);
+    if (!client || !server) {
+        Take(done);
+        BOOST_FAIL("RPC objects were not published");
+    }
+
+    /* 原生线程只借用；所有者等反例结束后才关闭并释放对象。 */
+    const auto live_clients = rpc::CoRpcClient::LifecycleStats();
+    const auto live_servers = rpc::CoRpcServer::LifecycleStats();
+    const auto finite_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    ExpectCode(server->Start(), ErrorCode::InvalidContext);
+    ExpectCode(client->Close(), ErrorCode::InvalidContext);
+    ExpectCode(server->Close(), ErrorCode::InvalidContext);
+    ExpectCode(client->Shutdown(finite_deadline), ErrorCode::InvalidContext);
+    ExpectCode(client->Shutdown(co::Deadline::max()), ErrorCode::InvalidContext);
+    ExpectCode(server->Shutdown(finite_deadline), ErrorCode::InvalidContext);
+    ExpectCode(server->Shutdown(co::Deadline::max()), ErrorCode::InvalidContext);
+    BOOST_CHECK(!client->IsClosed() && !client->CloseReason());
+    BOOST_CHECK(!server->IsClosed() && !server->CloseReason());
+    ExpectUnchangedStats(live_clients, rpc::CoRpcClient::LifecycleStats());
+    ExpectUnchangedStats(live_servers, rpc::CoRpcServer::LifecycleStats());
+    tested.Notify();
+    Take(done);
+    const auto stopped_clients = rpc::CoRpcClient::LifecycleStats();
+    const auto stopped_servers = rpc::CoRpcServer::LifecycleStats();
+    BOOST_CHECK_EQUAL(stopped_clients.alive, clients.alive);
+    BOOST_CHECK_EQUAL(stopped_clients.created_total, clients.created_total + 1);
+    BOOST_CHECK_EQUAL(stopped_clients.destroyed_total, clients.destroyed_total + 1);
+    BOOST_CHECK_EQUAL(stopped_servers.alive, servers.alive);
+    BOOST_CHECK_EQUAL(stopped_servers.created_total, servers.created_total + 1);
+    BOOST_CHECK_EQUAL(stopped_servers.destroyed_total, servers.destroyed_total + 1);
+}
+
+/**
+ * RpcInvoker 可跨域保存、不延长 CoRpcClient 寿命；owner 在协程内释放后返回 Closed，
+ * 原生域调用 Call/Send 仍被拒绝。
+ */
+BOOST_AUTO_TEST_CASE(rpc_invoker_is_non_owning_and_enforces_coroutine_domain)
+{
+    static_assert(!co::HasCoDomainRestriction_v<rpc::RpcInvoker>);
+    static_assert(co::IsCrossDomainSafe_v<rpc::RpcInvoker>);
+
+    auto engine = bbt::infra::net::Engine::Create(nullptr);
+    auto source = std::make_shared<bbt::infra::net::TcpClient>(engine);
+    rpc::ClientOptions options;
+    options.SetLocalIdentity("invoker-owner").SetTrustedNetworkPlaintext(true);
+
+    rpc::RpcInvoker invoker;
+    BOOST_CHECK(invoker.Expired());
+
+    co::sync::CoSignal release;
+    std::promise<rpc::RpcInvoker> published;
+    auto got = published.get_future();
+    auto owner_done = SubmitCo([&] {
+        auto made = rpc::CoRpcClient::Create(source, options);
+        BOOST_REQUIRE(made);
+        auto client = std::move(made).value();
+        auto handle = client->Invoker();
+        BOOST_CHECK(!handle.Expired());
+        published.set_value(handle);
+        if (bbt_co_await release.Wait({co::Deadline::max()}) != co::WaitStatus::Completed)
+            std::terminate();
+        BOOST_CHECK(client->Close());
+        client.reset();
+        BOOST_CHECK(handle.Expired());
+    });
+
+    invoker = Take(got);
+    BOOST_CHECK(!invoker.Expired());
+
+    rpc::Request call_req("svc", "Echo");
+    call_req.SetReply(rpc::ReplyMode::Required).SetTraffic(rpc::TrafficClass::Service);
+    rpc::Request send_req("svc", "Tell");
+    send_req.SetReply(rpc::ReplyMode::None).SetTraffic(rpc::TrafficClass::Service);
+    BOOST_CHECK_THROW((void)invoker.Call("tcp://127.0.0.1:1", call_req, bbt::infra::CallOptions{}), std::logic_error);
+    BOOST_CHECK_THROW((void)invoker.Send("tcp://127.0.0.1:1", send_req, rpc::SendOptions{}), std::logic_error);
+
+    release.Notify();
+    Take(owner_done);
+    BOOST_CHECK(invoker.Expired());
+
+    OnCo([&] {
+        ExpectCode(
+            bbt_co_await invoker.Call("tcp://127.0.0.1:1", call_req, bbt::infra::CallOptions{}), ErrorCode::Closed);
+        ExpectCode(bbt_co_await invoker.Send("tcp://127.0.0.1:1", send_req, rpc::SendOptions{}), ErrorCode::Closed);
+    });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

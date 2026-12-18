@@ -7,8 +7,9 @@ namespace bbt::infra::net {
 
 template <class... Args> inline std::shared_ptr<Engine> Engine::Create(Args&&... args)
 {
-    return bbt::coroutine::MakeCoObject<Engine>(
-        "infra.net.Engine", "", [&] { return std::shared_ptr<Engine>(new Engine(std::forward<Args>(args)...)); });
+    auto engine = std::shared_ptr<Engine>(new Engine(std::forward<Args>(args)...));
+    engine->_CommitCreated();
+    return engine;
 }
 
 // clang-format off

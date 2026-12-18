@@ -40,9 +40,10 @@
 #include <system_error>
 #include <vector>
 
+#include <bbt/coroutine/object/interface/ICoObject.hpp>
 #include <bbt/coroutine/sync/CoWaiter.hpp>
-#include <bbt/coroutine/object/CoObject.hpp>
 
+#include <bbt/infra/ObjectLifecycleStats.hpp>
 #include <bbt/infra/Result.hpp>
 #include <bbt/infra/net/Address.hpp>
 #include <bbt/infra/net/Connection.hpp>
@@ -58,6 +59,67 @@ namespace bbt::infra::net {
  * Starting 与 Closing 是过渡态，不承诺持续时间。
  */
 enum class EnginePhase { Idle, Starting, Running, Closing, Stopped };
+
+/**
+ * @brief 单个 Engine 的累计事件和当前资源用量，各字段独立采样。
+ */
+struct EngineStats {
+
+    /* 本代阶段。 */
+    EnginePhase phase{EnginePhase::Idle};
+
+    /* 已打开监听 fd 数。 */
+    std::uint64_t listeners_active{0};
+
+    /* accept 成功取得 fd 的累计次数；交付前被丢弃的也计入。 */
+    std::uint64_t accept_total{0};
+
+    /* accept 等待与取 fd 失败的累计次数，不含虚假就绪重挂。 */
+    std::uint64_t accept_failed_total{0};
+
+    /* 只含等待领取的连接，不含预留槽。capacity 是配置值。 */
+    std::uint64_t accept_handoff_queued{0};
+    std::uint64_t accept_handoff_capacity{0};
+
+    /* 包含队列满导致的暂停接纳，不代表已从 socket 接收后丢弃的连接数。 */
+    std::uint64_t accept_handoff_rejected_total{0};
+
+    /* 从登记拨号到发布结果；投递失败以取消结算。 */
+    std::uint64_t dial_started_total{0};
+    std::uint64_t dial_succeeded_total{0};
+    std::uint64_t dial_failed_total{0};
+    std::uint64_t dial_cancelled_total{0};
+
+    /* 已登记、尚未到达终态的拨号。 */
+    std::uint64_t dial_inflight{0};
+    std::uint64_t connections_created_total{0};
+
+    /* 已登记、尚未请求关闭的连接；与 retiring 之和为当前在册数。 */
+    std::uint64_t connections_active{0};
+
+    /* 已请求关闭、尚未从 owner 台账移除的连接。 */
+    std::uint64_t connections_retiring{0};
+
+    /* 已从 owner 台账移除的连接；每连接恰计一次。 */
+    std::uint64_t connections_reclaimed_total{0};
+
+    /* TCP 传输字节数；TLS 连接按密文计。 */
+    std::uint64_t bytes_read_total{0};
+    std::uint64_t bytes_written_total{0};
+    std::uint64_t pending_write_bytes{0};
+
+    /* 写队列的提交拒绝次数，包含等待容量前被拒绝的提交。 */
+    std::uint64_t write_rejected_total{0};
+
+    /* 读路径持久错误次数；EOF 不计。 */
+    std::uint64_t read_errors_total{0};
+
+    /* 写路径发送失败与写就绪错误次数。 */
+    std::uint64_t write_errors_total{0};
+
+    /* 用户 raw 回调抛出异常的累计次数。 */
+    std::uint64_t handler_errors_total{0};
+};
 
 /**
  * @brief 宿主对 runtime 推进方式的必填声明。
@@ -106,14 +168,13 @@ struct CoAccess;
  * 线程与域约束见各成员的注释：`Close()`、`Shutdown()` 等可从任意线程
  * 调用，`Run` 只能由应用入口的 native host hook 在每个运行实例中调用一次。
  */
-class Engine : public bbt::coroutine::CoObject {
+class Engine {
 public:
     /**
      * @brief 推荐的创建入口。
      *
-     * 经 coroutine `MakeCoObject` 的唯一 creator 构造，身份初始化与 created/destroyed
-     * 统计在工厂提交后才记账。Engine 是 native 域对象，原生线程可直接调用，不要求协程上下文。
-     * 构造或登记失败沿工厂的异常路径传播，且不提交计数。
+     * 构造成功后分配身份并计入 `LifecycleStats()`；失败则传播异常，不提交计数。
+     * 要求 runtime 已初始化，但不要求协程上下文。
      */
     template <class... Args> static std::shared_ptr<Engine> Create(Args&&... args);
 
@@ -124,9 +185,19 @@ public:
      *        server 布局必须另有 handoff 接收者，见 `Run`。
      */
     explicit Engine(std::shared_ptr<RawHandler> handler);
-    ~Engine() override;
+    ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
+
+    /**
+     * @brief 返回对象身份；未经 `Create()` 直接构造的实例没有分配身份。
+     */
+    bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept;
+
+    /**
+     * @brief 返回经 `Create()` 创建的 Engine 的进程级生命周期计数。
+     */
+    static bbt::infra::ObjectLifecycleStats LifecycleStats() noexcept;
 
     /**
      * @brief 应用入口 native host hook 的执行入口；控制循环结束并尝试收口后返回。
@@ -164,6 +235,11 @@ public:
      * @brief 当前阶段快照。
      */
     EnginePhase Phase() const noexcept;
+
+    /**
+     * @brief 返回本实例的诊断快照；可在任意线程采样，不用于准入或收口仲裁。
+     */
+    EngineStats Stats() const noexcept;
 
     /**
      * @brief 启动失败或 `Run` 收口的错误。
@@ -286,6 +362,8 @@ private:
     friend class TcpServer;
     friend struct CoAccess;
 
+    void _CommitCreated();
+
     /**
      * 从有界 handoff 队列取已接纳的连接。配置或生命周期错误立即返回，不等待。
      * 判定优先级与 CoAccept 一致：终态（sealed/Closing/Stopped →
@@ -294,6 +372,11 @@ private:
     std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
 
     std::shared_ptr<EngineImpl> m_impl;
+    bbt::coroutine::CoObjectInfo m_info;
+    bool m_counted{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 };
 
 // clang-format off

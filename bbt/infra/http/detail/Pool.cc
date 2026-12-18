@@ -14,6 +14,9 @@ ConnectionPool::Lease& ConnectionPool::Lease::operator=(Lease&& other) noexcept
         connection = std::move(other.connection);
         m_state = std::move(other.m_state);
         m_task = other.m_task;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        m_diag = std::move(other.m_diag);
+#endif
     }
     return *this;
 }
@@ -132,17 +135,18 @@ void ConnectionPool::RequestClose(Error reason) noexcept
     }
 }
 
-result<void> ConnectionPool::Shutdown(bbt::coroutine::Deadline deadline, const std::optional<Error>& reason)
+bbt_co_async result<void> ConnectionPool::Shutdown(
+    bbt::coroutine::Deadline deadline,
+    const std::optional<Error>& reason)
 {
     if (auto valid =
             bbt::infra::detail::ValidateShutdownDeadline(deadline, "http pool: Shutdown requires a finite deadline");
         !valid) {
         return valid;
     }
-    const auto domain = bbt::infra::detail::CurrentCloseWaitDomain();
-    if (domain == bbt::infra::detail::CloseWaitDomain::Invalid) {
+    if (!bbt::coroutine::IsInCoroutineContext()) {
         return result<void>::err(
-            MakeError(ErrorCode::InvalidContext, "http pool: Shutdown requires coroutine or native host domain"));
+            MakeError(ErrorCode::InvalidContext, "http pool: Shutdown requires coroutine context"));
     }
     const auto state = m_state;
     std::deque<std::shared_ptr<Waiter>> pending;
@@ -179,17 +183,13 @@ result<void> ConnectionPool::Shutdown(bbt::coroutine::Deadline deadline, const s
         if (std::chrono::steady_clock::now() >= deadline) {
             return result<void>::err(MakeError(ErrorCode::TimedOut, "http pool: Shutdown deadline expired"));
         }
-        if (domain == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-            state->cv.wait_until(lock, deadline);
-        } else {
-            lock.unlock();
-            auto waited =
-                bbt::infra::detail::WaitCloseSlice(state->close_signal, bbt::infra::detail::NextCloseSlice(deadline));
-            if (!waited) {
-                return result<void>::err(waited.error());
-            }
-            lock.lock();
+        lock.unlock();
+        auto waited =
+            bbt::infra::detail::WaitCloseSlice(state->close_signal, bbt::infra::detail::NextCloseSlice(deadline));
+        if (!waited) {
+            return result<void>::err(waited.error());
         }
+        lock.lock();
     }
     for (const auto& entry : state->entries) {
         (void)entry->connection->Close();
@@ -238,6 +238,14 @@ PoolStats ConnectionPool::Stats() const noexcept
     }
     stats.budget = state->entries.size();
     stats.waiting = state->waiters.size();
+    stats.max_connections = state->limits.max_connections;
+    stats.max_keepalive_connections = state->limits.max_keepalive_connections;
+    stats.max_queue = state->limits.max_queue;
+    stats.pool_reused_total = state->reused_total;
+    stats.pool_dialed_total = state->dialed_total;
+    stats.pool_queue_rejected_total = state->queue_rejected_total;
+    stats.pool_wait_timed_out_total = state->wait_timed_out_total;
+    stats.closed = state->phase != Phase::Open;
     return stats;
 }
 
@@ -255,7 +263,6 @@ ConnectionPool::State::State(
 
 void ConnectionPool::State::NotifyLocked() noexcept
 {
-    cv.notify_all();
     if (close_signal) {
         close_signal->Notify();
     }
@@ -288,7 +295,6 @@ void ConnectionPool::State::DequeueLocked(const std::shared_ptr<Waiter>& waiter)
     for (auto it = waiters.begin(); it != waiters.end(); ++it) {
         if (*it == waiter) {
             waiters.erase(it);
-            cv.notify_all();
             return;
         }
     }
@@ -317,17 +323,16 @@ bool ConnectionPool::State::TakeIdleLocked(const Origin& origin, std::shared_ptr
         out = entry->http;
         entry->phase = Entry::Phase::Active;
         entry->expire_at = std::chrono::steady_clock::time_point::max();
-        cv.notify_all();
         return true;
     }
     return false;
 }
 
-void ConnectionPool::State::AdmitToIdleLocked(Entry& entry)
+bool ConnectionPool::State::AdmitToIdleLocked(Entry& entry)
 {
     if (phase != Phase::Open) {
         RetireLocked(entry);
-        return;
+        return false;
     }
     std::size_t idle = 0;
     for (const auto& item : entries) {
@@ -341,9 +346,10 @@ void ConnectionPool::State::AdmitToIdleLocked(Entry& entry)
                               ? StageDeadline(*limits.keepalive_expiry, bbt::coroutine::Deadline::max())
                               : std::chrono::steady_clock::time_point::max();
         NotifyLocked();
-    } else {
-        RetireLocked(entry);
+        return true;
     }
+    RetireLocked(entry);
+    return false;
 }
 
 void ConnectionPool::State::AdmitHandedLocked(const std::shared_ptr<Waiter>& waiter)
@@ -414,6 +420,37 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
     const net::Address& address,
     const PhaseDeadlines& deadlines)
 {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const bool capture = __builtin_expect(diagnostic_detail::CaptureEnabled(), false);
+    const auto diag_coro_id = capture ? bbt::coroutine::GetLocalCoroutineId() : 0;
+    diagnostic_detail::RelationScope diag_relation;
+    diagnostic_detail::RelationPhase diag_phase{diagnostic_detail::RelationPhase::Retired};
+    const auto diag_update = [&](diagnostic_detail::RelationPhase phase) noexcept {
+        if (!capture || diag_phase == phase) {
+            return;
+        }
+        if (!diag_relation.Valid()) {
+            diag_relation = diagnostic_detail::RelationScope{
+                diagnostic_detail::RecordRelationBegin(
+                    diagnostic_detail::RelationKind::HttpPoolBorrow,
+                    phase,
+                    state->m_diagId,
+                    state->m_diagId,
+                    0,
+                    diag_coro_id,
+                    0,
+                    0,
+                    true,
+                    "borrow"),
+                diagnostic_detail::RelationPhase::Retired};
+        }
+        if (diag_phase == diagnostic_detail::RelationPhase::Queued) {
+            diag_relation.Update(phase, diag_coro_id, 0, 0);
+        }
+        diag_phase = phase;
+    };
+#endif
+
     if (const auto gate = CheckCall(deadlines.total)) {
         return result<Lease>::err(MakeError(
             gate == std::errc::operation_canceled ? ErrorCode::Cancelled : ErrorCode::TimedOut,
@@ -424,14 +461,26 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
      * 快路径：sweep 后直接取同 origin 空闲。
      */
     {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->phase != Phase::Open) {
-            return result<Lease>::err(state->ClosedErrorLocked());
-        }
-        state->SweepLocked();
         std::shared_ptr<Http11Connection> connection;
-        if (state->TakeIdleLocked(origin, connection)) {
+        bool reused = false;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->phase != Phase::Open) {
+                return result<Lease>::err(state->ClosedErrorLocked());
+            }
+            state->SweepLocked();
+            if (state->TakeIdleLocked(origin, connection)) {
+                ++state->reused_total;
+                reused = true;
+            }
+        }
+        if (reused) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            diag_update(diagnostic_detail::RelationPhase::Active);
+            return result<Lease>::ok(Lease(state, std::move(connection), std::move(diag_relation)));
+#else
             return result<Lease>::ok(Lease(state, std::move(connection)));
+#endif
         }
     }
 
@@ -456,7 +505,12 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             /* 锁外拨号尚未返回，SweepLocked 不会擦除此条目。 */
             Entry* dial_entry = state->entries.back().get();
             lock.unlock();
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            diag_update(diagnostic_detail::RelationPhase::Dialing);
+            return DialReserved(state, dial_entry, deadlines, diag_relation);
+#else
             return DialReserved(state, dial_entry, deadlines);
+#endif
         }
     }
 
@@ -468,6 +522,8 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
     for (;;) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= pool_deadline) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            ++state->wait_timed_out_total;
             return result<Lease>::err(MakeError(ErrorCode::TimedOut, "http pool: pool wait timeout"));
         }
         auto slice_end = now + std::chrono::milliseconds{20};
@@ -480,35 +536,63 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
         if (!waiter->gate) {
             return result<Lease>::err(MakeError(ErrorCode::InternalError, "http pool: waiter alloc failed"));
         }
+        std::shared_ptr<Http11Connection> reused_connection;
+        bool reused = false;
+        bool dial_reserved = false;
+        Entry* dial_entry = nullptr;
         {
             std::unique_lock<std::mutex> lock(state->mutex);
             if (state->phase != Phase::Open) {
                 return result<Lease>::err(state->ClosedErrorLocked());
             }
             state->SweepLocked();
-            std::shared_ptr<Http11Connection> connection;
-            if (state->TakeIdleLocked(origin, connection)) {
-                return result<Lease>::ok(Lease(state, std::move(connection)));
+            if (state->TakeIdleLocked(origin, reused_connection)) {
+                ++state->reused_total;
+                reused = true;
             }
-            if (state->entries.size() >= state->limits.max_connections) {
-                state->RetireOtherIdleLocked(origin);
+            if (!reused) {
+                if (state->entries.size() >= state->limits.max_connections) {
+                    state->RetireOtherIdleLocked(origin);
+                }
+                if (state->entries.size() < state->limits.max_connections) {
+                    auto entry = std::make_unique<Entry>();
+                    entry->phase = Entry::Phase::Dialing;
+                    entry->origin = origin;
+                    entry->address = address;
+                    state->entries.push_back(std::move(entry));
+                    dial_entry = state->entries.back().get();
+                    dial_reserved = true;
+                } else if (state->waiters.size() >= state->limits.max_queue) {
+                    ++state->queue_rejected_total;
+                    return result<Lease>::err(MakeError(ErrorCode::Overloaded, "http pool: queue full"));
+                } else {
+                    state->waiters.push_back(waiter);
+                    waiter->in_queue = true;
+                }
             }
-            if (state->entries.size() < state->limits.max_connections) {
-                auto entry = std::make_unique<Entry>();
-                entry->phase = Entry::Phase::Dialing;
-                entry->origin = origin;
-                entry->address = address;
-                state->entries.push_back(std::move(entry));
-                Entry* dial_entry = state->entries.back().get();
+            if (reused || dial_reserved) {
                 lock.unlock();
-                return DialReserved(state, dial_entry, deadlines);
             }
-            if (state->waiters.size() >= state->limits.max_queue) {
-                return result<Lease>::err(MakeError(ErrorCode::Overloaded, "http pool: queue full"));
-            }
-            state->waiters.push_back(waiter);
-            waiter->in_queue = true;
         }
+        if (reused) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            diag_update(diagnostic_detail::RelationPhase::Active);
+            return result<Lease>::ok(Lease(state, std::move(reused_connection), std::move(diag_relation)));
+#else
+            return result<Lease>::ok(Lease(state, std::move(reused_connection)));
+#endif
+        }
+        if (dial_reserved) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            diag_update(diagnostic_detail::RelationPhase::Dialing);
+            return DialReserved(state, dial_entry, deadlines, diag_relation);
+#else
+            return DialReserved(state, dial_entry, deadlines);
+#endif
+        }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        diag_update(diagnostic_detail::RelationPhase::Queued);
+#endif
 
         /**
          * 登记→锁内复查→Notify；Notify 不等于获得，恢复后锁内领取。
@@ -537,27 +621,39 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
             }
             return true;
         });
+        std::shared_ptr<Http11Connection> handed_connection;
+        bool took_handed = false;
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->DequeueLocked(waiter);
             if (waiter->has_handed && status == bbt::coroutine::WaitStatus::Completed) {
-                auto connection = std::move(waiter->handed);
+                handed_connection = std::move(waiter->handed);
                 waiter->has_handed = false;
-                return result<Lease>::ok(Lease(state, std::move(connection)));
-            }
-            if (waiter->has_handed) {
+                ++state->reused_total;
+                took_handed = true;
+            } else if (waiter->has_handed) {
 
                 /**
-                 * 首胜不是本等待者（超时/取消/封口赢）：孤儿 handoff 回池。
+                 * 孤儿 handoff 回池；只有成功领取才会把诊断关系和归还责任交给 Lease。
                  */
                 state->AdmitHandedLocked(waiter);
             }
+        }
+        if (took_handed) {
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            diag_update(diagnostic_detail::RelationPhase::Active);
+            return result<Lease>::ok(Lease(state, std::move(handed_connection), std::move(diag_relation)));
+#else
+            return result<Lease>::ok(Lease(state, std::move(handed_connection)));
+#endif
         }
         if (status == bbt::coroutine::WaitStatus::Cancelled) {
             return result<Lease>::err(MakeError(ErrorCode::Cancelled, "http pool: acquire cancelled"));
         }
         const auto now_after = std::chrono::steady_clock::now();
         if (now_after >= pool_deadline) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            ++state->wait_timed_out_total;
             return result<Lease>::err(MakeError(ErrorCode::TimedOut, "http pool: pool wait timeout"));
         }
         if (status != bbt::coroutine::WaitStatus::Completed && status != bbt::coroutine::WaitStatus::TimedOut) {
@@ -573,7 +669,12 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
 result<ConnectionPool::Lease> ConnectionPool::DialReserved(
     const std::shared_ptr<State>& state,
     Entry* dial_entry,
-    const PhaseDeadlines& deadlines)
+    const PhaseDeadlines& deadlines
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    ,
+    diagnostic_detail::RelationScope& relation
+#endif
+)
 {
     auto error = CheckCall(deadlines.total);
     std::shared_ptr<net::IConnection> connection;
@@ -653,8 +754,15 @@ result<ConnectionPool::Lease> ConnectionPool::DialReserved(
             std::make_shared<Http11Connection>(dial_entry->connection, state->body_limit, state->header_limit);
         auto connection = dial_entry->http;
         dial_entry->phase = Entry::Phase::Active;
-        state->cv.notify_all();
+        ++state->dialed_total;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+        if (relation.Valid()) {
+            relation.Update(diagnostic_detail::RelationPhase::Active, bbt::coroutine::GetLocalCoroutineId(), 0, 0);
+        }
+        return result<Lease>::ok(Lease(state, std::move(connection), std::move(relation)));
+#else
         return result<Lease>::ok(Lease(state, std::move(connection)));
+#endif
     } catch (const std::exception& error) {
         state->RetireLocked(*dial_entry);
         return result<Lease>::err(MakeError(ErrorCode::InternalError, error.what()));
@@ -672,6 +780,16 @@ void ConnectionPool::Lease::Release(bool healthy) noexcept
     if (!state) {
         return;
     }
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    auto final_phase = diagnostic_detail::RelationPhase::Retired;
+
+    struct FinishDiag {
+        diagnostic_detail::RelationScope& scope;
+        diagnostic_detail::RelationPhase& phase;
+
+        ~FinishDiag() { scope.End(phase); }
+    } finish_diag{m_diag, final_phase};
+#endif
     std::lock_guard<std::mutex> lock(state->mutex);
     --state->inflight;
     auto task = state->operation_tasks.find(m_task);
@@ -697,11 +815,19 @@ void ConnectionPool::Lease::Release(bool healthy) noexcept
             waiter->handed = std::move(http);
             waiter->has_handed = true;
             state->DequeueLocked(waiter);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+            m_diag.End(diagnostic_detail::RelationPhase::Completed);
+#endif
             waiter->gate->Notify();
             return;
         }
     }
-    state->AdmitToIdleLocked(*entry);
+    [[maybe_unused]] const bool kept = state->AdmitToIdleLocked(*entry);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    if (kept) {
+        final_phase = diagnostic_detail::RelationPhase::Completed;
+    }
+#endif
 }
 
 // clang-format off

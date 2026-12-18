@@ -182,7 +182,8 @@ cmake/                 CMake 模块
 
 - 业务与示例的默认执行域是受管协程。禁止在协程内阻塞 OS 线程、等待 native 条件变量、`join` 或 `future.wait/get`；阻塞型第三方 driver/线程 join 只能留在 infra adapter 的 native 执行域，由显式 owner 收口。
 - 顺序函数用 `bbt_co_async T` 声明可能挂起、原生 `return` 返回，调用处标记 `bbt_co_await`。普通基础设施接口直接返回结果，不把工作包装成操作对象。有真实延迟需求时，在决定执行时机的一侧保存拥有型输入或显式绑定；空 await 不负责调度、执行或检查协程上下文。具体审查判断见 [开发与验收指南](guides/development.md#公共-api-重构审查)。保留绑定时必须核对参数副本、owner 捕获和首个挂起点后的对象寿命。
-- 示例与消费骨架只写 `int bbtco_main()`（需要 Start 前配置时配 `setup_runtime()`，需要 native 阶段时用 `bbtco_main_thread_hook()` 或提交后 host hook），由 runtime 的 `BBTCO_MAIN*` 宏生成 native main；runtime 负责 Start、hook 顺序、主任务完成与退出码。示例不得调用 `g_scheduler->Start()`、自建 runner 线程或等待 future/join；Engine 由应用入口 native host hook 在主线程直接 `Run` 一次，业务侧不建线程、不 join（见 `docs/architecture/native-lifecycle-seam-contract.md`）。
+- 示例与消费骨架只写 `int bbtco_main()`（需要 Start 前配置时配 `setup_runtime()`，需要 native 阶段时用 `bbtco_main_thread_hook()` 或提交后 host hook），由 runtime 的 `BBTCO_MAIN*` 宏生成 native main；若入口需要解析命令行，可在 native main 校验参数后调用对应公开 `RuntimeMain` 入口。runtime 负责 Start、hook 顺序、主任务完成与退出码。示例不得调用 `g_scheduler->Start()`、自建 runner 线程或等待 future/join；Engine 由应用入口 native host hook 在主线程直接 `Run` 一次，业务侧不建线程、不 join（见 `docs/architecture/native-lifecycle-seam-contract.md`）。
 - HTTP、RPC、Redis、Consul、配置 Watcher、MCP transport 和 Mongo 以 `Close(reason)` 立即封口；具备排空职责的类型另提供有限 `Shutdown(deadline, reason)`。net 的 `Close` 不等待，Engine 的 `Shutdown()` 只停接纳；职责边界见[关闭控制面契约](architecture/close-options-contract.md)。Co 域等待不得静默退回 native CV/join。
 - HTTP 服务端按每连接 reader/parser + 请求任务 + 单 writer/sequencer 实现：reader 唯一解析并分配序号，writer 唯一写 socket、唯一拉取 `ResponseBody`，且不得占用 handler 执行身份；`inflight` 只在写终态或明确放弃时减一次。
-- 存量迁移状态以各仓 README/模块指南为准。infra 当前只有 `examples/http_net` 迁移到 `bbtco_main`；其余示例仍是旧入口，新增代码不得把旧入口或 native 等待写成上层先例。
+- `http::Server`、`http::Client` 和 `mcp::McpHttpTransport` 为 `CoRuntimeOnly`；宿主与协程仅交接网络角色、停止请求和结果，不交接协议对象。`http::Router`、`http::ResponseBody` 不受该类型限制；响应流仍由 writer 协程拉取。
+- 存量迁移状态以各仓 README/模块指南为准。`examples/http_net`、`examples/mcp_http` 已迁移到 `bbtco_main`；其他旧入口或 native 等待不得作为上层先例。

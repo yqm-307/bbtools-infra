@@ -11,7 +11,9 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/object/CoObject.hpp>
@@ -22,6 +24,7 @@
 
 namespace net = bbt::infra::net;
 namespace co = bbt::coroutine;
+using namespace std::chrono_literals;
 
 namespace {
 struct Runtime {
@@ -119,22 +122,98 @@ BOOST_AUTO_TEST_CASE(non_co_connection_ready_paths_do_not_consume)
 BOOST_AUTO_TEST_CASE(engine_observation_does_not_require_co_or_own_engine)
 {
     static_assert(!std::is_base_of_v<co::CoRuntimeOnly, net::Engine>);
-    const auto before = co::GetCoObjectStats("infra.net.Engine");
+    static_assert(!std::is_base_of_v<co::CoObject, net::Engine>);
+    const auto before = net::Engine::LifecycleStats();
     auto engine = net::Engine::Create(nullptr);
     std::weak_ptr<net::Engine> weak = engine;
     const auto identity = engine->GetObjectInfo();
     BOOST_CHECK(identity.id != 0);
-    BOOST_REQUIRE(co::GetCoObjectManager()->GetObjectInfo(identity.id));
     (void)engine->Close();
     (void)engine->Close();
-    BOOST_CHECK_EQUAL(co::GetCoObjectStats("infra.net.Engine").alive, before.alive + 1);
+    const auto live = net::Engine::LifecycleStats();
+    BOOST_CHECK_EQUAL(live.alive, before.alive + 1);
+    BOOST_CHECK_EQUAL(live.destroyed_total, before.destroyed_total);
     engine.reset();
     BOOST_CHECK(weak.expired());
-    BOOST_CHECK(!co::GetCoObjectManager()->GetObjectInfo(identity.id));
-    const auto after = co::GetCoObjectStats("infra.net.Engine");
+    const auto after = net::Engine::LifecycleStats();
     BOOST_CHECK_EQUAL(after.created_total, before.created_total + 1);
     BOOST_CHECK_EQUAL(after.destroyed_total, before.destroyed_total + 1);
     BOOST_CHECK_EQUAL(after.alive, before.alive);
+}
+
+BOOST_AUTO_TEST_CASE(engine_stats_tracks_loopback_io_and_reclaim)
+{
+    auto engine = net::Engine::Create(nullptr);
+    BOOST_CHECK(engine->Stats().phase == net::EnginePhase::Idle);
+    BOOST_REQUIRE(!engine->EnableAcceptHandoff(4));
+    std::error_code address_error;
+    net::EngineConfig config;
+    config.listen_addresses.push_back(net::Address::Ip("127.0.0.1", 0, address_error));
+    BOOST_REQUIRE(!address_error);
+    config.runtime_progress = net::RuntimeProgress::Independent;
+    config.options.num_event_loop = 1;
+
+    struct Runner {
+        net::Engine& engine;
+        std::error_code error;
+        std::thread thread;
+
+        void Stop()
+        {
+            (void)engine.Close();
+            if (thread.joinable())
+                thread.join();
+        }
+
+        ~Runner() { Stop(); }
+    } host{*engine, {}, {}};
+
+    host.thread = std::thread([&] { host.error = engine->Run(config); });
+
+    const auto startup_deadline = std::chrono::steady_clock::now() + 3s;
+    while (engine->Phase() == net::EnginePhase::Starting || engine->Phase() == net::EnginePhase::Idle) {
+        if (std::chrono::steady_clock::now() >= startup_deadline)
+            break;
+        std::this_thread::sleep_for(1ms);
+    }
+    const auto running = engine->Stats();
+    BOOST_REQUIRE(running.phase == net::EnginePhase::Running);
+    BOOST_CHECK_EQUAL(running.listeners_active, 1U);
+    std::vector<net::Address> addresses;
+    BOOST_REQUIRE(!engine->LocalAddresses(addresses));
+    BOOST_REQUIRE_EQUAL(addresses.size(), 1U);
+
+    OnCo([&] {
+        const co::WaitOptions wait{std::chrono::steady_clock::now() + 3s};
+        auto dialed = engine->CoDial(addresses.front(), wait);
+        BOOST_REQUIRE(!dialed.error);
+        auto accepted = engine->CoAccept(wait);
+        BOOST_REQUIRE(!accepted.error);
+        BOOST_CHECK_EQUAL(engine->Stats().connections_active, 2U);
+
+        const std::string payload = "stats";
+        const auto [sent, write_error] = dialed.connection.CoWrite(payload, wait);
+        BOOST_REQUIRE(!write_error);
+        BOOST_CHECK_EQUAL(sent, payload.size());
+        std::string received;
+        while (received.size() < payload.size()) {
+            auto [bytes, read_error] = accepted.connection.CoRead(wait);
+            BOOST_REQUIRE(!read_error && !bytes.Empty());
+            bytes.AppendTo(received);
+        }
+        BOOST_CHECK_EQUAL(received, payload);
+    });
+
+    host.Stop();
+    BOOST_REQUIRE(!host.error);
+    const auto stopped = engine->Stats();
+    BOOST_CHECK(stopped.phase == net::EnginePhase::Stopped);
+    BOOST_CHECK_EQUAL(stopped.listeners_active, 0U);
+    BOOST_CHECK_EQUAL(stopped.connections_active, 0U);
+    BOOST_CHECK_EQUAL(stopped.connections_reclaimed_total, 2U);
+    BOOST_CHECK_EQUAL(stopped.bytes_read_total, 5U);
+    BOOST_CHECK_EQUAL(stopped.bytes_written_total, 5U);
+    BOOST_CHECK_EQUAL(stopped.pending_write_bytes, 0U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

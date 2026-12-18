@@ -37,6 +37,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <forward_list>
 #include <bbt/infra/mongo/Cursor.hpp>
@@ -65,6 +66,7 @@
 
 namespace bbt::infra::mongo {
 class MongoClient;
+struct MongoStats;
 // clang-format off
 }
 // clang-format on
@@ -153,6 +155,8 @@ public:
      */
     std::optional<Error> CloseReason() const noexcept;
 
+    mongo::MongoStats Stats() const noexcept;
+
     bool IsClosed() const noexcept { return m_state.load() == kClosed; }
 
     /**
@@ -228,6 +232,14 @@ public:
     void SetWorkerSpawnFailForTest(std::size_t at) noexcept { m_spawn_fail_at.store(at, std::memory_order_relaxed); }
 
     /**
+     * 测试注入点：延迟 worker 登记前的时间，用于验证协程域 Start 不阻塞 worker 线程。
+     */
+    void SetWorkerRegisterDelayForTest(std::chrono::milliseconds delay) noexcept
+    {
+        m_worker_register_delay_ms.store(delay.count() > 0 ? delay.count() : 0, std::memory_order_relaxed);
+    }
+
+    /**
      * 测试注入点：让下一次 Start 的前置 finalizer 创建失败（等价线程资源耗尽）。
      * 失败发生在任何 worker 创建之前，生产路径默认 false。
      */
@@ -297,6 +309,12 @@ private:
      */
     using WorkerCursors = std::forward_list<std::shared_ptr<MongoCursorState>>;
     bbt_co_async result<MongoOpOutcome> Submit(const std::shared_ptr<MongoOp>& op, const CallOptions& options);
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    void _CaptureOpQueued(MongoOp& op) noexcept;
+    void _CaptureOpActive(MongoOp& op, std::size_t worker_index) noexcept;
+    void _CaptureOpCallerExited(MongoOp& op) noexcept;
+    void _EndOpCapture(MongoOp& op, diagnostic_detail::RelationPhase phase) noexcept;
+#endif
     result<MongoOpOutcome> RunDriverCall(
         MongoOp& op,
         WorkerCursors& cursors,
@@ -377,6 +395,9 @@ private:
 
     mongo::MongoClientOptions m_config;
     bbt::coroutine::CoObjectInfo m_info;
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
+#endif
 
     /**
      * 完成回投域
@@ -403,11 +424,15 @@ private:
      * m_ops_mtx 保护：teardown 后置位
      */
     bool m_io_dead{false};
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+    [[maybe_unused]] std::uint8_t m_diag_flag : 1;
+#endif
 
     /**
      * 测试注入点的当前状态；生产默认 kSpawnFailNone。
      */
     std::atomic<std::size_t> m_spawn_fail_at{kSpawnFailNone};
+    std::atomic<std::int64_t> m_worker_register_delay_ms{0};
 
     /*
      * Finalizer 原生排空等待（m_ops_mtx + 谓词「op 清空且 worker 全退」）。
@@ -450,6 +475,16 @@ private:
      * 的排空等待（不在此发布终态）。
      */
     std::atomic<int> m_live_workers{0};
+    std::atomic<std::size_t> m_busy_workers{0};
+
+    std::atomic<std::uint64_t> m_submitted_total{0};
+    std::atomic<std::uint64_t> m_completed_total{0};
+    std::atomic<std::uint64_t> m_failed_total{0};
+    std::atomic<std::uint64_t> m_timed_out_total{0};
+    std::atomic<std::uint64_t> m_cancelled_total{0};
+    std::atomic<std::uint64_t> m_rejected_overloaded_total{0};
+    std::atomic<std::uint64_t> m_rejected_closed_total{0};
+    std::atomic<std::uint64_t> m_late_driver_reclaimed_total{0};
 
     /**
      * worker 起跑闩与 join 串行：m_started_workers（m_workers_mtx 保护）只增
@@ -459,7 +494,8 @@ private:
      */
     std::mutex m_workers_mtx;
     std::condition_variable m_workers_cv;
-    int m_started_workers{0};
+    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> m_workers_waiters;
+    std::atomic<int> m_started_workers{0};
     std::mutex m_join_mtx;
 
     /**

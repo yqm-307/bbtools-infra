@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include <bbt/coroutine/object/CoRuntimeOnly.hpp>
 #include <bbt/infra/net/IConnection.hpp>
 
 namespace bbt::infra::rpc {
@@ -20,14 +21,21 @@ namespace detail {
 // 捕获后始终观察原连接，不持有 RPC 会话。
 class LinkReleaseProbe {
 public:
-    static std::optional<LinkReleaseProbe> ForPeer(const CoRpcClient& client, const std::string& peer);
+    bbt_co_domain_only static std::optional<LinkReleaseProbe> ForPeer(
+        const CoRpcClient& client,
+        const std::string& peer);
 
     /**
      * endpoint 与 Call/Send 的 target 相同；仅返回仍在建立台账中的已交付连接观察器。
      */
-    static std::optional<LinkReleaseProbe> ForEstablishing(const CoRpcClient& client, const std::string& endpoint);
-    // 从此 owner 当前绑定的 server 捕获尚未移交给 link 的握手连接。
-    static std::vector<LinkReleaseProbe> ForHandshakes(const CoRpcClient& client);
+    bbt_co_domain_only static std::optional<LinkReleaseProbe> ForEstablishing(
+        const CoRpcClient& client,
+        const std::string& endpoint);
+
+    /**
+     * 从此 owner 当前绑定的 server 捕获尚未移交给 link 的握手连接。
+     */
+    bbt_co_domain_only static std::vector<LinkReleaseProbe> ForHandshakes(const CoRpcClient& client);
 
     const net::IConnection* Identity() const noexcept { return m_conn.get(); }
 
@@ -49,7 +57,7 @@ struct ServerLedger {
     std::uint64_t writes_outstanding{0};
 };
 
-ServerLedger ServerLedgerForTest(const CoRpcServer& server) noexcept;
+bbt_co_domain_only ServerLedger ServerLedgerForTest(const CoRpcServer& server) noexcept;
 
 class ServerTestAccess {
 public:
