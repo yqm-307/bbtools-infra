@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-18",
+  "commit": "33469cf2d449c649b2dd0acd213015d5a02ddbdf",
+  "base": "a89fc554fb56af6b162e78375f5de277ba8128c1",
+  "result": "pass",
+  "reviewer": "acpx reviewer (read-only)",
+  "summary": "阶段 0/2A/3A/4B/5B/6A 全部经独立只读 reviewer 复审通过（92de410..a609d7d），最终增量 a609d7d..33469cf（锁定 coroutine b34ea636、更新 provenance 与 bbtools-pub f58129e）复核 PASS，无 P0/P1 未决项。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读 reviewer 分阶段全量审查 HTTP/RPC/Config/Consul/Mongo 执行域收敛、非拥有 RpcInvoker、移除 CoObject 继承、常开基础统计、编译期裁剪按需诊断与 RPC 入站关联，并复核最终 pin/pub 提交 33469cf，均 PASS。",
+      "evidence": {
+        "reviewer": "acpx reviewer (read-only)",
+        "scope": "a89fc554fb56af6b162e78375f5de277ba8128c1..33469cf2d449c649b2dd0acd213015d5a02ddbdf: http/rpc/net/redis/mongo/config/consul/mcp/diagnostic, cmake/coroutine.sha, docs/api-surface.json, third-party/bbtools-pub"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}
