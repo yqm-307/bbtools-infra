@@ -7,7 +7,7 @@
 ## 固定上游 commit（本 pin）
 
 - 仓库：<https://github.com/yqm-307/bbtools-coroutine>
-- 固定 commit 由 `cmake/coroutine.sha` 指定，当前为 [`bf327234b9389cece654739a986240aac2132a1d`](https://github.com/yqm-307/bbtools-coroutine/commit/bf327234b9389cece654739a986240aac2132a1d)，即上游 [PR #481](https://github.com/yqm-307/bbtools-coroutine/pull/481) 合入 `main` 的提交。该提交在 PR #480 的基础上将 `bbtools-pub` 升至 `8fb648c`。
+- 固定 commit 由 `cmake/coroutine.sha` 指定，当前为 [`b34ea6365f67f25f17bf27371197c23883e9a24d`](https://github.com/yqm-307/bbtools-coroutine/commit/b34ea6365f67f25f17bf27371197c23883e9a24d)，即上游 [PR #483](https://github.com/yqm-307/bbtools-coroutine/pull/483) 合入 `main` 的提交。该提交引入执行域类型契约（`CoRuntimeOnly` 与跨仓静态检查插件 `D01–D06`）、常开分层基础统计（`RuntimeStats`）、编译期可裁剪按需诊断（`BBT_COROUTINE_ENABLE_DIAGNOSTICS`），并将 `bbtools-pub` 升至 `f58129e`。
 - 该版本用 `bbt_co_async` 标记可能挂起的声明，用空宏 `bbt_co_await` 标记调用，顺序函数直接返回原生 C++ 类型。真正延迟执行仍可用 `bbt_co_bind`，在受管协程内调用 `Run()` 或通过 `bbt_co_fire` 独立提交。
 - 语义：显式选择此 pin 时消费不可变 commit，不随 `main` 更新；本地最新模式不声明命中此 pin。
 - 消费落点使用该 commit 的干净 Git 检出。
@@ -69,7 +69,8 @@ hex 字符，不做规范化/截断）。本地默认不会读取它：
 
 下述旧版本仅作历史出处。
 
-- 上一 pin [`d3a26ddc19a9a7340847e406b7a91b77de8f0fc7`](https://github.com/yqm-307/bbtools-coroutine/commit/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7)（[PR #480](https://github.com/yqm-307/bbtools-coroutine/pull/480) 合入提交）引入显式挂起标记及安全检查，是当前 pin 的直接父提交。
+- 上一 pin [`bf327234b9389cece654739a986240aac2132a1d`](https://github.com/yqm-307/bbtools-coroutine/commit/bf327234b9389cece654739a986240aac2132a1d)（[PR #481](https://github.com/yqm-307/bbtools-coroutine/pull/481) 合入提交）将 `bbtools-pub` 升至 `8fb648c`，是当前 pin 的直接父提交。
+- 更早的 pin [`d3a26ddc19a9a7340847e406b7a91b77de8f0fc7`](https://github.com/yqm-307/bbtools-coroutine/commit/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7)（[PR #480](https://github.com/yqm-307/bbtools-coroutine/pull/480) 合入提交）引入显式挂起标记及安全检查。
 - `82ae91a849da5f2a184291685e960b9f2cc5eb39`（PR #447 merge）引入顺序 async 函数体的 `bbt_co_return(...)`。
 - `e1ab697c70d3a8ac705fb32563c10ea76d2cd376`（PR #443 merge）引入惰性 async 操作；不包含 `bbt_co_return`。
 - `bbtools-coroutine-candidate.provenance.md` 固定的是 `8ae6a889…`（PR #392
