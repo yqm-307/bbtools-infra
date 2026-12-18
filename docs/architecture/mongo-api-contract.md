@@ -117,7 +117,7 @@ public:
     bbt_co_async result<std::shared_ptr<Session>> StartSession(const SessionOptions& options, const CallOptions& call);
     bbt_co_async result<std::shared_ptr<ChangeStream>> Watch(const ChangeStreamOptions& options, const CallOptions& call);
     result<void> Close(std::optional<Error> reason = std::nullopt);
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
     bool IsClosed() const noexcept;
     std::optional<Error> CloseReason() const noexcept;
 };

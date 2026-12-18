@@ -135,7 +135,7 @@ private:
         std::string rejected;
     };
 
-    using Turns = decltype(co::Chan<bool, 1>());
+    using Turns = co::sync::Chan<bool, 1>::SPtr;
 
     struct ReturnTurn {
         const Turns& turns;
@@ -419,7 +419,7 @@ private:
     std::atomic_uint contenders_{0};
     std::shared_ptr<Gate> gate_;
     EngineHost &web_host_, &rpc_host_;
-    Turns turns_ = co::Chan<bool, 1>();
+    Turns turns_ = co::sync::Chan<bool, 1>::Create();
     std::shared_ptr<http::Client> browser_;
     std::shared_ptr<http::Server> web_;
     std::shared_ptr<rpc::CoRpcServer> rpc_;
