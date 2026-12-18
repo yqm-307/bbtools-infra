@@ -105,7 +105,7 @@ result<std::uint64_t> InboundHandshakeOnConnection(
     std::uint64_t nonce,
     std::string& out_peer_identity,
     SessionFrameDecoder& out_decoder,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     HandshakeTraffic traffic = {});
 
 result<std::uint64_t> OutboundHandshakeOnConnection(
@@ -115,7 +115,7 @@ result<std::uint64_t> OutboundHandshakeOnConnection(
     std::uint64_t nonce,
     std::string& out_peer_identity,
     SessionFrameDecoder& out_decoder,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     HandshakeTraffic traffic = {});
 
 /**
@@ -137,7 +137,7 @@ std::optional<Error> SessionOwnerCloseReason(const SessionOwnerState& owner);
  */
 result<void> SessionOwnerShutdown(
     const std::shared_ptr<SessionOwnerState>& owner,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     const std::optional<Error>& reason);
 
 /**
@@ -161,7 +161,7 @@ void ServerStopAccepting(const std::shared_ptr<ServerState>& state) noexcept;
 result<void> ServerStart(const std::shared_ptr<ServerState>& state);
 result<void> ServerShutdown(
     const std::shared_ptr<ServerState>& state,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     const std::optional<Error>& reason);
 
 /**

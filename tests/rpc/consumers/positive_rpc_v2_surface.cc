@@ -72,7 +72,7 @@ void UseAll()
     (void)server_options.MaxInflight();
 
     SendOptions send_options;
-    send_options.SetDeadline(bbt::coroutine::Deadline::max());
+    send_options.SetDeadline(bbt::co::Deadline::max());
     (void)send_options.Deadline();
 
     AdmissionHandler handler = Admit;

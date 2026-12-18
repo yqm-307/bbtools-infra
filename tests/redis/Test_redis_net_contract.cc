@@ -48,7 +48,7 @@ extern "C" redisReader* __wrap_redisReaderCreate()
     if (reader) {
         ++g_readers;
         ++g_reader_created;
-        if (std::this_thread::get_id() == kControlThread || bbt::coroutine::GetLocalCoroutineId() != 0) {
+        if (std::this_thread::get_id() == kControlThread || bbt::co::GetLocalCoroutineId() != 0) {
             g_last_reader.store(reader);
         }
     }
@@ -308,7 +308,7 @@ void ConnectFailureOwned()
     ExpectCode(expired, ErrorCode::TimedOut);
     cli.reset();
     CHECK(WaitUntil([&] { return Access::ConnectTableSize(*host.engine) == 0; }));
-    std::promise<bbt::coroutine::detail::Coroutine*> coroutine;
+    std::promise<bbt::co::detail::Coroutine*> coroutine;
     auto current = coroutine.get_future();
     std::atomic<bool> submitted{false};
     net::CoTestAccess::SetDialBarrier(*host.engine, [&] { submitted.store(true); });
@@ -401,7 +401,7 @@ void CloseInvalidates()
     ExpectCode(host.Call([&] { return bbt_co_await cli->Get("x", Until()); }), ErrorCode::Closed);
     ExpectCode(host.Call([&] { return bbt_co_await cli->Get({}, Until()); }), ErrorCode::Closed);
     ExpectLogicError([&] { (void)bbt_co_await cli->Ping(Until()); });
-    CHECK(host.Call([] { return bbt::coroutine::GetLocalCoroutineId() != 0; }));
+    CHECK(host.Call([] { return bbt::co::GetLocalCoroutineId() != 0; }));
     cli.reset();
     host.Finish();
     std::cout << "close_invalidates closed_codes=4 invalid_context=3 other_task_progress=1 workers=1\n";
@@ -825,7 +825,7 @@ void OperationSettlement()
         Host host;
         auto cli = host.Make(peer.address);
         host.Connect(cli);
-        std::promise<bbt::coroutine::detail::Coroutine*> coroutine;
+        std::promise<bbt::co::detail::Coroutine*> coroutine;
         auto current = coroutine.get_future();
         auto pending = host.Submit([&] {
             coroutine.set_value(g_bbt_tls_coroutine_co);
@@ -1121,7 +1121,7 @@ void CloseShutdownCase()
      * Shutdown 参数校验先于任何封口副作用：无限期限 InvalidArgument；native 线程
      * （非协程域）InvalidContext；两次拒绝后池仍可继续服务。
      */
-    ExpectCode(pool->Shutdown(bbt::coroutine::Deadline::max()), ErrorCode::InvalidArgument);
+    ExpectCode(pool->Shutdown(bbt::co::Deadline::max()), ErrorCode::InvalidArgument);
     ExpectCode(pool->Shutdown(Until().deadline), ErrorCode::InvalidContext);
     CHECK(!pool->IsClosed());
     CHECK(host.Call([&] { return bbt_co_await pool->Ping(Until()); }));
@@ -1280,11 +1280,11 @@ int Run(int argc, char** argv)
         {
             Host warm;
             CHECK(warm.Call([] {
-                auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+                auto waiter = bbt::co::sync::CoWaiter::Create();
                 CHECK(waiter);
                 const auto status =
                     waiter->WaitWithCallback({std::chrono::steady_clock::now() + 5ms}, [] { return true; });
-                CHECK(status == bbt::coroutine::WaitStatus::TimedOut);
+                CHECK(status == bbt::co::WaitStatus::TimedOut);
                 return true;
             }));
             warm.Finish();

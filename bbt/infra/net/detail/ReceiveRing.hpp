@@ -67,7 +67,7 @@ public:
     ReadResult TryRead(std::string& out);
     ReadResult TryCopyConsume(Buffer& out);
     std::error_code TryRead(Buffer& out);
-    std::error_code Read(Buffer& out, const bbt::coroutine::WaitOptions& options);
+    std::error_code Read(Buffer& out, const bbt::co::WaitOptions& options);
 
     /**
      * 确定性时序测试接缝（正常为空）：分别落在 Busy/WouldBlock 分支创建 waiter
@@ -89,10 +89,10 @@ public:
 
     bool TakeRawRetry() { return m_raw_retry.exchange(false, std::memory_order_acq_rel); }
 
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> CreateDataWaiter();
-    bool AddDataWaiter(const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter);
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> CreateReleaseWaiter();
-    bool AddReleaseWaiter(const std::shared_ptr<bbt::coroutine::sync::CoWaiter>& waiter);
+    std::shared_ptr<bbt::co::sync::CoWaiter> CreateDataWaiter();
+    bool AddDataWaiter(const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter);
+    std::shared_ptr<bbt::co::sync::CoWaiter> CreateReleaseWaiter();
+    bool AddReleaseWaiter(const std::shared_ptr<bbt::co::sync::CoWaiter>& waiter);
 
     std::uint64_t AccessGeneration() const noexcept { return m_access_generation.load(std::memory_order_acquire); }
 

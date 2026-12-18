@@ -79,7 +79,7 @@
 #include <bbt/infra/mongo/detail/CollectionHandle.hpp>
 
 using namespace bbt::infra;
-using bbt::coroutine::SCHE_START_OPT_SCHE_THREAD;
+using bbt::co::SCHE_START_OPT_SCHE_THREAD;
 using bbt::infra::mongo::WriteResult;
 
 namespace {
@@ -603,7 +603,7 @@ BOOST_AUTO_TEST_SUITE(mongo_live)
 
 BOOST_AUTO_TEST_CASE(t_setup_scheduler)
 {
-    auto* cfg = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+    auto* cfg = bbt::co::detail::GlobalConfig::GetInstance().get();
     cfg->m_cfg_static_thread_num = 4;
     cfg->m_cfg_stack_size = 1024 * 256;
     g_scheduler->Start(SCHE_START_OPT_SCHE_THREAD);

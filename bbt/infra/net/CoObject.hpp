@@ -32,10 +32,10 @@ public:
     /**
      * @brief 返回上游登记的对象身份信息。
      */
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const override;
+    bbt::co::CoObjectInfo GetObjectInfo() const override;
 
 private:
-    const bbt::coroutine::CoObjectInfo m_info;
+    const bbt::co::CoObjectInfo m_info;
 };
 
 // clang-format off

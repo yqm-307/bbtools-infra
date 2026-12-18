@@ -21,12 +21,12 @@ enum class WaitLane { Data, Release, Write, Connect, Accept, Count };
 class WaitSet {
 public:
     static constexpr std::size_t kMaxWaiters = 256;
-    bool Add(WaitLane lane, const bbt::coroutine::sync::CoWaiter::SPtr& waiter);
-    void Remove(WaitLane lane, const bbt::coroutine::sync::CoWaiter::SPtr& waiter);
+    bool Add(WaitLane lane, const bbt::co::sync::CoWaiter::SPtr& waiter);
+    void Remove(WaitLane lane, const bbt::co::sync::CoWaiter::SPtr& waiter);
     void Notify(WaitLane lane);
 
 private:
-    using WeakWaiter = std::weak_ptr<bbt::coroutine::sync::CoWaiter>;
+    using WeakWaiter = std::weak_ptr<bbt::co::sync::CoWaiter>;
     static constexpr std::size_t kLaneCount = static_cast<std::size_t>(WaitLane::Count);
     std::mutex m_mutex;
     std::array<WeakWaiter, kLaneCount> m_first;
@@ -36,11 +36,11 @@ private:
 enum class WaitProblem { None, CreateFailed, RegisterFull };
 
 struct WaitChangeResult {
-    bbt::coroutine::WaitStatus status{bbt::coroutine::WaitStatus::InvalidContext};
+    bbt::co::WaitStatus status{bbt::co::WaitStatus::InvalidContext};
     WaitProblem problem{WaitProblem::None};
 };
 
-bbt::coroutine::sync::CoWaiter::SPtr CreateWaiter(const std::shared_ptr<TestHooks>& hooks = {});
+bbt::co::sync::CoWaiter::SPtr CreateWaiter(const std::shared_ptr<TestHooks>& hooks = {});
 
 /**
  * runtime 登记成功后再 Add、运行屏障、复查持久谓词；返回时仅注销本轮。
@@ -49,7 +49,7 @@ bbt::coroutine::sync::CoWaiter::SPtr CreateWaiter(const std::shared_ptr<TestHook
 WaitChangeResult WaitChange(
     WaitSet& set,
     WaitLane lane,
-    const bbt::coroutine::WaitOptions& options,
+    const bbt::co::WaitOptions& options,
     const std::function<bool()>& ready,
     const std::shared_ptr<TestHooks>& hooks,
     const std::function<void()>& on_added = {});

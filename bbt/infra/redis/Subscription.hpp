@@ -61,7 +61,7 @@ public:
     /**
      * @brief 在协程域内于有限截止时间前排空并关闭订阅会话，成功后清空已排队的 Push。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 private:
     friend class RedisSession;

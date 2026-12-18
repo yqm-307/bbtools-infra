@@ -90,7 +90,7 @@ bbt_co_async result<mongo::DistinctResult> MongoCollImpl::Distinct(
     const mongo::DistinctOptions& input_options,
     const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     const auto filter = input_filter;
     const auto options = input_options;
@@ -127,7 +127,7 @@ bbt_co_async result<mongo::WriteResult> MongoCollImpl::BulkWrite(
     const mongo::BulkWriteOptions& input_options,
     const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     auto models = input_models;
     const auto options = input_options;
@@ -158,7 +158,7 @@ bbt_co_async result<mongo::CreateIndexResult> MongoCollImpl::CreateIndex(
     const mongo::IndexModel& input_model,
     const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     const auto model = input_model;
     const auto call = input_call;
@@ -226,7 +226,7 @@ bbt_co_async result<mongo::CreateIndexResult> MongoCollImpl::CreateIndex(
 
 bbt_co_async result<mongo::ListIndexesResult> MongoCollImpl::ListIndexes(const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     const auto call = input_call;
     auto reply = bbt_co_await self->SubmitCommand(MongoOp::Kind::ListIndexes, {}, call);
@@ -255,7 +255,7 @@ bbt_co_async result<mongo::Document> MongoCollImpl::DropIndexByName(const std::s
 
 bbt_co_async result<mongo::Document> MongoCollImpl::DropIndex(std::string name, const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     const auto call = input_call;
     if (!ValidName(name) || name == "*")
@@ -265,7 +265,7 @@ bbt_co_async result<mongo::Document> MongoCollImpl::DropIndex(std::string name, 
 
 bbt_co_async result<mongo::Document> MongoCollImpl::DropIndexes(const CallOptions& input_call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto self = shared_from_this();
     const auto call = input_call;
     return bbt_co_await self->DropIndexByName("*", call);

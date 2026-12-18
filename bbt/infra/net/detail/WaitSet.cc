@@ -5,7 +5,7 @@
 
 namespace bbt::infra::net {
 
-bool WaitSet::Add(WaitLane lane, const bbt::coroutine::sync::CoWaiter::SPtr& waiter)
+bool WaitSet::Add(WaitLane lane, const bbt::co::sync::CoWaiter::SPtr& waiter)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto index = static_cast<std::size_t>(lane);
@@ -24,7 +24,7 @@ bool WaitSet::Add(WaitLane lane, const bbt::coroutine::sync::CoWaiter::SPtr& wai
     return true;
 }
 
-void WaitSet::Remove(WaitLane lane, const bbt::coroutine::sync::CoWaiter::SPtr& waiter)
+void WaitSet::Remove(WaitLane lane, const bbt::co::sync::CoWaiter::SPtr& waiter)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto index = static_cast<std::size_t>(lane);
@@ -44,7 +44,7 @@ void WaitSet::Remove(WaitLane lane, const bbt::coroutine::sync::CoWaiter::SPtr& 
 
 void WaitSet::Notify(WaitLane lane)
 {
-    std::array<bbt::coroutine::sync::CoWaiter::SPtr, kMaxWaiters> snapshot;
+    std::array<bbt::co::sync::CoWaiter::SPtr, kMaxWaiters> snapshot;
     std::size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -60,23 +60,23 @@ void WaitSet::Notify(WaitLane lane)
         (void)snapshot[i]->Notify();
 }
 
-bbt::coroutine::sync::CoWaiter::SPtr CreateWaiter(const std::shared_ptr<TestHooks>& hooks)
+bbt::co::sync::CoWaiter::SPtr CreateWaiter(const std::shared_ptr<TestHooks>& hooks)
 {
     if (hooks && hooks->TakeFault(FaultPoint::CreateWaiter))
         throw std::bad_alloc();
-    return std::make_shared<bbt::coroutine::sync::CoWaiter>();
+    return std::make_shared<bbt::co::sync::CoWaiter>();
 }
 
 WaitChangeResult WaitChange(
     WaitSet& set,
     WaitLane lane,
-    const bbt::coroutine::WaitOptions& options,
+    const bbt::co::WaitOptions& options,
     const std::function<bool()>& ready,
     const std::shared_ptr<TestHooks>& hooks,
     const std::function<void()>& on_added)
 {
     WaitChangeResult result;
-    bbt::coroutine::sync::CoWaiter::SPtr waiter;
+    bbt::co::sync::CoWaiter::SPtr waiter;
     try {
         waiter = CreateWaiter(hooks);
     } catch (const std::bad_alloc&) {

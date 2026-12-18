@@ -235,7 +235,7 @@ std::optional<std::uint16_t> PortMember(const boost::json::object& object, std::
  * 在飞登记：域外调用不进入登记，封口后拒绝新操作；析构归还名额，最后一个离开的操作负责启动专属
  * HTTP Client 的关闭（终态与唤醒的发布机制见 detail/ClientState.hpp）。
  */
-class Client::OpScope : public bbt::coroutine::CoRuntimeOnly {
+class Client::OpScope : public bbt::co::CoRuntimeOnly {
 public:
     bbt_co_domain_only OpScope(std::shared_ptr<State> state, std::uint64_t ClientStats::* total) :
         m_state(std::move(state))
@@ -310,7 +310,7 @@ public:
 
 private:
     std::shared_ptr<State> m_state;
-    const std::uint64_t m_task = bbt::coroutine::GetLocalCoroutineId();
+    const std::uint64_t m_task = bbt::co::GetLocalCoroutineId();
     Error m_error;
     bool m_entered{false};
     bool m_delivered{false};
@@ -318,7 +318,7 @@ private:
 
 result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<bbt::infra::http::Client> http, Options options)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<std::shared_ptr<Client>>::err(
             MakeError(ErrorCode::InvalidContext, "consul: Create requires coroutine context"));
     }
@@ -574,7 +574,7 @@ bbt_co_async result<ServiceSnapshot> Client::HealthyInstances(std::string_view s
     }();
     if (auto pause = state->TakeHealthDeliveryPause()) {
         pause->reached.store(true, std::memory_order_release);
-        bbt::coroutine::sync::CombinedWaitOptions wait;
+        bbt::co::sync::CombinedWaitOptions wait;
         wait.deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
         (void)pause->resume->Wait(wait);
     }
@@ -583,7 +583,7 @@ bbt_co_async result<ServiceSnapshot> Client::HealthyInstances(std::string_view s
 
 result<void> Client::Close(std::optional<Error> reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "consul: Close requires coroutine context"));
     }
     const auto state = m_state;
@@ -604,13 +604,13 @@ result<void> Client::Close(std::optional<Error> reason)
     return result<void>::ok();
 }
 
-bbt_co_async result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Client::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
+    if (deadline == bbt::co::Deadline::max()) {
         return result<void>::err(InvalidArgument("Shutdown requires a finite deadline"));
     }
     using namespace bbt::infra::detail;
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "consul: Shutdown requires coroutine context"));
     }
     const auto state = m_state;
@@ -618,7 +618,7 @@ bbt_co_async result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, st
     bool close_http;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
-        const auto task = bbt::coroutine::GetLocalCoroutineId();
+        const auto task = bbt::co::GetLocalCoroutineId();
         if (task != 0 && state->operation_tasks.count(task) != 0) {
             return result<void>::err(
                 MakeError(ErrorCode::InvalidContext, "consul: Shutdown would wait on its own operation"));

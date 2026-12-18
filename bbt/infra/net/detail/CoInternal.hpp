@@ -38,7 +38,7 @@ std::error_code RequireCoroutineContext();
  * RuntimeUnavailable→operation_not_supported。上游新增未映射状态显式返回
  * operation_not_supported，不吞成 io_error。
  */
-std::error_code WaitStatusError(bbt::coroutine::WaitStatus status);
+std::error_code WaitStatusError(bbt::co::WaitStatus status);
 
 /**
  * Engine 私有 Co 步骤与连接内部状态的门面；owning 读取将非等待移交和
@@ -50,11 +50,11 @@ struct CoAccess {
     static std::error_code Read(
         std::shared_ptr<Connection> connection,
         Buffer& out,
-        const bbt::coroutine::WaitOptions& options);
+        const bbt::co::WaitOptions& options);
     static std::tuple<std::size_t, std::error_code> Write(
         std::shared_ptr<Connection> connection,
         std::string data,
-        const bbt::coroutine::WaitOptions& options);
+        const bbt::co::WaitOptions& options);
     /**
      * 提交：只用于无 handler 的 Engine（否则 operation_not_supported 且零提交）。
      */
@@ -67,7 +67,7 @@ struct CoAccess {
         Engine& engine,
         std::uint64_t connect_id,
         std::shared_ptr<Connection>& out,
-        const bbt::coroutine::WaitOptions& options);
+        const bbt::co::WaitOptions& options);
 
     /**
      * 从 handoff 队列取连接；配置/生命周期错误立即返回，不等永远不会来的事件。
@@ -75,7 +75,7 @@ struct CoAccess {
     static std::error_code WaitAccepted(
         Engine& engine,
         std::shared_ptr<Connection>& out,
-        const bbt::coroutine::WaitOptions& options);
+        const bbt::co::WaitOptions& options);
 };
 
 // clang-format off

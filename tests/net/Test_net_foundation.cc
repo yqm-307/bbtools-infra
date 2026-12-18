@@ -492,12 +492,12 @@ static void Sockets()
 
 class ProbeObject : public ICoObject {
 public:
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const override { return {}; }
+    bbt::co::CoObjectInfo GetObjectInfo() const override { return {}; }
 };
 
 static void Context()
 {
-    static_assert(std::is_base_of_v<bbt::coroutine::ICoObject, ICoObject>);
+    static_assert(std::is_base_of_v<bbt::co::ICoObject, ICoObject>);
     static_assert(std::is_base_of_v<ICoObject, CoObject>);
     static_assert(!std::is_copy_constructible_v<NativeSocket>);
     CHECK(!g_scheduler->IsInitialized());
@@ -560,17 +560,17 @@ static bool ContextNoCreate(bool upstream_only = false)
      * 没启动 worker，本进程没有其他 Processer 创建者。id 是上游单调原子计数。
      */
     CHECK(!g_scheduler->IsInitialized());
-    const auto before_ordinary = bbt::coroutine::detail::Processer::Create()->GetId();
+    const auto before_ordinary = bbt::co::detail::Processer::Create()->GetId();
     ProbeObject object;
-    CHECK((upstream_only ? bbt::coroutine::GetLocalCoroutineId() : object.GetEnvironment().coroutine_id) == 0);
-    const auto after_ordinary = bbt::coroutine::detail::Processer::Create()->GetId();
+    CHECK((upstream_only ? bbt::co::GetLocalCoroutineId() : object.GetEnvironment().coroutine_id) == 0);
+    const auto after_ordinary = bbt::co::detail::Processer::Create()->GetId();
     CHECK(after_ordinary == before_ordinary + 1);
-    const auto before_enabled = bbt::coroutine::detail::Processer::Create()->GetId();
+    const auto before_enabled = bbt::co::detail::Processer::Create()->GetId();
     std::exception_ptr thread_error;
     std::thread enabled_idle([&object, upstream_only, &thread_error] {
         try {
-            bbt::coroutine::detail::LocalThread::GetTLSInst()->SetEnableUseCo(true);
-            CHECK((upstream_only ? bbt::coroutine::GetLocalCoroutineId() : object.GetEnvironment().coroutine_id) == 0);
+            bbt::co::detail::LocalThread::GetTLSInst()->SetEnableUseCo(true);
+            CHECK((upstream_only ? bbt::co::GetLocalCoroutineId() : object.GetEnvironment().coroutine_id) == 0);
             if (!upstream_only) {
                 CHECK(object.RequireCoroutine() == std::errc::operation_not_permitted);
             }
@@ -582,7 +582,7 @@ static bool ContextNoCreate(bool upstream_only = false)
     if (thread_error) {
         std::rethrow_exception(thread_error);
     }
-    const auto after_enabled = bbt::coroutine::detail::Processer::Create()->GetId();
+    const auto after_enabled = bbt::co::detail::Processer::Create()->GetId();
     CHECK(!g_scheduler->IsInitialized());
     std::cout << "ordinary delta=" << after_ordinary - before_ordinary
               << "; TLS-enabled idle delta=" << after_enabled - before_enabled

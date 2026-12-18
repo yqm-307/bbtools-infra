@@ -216,7 +216,7 @@ void EngineImpl::ArmFaultForTest(std::size_t point)
 
 std::size_t EngineImpl::OccupyConnectWaitersForTest(
     std::uint64_t id,
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep)
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>>& keep)
 {
     auto op = FindConnectForTest(id);
     return op ? op->OccupyWaitersForTest(keep) : 0;
@@ -370,7 +370,7 @@ bool EngineControl::OwnerFailed() const
     return seal_error.load();
 }
 
-result<bool> EngineControl::WaitPhaseSlice(const bbt::coroutine::WaitOptions& options)
+result<bool> EngineControl::WaitPhaseSlice(const bbt::co::WaitOptions& options)
 {
     return bbt::infra::detail::WaitCloseSlice(phase_signal, bbt::infra::detail::NextCloseSlice(options.deadline));
 }
@@ -599,7 +599,7 @@ ConnectTestSnapshot ConnectOp::InspectForTest()
     return {true, m_done, m_receiver_claimed};
 }
 
-std::size_t ConnectOp::OccupyWaitersForTest(std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep)
+std::size_t ConnectOp::OccupyWaitersForTest(std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>>& keep)
 {
     std::size_t added = 0;
     for (std::size_t i = 0; i < WaitSet::kMaxWaiters + 1; ++i) {
@@ -636,10 +636,7 @@ bool ConnectOp::Complete(std::shared_ptr<Connection> connection, std::error_code
     return delivered;
 }
 
-std::error_code ConnectOp::Wait(
-    std::shared_ptr<Connection>& out,
-    const bbt::coroutine::WaitOptions& options,
-    bool allow_retry)
+std::error_code ConnectOp::Wait(std::shared_ptr<Connection>& out, const bbt::co::WaitOptions& options, bool allow_retry)
 {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -711,8 +708,8 @@ std::error_code ConnectOp::Wait(
             return *ready;
         }
         const int injected = m_testHooks ? m_testHooks->TakeConnectWaitStatus() : -1;
-        auto status = static_cast<bbt::coroutine::WaitStatus>(injected);
-        if (injected < 0 || status == bbt::coroutine::WaitStatus::Completed) {
+        auto status = static_cast<bbt::co::WaitStatus>(injected);
+        if (injected < 0 || status == bbt::co::WaitStatus::Completed) {
             WaitChangeResult wait;
             try {
                 wait = WaitChange(
@@ -741,7 +738,7 @@ std::error_code ConnectOp::Wait(
             }
             status = wait.status;
         }
-        if (status != bbt::coroutine::WaitStatus::Completed) {
+        if (status != bbt::co::WaitStatus::Completed) {
 
             /**
              * 等待仲裁已终结，晚到的连接归 owner 回收。
@@ -939,7 +936,7 @@ std::shared_ptr<Connection> AcceptQueue::PopHandoffLocked()
     return connection;
 }
 
-std::error_code AcceptQueue::WaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options)
+std::error_code AcceptQueue::WaitAccepted(std::shared_ptr<Connection>& out, const bbt::co::WaitOptions& options)
 {
     for (;;) {
         std::shared_ptr<Connection> popped;
@@ -979,7 +976,7 @@ std::error_code AcceptQueue::WaitAccepted(std::shared_ptr<Connection>& out, cons
         if (add_failed) {
             return std::make_error_code(std::errc::no_buffer_space);
         }
-        if (status != bbt::coroutine::WaitStatus::Completed) {
+        if (status != bbt::co::WaitStatus::Completed) {
             return WaitStatusError(status);
         }
     }
@@ -1215,11 +1212,11 @@ std::error_code EngineImpl::SealOwnersNative()
     }();
     owner_seals.resize(reactors.size());
     auto impl = shared_from_this();
-    auto* scheduler = bbt::coroutine::detail::Scheduler::GetInstance().get();
+    auto* scheduler = bbt::co::detail::Scheduler::GetInstance().get();
     const auto owner_lost = [&](std::size_t index) {
-        using bbt::coroutine::detail::ProcesserDriverSnapshot;
-        using bbt::coroutine::detail::ProcesserDriverState;
-        using bbt::coroutine::detail::ProcesserDriverStatus;
+        using bbt::co::detail::ProcesserDriverSnapshot;
+        using bbt::co::detail::ProcesserDriverState;
+        using bbt::co::detail::ProcesserDriverStatus;
         const auto slot = [&] {
             auto guard = control.Acquire();
             return bindings.SlotLocked(guard, index);
@@ -1415,7 +1412,7 @@ std::error_code EngineImpl::RunImpl(const EngineConfig& config)
         return error;
     };
 
-    auto* scheduler = bbt::coroutine::detail::Scheduler::GetInstance().get();
+    auto* scheduler = bbt::co::detail::Scheduler::GetInstance().get();
     if (scheduler == nullptr || !scheduler->IsInitialized()) {
         return fail(std::make_error_code(std::errc::operation_not_supported));
     }
@@ -1515,9 +1512,9 @@ std::error_code EngineImpl::RunImpl(const EngineConfig& config)
             auto guard = control.Acquire();
             for (std::size_t i = 0; i < bindings.CountLocked(guard); ++i) {
                 const auto slot = bindings.SlotLocked(guard, i);
-                bbt::coroutine::detail::ProcesserDriverSnapshot snapshot;
+                bbt::co::detail::ProcesserDriverSnapshot snapshot;
                 const auto status = scheduler->QueryProcesserDriver(slot.processer_id, snapshot);
-                if (status != bbt::coroutine::detail::ProcesserDriverStatus::Ok) {
+                if (status != bbt::co::detail::ProcesserDriverStatus::Ok) {
                     control_error = std::make_error_code(std::errc::io_error);
                     break;
                 }
@@ -1525,7 +1522,7 @@ std::error_code EngineImpl::RunImpl(const EngineConfig& config)
                     control_error = std::make_error_code(std::errc::operation_canceled);
                     break;
                 }
-                if (snapshot.m_state == bbt::coroutine::detail::ProcesserDriverState::Failed) {
+                if (snapshot.m_state == bbt::co::detail::ProcesserDriverState::Failed) {
                     control_failure = snapshot.m_exception;
                     control_error = std::make_error_code(std::errc::io_error);
                     break;
@@ -1623,9 +1620,9 @@ std::error_code EngineImpl::RunImpl(const EngineConfig& config)
         }
         bool control_error = false;
         for (const auto& slot : current) {
-            bbt::coroutine::detail::ProcesserDriverSnapshot snapshot;
+            bbt::co::detail::ProcesserDriverSnapshot snapshot;
             const auto status = scheduler->QueryProcesserDriver(slot.processer_id, snapshot);
-            if (status != bbt::coroutine::detail::ProcesserDriverStatus::Ok) {
+            if (status != bbt::co::detail::ProcesserDriverStatus::Ok) {
                 RecordError(std::make_error_code(std::errc::io_error));
                 control_error = true;
                 break;
@@ -1639,7 +1636,7 @@ std::error_code EngineImpl::RunImpl(const EngineConfig& config)
                 control_error = true;
                 break;
             }
-            if (snapshot.m_state == bbt::coroutine::detail::ProcesserDriverState::Failed) {
+            if (snapshot.m_state == bbt::co::detail::ProcesserDriverState::Failed) {
                 control_error = true;
                 RecordControlFailure(snapshot.m_exception);
                 RecordError(std::make_error_code(std::errc::io_error));
@@ -1696,13 +1693,13 @@ std::error_code EngineImpl::ReactorOwnerIds(
     return {};
 }
 
-result<void> EngineImpl::CoWaitRunning(const bbt::coroutine::WaitOptions& options)
+result<void> EngineImpl::CoWaitRunning(const bbt::co::WaitOptions& options)
 {
     using R = result<void>;
     if (const auto gate = RequireCoroutineContext()) {
         return R::err(MakeError(ErrorCode::InvalidContext, "engine: CoWaitRunning requires coroutine context"));
     }
-    if (options.deadline == bbt::coroutine::Deadline::max()) {
+    if (options.deadline == bbt::co::Deadline::max()) {
         return R::err(MakeError(ErrorCode::InvalidArgument, "engine: CoWaitRunning requires a finite deadline"));
     }
     auto impl = shared_from_this();
@@ -1742,7 +1739,7 @@ result<void> EngineImpl::CoWaitRunning(const bbt::coroutine::WaitOptions& option
     }
 }
 
-std::error_code EngineImpl::CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options)
+std::error_code EngineImpl::CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::co::WaitOptions& options)
 {
     auto impl = shared_from_this();
 

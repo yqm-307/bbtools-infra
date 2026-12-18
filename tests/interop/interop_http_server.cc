@@ -83,7 +83,7 @@ void setup_runtime()
 /**
  * 装配等待与 host hook 的发布等待同量级：慢机器上不给「恰好够」的余量。
  */
-bbt::coroutine::Deadline Soon()
+bbt::co::Deadline Soon()
 {
     return std::chrono::steady_clock::now() + 10s;
 }
@@ -323,7 +323,7 @@ int bbtco_main()
     return static_cast<bool>(drained) ? 0 : 1;
 }
 
-int bbtco_main_host_hook(bbt::coroutine::HostHookContext& ctx)
+int bbtco_main_host_hook(bbt::co::HostHookContext& ctx)
 {
     ctx.OnMainTaskDone([] {
         std::shared_ptr<net::Engine> engine;

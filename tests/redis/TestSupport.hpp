@@ -176,10 +176,10 @@ private:
  */
 struct Gate {
     std::atomic<bool> entered{false};
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
+    std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
 
     Gate() :
-        waiter(bbt::coroutine::sync::CoWaiter::Create())
+        waiter(bbt::co::sync::CoWaiter::Create())
     {
         CHECK(waiter);
     }
@@ -190,7 +190,7 @@ struct Gate {
             entered.store(true);
             return true;
         });
-        CHECK(status == bbt::coroutine::WaitStatus::Completed);
+        CHECK(status == bbt::co::WaitStatus::Completed);
     }
 
     void Release() { waiter->Notify(); }

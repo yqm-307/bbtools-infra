@@ -45,7 +45,7 @@ public:
      * @param options 对端证书校验、可选双向认证与握手超时配置
      */
     TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options);
-    ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
+    ConnectionResult Connect(const Address& address, const bbt::co::WaitOptions& options = {}) override;
 
     bool IsRunning() const noexcept override { return m_source->IsRunning(); }
 

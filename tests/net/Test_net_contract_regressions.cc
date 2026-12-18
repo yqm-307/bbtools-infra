@@ -256,7 +256,7 @@ static void Check(bool value, const char* expression, int line)
 
 #define CHECK(expression) Check(static_cast<bool>(expression), #expression, __LINE__)
 
-static bbt::coroutine::WaitOptions Until(std::chrono::milliseconds duration)
+static bbt::co::WaitOptions Until(std::chrono::milliseconds duration)
 {
     return {std::chrono::steady_clock::now() + duration};
 }
@@ -410,7 +410,7 @@ struct EchoHandler : RawHandler {
     void OnAccept(std::shared_ptr<Connection> connection) override
     {
         accepted.fetch_add(1);
-        if (auto processer = bbt::coroutine::detail::Processer::TryGetLocalProcesser()) {
+        if (auto processer = bbt::co::detail::Processer::TryGetLocalProcesser()) {
             std::lock_guard<std::mutex> lock(mutex);
             owners.insert(processer->GetId());
         }
@@ -443,7 +443,7 @@ struct LifecycleProbe : RawHandler {
 
     static void RecordWorkerId(std::set<std::uint64_t>& ids, std::mutex& mutex)
     {
-        if (auto processer = bbt::coroutine::detail::Processer::TryGetLocalProcesser()) {
+        if (auto processer = bbt::co::detail::Processer::TryGetLocalProcesser()) {
             std::lock_guard<std::mutex> lock(mutex);
             ids.insert(processer->GetId());
         }
@@ -619,9 +619,9 @@ static void HubEarlyNotifyRetained()
     std::atomic<int> result{-1};
     auto task = Task([&] {
         const auto status = waiter->WaitWithCallback(Until(300ms), [] { return true; });
-        if (status == bbt::coroutine::WaitStatus::Completed) {
+        if (status == bbt::co::WaitStatus::Completed) {
             result.store(0);
-        } else if (status == bbt::coroutine::WaitStatus::TimedOut) {
+        } else if (status == bbt::co::WaitStatus::TimedOut) {
             result.store(1);
         }
     });
@@ -1333,7 +1333,7 @@ static void Fairness()
     std::atomic<int> business{0};
     auto task = Task([&] {
         for (int i = 0; i < 100; ++i) {
-            bbt::coroutine::sync::CoWaiter waiter;
+            bbt::co::sync::CoWaiter waiter;
             waiter.WaitWithTimeout(1);
             business.fetch_add(1);
         }
@@ -1486,7 +1486,7 @@ static void CoReadIdleNoSpin()
     const auto before = ConnectionTestAccess::Inspect(connection).access_generation;
     auto task = Task([&] {
         TcpConnectionHandle conn{connection};
-        auto [read_data, read_error] = conn.CoRead(bbt::coroutine::WaitOptions{});
+        auto [read_data, read_error] = conn.CoRead(bbt::co::WaitOptions{});
         if (!read_error && read_data.CopyTo() == "x") {
             result.store(0);
         }
@@ -2436,7 +2436,7 @@ static void FairnessOneSub()
     std::atomic<int> business{0};
     auto task = Task([&] {
         for (int i = 0; i < 50; ++i) {
-            bbt::coroutine::sync::CoWaiter waiter;
+            bbt::co::sync::CoWaiter waiter;
             waiter.WaitWithTimeout(1);
             business.fetch_add(1);
         }
@@ -2655,9 +2655,9 @@ static void RunTeardownNoResidue()
 /**
  * ---------------- Co 活性（已证 generation 采样根因） ----------------
  */
-static bbt::coroutine::WaitOptions At(std::chrono::steady_clock::time_point deadline)
+static bbt::co::WaitOptions At(std::chrono::steady_clock::time_point deadline)
 {
-    return bbt::coroutine::WaitOptions{deadline};
+    return bbt::co::WaitOptions{deadline};
 }
 
 static void CoBusyReleasePhases()
@@ -3234,7 +3234,7 @@ static void SealPostFailureRetries()
 static void WakeHubCapacityBounded()
 {
     WaitSet hub;
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> keep;
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> keep;
     for (std::size_t i = 0; i < WaitSet::kMaxWaiters; ++i) {
         auto waiter = CreateWaiter();
         CHECK(hub.Add(WaitLane::Data, waiter));
@@ -3267,7 +3267,7 @@ static void CoReadHubFullBounded()
     WaitSet waiters_set;
     ReceiveRing ring(4096, waiters_set);
     InputPair input;
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> keep;
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> keep;
     for (std::size_t i = 0; i < WaitSet::kMaxWaiters; ++i) {
         auto waiter = ring.CreateDataWaiter();
         CHECK(waiter != nullptr);
@@ -3286,7 +3286,7 @@ static void CoReadHubFullBounded()
     std::atomic<int> result{-2};
     auto task = Task([&] {
         Buffer out;
-        const auto error = ring.Read(out, bbt::coroutine::WaitOptions{});
+        const auto error = ring.Read(out, bbt::co::WaitOptions{});
         result.store(error.value());
     });
     Get(task);
@@ -3877,7 +3877,7 @@ static void WaitConnectAddFailureRecycles()
     EngineTestAccess::SetConnectDeliveryDelay(client, std::chrono::milliseconds(2000));
     std::uint64_t id = 0;
     CHECK(!CoAccess::SubmitConnect(client, address, id));
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> keep;
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> keep;
     CHECK(EngineTestAccess::FillConnectHub(client, id, keep) == WaitSet::kMaxWaiters);
     std::atomic<int> result{-2};
     auto task = Task([&] {
@@ -5300,7 +5300,7 @@ static void WaitSetPerChannelFullIndependent()
     WaitSet set;
     for (std::size_t lane = 0; lane < static_cast<std::size_t>(WaitLane::Count); ++lane) {
         auto l = static_cast<WaitLane>(lane);
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> keep;
+        std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> keep;
         keep.reserve(WaitSet::kMaxWaiters);
         for (std::size_t i = 0; i < WaitSet::kMaxWaiters; ++i) {
             auto waiter = CreateWaiter();
@@ -5332,7 +5332,7 @@ static void WaitSetNotifyBeforeAfterAdd()
     StartRuntime(1);
     WaitSet set;
     std::atomic<bool> registered{false};
-    std::atomic<bbt::coroutine::WaitStatus> status{bbt::coroutine::WaitStatus::InvalidContext};
+    std::atomic<bbt::co::WaitStatus> status{bbt::co::WaitStatus::InvalidContext};
 
     auto task = Task([&] {
         auto rc = WaitChange(
@@ -5348,7 +5348,7 @@ static void WaitSetNotifyBeforeAfterAdd()
     /** 登记后的通知：必须唤醒本轮等待者 */
     set.Notify(WaitLane::Connect);
     Get(task);
-    CHECK(status.load() == bbt::coroutine::WaitStatus::Completed);
+    CHECK(status.load() == bbt::co::WaitStatus::Completed);
     std::cout << "waitset_notify_before_after_add early_lost=ok late_woke=ok\n";
 }
 
@@ -5358,7 +5358,7 @@ static void WaitSetTimedOutWinsLateReady()
     StartRuntime(1);
     WaitSet set;
     std::atomic<bool> ready{false};
-    std::atomic<bbt::coroutine::WaitStatus> status{bbt::coroutine::WaitStatus::InvalidContext};
+    std::atomic<bbt::co::WaitStatus> status{bbt::co::WaitStatus::InvalidContext};
     std::atomic<std::chrono::steady_clock::time_point> finished{};
     auto task = Task([&] {
         auto rc = WaitChange(set, WaitLane::Data, Until(80ms), [&] { return ready.load(); }, nullptr);
@@ -5371,7 +5371,7 @@ static void WaitSetTimedOutWinsLateReady()
     const auto flip = std::chrono::steady_clock::now();
     ready.store(true);
     Get(task);
-    CHECK(status.load() == bbt::coroutine::WaitStatus::TimedOut);
+    CHECK(status.load() == bbt::co::WaitStatus::TimedOut);
     CHECK(finished.load() <= flip);
     std::cout << "waitset_timedout_wins_late_ready timeout_first=ok\n";
 }
@@ -5384,7 +5384,7 @@ static void WaitSetRemoveThenNotifyNextRound()
 
     auto w = CreateWaiter();
     CHECK(set.Add(WaitLane::Connect, w));
-    std::atomic<bbt::coroutine::WaitStatus> status{bbt::coroutine::WaitStatus::InvalidContext};
+    std::atomic<bbt::co::WaitStatus> status{bbt::co::WaitStatus::InvalidContext};
     auto task = Task([&] { status.store(w->Wait(Until(2000ms))); });
     std::this_thread::sleep_for(50ms); // 进入等待阶段
 
@@ -5392,17 +5392,17 @@ static void WaitSetRemoveThenNotifyNextRound()
     set.Remove(WaitLane::Connect, w);
     set.Notify(WaitLane::Connect);
     Get(task);
-    CHECK(status.load() == bbt::coroutine::WaitStatus::TimedOut);
+    CHECK(status.load() == bbt::co::WaitStatus::TimedOut);
 
     /** 下一轮新等待者可正常唤醒 */
     auto w2 = CreateWaiter();
     CHECK(set.Add(WaitLane::Connect, w2));
-    std::atomic<bbt::coroutine::WaitStatus> status2{bbt::coroutine::WaitStatus::InvalidContext};
+    std::atomic<bbt::co::WaitStatus> status2{bbt::co::WaitStatus::InvalidContext};
     auto task2 = Task([&] { status2.store(w2->Wait(Until(2000ms))); });
     std::this_thread::sleep_for(50ms);
     set.Notify(WaitLane::Connect);
     Get(task2);
-    CHECK(status2.load() == bbt::coroutine::WaitStatus::Completed);
+    CHECK(status2.load() == bbt::co::WaitStatus::Completed);
     std::cout << "waitset_remove_then_notify_next_round removed_not_woken=ok next_round_woke=ok\n";
 }
 

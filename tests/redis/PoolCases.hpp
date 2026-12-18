@@ -153,7 +153,7 @@ void PoolWaitExits()
         auto pool = PeerPool(host, peer.address, 1, mode == "zero" ? 0 : 2);
         auto a = host.Submit([&] { return bbt_co_await pool->Ping(Until()); });
         CHECK(WaitUntil([&] { return received.load(); }));
-        std::promise<bbt::coroutine::detail::Coroutine*> coroutine;
+        std::promise<bbt::co::detail::Coroutine*> coroutine;
         auto task = coroutine.get_future();
         const auto options = Until(mode == "timeout" || mode == "deadline" ? 200ms : 2s);
         std::vector<int> order;
@@ -262,7 +262,7 @@ void PoolWaitWindows()
                 throw std::runtime_error("registered injected failure");
             }
         });
-        std::promise<bbt::coroutine::detail::Coroutine*> coroutine;
+        std::promise<bbt::co::detail::Coroutine*> coroutine;
         auto task = coroutine.get_future();
         auto b = host.Submit([&] {
             coroutine.set_value(g_bbt_tls_coroutine_co);
@@ -328,7 +328,7 @@ void PoolCancelHandoff()
             paused.Pause();
         }
     });
-    std::promise<bbt::coroutine::detail::Coroutine*> coroutine;
+    std::promise<bbt::co::detail::Coroutine*> coroutine;
     auto task = coroutine.get_future();
     auto b = host.Submit([&] {
         coroutine.set_value(g_bbt_tls_coroutine_co);

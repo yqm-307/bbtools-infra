@@ -62,16 +62,16 @@ struct PhaseDeadlines {
     std::chrono::milliseconds connect_timeout;
     std::chrono::milliseconds read_timeout;
     std::chrono::milliseconds write_timeout;
-    bbt::coroutine::Deadline total;
-    bbt::coroutine::Deadline pool;
+    bbt::co::Deadline total;
+    bbt::co::Deadline pool;
 };
 
-bbt::coroutine::Deadline StageDeadline(std::chrono::milliseconds phase, bbt::coroutine::Deadline total);
-std::error_code CheckCall(bbt::coroutine::Deadline deadline);
+bbt::co::Deadline StageDeadline(std::chrono::milliseconds phase, bbt::co::Deadline total);
+std::error_code CheckCall(bbt::co::Deadline deadline);
 PhaseDeadlines ResolveDeadlines(
     const RequestOptions& options,
     const ClientOptions& defaults,
-    bbt::coroutine::Deadline total_deadline,
+    bbt::co::Deadline total_deadline,
     std::chrono::steady_clock::time_point now);
 
 /**
@@ -112,7 +112,7 @@ public:
     std::shared_ptr<net::IConnection> Net() const noexcept { return m_connection; }
 
 private:
-    result<void> WriteRequest(const std::string& bytes, bbt::coroutine::Deadline write_deadline);
+    result<void> WriteRequest(const std::string& bytes, bbt::co::Deadline write_deadline);
     result<ExchangeResult> ReadResponse(const ClientRequest& request, const PhaseDeadlines& deadlines);
 
     std::shared_ptr<net::IConnection> m_connection;

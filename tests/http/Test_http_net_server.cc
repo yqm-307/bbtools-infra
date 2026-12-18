@@ -544,7 +544,7 @@ void Security(EngineHosts& hosts)
 void IncomingDeadline(EngineHosts& hosts)
 {
     Gate gate;
-    std::promise<bbt::coroutine::Deadline> deadline;
+    std::promise<bbt::co::Deadline> deadline;
     auto future = deadline.get_future();
     http::ServerOptions options;
     options.limits.incoming_timeout = 80ms;
@@ -607,7 +607,7 @@ void StartAndCapacity(EngineHosts& hosts)
         ExpectCode(server->Start(), ErrorCode::InvalidContext);
         ExpectCode(server->Close(), ErrorCode::InvalidContext);
         ExpectCode(bbt_co_await server->Shutdown(deadline), ErrorCode::InvalidContext);
-        ExpectCode(bbt_co_await server->Shutdown(bbt::coroutine::Deadline::max()), ErrorCode::InvalidArgument);
+        ExpectCode(bbt_co_await server->Shutdown(bbt::co::Deadline::max()), ErrorCode::InvalidArgument);
     });
     Get(native_probe);
     CHECK(!host.server->CloseReason() && host.server->Stats().tasks == 0);

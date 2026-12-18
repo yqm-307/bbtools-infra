@@ -143,8 +143,8 @@ template <class Pred>
 result<void> WaitCloseProgress(
     std::mutex& mtx,
     std::condition_variable& cv,
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr>& waiters,
-    bbt::coroutine::Deadline deadline,
+    std::vector<bbt::co::sync::CoWaiter::SPtr>& waiters,
+    bbt::co::Deadline deadline,
     const char* timeout_message,
     Pred&& pred)
 {
@@ -165,7 +165,7 @@ result<void> WaitCloseProgress(
             return result<void>::ok();
         if (std::chrono::steady_clock::now() >= deadline)
             return result<void>::err(MakeError(ErrorCode::TimedOut, timeout_message));
-        auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+        auto waiter = bbt::co::sync::CoWaiter::Create();
         if (!waiter)
             return result<void>::err(MakeError(ErrorCode::RuntimeUnavailable, "mongo: close wait signal unavailable"));
         {
@@ -192,7 +192,7 @@ result<void> WaitCloseProgress(
 /**
  * MongoRuntime
  */
-std::shared_ptr<MongoRuntime> MongoRuntime::Create(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info)
+std::shared_ptr<MongoRuntime> MongoRuntime::Create(mongo::MongoClientOptions config, bbt::co::CoObjectInfo info)
 {
 
     /**
@@ -298,7 +298,7 @@ result<void> MongoRuntime::Start()
          * 保留宿主 Start 失败返回时已归还 lease 的约定；协程域交给 finalizer。
          */
         if (bbt::infra::detail::CurrentCloseWaitDomain() == bbt::infra::detail::CloseWaitDomain::NativeHost) {
-            auto stopped = WaitPhysicalClose(bbt::coroutine::Deadline::max());
+            auto stopped = WaitPhysicalClose(bbt::co::Deadline::max());
             (void)stopped;
         }
         return result<void>::err(MakeError(ErrorCode::InternalError, "mongo: failed to spawn worker threads"));
@@ -312,7 +312,7 @@ result<void> MongoRuntime::Start()
         m_workers_mtx,
         m_workers_cv,
         m_workers_waiters,
-        bbt::coroutine::Deadline::max(),
+        bbt::co::Deadline::max(),
         "mongo: worker startup timed out",
         [this] {
             return m_started_workers.load(std::memory_order_acquire) == static_cast<int>(m_config.worker_threads);
@@ -346,7 +346,7 @@ std::shared_ptr<MongoRuntime> MongoRuntime::FromClientForTest(const mongo::Mongo
 
 result<void> MongoRuntime::PreCheck() const
 {
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "mongo command must run in coroutine context"));
     return CheckHandleAdmission();
 }
@@ -409,7 +409,7 @@ bbt_co_async result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
 void MongoRuntime::_CaptureOpQueued(MongoOp& op) noexcept
 {
     if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
-        const auto caller_id = bbt::coroutine::GetLocalCoroutineId();
+        const auto caller_id = bbt::co::GetLocalCoroutineId();
         op.m_diagRelation = diagnostic_detail::RelationScope{
             diagnostic_detail::RecordRelationBegin(
                 diagnostic_detail::RelationKind::MongoOpExecution,
@@ -494,14 +494,14 @@ bbt_co_async result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<M
     if (!pre)
         return account(result<MongoOpOutcome>::err(std::move(pre).error()));
 
-    auto sig = bbt::coroutine::sync::CoWaiter::Create();
+    auto sig = bbt::co::sync::CoWaiter::Create();
     if (!sig)
         return account(
             result<MongoOpOutcome>::err(
                 MakeError(ErrorCode::RuntimeUnavailable, "mongo: coroutine waiter unavailable")));
     op->m_sig = sig;
 
-    bbt::coroutine::WaitOptions wait;
+    bbt::co::WaitOptions wait;
     wait.deadline = options.deadline;
 
     /*
@@ -558,7 +558,7 @@ bbt_co_async result<MongoOpOutcome> MongoRuntime::Submit(const std::shared_ptr<M
      */
     m_waiters.Unregister(sig.get());
 
-    if (status == bbt::coroutine::WaitStatus::Completed) {
+    if (status == bbt::co::WaitStatus::Completed) {
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
         _CaptureOpCallerExited(*op);
 #endif
@@ -606,7 +606,7 @@ void MongoRuntime::WorkerLoop(std::size_t worker_index) noexcept
         });
     }
 
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
+    std::vector<bbt::co::sync::CoWaiter::SPtr> woken;
     {
         std::lock_guard<std::mutex> lk(m_workers_mtx);
         m_live_workers.fetch_add(1);
@@ -1363,7 +1363,7 @@ result<void> MongoRuntime::Close(std::optional<Error> reason)
     return result<void>::ok();
 }
 
-result<void> MongoRuntime::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+result<void> MongoRuntime::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
     if (auto valid =
             bbt::infra::detail::ValidateShutdownDeadline(deadline, "mongo: Shutdown requires a finite deadline");
@@ -1379,7 +1379,7 @@ result<void> MongoRuntime::Shutdown(bbt::coroutine::Deadline deadline, std::opti
     return self->WaitPhysicalClose(deadline);
 }
 
-result<void> MongoRuntime::WaitPhysicalClose(bbt::coroutine::Deadline deadline)
+result<void> MongoRuntime::WaitPhysicalClose(bbt::co::Deadline deadline)
 {
     const auto self = shared_from_this();
 
@@ -1513,7 +1513,7 @@ MongoRuntime::FinalizerReclaimForTest MongoRuntime::ObservedFinalizerReclaimForT
 
 void MongoRuntime::WakePublishWaiters() noexcept
 {
-    std::vector<bbt::coroutine::sync::CoWaiter::SPtr> woken;
+    std::vector<bbt::co::sync::CoWaiter::SPtr> woken;
     {
         std::lock_guard<std::mutex> lock(m_publish_mtx);
         woken.swap(m_publish_waiters);
@@ -1661,7 +1661,7 @@ void MongoRuntime::FinalizeOnce() noexcept
 
 namespace bbt::infra::mongo_detail {
 
-MongoRuntime::MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoObjectInfo info) :
+MongoRuntime::MongoRuntime(mongo::MongoClientOptions config, bbt::co::CoObjectInfo info) :
     m_config(std::move(config)),
     m_info(std::move(info))
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
@@ -1671,7 +1671,7 @@ MongoRuntime::MongoRuntime(mongo::MongoClientOptions config, bbt::coroutine::CoO
 {
 }
 
-bbt::coroutine::CoObjectInfo MongoRuntime::GetObjectInfo() const
+bbt::co::CoObjectInfo MongoRuntime::GetObjectInfo() const
 {
     return m_info;
 }

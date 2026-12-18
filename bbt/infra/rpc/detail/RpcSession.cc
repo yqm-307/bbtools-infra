@@ -14,8 +14,8 @@
 namespace bbt::infra::rpc {
 
 using namespace std::chrono_literals;
-using bbt::coroutine::WaitStatus;
-using bbt::coroutine::sync::CoWaiter;
+using bbt::co::WaitStatus;
+using bbt::co::sync::CoWaiter;
 
 namespace {
 
@@ -122,7 +122,7 @@ void SessionCore::OutItem::Settle::Publish(result<void> outcome)
     m_ready.Notify();
 }
 
-result<void> SessionCore::OutItem::Settle::Wait(bbt::coroutine::Deadline deadline)
+result<void> SessionCore::OutItem::Settle::Wait(bbt::co::Deadline deadline)
 {
     const auto status = m_ready.Wait({deadline});
     switch (status) {
@@ -517,7 +517,7 @@ void SessionCore::NoteFrameTransferred(TrafficClass traffic, std::size_t bytes)
     }
 }
 
-WaitStatus SessionCore::WaitPending(const PendingWrite& pending, bbt::coroutine::Deadline deadline)
+WaitStatus SessionCore::WaitPending(const PendingWrite& pending, bbt::co::Deadline deadline)
 {
 
     /**

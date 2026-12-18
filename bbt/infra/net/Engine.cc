@@ -89,12 +89,12 @@ Engine::~Engine()
 
 void Engine::_CommitCreated()
 {
-    m_info = bbt::coroutine::CreateObjectInfo("infra.net.Engine", "");
+    m_info = bbt::co::CreateObjectInfo("infra.net.Engine", "");
     m_counted = true;
     EngineLifecycle().OnCreate();
 }
 
-bbt::coroutine::CoObjectInfo Engine::GetObjectInfo() const noexcept
+bbt::co::CoObjectInfo Engine::GetObjectInfo() const noexcept
 {
     return m_info;
 }
@@ -192,7 +192,7 @@ std::error_code Engine::AsyncConnect(const Address& address, std::uint64_t& out_
  * 成员形态返回 TcpResult{error, conn}：失败不交付连接；最终物理回收由宿主等待
  * Run 返回并确认 Phase 为 Stopped。
  */
-Engine::TcpResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
+Engine::TcpResult Engine::CoAccept(const bbt::co::WaitOptions& options)
 {
     TcpResult result;
 
@@ -213,7 +213,7 @@ Engine::TcpResult Engine::CoAccept(const bbt::coroutine::WaitOptions& options)
     return result;
 }
 
-Engine::TcpResult Engine::CoDial(const Address& address, const bbt::coroutine::WaitOptions& options)
+Engine::TcpResult Engine::CoDial(const Address& address, const bbt::co::WaitOptions& options)
 {
     TcpResult result;
 
@@ -240,12 +240,12 @@ Engine::TcpResult Engine::CoDial(const Address& address, const bbt::coroutine::W
     return result;
 }
 
-result<void> Engine::CoWaitRunning(const bbt::coroutine::WaitOptions& options)
+result<void> Engine::CoWaitRunning(const bbt::co::WaitOptions& options)
 {
     return m_impl->CoWaitRunning(options);
 }
 
-std::error_code Engine::CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options)
+std::error_code Engine::CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::co::WaitOptions& options)
 {
     return m_impl->CoWaitAccepted(out, options);
 }

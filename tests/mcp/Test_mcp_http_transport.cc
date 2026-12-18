@@ -1007,7 +1007,7 @@ void SseWaitTerminals()
             if (expected == ErrorCode::Cancelled) {
                 auto target = g_bbt_tls_coroutine_co;
                 g_scheduler->RegistCoroutineTaskOn(g_bbt_tls_processer->GetId(), [target, suspended] {
-                    suspended->store(target->GetStatus() == bbt::coroutine::detail::CO_SUSPEND);
+                    suspended->store(target->GetStatus() == bbt::co::detail::CO_SUSPEND);
                     target->RequestCancel();
                 });
             }
@@ -1442,7 +1442,7 @@ void CloseAndShutdown(http_net_test::EngineHosts& hosts)
      * 需要等待却没有有限绝对期限的两种组合都在任何副作用之前拒绝：不封口、
      * 不发布首因。随后真实请求仍被服务，证明失败调用没有污染关闭位。
      */
-    const auto unbounded = bbt_co_await host.transport->Shutdown(bbt::coroutine::Deadline::max());
+    const auto unbounded = bbt_co_await host.transport->Shutdown(bbt::co::Deadline::max());
     CHECK(!unbounded && unbounded.error().code == bbt::infra::ErrorCode::InvalidArgument);
     CHECK(!host.transport->IsClosed());
     CHECK(!host.transport->CloseReason().has_value());

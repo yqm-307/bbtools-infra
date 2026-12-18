@@ -2,7 +2,7 @@
 
 namespace bbt::infra::net {
 
-std::tuple<Buffer, std::error_code> IConnection::CoRead(const bbt::coroutine::WaitOptions& options)
+std::tuple<Buffer, std::error_code> IConnection::CoRead(const bbt::co::WaitOptions& options)
 {
     Buffer out;
     auto error = CoRead(out, options);

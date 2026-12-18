@@ -145,7 +145,7 @@ class CoRedisPool::State {
      * 挂起恢复迁移 worker 安全。
      */
     struct Waiter {
-        bbt::coroutine::sync::CoWaiter::SPtr gate;
+        bbt::co::sync::CoWaiter::SPtr gate;
 
         /**
          * 归还方在锁内放入后 Notify。
@@ -180,7 +180,7 @@ class CoRedisPool::State {
      * 首个关闭原因固定
      */
     std::optional<Error> close_reason;
-    bbt::coroutine::sync::CoSignal graceful_ready;
+    bbt::co::sync::CoSignal graceful_ready;
 
     std::function<void(int)> wait_hook;
     std::vector<Slot> slots;
@@ -205,7 +205,7 @@ class CoRedisPool::State {
      * Graceful 等它归零；Close 自等待按协程 id 拒绝。
      */
     std::size_t borrowed{0};
-    std::unordered_map<bbt::coroutine::detail::CoroutineId, std::uint32_t> borrowers;
+    std::unordered_map<bbt::co::detail::CoroutineId, std::uint32_t> borrowers;
 
 public:
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
@@ -394,7 +394,7 @@ bbt_co_async R CoRedisPool::RunBorrowed(std::shared_ptr<State> state, CallOption
  */
 bbt_co_async result<CoRedisPool::Borrow> PoolTestAccess::Take(CoRedisPool& pool, const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = pool.state_;
     const auto options = input_options;
     return bbt_co_await CoRedisPool::Acquire(state, options);
@@ -561,7 +561,7 @@ result<std::shared_ptr<CoRedisPool>> CoRedisPool::Create(
 
 bbt_co_async result<void> CoRedisPool::Connect(const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     const auto options = input_options;
     bool need_build = false;
@@ -807,7 +807,7 @@ result<void> CoRedisPool::Close(std::optional<Error> reason)
     return result<void>::ok();
 }
 
-result<void> CoRedisPool::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+result<void> CoRedisPool::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
     const auto state = state_;
     if (auto valid =
@@ -815,11 +815,11 @@ result<void> CoRedisPool::Shutdown(bbt::coroutine::Deadline deadline, std::optio
         !valid) {
         return valid;
     }
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "redis pool: Shutdown requires coroutine context"));
     }
-    const auto self = bbt::coroutine::GetLocalCoroutineId();
+    const auto self = bbt::co::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(state->mutex);
 
@@ -832,7 +832,7 @@ result<void> CoRedisPool::Shutdown(bbt::coroutine::Deadline deadline, std::optio
         }
     }
     _BeginClose(bbt::infra::detail::SettleCloseError(reason, "redis pool: closed by owner"));
-    using bbt::coroutine::WaitStatus;
+    using bbt::co::WaitStatus;
     {
         std::unique_lock<std::mutex> lock(state->mutex);
         if ((state->borrowed != 0 || state->connecting) && !state->immediate) {
@@ -912,7 +912,7 @@ net::Address CoRedisPool::DataAddress() const
 
 bbt_co_async result<RedisSession> CoRedisPool::AcquireSession(const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     const auto options = input_options;
     auto acquired = bbt_co_await Acquire(state, options);
@@ -946,7 +946,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
     const CallOptions& call_options)
 {
     const auto options = call_options;
-    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+    if (bbt::co::GetLocalCoroutineId() == 0) {
         return result<Borrow>::err(ContextError());
     }
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
@@ -958,7 +958,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
             state->m_diag_id,
             state->m_diag_id,
             diagnostic_detail::NextAttemptId(),
-            bbt::coroutine::GetLocalCoroutineId(),
+            bbt::co::GetLocalCoroutineId(),
             0,
             0,
             true,
@@ -980,7 +980,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
             return result<Borrow>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis pool: not connected"));
         }
         if (state->TryTakeLocked(taken, index)) {
-            const auto id = bbt::coroutine::GetLocalCoroutineId();
+            const auto id = bbt::co::GetLocalCoroutineId();
             ++state->borrowers[id];
             auto acquired = result<Borrow>::ok(Borrow(state, std::move(taken), index, id));
 
@@ -1003,7 +1003,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
         }
     }
     auto waiter = std::make_shared<State::Waiter>();
-    waiter->gate = bbt::coroutine::sync::CoWaiter::Create();
+    waiter->gate = bbt::co::sync::CoWaiter::Create();
     if (!waiter->gate) {
         return result<Borrow>::err(MakeError(ErrorCode::InternalError, "redis pool: waiter allocation failed"));
     }
@@ -1148,9 +1148,9 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
         } else if (overloaded) {
             ++state->stats.acquire_rejected_overloaded_total;
         } else if (
-            status == bbt::coroutine::WaitStatus::Completed && waiter->handed
+            status == bbt::co::WaitStatus::Completed && waiter->handed
             && state->OwnsLiveSlotLocked(waiter->handed_index, waiter->handed)) {
-            const auto id = bbt::coroutine::GetLocalCoroutineId();
+            const auto id = bbt::co::GetLocalCoroutineId();
             ++state->borrowers[id];
             auto acquired = result<Borrow>::ok(Borrow(state, std::move(waiter->handed), waiter->handed_index, id));
             lock.unlock();
@@ -1164,7 +1164,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
 #endif
             return acquired;
         } else if (waiter->handed) {
-            retired_handoff = status == bbt::coroutine::WaitStatus::Completed;
+            retired_handoff = status == bbt::co::WaitStatus::Completed;
 
             /*
              * 取消/超时归还可用槽；换代时只结算旧借用，不能再派发旧连接。
@@ -1186,9 +1186,9 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
             }
         }
         if (!closed_now && !overloaded) {
-            if (status == bbt::coroutine::WaitStatus::Cancelled) {
+            if (status == bbt::co::WaitStatus::Cancelled) {
                 ++state->stats.acquire_cancelled_total;
-            } else if (status == bbt::coroutine::WaitStatus::TimedOut) {
+            } else if (status == bbt::co::WaitStatus::TimedOut) {
                 ++state->stats.acquire_timed_out_total;
             }
         }
@@ -1210,10 +1210,10 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
     if (retired_handoff) {
         return result<Borrow>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis pool: handed slot retired"));
     }
-    if (status == bbt::coroutine::WaitStatus::Cancelled) {
+    if (status == bbt::co::WaitStatus::Cancelled) {
         return result<Borrow>::err(MakeError(ErrorCode::Cancelled, "redis pool: acquire cancelled"));
     }
-    if (status == bbt::coroutine::WaitStatus::TimedOut) {
+    if (status == bbt::co::WaitStatus::TimedOut) {
         return result<Borrow>::err(MakeError(ErrorCode::TimedOut, "redis pool: acquire timeout"));
     }
     return result<Borrow>::err(MakeError(ErrorCode::RuntimeUnavailable, "redis pool: wait registration failed"));
@@ -1221,14 +1221,14 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
 
 bbt_co_async result<void> CoRedisPool::Ping(const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<void>>(
         state_, options, [options](CoRedisCli& client) { return bbt_co_await client.Ping(options); });
 }
 
 bbt_co_async result<std::optional<std::string>> CoRedisPool::Get(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<std::optional<std::string>>>(
         state_, options, [key = std::string(key), options](CoRedisCli& client) {
             return bbt_co_await client.Get(key, options);
@@ -1237,7 +1237,7 @@ bbt_co_async result<std::optional<std::string>> CoRedisPool::Get(std::string_vie
 
 bbt_co_async result<void> CoRedisPool::Set(std::string_view key, std::string_view value, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<void>>(
         state_, options, [key = std::string(key), value = std::string(value), options](CoRedisCli& client) {
             return bbt_co_await client.Set(key, value, options);
@@ -1250,7 +1250,7 @@ bbt_co_async result<bool> CoRedisPool::Set(
     const SetOptions& set_options,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<bool>>(
         state_,
         options,
@@ -1261,7 +1261,7 @@ bbt_co_async result<bool> CoRedisPool::Set(
 
 bbt_co_async result<bool> CoRedisPool::Exists(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<bool>>(
         state_, options, [key = std::string(key), options](CoRedisCli& client) {
             return bbt_co_await client.Exists(key, options);
@@ -1270,7 +1270,7 @@ bbt_co_async result<bool> CoRedisPool::Exists(std::string_view key, const CallOp
 
 bbt_co_async result<std::uint64_t> CoRedisPool::Delete(std::vector<std::string> keys, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<std::uint64_t>>(
         state_, options, [keys = std::move(keys), options](CoRedisCli& client) mutable {
             return bbt_co_await client.Delete(std::move(keys), options);
@@ -1282,7 +1282,7 @@ bbt_co_async result<bool> CoRedisPool::Expire(
     std::chrono::milliseconds ttl,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<bool>>(
         state_, options, [key = std::string(key), ttl, options](CoRedisCli& client) {
             return bbt_co_await client.Expire(key, ttl, options);
@@ -1291,7 +1291,7 @@ bbt_co_async result<bool> CoRedisPool::Expire(
 
 bbt_co_async result<TtlResult> CoRedisPool::Ttl(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<TtlResult>>(
         state_, options, [key = std::string(key), options](CoRedisCli& client) {
             return bbt_co_await client.Ttl(key, options);
@@ -1300,7 +1300,7 @@ bbt_co_async result<TtlResult> CoRedisPool::Ttl(std::string_view key, const Call
 
 bbt_co_async result<std::int64_t> CoRedisPool::Incr(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<std::int64_t>>(
         state_, options, [key = std::string(key), options](CoRedisCli& client) {
             return bbt_co_await client.Incr(key, options);
@@ -1309,7 +1309,7 @@ bbt_co_async result<std::int64_t> CoRedisPool::Incr(std::string_view key, const 
 
 bbt_co_async result<std::int64_t> CoRedisPool::Decr(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<std::int64_t>>(
         state_, options, [key = std::string(key), options](CoRedisCli& client) {
             return bbt_co_await client.Decr(key, options);
@@ -1321,7 +1321,7 @@ bbt_co_async result<std::int64_t> CoRedisPool::IncrBy(
     std::int64_t delta,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<std::int64_t>>(
         state_, options, [key = std::string(key), delta, options](CoRedisCli& client) {
             return bbt_co_await client.IncrBy(key, delta, options);
@@ -1333,7 +1333,7 @@ bbt_co_async result<std::int64_t> CoRedisPool::DecrBy(
     std::int64_t delta,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<std::int64_t>>(
         state_, options, [key = std::string(key), delta, options](CoRedisCli& client) {
             return bbt_co_await client.DecrBy(key, delta, options);
@@ -1346,7 +1346,7 @@ bbt_co_async result<bool> CoRedisPool::HSet(
     std::string_view value,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<bool>>(
         state_,
         options,
@@ -1360,7 +1360,7 @@ bbt_co_async result<std::optional<std::string>> CoRedisPool::HGet(
     std::string_view field,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<std::optional<std::string>>>(
         state_, options, [key = std::string(key), field = std::string(field), options](CoRedisCli& client) {
             return bbt_co_await client.HGet(key, field, options);
@@ -1372,7 +1372,7 @@ bbt_co_async result<std::uint64_t> CoRedisPool::HDel(
     std::vector<std::string> fields,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<std::uint64_t>>(
         state_, options, [key = std::string(key), fields = std::move(fields), options](CoRedisCli& client) mutable {
             return bbt_co_await client.HDel(key, std::move(fields), options);
@@ -1381,7 +1381,7 @@ bbt_co_async result<std::uint64_t> CoRedisPool::HDel(
 
 bbt_co_async result<bool> CoRedisPool::HExists(std::string_view key, std::string_view field, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<bool>>(
         state_, options, [key = std::string(key), field = std::string(field), options](CoRedisCli& client) {
             return bbt_co_await client.HExists(key, field, options);
@@ -1390,7 +1390,7 @@ bbt_co_async result<bool> CoRedisPool::HExists(std::string_view key, std::string
 
 bbt_co_async result<HashEntries> CoRedisPool::HGetAll(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await RunBorrowed<result<HashEntries>>(
         state_, options, [key = std::string(key), options](CoRedisCli& client) {
             return bbt_co_await client.HGetAll(key, options);

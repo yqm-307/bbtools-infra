@@ -197,7 +197,7 @@
           "kind": "variable",
           "header": "bbt/infra/common/NetworkTypes.hpp",
           "signatures": [
-            "bbt::coroutine::Deadline deadline"
+            "bbt::co::Deadline deadline"
           ],
           "deprecated": false
         },
@@ -296,7 +296,7 @@
           "kind": "variable",
           "header": "bbt/infra/common/NetworkTypes.hpp",
           "signatures": [
-            "bbt::coroutine::Deadline deadline"
+            "bbt::co::Deadline deadline"
           ],
           "deprecated": false
         },
@@ -867,7 +867,7 @@
           "kind": "class",
           "header": "bbt/infra/config/Watch.hpp",
           "signatures": [
-            "class bbt::infra::config::Watcher:bbt::coroutine::CoRuntimeOnly, std::enable_shared_from_this<Watcher>"
+            "class bbt::infra::config::Watcher:bbt::co::CoRuntimeOnly, std::enable_shared_from_this<Watcher>"
           ],
           "deprecated": false
         },
@@ -1129,7 +1129,7 @@
           "kind": "function",
           "header": "bbt/infra/config/Watch.hpp",
           "signatures": [
-            "bbt::coroutine::CoObjectInfo GetObjectInfo() const"
+            "bbt::co::CoObjectInfo GetObjectInfo() const"
           ],
           "deprecated": false
         },
@@ -1147,7 +1147,7 @@
           "kind": "function",
           "header": "bbt/infra/config/Watch.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -1958,7 +1958,7 @@
           "kind": "class",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "class bbt::infra::http::Client:bbt::coroutine::CoRuntimeOnly"
+            "class bbt::infra::http::Client:bbt::co::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -2012,7 +2012,7 @@
           "kind": "class",
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
-            "class bbt::infra::http::Server:bbt::coroutine::CoRuntimeOnly"
+            "class bbt::infra::http::Server:bbt::co::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -2075,7 +2075,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "result<Response>Get(std::string_view, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
+            "result<Response>Get(std::string_view, const RequestOptions&, const CallOptions&={bbt::co::Deadline::max()})"
           ],
           "deprecated": false
         },
@@ -2093,7 +2093,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "result<Response>Post(std::string_view, RequestBody, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
+            "result<Response>Post(std::string_view, RequestBody, const RequestOptions&, const CallOptions&={bbt::co::Deadline::max()})"
           ],
           "deprecated": false
         },
@@ -2102,7 +2102,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "result<Response>Request(std::string_view, std::string_view, const RequestOptions&, const CallOptions&={bbt::coroutine::Deadline::max()})"
+            "result<Response>Request(std::string_view, std::string_view, const RequestOptions&, const CallOptions&={bbt::co::Deadline::max()})"
           ],
           "deprecated": false
         },
@@ -2111,7 +2111,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "result<Response>Send( const ClientRequest&, const CallOptions&={bbt::coroutine::Deadline::max()})"
+            "result<Response>Send( const ClientRequest&, const CallOptions&={bbt::co::Deadline::max()})"
           ],
           "deprecated": false
         },
@@ -2120,7 +2120,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Client.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -2381,7 +2381,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
-            "virtual result<std::optional<std::string>>Next( const bbt::coroutine::WaitOptions&)=0"
+            "virtual result<std::optional<std::string>>Next( const bbt::co::WaitOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2390,7 +2390,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
-            "virtual result<StreamStart>Start( const bbt::coroutine::WaitOptions&)=0"
+            "virtual result<StreamStart>Start( const bbt::co::WaitOptions&)=0"
           ],
           "deprecated": false
         },
@@ -2552,7 +2552,7 @@
           "kind": "function",
           "header": "bbt/infra/http/Server.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -4210,7 +4210,7 @@
           "kind": "function",
           "header": "bbt/infra/mongo/Client.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -5797,7 +5797,7 @@
           "kind": "class",
           "header": "bbt/infra/net/interface/ICoObject.hpp",
           "signatures": [
-            "class bbt::infra::net::ICoObject:bbt::coroutine::ICoObject"
+            "class bbt::infra::net::ICoObject:bbt::co::ICoObject"
           ],
           "deprecated": false
         },
@@ -6190,7 +6190,7 @@
           "kind": "function",
           "header": "bbt/infra/net/CoObject.hpp",
           "signatures": [
-            "bbt::coroutine::CoObjectInfo GetObjectInfo() const"
+            "bbt::co::CoObjectInfo GetObjectInfo() const"
           ],
           "deprecated": false
         },
@@ -6345,7 +6345,7 @@
           "kind": "function",
           "header": "bbt/infra/net/Engine.hpp",
           "signatures": [
-            "TcpResult CoAccept( const bbt::coroutine::WaitOptions&={})"
+            "TcpResult CoAccept( const bbt::co::WaitOptions&={})"
           ],
           "deprecated": false
         },
@@ -6354,7 +6354,7 @@
           "kind": "function",
           "header": "bbt/infra/net/Engine.hpp",
           "signatures": [
-            "TcpResult CoDial( const Address&, const bbt::coroutine::WaitOptions&={})"
+            "TcpResult CoDial( const Address&, const bbt::co::WaitOptions&={})"
           ],
           "deprecated": false
         },
@@ -6363,7 +6363,7 @@
           "kind": "function",
           "header": "bbt/infra/net/Engine.hpp",
           "signatures": [
-            "result<void>CoWaitRunning( const bbt::coroutine::WaitOptions&)"
+            "result<void>CoWaitRunning( const bbt::co::WaitOptions&)"
           ],
           "deprecated": false
         },
@@ -6418,7 +6418,7 @@
           "kind": "function",
           "header": "bbt/infra/net/Engine.hpp",
           "signatures": [
-            "bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept"
+            "bbt::co::CoObjectInfo GetObjectInfo() const noexcept"
           ],
           "deprecated": false
         },
@@ -6526,7 +6526,7 @@
           "kind": "function",
           "header": "bbt/infra/net/interface/IAcceptor.hpp",
           "signatures": [
-            "virtual ConnectionResult Accept( const bbt::coroutine::WaitOptions&={})=0"
+            "virtual ConnectionResult Accept( const bbt::co::WaitOptions&={})=0"
           ],
           "deprecated": false
         },
@@ -6607,8 +6607,8 @@
           "kind": "function",
           "header": "bbt/infra/net/interface/IConnection.hpp",
           "signatures": [
-            "std::tuple<Buffer, std::error_code>CoRead( const bbt::coroutine::WaitOptions&={})",
-            "virtual std::error_code CoRead(Buffer&, const bbt::coroutine::WaitOptions&={})=0"
+            "std::tuple<Buffer, std::error_code>CoRead( const bbt::co::WaitOptions&={})",
+            "virtual std::error_code CoRead(Buffer&, const bbt::co::WaitOptions&={})=0"
           ],
           "deprecated": false
         },
@@ -6617,7 +6617,7 @@
           "kind": "function",
           "header": "bbt/infra/net/interface/IConnection.hpp",
           "signatures": [
-            "virtual std::tuple<std::size_t, std::error_code>CoWrite(std::string, const bbt::coroutine::WaitOptions&={})=0"
+            "virtual std::tuple<std::size_t, std::error_code>CoWrite(std::string, const bbt::co::WaitOptions&={})=0"
           ],
           "deprecated": false
         },
@@ -6672,7 +6672,7 @@
           "kind": "function",
           "header": "bbt/infra/net/interface/ISource.hpp",
           "signatures": [
-            "virtual ConnectionResult Connect( const Address&, const bbt::coroutine::WaitOptions&={})=0"
+            "virtual ConnectionResult Connect( const Address&, const bbt::co::WaitOptions&={})=0"
           ],
           "deprecated": false
         },
@@ -7080,7 +7080,7 @@
           "kind": "function",
           "header": "bbt/infra/net/TcpClient.hpp",
           "signatures": [
-            "virtual ConnectionResult Connect( const Address&, const bbt::coroutine::WaitOptions&={})"
+            "virtual ConnectionResult Connect( const Address&, const bbt::co::WaitOptions&={})"
           ],
           "deprecated": false
         },
@@ -7143,8 +7143,8 @@
           "kind": "function",
           "header": "bbt/infra/net/TcpConnectionHandle.hpp",
           "signatures": [
-            "std::tuple<Buffer, std::error_code>CoRead( const bbt::coroutine::WaitOptions&={})",
-            "virtual std::error_code CoRead(Buffer&, const bbt::coroutine::WaitOptions&={})"
+            "std::tuple<Buffer, std::error_code>CoRead( const bbt::co::WaitOptions&={})",
+            "virtual std::error_code CoRead(Buffer&, const bbt::co::WaitOptions&={})"
           ],
           "deprecated": false
         },
@@ -7153,7 +7153,7 @@
           "kind": "function",
           "header": "bbt/infra/net/TcpConnectionHandle.hpp",
           "signatures": [
-            "virtual std::tuple<std::size_t, std::error_code>CoWrite(std::string, const bbt::coroutine::WaitOptions&={})"
+            "virtual std::tuple<std::size_t, std::error_code>CoWrite(std::string, const bbt::co::WaitOptions&={})"
           ],
           "deprecated": false
         },
@@ -7200,7 +7200,7 @@
           "kind": "function",
           "header": "bbt/infra/net/TcpServer.hpp",
           "signatures": [
-            "virtual ConnectionResult Accept( const bbt::coroutine::WaitOptions&={})"
+            "virtual ConnectionResult Accept( const bbt::co::WaitOptions&={})"
           ],
           "deprecated": false
         },
@@ -7254,7 +7254,7 @@
           "kind": "function",
           "header": "bbt/infra/net/TlsAcceptor.hpp",
           "signatures": [
-            "virtual ConnectionResult Accept( const bbt::coroutine::WaitOptions&={})"
+            "virtual ConnectionResult Accept( const bbt::co::WaitOptions&={})"
           ],
           "deprecated": false
         },
@@ -7299,7 +7299,7 @@
           "kind": "function",
           "header": "bbt/infra/net/TlsSource.hpp",
           "signatures": [
-            "virtual ConnectionResult Connect( const Address&, const bbt::coroutine::WaitOptions&={})"
+            "virtual ConnectionResult Connect( const Address&, const bbt::co::WaitOptions&={})"
           ],
           "deprecated": false
         },
@@ -8830,7 +8830,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/Pool.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -9401,7 +9401,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/Session.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -9565,7 +9565,7 @@
           "kind": "function",
           "header": "bbt/infra/redis/Subscription.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -10729,7 +10729,7 @@
           "kind": "class",
           "header": "bbt/infra/rpc/Client.hpp",
           "signatures": [
-            "class bbt::infra::rpc::CoRpcClient:bbt::coroutine::CoRuntimeOnly"
+            "class bbt::infra::rpc::CoRpcClient:bbt::co::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -10738,7 +10738,7 @@
           "kind": "class",
           "header": "bbt/infra/rpc/Server.hpp",
           "signatures": [
-            "class bbt::infra::rpc::CoRpcServer:bbt::coroutine::CoRuntimeOnly"
+            "class bbt::infra::rpc::CoRpcServer:bbt::co::CoRuntimeOnly"
           ],
           "deprecated": false
         },
@@ -11136,7 +11136,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Client.hpp",
           "signatures": [
-            "bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept"
+            "bbt::co::CoObjectInfo GetObjectInfo() const noexcept"
           ],
           "deprecated": false
         },
@@ -11190,7 +11190,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Client.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -11253,7 +11253,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Server.hpp",
           "signatures": [
-            "bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept"
+            "bbt::co::CoObjectInfo GetObjectInfo() const noexcept"
           ],
           "deprecated": false
         },
@@ -11299,7 +11299,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Server.hpp",
           "signatures": [
-            "result<void>Shutdown(bbt::coroutine::Deadline, std::optional<Error>=std::nullopt)"
+            "result<void>Shutdown(bbt::co::Deadline, std::optional<Error>=std::nullopt)"
           ],
           "deprecated": false
         },
@@ -11805,7 +11805,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Options.hpp",
           "signatures": [
-            "bbt::coroutine::Deadline Deadline() const noexcept"
+            "bbt::co::Deadline Deadline() const noexcept"
           ],
           "deprecated": false
         },
@@ -11832,7 +11832,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Options.hpp",
           "signatures": [
-            "SendOptions&SetDeadline(bbt::coroutine::Deadline) noexcept"
+            "SendOptions&SetDeadline(bbt::co::Deadline) noexcept"
           ],
           "deprecated": false
         },
@@ -12044,7 +12044,7 @@
           "kind": "function",
           "header": "bbt/infra/rpc/Hooks.hpp",
           "signatures": [
-            "result<std::uint64_t>Arm(HookPoint, HookAction, bbt::coroutine::Deadline)"
+            "result<std::uint64_t>Arm(HookPoint, HookAction, bbt::co::Deadline)"
           ],
           "deprecated": false
         },
@@ -12278,7 +12278,7 @@
           "kind": "variable",
           "header": "bbt/infra/rpc/Request.hpp",
           "signatures": [
-            "bbt::coroutine::Deadline deadline"
+            "bbt::co::Deadline deadline"
           ],
           "deprecated": false
         },
@@ -13041,7 +13041,7 @@
         "bbt/infra/consul/consul.hpp"
       ],
       "symbol_count": 42,
-      "signature_digest": "3181d62a0eb08e55"
+      "signature_digest": "c5d7c0d9a0b55649"
     },
     "mcp": {
       "headers": [
@@ -13054,7 +13054,7 @@
         "bbt/infra/mcp/schema/SchemaValidator.hpp"
       ],
       "symbol_count": 248,
-      "signature_digest": "9aaa9ce5c1ebdeaf"
+      "signature_digest": "b3c288957c98eb93"
     }
   }
 }

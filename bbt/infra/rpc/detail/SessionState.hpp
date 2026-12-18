@@ -71,7 +71,7 @@ Error ErrPhase(ErrorCode code, std::string message, RequestPhase phase);
 template <class Table, class Pending>
 bool ErasePending(Table& table, const std::string& key, const std::shared_ptr<Pending>& operation);
 
-Error WaitFailure(bbt::coroutine::WaitStatus status, const char* message);
+Error WaitFailure(bbt::co::WaitStatus status, const char* message);
 
 /**
  * Close 仅在未提供原因时补默认 Closed。
@@ -81,12 +81,12 @@ Error SettleCloseReason(const std::optional<Error>& reason, const char* default_
 /**
  * 受管协程内检查点：域非法/取消/期限到。
  */
-std::error_code CheckCall(bbt::coroutine::Deadline deadline);
+std::error_code CheckCall(bbt::co::Deadline deadline);
 
 /**
  * deadline → wire remaining_budget_ms（[1, kRpcV2MaxRemainingBudgetMs]）。
  */
-result<std::uint32_t> Budget(bbt::coroutine::Deadline deadline);
+result<std::uint32_t> Budget(bbt::co::Deadline deadline);
 
 /**
  * 关闭原因作为可观察详情附加：保留既有失败分类（未提交 Closed /
@@ -117,7 +117,7 @@ struct HookGate {
     const ServerState* server{nullptr};
     const SessionCore* session{nullptr};
     const net::IConnection* connection{nullptr};
-    bbt::coroutine::Deadline deadline{bbt::coroutine::Deadline::max()};
+    bbt::co::Deadline deadline{bbt::co::Deadline::max()};
 };
 
 namespace detail {
@@ -159,7 +159,7 @@ public:
         enum class Phase { Queued, Committed, Withdrawn };
         Phase phase{Phase::Queued};
         bool done{false};
-        std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter = bbt::coroutine::sync::CoWaiter::Create();
+        std::shared_ptr<bbt::co::sync::CoWaiter> waiter = bbt::co::sync::CoWaiter::Create();
     };
 
     struct OutItem {
@@ -168,7 +168,7 @@ public:
 
         std::string key;
         std::shared_ptr<PendingWrite> pending;
-        bbt::coroutine::Deadline deadline{RpcClock::time_point::max()};
+        bbt::co::Deadline deadline{RpcClock::time_point::max()};
 
         /**
          * 回复写终态凭据：Complete/Fail 挂 waiter，WriterLoop/Kill 在到达
@@ -187,12 +187,12 @@ public:
             }
 
             void Publish(result<void> outcome);
-            result<void> Wait(bbt::coroutine::Deadline deadline);
+            result<void> Wait(bbt::co::Deadline deadline);
 
         private:
             std::mutex m_mutex;
             std::optional<result<void>> m_outcome;
-            bbt::coroutine::sync::CoSignal m_ready;
+            bbt::co::sync::CoSignal m_ready;
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
             detail::ReplyDiagSettlement m_reply_diag;
 #endif
@@ -221,7 +221,7 @@ public:
     void NoteEnqueueFailed(TrafficClass traffic);
     void NoteOperationFinished(TrafficClass traffic);
     void AccumulateOutboundStats(ClientStats& stats) const;
-    bbt::coroutine::WaitStatus WaitPending(const PendingWrite& pending, bbt::coroutine::Deadline deadline);
+    bbt::co::WaitStatus WaitPending(const PendingWrite& pending, bbt::co::Deadline deadline);
 
     bool Submit(std::size_t stack, std::function<void()> fn);
 
@@ -298,7 +298,7 @@ private:
     mutable std::mutex out_mu;
     std::deque<OutItem> out_q[kLaneCount];
 
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> out_signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::shared_ptr<bbt::co::sync::CoWaiter> out_signal = bbt::co::sync::CoWaiter::Create();
     bool out_sealed{false};
 
     /*
@@ -343,7 +343,7 @@ public:
         struct Completion {
             using Outcome = result<std::shared_ptr<SessionCore>>;
             std::optional<Outcome> outcome;
-            bbt::coroutine::sync::CoSignal ready;
+            bbt::co::sync::CoSignal ready;
         };
 
         /* 只有拨号方和已加入的等待方持有结果；登记不能经赢家反向持有 owner。 */
@@ -400,7 +400,7 @@ public:
      * 经它 Notify；调用方在 owner->mu 外循环复查谓词（单等待位 + 周期复查，
      * 不承诺实时推送到每个观察者）。
      */
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::shared_ptr<bbt::co::sync::CoWaiter> close_signal = bbt::co::sync::CoWaiter::Create();
 
     /*
      * 已接纳 Call/Send 责任计数：与 closed/draining 同门（mu）接纳/归还，
@@ -412,7 +412,7 @@ public:
      * 当前持有本 owner 已接纳操作责任的协程 id（含同协程嵌套调用的计数）：
      * Close 自等待拒绝用，不依赖线程 TLS，协程跨 worker 恢复后仍能识别。
      */
-    std::unordered_map<bbt::coroutine::detail::CoroutineId, std::uint32_t> operation_tasks;
+    std::unordered_map<bbt::co::detail::CoroutineId, std::uint32_t> operation_tasks;
     std::unordered_map<std::string, std::weak_ptr<SessionCore>> by_endpoint;
     std::unordered_map<std::string, std::weak_ptr<SessionCore>> by_identity;
     std::vector<LinkLease> link_leases;
@@ -487,7 +487,7 @@ public:
     /**
      * Close 等待唤醒：收口观察点统一经它 Notify，调用方在 mu 外复查谓词。
      */
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> close_signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::shared_ptr<bbt::co::sync::CoWaiter> close_signal = bbt::co::sync::CoWaiter::Create();
 
     /* Start 已认领启动权但登记接纳任务可能挂起，此时仍有待结算的启动责任。 */
     bool starting{false};
@@ -513,7 +513,7 @@ public:
      * 当前执行本 Server 已授权 handler 的协程 id：Close/WaitStopped 自等待
      * 拒绝用；由路由任务在调用 handler 前后登记/移除。
      */
-    std::unordered_set<bbt::coroutine::detail::CoroutineId> responsibility_tasks;
+    std::unordered_set<bbt::co::detail::CoroutineId> responsibility_tasks;
 
 private:
     /**
@@ -680,7 +680,7 @@ struct ReplyCompletionImpl {
      * （min(wire remaining budget, 本地 handler 预算)）；max() 时调用方
      * 仍按 30s 上限封顶。入队与等待共用同一预算，不另起计时。
      */
-    bbt::coroutine::Deadline reply_deadline{bbt::coroutine::Deadline::max()};
+    bbt::co::Deadline reply_deadline{bbt::co::Deadline::max()};
     std::atomic<bool> terminal{false};
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
 
@@ -716,7 +716,7 @@ private:
     std::deque<AdmissionItem> queue;
     std::uint64_t bytes{0};
     bool closed{false};
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::shared_ptr<bbt::co::sync::CoWaiter> signal = bbt::co::sync::CoWaiter::Create();
 
     /* per-lane 快照 */
     std::uint64_t queued_items[kLaneCount] = {0, 0, 0};
@@ -773,8 +773,8 @@ private:
         SessionHooks& hooks,
         std::size_t index,
         std::uint64_t generation,
-        bbt::coroutine::Deadline expires,
-        bbt::coroutine::sync::CoWaiter& waiter,
+        bbt::co::Deadline expires,
+        bbt::co::sync::CoWaiter& waiter,
         const HookGate& gate);
 };
 

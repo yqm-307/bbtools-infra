@@ -21,7 +21,7 @@ std::error_code TcpServer::EnableAcceptHandoff(std::size_t capacity)
     return m_engine->EnableAcceptHandoff(capacity);
 }
 
-ConnectionResult TcpServer::Accept(const bbt::coroutine::WaitOptions& options)
+ConnectionResult TcpServer::Accept(const bbt::co::WaitOptions& options)
 {
     if (const auto gate = RequireCoroutineContext())
         return {gate, {}};

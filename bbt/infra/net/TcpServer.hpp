@@ -32,7 +32,7 @@ public:
      */
     std::error_code EnableAcceptHandoff(std::size_t capacity);
 
-    ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
+    ConnectionResult Accept(const bbt::co::WaitOptions& options = {}) override;
 
     void Close() noexcept override;
 

@@ -152,17 +152,17 @@ private:
     struct WriteWait;
     struct WriteEntry;
     class WriteGuard;
-    std::error_code Read(Buffer&, const bbt::coroutine::WaitOptions&);
+    std::error_code Read(Buffer&, const bbt::co::WaitOptions&);
     std::tuple<std::size_t, std::error_code> Write(
         std::string_view data,
-        const bbt::coroutine::WaitOptions&,
+        const bbt::co::WaitOptions&,
         bool tls_record = false);
     std::error_code SubmitWrite(std::string_view, std::uint64_t&, WriteWait* = nullptr, bool tls_record = false);
     bool CanAcceptWrite(std::size_t);
     std::error_code WriteAdmissionLocked(std::size_t bytes, bool tls_record) const;
     std::error_code BindTlsTransport();
     std::error_code TlsAdmission(std::size_t);
-    std::error_code WaitTlsAdmission(std::size_t, const bbt::coroutine::WaitOptions&);
+    std::error_code WaitTlsAdmission(std::size_t, const bbt::co::WaitOptions&);
 
     std::size_t MaxOutboundBytes() const noexcept { return m_outbound_max; }
 

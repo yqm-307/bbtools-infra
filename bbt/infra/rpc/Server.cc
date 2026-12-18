@@ -47,7 +47,7 @@ result<std::shared_ptr<CoRpcServer>> CoRpcServer::Create(
     ServerOptions options)
 {
     using R = result<std::shared_ptr<CoRpcServer>>;
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return R::err(Err(ErrorCode::InvalidContext, "rpc server: Create requires coroutine context"));
     }
     if (!session_owner) {
@@ -62,7 +62,7 @@ result<std::shared_ptr<CoRpcServer>> CoRpcServer::Create(
     if (!made) {
         return R::err(made.error());
     }
-    auto info = bbt::coroutine::CreateObjectInfo("infra.rpc.CoRpcServer", "");
+    auto info = bbt::co::CreateObjectInfo("infra.rpc.CoRpcServer", "");
     auto server = std::shared_ptr<CoRpcServer>(new CoRpcServer(std::move(made.value())));
     server->m_info = std::move(info);
     ServerLifecycle().OnCreate();
@@ -112,13 +112,13 @@ result<void> CoRpcServer::UnregisterRpc(std::string_view rpc_name)
 
 result<void> CoRpcServer::Start()
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return ErrV(ErrorCode::InvalidContext, "rpc server: Start requires coroutine context");
     }
     return detail::ServerStart(m_state);
 }
 
-bbt_co_async result<void> CoRpcServer::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> CoRpcServer::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
     const auto state = m_state;
     return detail::ServerShutdown(state, deadline, reason);
@@ -126,7 +126,7 @@ bbt_co_async result<void> CoRpcServer::Shutdown(bbt::coroutine::Deadline deadlin
 
 result<void> CoRpcServer::Close(std::optional<Error> reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return ErrV(ErrorCode::InvalidContext, "rpc server: Close requires coroutine context");
     }
     detail::ServerSeal(m_state, SettleCloseReason(reason, "rpc server: closed by owner"));
@@ -141,7 +141,7 @@ CoRpcServer::~CoRpcServer() noexcept
     }
 }
 
-bbt::coroutine::CoObjectInfo CoRpcServer::GetObjectInfo() const noexcept
+bbt::co::CoObjectInfo CoRpcServer::GetObjectInfo() const noexcept
 {
     return m_info;
 }

@@ -1447,25 +1447,25 @@ void TestCoRecheckWaitsRelease()
 int main(int argc, char** argv)
 {
     if (argc > 1 && std::strcmp(argv[1], "--mcp-stdio-child") == 0) {
-        auto* config = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+        auto* config = bbt::co::detail::GlobalConfig::GetInstance().get();
         config->m_cfg_static_thread_num = 2;
 
         /**
          * 分派协程要跑 HandleFrame（大帧解析）
          */
         config->m_cfg_stack_size = 1024 * 256;
-        bbt::coroutine::detail::Scheduler::GetInstance()->Start(bbt::coroutine::SCHE_START_OPT_SCHE_THREAD);
+        bbt::co::detail::Scheduler::GetInstance()->Start(bbt::co::SCHE_START_OPT_SCHE_THREAD);
         return ChildMain();
     }
 
-    auto* config = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+    auto* config = bbt::co::detail::GlobalConfig::GetInstance().get();
     config->m_cfg_static_thread_num = 2;
 
     /**
      * 同上
      */
     config->m_cfg_stack_size = 1024 * 256;
-    bbt::coroutine::detail::Scheduler::GetInstance()->Start(bbt::coroutine::SCHE_START_OPT_SCHE_THREAD);
+    bbt::co::detail::Scheduler::GetInstance()->Start(bbt::co::SCHE_START_OPT_SCHE_THREAD);
 
     using WriterWait = bbt::infra::mcp::StdioTestAccess::WriterWait;
     if (argc > 1) {

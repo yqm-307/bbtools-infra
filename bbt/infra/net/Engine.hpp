@@ -192,7 +192,7 @@ public:
     /**
      * @brief 返回对象身份；未经 `Create()` 直接构造的实例没有分配身份。
      */
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept;
+    bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
 
     /**
      * @brief 返回经 `Create()` 创建的 Engine 的进程级生命周期计数。
@@ -337,12 +337,12 @@ public:
      * CoDial 在 Reactor 接纳后直接等待本次拨号，CoAccept 从 handoff 队列领取。
      * @brief 取一条已接纳的连接。必须在受管协程内调用，可挂起。
      */
-    TcpResult CoAccept(const bbt::coroutine::WaitOptions& options = {});
+    TcpResult CoAccept(const bbt::co::WaitOptions& options = {});
 
     /**
      * @brief 拨号并等待结果。必须在受管协程内调用，可挂起。
      */
-    TcpResult CoDial(const Address& address, const bbt::coroutine::WaitOptions& options = {});
+    TcpResult CoDial(const Address& address, const bbt::co::WaitOptions& options = {});
 
     /**
      * @brief 受管协程内等待本代进入 Running。
@@ -354,7 +354,7 @@ public:
      *   `InvalidContext` 且无副作用。
      * - 用既有 CoWaiter 与 50ms 分片等待，不阻塞 worker，也不退回 native CV/join。
      */
-    result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& options);
+    result<void> CoWaitRunning(const bbt::co::WaitOptions& options);
 
 private:
     friend class EngineTestAccess;
@@ -369,10 +369,10 @@ private:
      * 判定优先级与 CoAccept 一致：终态（sealed/Closing/Stopped →
      * operation_canceled）先于 Idle/Starting 与 client-only 的判定。
      */
-    std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
+    std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::co::WaitOptions& options);
 
     std::shared_ptr<EngineImpl> m_impl;
-    bbt::coroutine::CoObjectInfo m_info;
+    bbt::co::CoObjectInfo m_info;
     bool m_counted{false};
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     [[maybe_unused]] std::uint8_t m_diag_flag : 1;

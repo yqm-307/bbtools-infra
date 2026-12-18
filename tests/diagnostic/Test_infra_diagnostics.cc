@@ -85,7 +85,7 @@ capture::RelationToken BeginSample()
 }
 
 #if defined(BBT_DIAG_TEST_HTTP_NET) || defined(BBT_DIAG_TEST_RPC_NET) || defined(BBT_DIAG_TEST_CONFIG)
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 using Clock = std::chrono::steady_clock;
 
 constexpr auto kDeadline = 5s;

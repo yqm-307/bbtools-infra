@@ -93,8 +93,8 @@
 #include <mongocxx/v1/uri.hpp>
 
 using namespace bbt::infra;
-using bbt::coroutine::Deadline;
-using bbt::coroutine::SCHE_START_OPT_SCHE_THREAD;
+using bbt::co::Deadline;
+using bbt::co::SCHE_START_OPT_SCHE_THREAD;
 using mongo::Document;
 using mongo::WriteResult;
 
@@ -104,7 +104,7 @@ struct MongoOpPublicationTest {
 
     static void Publish(MongoOp& op) { op.PublishOutcome(result<MongoOpOutcome>::ok(MongoOpOutcome{})); }
 
-    static void SetSignal(MongoOp& op, bbt::coroutine::sync::CoWaiter::SPtr sig) { op.m_sig = std::move(sig); }
+    static void SetSignal(MongoOp& op, bbt::co::sync::CoWaiter::SPtr sig) { op.m_sig = std::move(sig); }
 
     static void SetDone(MongoOp& op) { op.m_phase.store(MongoOp::Phase::kDone); }
 
@@ -468,7 +468,7 @@ BOOST_AUTO_TEST_CASE(t_create_before_scheduler)
 
 BOOST_AUTO_TEST_CASE(t_setup_scheduler)
 {
-    auto* cfg = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+    auto* cfg = bbt::co::detail::GlobalConfig::GetInstance().get();
     cfg->m_cfg_static_thread_num = StaticThreadCount();
     cfg->m_cfg_stack_size = 1024 * 256;
     g_scheduler->Start(SCHE_START_OPT_SCHE_THREAD);
@@ -484,7 +484,7 @@ BOOST_AUTO_TEST_CASE(t_setup_scheduler)
  */
 BOOST_AUTO_TEST_CASE(t_owner_shutdown_single_worker)
 {
-    auto* cfg = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+    auto* cfg = bbt::co::detail::GlobalConfig::GetInstance().get();
     if (cfg->m_cfg_static_thread_num != 1) {
         BOOST_TEST_MESSAGE("skip: single-worker process only (CTest mongo.close_single_worker)");
         return;
@@ -1814,7 +1814,7 @@ static void EnsureCloseRuntime()
 {
     if (g_scheduler->IsInitialized())
         return;
-    auto* cfg = bbt::coroutine::detail::GlobalConfig::GetInstance().get();
+    auto* cfg = bbt::co::detail::GlobalConfig::GetInstance().get();
     cfg->m_cfg_static_thread_num = StaticThreadCount();
     cfg->m_cfg_stack_size = 1024 * 256;
     g_scheduler->Start(SCHE_START_OPT_SCHE_THREAD);
@@ -1842,7 +1842,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_waits_for_claimed_outcome_publication)
     auto rt = RuntimeOf(db);
     auto op = std::make_shared<mongo_detail::MongoOp>(
         rt, mongo_detail::MongoTarget{}, mongo_detail::MongoOp::Kind::FindOne, EmptyDoc(), Document{});
-    auto signal = bbt::coroutine::sync::CoWaiter::Create();
+    auto signal = bbt::co::sync::CoWaiter::Create();
     BOOST_REQUIRE(signal);
     mongo_detail::MongoOpPublicationTest::SetSignal(*op, std::move(signal));
 
@@ -1941,7 +1941,7 @@ BOOST_AUTO_TEST_CASE(t_owner_wait_stopped_preconditions)
     /**
      * 未封口：没有可等的物理事实。
      */
-    auto early = db->Shutdown(bbt::coroutine::Deadline::max());
+    auto early = db->Shutdown(bbt::co::Deadline::max());
     BOOST_CHECK(!early);
     BOOST_CHECK(early.error().code == ErrorCode::InvalidArgument);
 
@@ -2135,7 +2135,7 @@ BOOST_AUTO_TEST_CASE(t_owner_close_options_rejected_without_side_effects)
      * 无限期限 Shutdown（Deadline::max()）：值校验先于封口——
      * 不得置位关闭位、首因或 io 域，也不得置位组件层接纳门禁。
      */
-    const auto unbounded = bbt::coroutine::Deadline::max();
+    const auto unbounded = bbt::co::Deadline::max();
     auto no_release = db->Shutdown(unbounded);
     BOOST_REQUIRE(!no_release);
     BOOST_CHECK(no_release.error().code == ErrorCode::InvalidArgument);

@@ -29,8 +29,8 @@ using bbt::infra::result;
 
 namespace {
 
-using Scheduler = bbt::coroutine::detail::Scheduler;
-using bbt::coroutine::SCHE_START_OPT_SCHE_THREAD;
+using Scheduler = bbt::co::detail::Scheduler;
+using bbt::co::SCHE_START_OPT_SCHE_THREAD;
 
 /**
  * 进程寿命运行时：本可执行文件只在首次需要时 Start 一次；没有 Stop/
@@ -529,7 +529,7 @@ BOOST_AUTO_TEST_CASE(watch_close_release_requires_finite_deadline)
     BOOST_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
-    auto early = bbt_co_await watcher->Shutdown(bbt::coroutine::Deadline::max());
+    auto early = bbt_co_await watcher->Shutdown(bbt::co::Deadline::max());
     BOOST_REQUIRE(!early);
     BOOST_CHECK(static_cast<int>(early.error().code) == static_cast<int>(ErrorCode::InvalidArgument));
 
@@ -775,7 +775,7 @@ public:
     void Release() { m_release.Notify(); }
 
 private:
-    bbt::coroutine::sync::CoSignal m_release;
+    bbt::co::sync::CoSignal m_release;
 };
 
 // clang-format off
@@ -1076,7 +1076,7 @@ BOOST_AUTO_TEST_CASE(watch_close_options_rejects_unbounded_graceful)
     BOOST_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
-    auto r = bbt_co_await watcher->Shutdown(bbt::coroutine::Deadline::max());
+    auto r = bbt_co_await watcher->Shutdown(bbt::co::Deadline::max());
     BOOST_REQUIRE(!r);
     BOOST_CHECK(r.error().code == ErrorCode::InvalidArgument);
 
@@ -1113,7 +1113,7 @@ BOOST_AUTO_TEST_CASE(watch_close_entries_reject_native_borrow_without_sealing)
 
     auto published = std::make_shared<std::promise<Watcher*>>();
     auto borrowed = published->get_future();
-    auto release = std::make_shared<bbt::coroutine::sync::CoSignal>();
+    auto release = std::make_shared<bbt::co::sync::CoSignal>();
     auto completed = std::make_shared<std::promise<bool>>();
     auto finished = completed->get_future();
     bool registered = false;
@@ -1126,7 +1126,7 @@ BOOST_AUTO_TEST_CASE(watch_close_entries_reject_native_borrow_without_sealing)
         }
         auto watcher = std::move(created).value();
         published->set_value(watcher.get());
-        if (bbt_co_await release->Wait({bbt::coroutine::Deadline::max()}) != bbt::coroutine::WaitStatus::Completed)
+        if (bbt_co_await release->Wait({bbt::co::Deadline::max()}) != bbt::co::WaitStatus::Completed)
             std::terminate();
         const bool stayed_open = !watcher->IsClosed() && !watcher->CloseReason();
         const auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2});

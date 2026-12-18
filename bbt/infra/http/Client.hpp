@@ -315,7 +315,7 @@ struct PoolStats {
  * 创建、使用和最终释放均在受管协程内。生命周期单向：Open → Draining → Closed，不可重开。
  * Client 只关闭自己的池连接，物理回收由网络宿主收口。
  */
-class Client : public bbt::coroutine::CoRuntimeOnly {
+class Client : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * @brief 只装配：校验 options、构造池；不联网。
@@ -369,7 +369,7 @@ public:
     bbt_co_async result<Response> Get(
         std::string_view url,
         const RequestOptions& options,
-        const CallOptions& call = {bbt::coroutine::Deadline::max()});
+        const CallOptions& call = {bbt::co::Deadline::max()});
 
     /**
      * @brief POST 请求（原始 body）。
@@ -384,7 +384,7 @@ public:
         std::string_view url,
         RequestBody body,
         const RequestOptions& options,
-        const CallOptions& call = {bbt::coroutine::Deadline::max()});
+        const CallOptions& call = {bbt::co::Deadline::max()});
 
     /**
      * @brief 发送任意方法的无 body 请求。需要 body 时，用 BuildRequest 装配、设置 body 后交给 Send。
@@ -399,7 +399,7 @@ public:
         std::string_view method,
         std::string_view url,
         const RequestOptions& options,
-        const CallOptions& call = {bbt::coroutine::Deadline::max()});
+        const CallOptions& call = {bbt::co::Deadline::max()});
 
     /**
      * @brief 在协程中发送请求。按最终 URL 和请求头校验，不追加客户端默认头和参数。
@@ -410,7 +410,7 @@ public:
      */
     bbt_co_async result<Response> Send(
         const ClientRequest& request,
-        const CallOptions& call = {bbt::coroutine::Deadline::max()});
+        const CallOptions& call = {bbt::co::Deadline::max()});
 
     // clang-format off
 
@@ -434,7 +434,7 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed
      * @return 成功表示逻辑排空；非法域和自等待返回 InvalidContext 且不封口
      */
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 非 Open 即 true：优雅关闭置 Draining 后同样报已封口。

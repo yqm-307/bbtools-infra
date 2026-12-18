@@ -1353,7 +1353,7 @@ void Values()
         CHECK(r.Traffic() == TrafficClass::Service);
         CHECK(r.Reply() == ReplyMode::None);
         CHECK(r.Context().peer_identity.empty());
-        CHECK(r.Context().deadline == bbt::coroutine::Deadline::max());
+        CHECK(r.Context().deadline == bbt::co::Deadline::max());
     }
 }
 

@@ -64,7 +64,7 @@ inline CallOptions Until(std::chrono::milliseconds duration = 2s)
 
 inline void TestPause(std::chrono::milliseconds duration)
 {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         bbt_co_await bbtco_sleep(duration.count());
     } else {
         std::this_thread::sleep_for(duration);
@@ -88,7 +88,7 @@ inline bool WaitUntil(const std::function<bool()>& predicate, std::chrono::milli
  */
 template <class Future> bool Ready(const Future& future, std::chrono::milliseconds timeout)
 {
-    if (bbt::coroutine::IsInCoroutineContext()) {
+    if (bbt::co::IsInCoroutineContext()) {
         return WaitUntil([&] { return future.wait_for(0ms) == std::future_status::ready; }, timeout);
     }
     return future.wait_for(timeout) == std::future_status::ready;
@@ -157,10 +157,10 @@ private:
  */
 struct Gate {
     std::atomic<bool> entered{false};
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
+    std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
 
     Gate() :
-        waiter(bbt::coroutine::sync::CoWaiter::Create())
+        waiter(bbt::co::sync::CoWaiter::Create())
     {
         CHECK(waiter);
     }
@@ -171,7 +171,7 @@ struct Gate {
             entered.store(true);
             return true;
         });
-        CHECK(status == bbt::coroutine::WaitStatus::Completed);
+        CHECK(status == bbt::co::WaitStatus::Completed);
     }
 
     void Release() { waiter->Notify(); }
@@ -190,7 +190,7 @@ struct Ledger {
 template <class F> auto SubmitCo(F fn, std::shared_ptr<Ledger> counts = {}) -> std::future<decltype(fn())>
 {
     using T = decltype(fn());
-    static_assert(!bbt::coroutine::HasCoDomainRestriction_v<T>);
+    static_assert(!bbt::co::HasCoDomainRestriction_v<T>);
     auto promise = std::make_shared<std::promise<T>>();
     auto future = promise->get_future();
     std::function<T()> callback = std::move(fn);
@@ -329,7 +329,7 @@ public:
 
     void FinishNative()
     {
-        CHECK(!bbt::coroutine::IsInCoroutineContext());
+        CHECK(!bbt::co::IsInCoroutineContext());
         StopNative();
         CHECK(Returned() && !run_error && !finalize_error && engine->Phase() == net::EnginePhase::Stopped);
         CHECK(engine->CountConnections() == 0 && Access::FirstConnectionFd(*engine) == -1);

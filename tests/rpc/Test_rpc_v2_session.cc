@@ -67,7 +67,7 @@ template <class F> auto SubmitCo(F fn) -> std::future<decltype(fn())>
 
 template <class F> auto CallCo(F fn) -> decltype(fn())
 {
-    if (bbt::coroutine::IsInCoroutineContext())
+    if (bbt::co::IsInCoroutineContext())
         return fn();
     auto future = SubmitCo(std::move(fn));
     if (future.wait_for(5s) != std::future_status::ready)
@@ -75,7 +75,7 @@ template <class F> auto CallCo(F fn) -> decltype(fn())
     return future.get();
 }
 
-template <class Handle> result<void> ShutdownOnCo(const Handle& handle, bbt::coroutine::Deadline deadline)
+template <class Handle> result<void> ShutdownOnCo(const Handle& handle, bbt::co::Deadline deadline)
 {
     return CallCo([&] { return bbt_co_await handle.Shutdown(deadline); });
 }
@@ -107,10 +107,10 @@ class RpcOwner {
 
     struct Borrow {
         Handles handles;
-        bbt::coroutine::sync::CoSignal ready;
+        bbt::co::sync::CoSignal ready;
     };
 
-    using Inbox = bbt::coroutine::sync::Chan<std::shared_ptr<Borrow>, 32>;
+    using Inbox = bbt::co::sync::Chan<std::shared_ptr<Borrow>, 32>;
 
 public:
     void Start(
@@ -179,10 +179,10 @@ public:
     template <class T, class F> auto With(F action) const
     {
         return CallCo([&] {
-            CHECK(bbt::coroutine::IsInCoroutineContext());
+            CHECK(bbt::co::IsInCoroutineContext());
             auto request = std::make_shared<Borrow>();
             CHECK(m_inbox->Write(request) == 0);
-            CHECK(request->ready.Wait({Clock::now() + 3s}) == bbt::coroutine::WaitStatus::Completed);
+            CHECK(request->ready.Wait({Clock::now() + 3s}) == bbt::co::WaitStatus::Completed);
             if constexpr (std::is_same_v<T, rpc::CoRpcClient>)
                 return action(*request->handles.client);
             else
@@ -205,7 +205,7 @@ public:
     template <class F> auto With(F action) const
     {
         using R = std::invoke_result_t<F, T&>;
-        static_assert(!bbt::coroutine::HasCoDomainRestriction_v<R>);
+        static_assert(!bbt::co::HasCoDomainRestriction_v<R>);
         return m_owner.With<T>(std::move(action));
     }
 
@@ -229,7 +229,7 @@ public:
         return With([&](T& service) { return service.Close(std::move(reason)); });
     }
 
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = {}) const
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = {}) const
     {
         return With([&](T& service) { return bbt_co_await service.Shutdown(deadline, std::move(reason)); });
     }
@@ -809,9 +809,9 @@ void OrderingLedger()
 void CloseNegativeTimeout()
 {
     AppHost a("app-a");
-    auto r = CallCo([&] { return bbt_co_await a.client.Shutdown(bbt::coroutine::Deadline::max()); });
+    auto r = CallCo([&] { return bbt_co_await a.client.Shutdown(bbt::co::Deadline::max()); });
     CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
-    r = CallCo([&] { return bbt_co_await a.server.Shutdown(bbt::coroutine::Deadline::max()); });
+    r = CallCo([&] { return bbt_co_await a.server.Shutdown(bbt::co::Deadline::max()); });
     CHECK(!r && r.error().code == ErrorCode::InvalidArgument);
     CHECK(!a.client.IsClosed());
     CHECK(!a.client.CloseReason().has_value());
@@ -1325,7 +1325,7 @@ public:
     std::mutex mu;
 
     /* 有新剧本/关闭时唤醒等待中的协程，不阻塞协程 worker 线程。 */
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoSignal>> waiters;
+    std::vector<std::shared_ptr<bbt::co::sync::CoSignal>> waiters;
     std::deque<net::Buffer> script;
 
     /**
@@ -1338,7 +1338,7 @@ public:
 
     void Enqueue(net::Buffer outcome)
     {
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoSignal>> wake;
+        std::vector<std::shared_ptr<bbt::co::sync::CoSignal>> wake;
         {
             std::lock_guard<std::mutex> lock(mu);
             script.push_back(std::move(outcome));
@@ -1351,7 +1351,7 @@ public:
 
     void CloseScript()
     {
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoSignal>> wake;
+        std::vector<std::shared_ptr<bbt::co::sync::CoSignal>> wake;
         {
             std::lock_guard<std::mutex> lock(mu);
             closed = true;
@@ -1382,12 +1382,12 @@ public:
         return {};
     }
 
-    std::error_code CoRead(net::Buffer& buffer, const bbt::coroutine::WaitOptions&) override
+    std::error_code CoRead(net::Buffer& buffer, const bbt::co::WaitOptions&) override
     {
         ++reads;
         const auto deadline = Clock::now() + 8s;
         for (;;) {
-            std::shared_ptr<bbt::coroutine::sync::CoSignal> sig;
+            std::shared_ptr<bbt::co::sync::CoSignal> sig;
             {
                 std::lock_guard<std::mutex> lock(mu);
                 if (!script.empty()) {
@@ -1402,11 +1402,11 @@ public:
                 if (Clock::now() >= deadline) {
                     return net::make_error_code(net::NetErrc::Eof);
                 }
-                sig = std::make_shared<bbt::coroutine::sync::CoSignal>();
+                sig = std::make_shared<bbt::co::sync::CoSignal>();
                 waiters.push_back(sig);
             }
             const auto status = bbt_co_await sig->Wait({deadline});
-            if (status != bbt::coroutine::WaitStatus::Completed) {
+            if (status != bbt::co::WaitStatus::Completed) {
                 std::lock_guard<std::mutex> lock(mu);
                 if (!script.empty()) {
                     auto out = std::move(script.front());
@@ -1421,7 +1421,7 @@ public:
 
     std::error_code AsyncWrite(std::string) override { return {}; }
 
-    std::tuple<std::size_t, std::error_code> CoWrite(std::string data, const bbt::coroutine::WaitOptions&) override
+    std::tuple<std::size_t, std::error_code> CoWrite(std::string data, const bbt::co::WaitOptions&) override
     {
         {
             std::lock_guard<std::mutex> lock(mu);
@@ -3426,7 +3426,7 @@ void HookStateContract()
 
     const auto past = hooks_a->Arm(HookPoint::BeforeWrite, HookAction::Pause, Clock::now() - 1ms);
     CHECK(!past && past.error().code == ErrorCode::InvalidArgument);
-    const auto infinite = hooks_a->Arm(HookPoint::BeforeWrite, HookAction::Pause, bbt::coroutine::Deadline::max());
+    const auto infinite = hooks_a->Arm(HookPoint::BeforeWrite, HookAction::Pause, bbt::co::Deadline::max());
     CHECK(!infinite && infinite.error().code == ErrorCode::InvalidArgument);
     const auto too_far = hooks_a->Arm(HookPoint::BeforeWrite, HookAction::Pause, Clock::now() + 11s);
     CHECK(!too_far && too_far.error().code == ErrorCode::InvalidArgument);
@@ -3548,7 +3548,7 @@ void HookPauseCancelClose()
         auto hooks = a.client.Hooks();
         const auto armed = hooks->Arm(HookPoint::OutboundBeforeHandshake, HookAction::Pause, Clock::now() + 5s);
         CHECK(armed);
-        std::promise<bbt::coroutine::detail::Coroutine*> promise;
+        std::promise<bbt::co::detail::Coroutine*> promise;
         auto current = promise.get_future();
         auto pending = SubmitCo([&] {
             promise.set_value(g_bbt_tls_coroutine_co);
@@ -3939,7 +3939,7 @@ void ClientInput()
 void CancelPostCommit()
 {
     AppHost a("app-a"), b("app-b");
-    std::promise<bbt::coroutine::detail::Coroutine*> promise;
+    std::promise<bbt::co::detail::Coroutine*> promise;
     auto current = promise.get_future();
     auto inflight = SubmitCo([&] {
         promise.set_value(g_bbt_tls_coroutine_co);
@@ -4162,11 +4162,11 @@ void CoStartCloseRace()
 {
     AppHost server("co-race-server", {}, {}, StartMode::Deferred);
     std::promise<void> entered;
-    bbt::coroutine::sync::CoSignal release;
+    bbt::co::sync::CoSignal release;
     auto entered_future = entered.get_future();
     rpc::detail::ServerTestAccess::SetStartRegistrationBarrierOnce([&] {
         entered.set_value();
-        CHECK(release.Wait({Clock::now() + 5s}) == bbt::coroutine::WaitStatus::Completed);
+        CHECK(release.Wait({Clock::now() + 5s}) == bbt::co::WaitStatus::Completed);
     });
 
     auto start = SubmitCo([&] { return server.server.Start(); });
@@ -4351,7 +4351,7 @@ void AttemptSameConnOldEndCall()
     CHECK(a.client.Stats().links == 1);
 
     /** 2. 旧调用：显式 ~bbt-rpc:100，key "k"；逻辑提交后取消，旧等待以 Cancelled + RequestCommitted 结束。 */
-    std::promise<bbt::coroutine::detail::Coroutine*> handle1;
+    std::promise<bbt::co::detail::Coroutine*> handle1;
     auto handle1_future = handle1.get_future();
     auto old_call = SubmitCo([&] {
         handle1.set_value(g_bbt_tls_coroutine_co);
@@ -4373,7 +4373,7 @@ void AttemptSameConnOldEndCall()
     CHECK(old_outcome.error().request_phase == bbt::infra::RequestPhase::RequestCommitted);
 
     /** 3. 新调用：同业务键 "k"，新 ID ~bbt-rpc:200；同一连接被对端读出新的显式 ID。 */
-    std::promise<bbt::coroutine::detail::Coroutine*> handle2;
+    std::promise<bbt::co::detail::Coroutine*> handle2;
     auto handle2_future = handle2.get_future();
     auto new_call = SubmitCo([&] {
         handle2.set_value(g_bbt_tls_coroutine_co);
@@ -4450,7 +4450,7 @@ void AttemptSameConnOldEndSend()
     CHECK(a.client.Stats().links == 1);
 
     /** 旧发送：显式 ~bbt-rpc:100，key "k"，要求远端确认；旧帧先到达对端。 */
-    std::promise<bbt::coroutine::detail::Coroutine*> handle1;
+    std::promise<bbt::co::detail::Coroutine*> handle1;
     auto handle1_future = handle1.get_future();
     auto old_send = SubmitCo([&] {
         handle1.set_value(g_bbt_tls_coroutine_co);
@@ -5201,7 +5201,7 @@ struct AttemptBarrierState {
     std::atomic<bool> arrived{false};
     std::atomic<bool> released{false};
     std::atomic<bool> timed_out{false};
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> release_waiter;
+    std::shared_ptr<bbt::co::sync::CoWaiter> release_waiter;
 
     std::string TakeFirstId()
     {
@@ -5216,7 +5216,7 @@ struct AttemptBarrierState {
 std::shared_ptr<AttemptBarrierState> ArmAttemptIdBarrierOnce()
 {
     auto state = std::make_shared<AttemptBarrierState>();
-    state->release_waiter = bbt::coroutine::sync::CoWaiter::Create();
+    state->release_waiter = bbt::co::sync::CoWaiter::Create();
     CHECK(state->release_waiter);
     rpc::detail::SetAttemptIdBarrierOnceForTest([state](std::string_view id) {
         {
@@ -5720,7 +5720,7 @@ void OrderedCallCancelMiddle()
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
 
-    std::promise<bbt::coroutine::detail::Coroutine*> handle2;
+    std::promise<bbt::co::detail::Coroutine*> handle2;
     auto handle2_future = handle2.get_future();
     auto gate = std::make_shared<HookGate>();
     gate->Arm(a, HookPoint::BeforeWrite);
@@ -5798,7 +5798,7 @@ void SendTrueCancelOnlyEndsWait()
     CHECK(WaitUntil([&] { return gate->Entered(HookPoint::BeforeWrite) >= 1; }, 3s));
 
     /** 再发目标 Send(true)，验证 actor lane 排队。 */
-    std::promise<bbt::coroutine::detail::Coroutine*> handle;
+    std::promise<bbt::co::detail::Coroutine*> handle;
     auto handle_future = handle.get_future();
     auto sent = SubmitCo([&] {
         handle.set_value(g_bbt_tls_coroutine_co);

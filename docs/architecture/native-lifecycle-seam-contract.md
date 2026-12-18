@@ -34,7 +34,7 @@ public:
     /**
      * @brief 在受管协程内等待本代进入 Running。
      */
-    result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& wait);
+    result<void> CoWaitRunning(const bbt::co::WaitOptions& wait);
 };
 }
 ```

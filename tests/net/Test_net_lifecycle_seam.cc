@@ -90,7 +90,7 @@ EngineConfig ClientOnlyConfig()
     return config;
 }
 
-bbt::coroutine::Deadline Soon()
+bbt::co::Deadline Soon()
 {
     return std::chrono::steady_clock::now() + 3s;
 }
@@ -241,7 +241,7 @@ void ControlGate()
 
     auto in_co = Task([&] {
         CHECK(engine->Run(config) == std::errc::operation_not_permitted);
-        auto infinite = engine->CoWaitRunning({bbt::coroutine::Deadline::max()});
+        auto infinite = engine->CoWaitRunning({bbt::co::Deadline::max()});
         CHECK(!infinite);
         CHECK(infinite.error().code == ErrorCode::InvalidArgument);
     });

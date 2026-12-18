@@ -246,7 +246,7 @@ bool detail::SessionOwnerBeginOperation(const std::shared_ptr<SessionOwnerState>
         return false;
     }
     ++owner->active_ops;
-    if (const auto id = bbt::coroutine::GetLocalCoroutineId(); id != 0) {
+    if (const auto id = bbt::co::GetLocalCoroutineId(); id != 0) {
         ++owner->operation_tasks[id];
     }
     return true;
@@ -258,7 +258,7 @@ void detail::SessionOwnerEndOperation(const std::shared_ptr<SessionOwnerState>& 
     if (owner->active_ops != 0) {
         --owner->active_ops;
     }
-    if (const auto id = bbt::coroutine::GetLocalCoroutineId(); id != 0) {
+    if (const auto id = bbt::co::GetLocalCoroutineId(); id != 0) {
         if (const auto it = owner->operation_tasks.find(id); it != owner->operation_tasks.end()) {
             if (--it->second == 0) {
                 owner->operation_tasks.erase(it);
@@ -285,7 +285,7 @@ using bbt::infra::detail::WaitCloseSlice;
  * Immediate 强制封口（closed）时返回首个关闭原因；到 deadline
  * 返回 TimedOut。以时间片复查而不是完全依赖唤醒——close_signal 是单等待位。
  */
-result<void> OwnerWaitDrained(const std::shared_ptr<SessionOwnerState>& owner, bbt::coroutine::Deadline deadline)
+result<void> OwnerWaitDrained(const std::shared_ptr<SessionOwnerState>& owner, bbt::co::Deadline deadline)
 {
     for (;;) {
         {
@@ -298,7 +298,7 @@ result<void> OwnerWaitDrained(const std::shared_ptr<SessionOwnerState>& owner, b
                 return result<void>::ok();
             }
         }
-        if (deadline != bbt::coroutine::Deadline::max() && RpcClock::now() >= deadline) {
+        if (deadline != bbt::co::Deadline::max() && RpcClock::now() >= deadline) {
             return ErrV(ErrorCode::TimedOut, "graceful close deadline exceeded");
         }
         const auto slice = bbt::infra::detail::NextCloseSlice(deadline);
@@ -308,7 +308,7 @@ result<void> OwnerWaitDrained(const std::shared_ptr<SessionOwnerState>& owner, b
     }
 }
 
-result<void> OwnerWaitSettled(const std::shared_ptr<SessionOwnerState>& owner, bbt::coroutine::Deadline deadline)
+result<void> OwnerWaitSettled(const std::shared_ptr<SessionOwnerState>& owner, bbt::co::Deadline deadline)
 {
     for (;;) {
         {
@@ -318,7 +318,7 @@ result<void> OwnerWaitSettled(const std::shared_ptr<SessionOwnerState>& owner, b
                 return result<void>::ok();
             }
         }
-        if (deadline != bbt::coroutine::Deadline::max() && RpcClock::now() >= deadline) {
+        if (deadline != bbt::co::Deadline::max() && RpcClock::now() >= deadline) {
             return ErrV(ErrorCode::TimedOut, "timeout close: resource release incomplete");
         }
         const auto slice = bbt::infra::detail::NextCloseSlice(deadline);
@@ -332,7 +332,7 @@ result<void> OwnerWaitSettled(const std::shared_ptr<SessionOwnerState>& owner, b
  * server 逻辑排空等待（Graceful）：DrainedLocked 胜返回 ok；被打断返回已
  * 发布原因；到 deadline 返回 TimedOut。
  */
-result<void> ServerWaitDrained(const std::shared_ptr<ServerState>& state, bbt::coroutine::Deadline deadline)
+result<void> ServerWaitDrained(const std::shared_ptr<ServerState>& state, bbt::co::Deadline deadline)
 {
     for (;;) {
         {
@@ -345,7 +345,7 @@ result<void> ServerWaitDrained(const std::shared_ptr<ServerState>& state, bbt::c
                 return result<void>::ok();
             }
         }
-        if (deadline != bbt::coroutine::Deadline::max() && RpcClock::now() >= deadline) {
+        if (deadline != bbt::co::Deadline::max() && RpcClock::now() >= deadline) {
             return ErrV(ErrorCode::TimedOut, "graceful close deadline exceeded");
         }
         const auto slice = bbt::infra::detail::NextCloseSlice(deadline);
@@ -355,7 +355,7 @@ result<void> ServerWaitDrained(const std::shared_ptr<ServerState>& state, bbt::c
     }
 }
 
-result<void> WaitServerSettled(const std::shared_ptr<ServerState>& state, bbt::coroutine::Deadline deadline)
+result<void> WaitServerSettled(const std::shared_ptr<ServerState>& state, bbt::co::Deadline deadline)
 {
     for (;;) {
         {
@@ -365,7 +365,7 @@ result<void> WaitServerSettled(const std::shared_ptr<ServerState>& state, bbt::c
                 return result<void>::ok();
             }
         }
-        if (deadline != bbt::coroutine::Deadline::max() && RpcClock::now() >= deadline) {
+        if (deadline != bbt::co::Deadline::max() && RpcClock::now() >= deadline) {
             return ErrV(ErrorCode::TimedOut, "timeout close: resource release incomplete");
         }
         const auto slice = bbt::infra::detail::NextCloseSlice(deadline);
@@ -610,16 +610,16 @@ void detail::ServerSeal(const std::shared_ptr<ServerState>& state, Error reason)
 
 result<void> detail::SessionOwnerShutdown(
     const std::shared_ptr<SessionOwnerState>& owner,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     const std::optional<Error>& requested_reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return ErrV(ErrorCode::InvalidContext, "rpc client: Shutdown requires coroutine context");
     }
-    if (deadline == bbt::coroutine::Deadline::max()) {
+    if (deadline == bbt::co::Deadline::max()) {
         return ErrV(ErrorCode::InvalidArgument, "rpc client: Shutdown requires a finite deadline");
     }
-    const auto self = bbt::coroutine::GetLocalCoroutineId();
+    const auto self = bbt::co::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(owner->mu);
 
@@ -662,16 +662,16 @@ result<void> detail::SessionOwnerShutdown(
 
 result<void> detail::ServerShutdown(
     const std::shared_ptr<ServerState>& state,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     const std::optional<Error>& requested_reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return ErrV(ErrorCode::InvalidContext, "rpc server: Shutdown requires coroutine context");
     }
-    if (deadline == bbt::coroutine::Deadline::max()) {
+    if (deadline == bbt::co::Deadline::max()) {
         return ErrV(ErrorCode::InvalidArgument, "rpc server: Shutdown requires a finite deadline");
     }
-    const auto self = bbt::coroutine::GetLocalCoroutineId();
+    const auto self = bbt::co::GetLocalCoroutineId();
     {
         std::lock_guard<std::mutex> lock(state->mu);
         if (self != 0 && state->responsibility_tasks.find(self) != state->responsibility_tasks.end()) {

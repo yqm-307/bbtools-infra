@@ -6,10 +6,10 @@
 
 namespace bbt::infra::rpc {
 
-std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> SessionHooks::PointState::TakeGenerationWaiters(
+std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> SessionHooks::PointState::TakeGenerationWaiters(
     std::uint64_t generation)
 {
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> waiters;
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> waiters;
     for (const auto& pause : pauses) {
         if (pause.generation == generation) {
             waiters.push_back(pause.waiter);
@@ -18,7 +18,7 @@ std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> SessionHooks::Point
     return waiters;
 }
 
-result<std::uint64_t> SessionHooks::Arm(HookPoint point, HookAction action, bbt::coroutine::Deadline expires_at)
+result<std::uint64_t> SessionHooks::Arm(HookPoint point, HookAction action, bbt::co::Deadline expires_at)
 {
     const auto index = IndexOf(point);
     if (index == kHookPointCount) {
@@ -28,11 +28,11 @@ result<std::uint64_t> SessionHooks::Arm(HookPoint point, HookAction action, bbt:
         return result<std::uint64_t>::err(MakeError(ErrorCode::InvalidArgument, "rpc hook: unknown hook action"));
     }
     const auto now = std::chrono::steady_clock::now();
-    if (expires_at == bbt::coroutine::Deadline::max() || expires_at <= now || expires_at > now + kMaxArmLifetime) {
+    if (expires_at == bbt::co::Deadline::max() || expires_at <= now || expires_at > now + kMaxArmLifetime) {
         return result<std::uint64_t>::err(
             MakeError(ErrorCode::InvalidArgument, "rpc hook: arm window must be (now, now + 10s]"));
     }
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> waiters;
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> waiters;
     result<std::uint64_t> result_value =
         result<std::uint64_t>::err(MakeError(ErrorCode::RuntimeUnavailable, "rpc hook: generation exhausted"));
     {
@@ -64,7 +64,7 @@ result<void> SessionHooks::Clear(HookPoint point, std::uint64_t generation)
     if (index == kHookPointCount) {
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "rpc hook: unknown hook point"));
     }
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> waiters;
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> waiters;
     {
         std::lock_guard<std::mutex> lock(m_mu);
         auto& state = m_points[index];

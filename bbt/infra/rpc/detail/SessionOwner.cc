@@ -22,7 +22,7 @@
 namespace bbt::infra::rpc {
 
 using namespace std::chrono_literals;
-using bbt::coroutine::WaitStatus;
+using bbt::co::WaitStatus;
 
 std::uint64_t SessionOwnerState::NextEpoch()
 {
@@ -182,7 +182,7 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     const net::Address& target,
     const std::string& endpoint_key,
     const std::shared_ptr<SessionOwnerState::Establishing>& establishing,
-    bbt::coroutine::Deadline deadline)
+    bbt::co::Deadline deadline)
 {
     using R = result<std::shared_ptr<SessionCore>>;
     auto [dial_error, connection] = owner->source->Connect(target, {deadline});
@@ -239,7 +239,7 @@ result<std::shared_ptr<SessionCore>> GetSession(
     std::shared_ptr<SessionOwnerState> owner,
     const std::string& endpoint_key,
     const net::Address& target,
-    bbt::coroutine::Deadline deadline)
+    bbt::co::Deadline deadline)
 {
     using R = result<std::shared_ptr<SessionCore>>;
     using Establishing = SessionOwnerState::Establishing;
@@ -408,7 +408,7 @@ diagnostic_detail::RelationScope BeginOutboundRelation(const SessionOwnerState& 
         owner.m_diagId,
         owner.m_diagId,
         local_attempt_id,
-        bbt::coroutine::GetLocalCoroutineId(),
+        bbt::co::GetLocalCoroutineId(),
         0,
         0,
         false,
@@ -465,7 +465,7 @@ result<Response> CallImpl(
     bool& reply_timed_out)
 {
     using R = result<Response>;
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return R::err(Err(ErrorCode::InvalidContext, "coroutine context required"));
     Error closed_error;
     if (!detail::SessionOwnerBeginOperation(owner, closed_error)) {
@@ -620,7 +620,7 @@ result<Response> CallImpl(
     if (published) {
         return std::move(*published);
     }
-    if (status == bbt::coroutine::WaitStatus::Cancelled) {
+    if (status == bbt::co::WaitStatus::Cancelled) {
         if (!committed && !withdraw) {
             return R::err(Err(ErrorCode::Cancelled, "ordered call cancelled while queued"));
         }
@@ -654,7 +654,7 @@ result<void> SendImpl(
     bool& reply_timed_out)
 {
     using R = result<void>;
-    if (!bbt::coroutine::IsInCoroutineContext())
+    if (!bbt::co::IsInCoroutineContext())
         return R::err(Err(ErrorCode::InvalidContext, "coroutine context required"));
     Error closed_error;
     if (!detail::SessionOwnerBeginOperation(owner, closed_error)) {
@@ -808,7 +808,7 @@ result<void> SendImpl(
     if (published) {
         return std::move(*published);
     }
-    if (status == bbt::coroutine::WaitStatus::Cancelled) {
+    if (status == bbt::co::WaitStatus::Cancelled) {
         if (committed) {
             return R::err(ErrPhase(ErrorCode::Cancelled, "send cancelled", RequestPhase::RequestCommitted));
         }

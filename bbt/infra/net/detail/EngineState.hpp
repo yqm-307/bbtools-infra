@@ -143,7 +143,7 @@ public:
     std::shared_ptr<std::atomic<bool>> SealToken() const;
     void NoteOwnerFailure();
     bool OwnerFailed() const;
-    result<bool> WaitPhaseSlice(const bbt::coroutine::WaitOptions& options);
+    result<bool> WaitPhaseSlice(const bbt::co::WaitOptions& options);
     void NotifyPhaseWaiters() noexcept;
     void RecordError(std::error_code error);
     void RecordErrorLocked(const Guard&, std::error_code error);
@@ -161,7 +161,7 @@ private:
     EnginePhase phase{EnginePhase::Idle};
     std::atomic<bool> control_claimed{false};
     bool run_finished{false};
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> phase_signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::shared_ptr<bbt::co::sync::CoWaiter> phase_signal = bbt::co::sync::CoWaiter::Create();
     std::shared_ptr<std::atomic<bool>> service_sealed = std::make_shared<std::atomic<bool>>(false);
     std::error_code last_error;
     std::exception_ptr control_failure;
@@ -225,10 +225,10 @@ public:
     std::uint64_t Id() const noexcept { return m_id; }
 
     ConnectTestSnapshot InspectForTest();
-    std::size_t OccupyWaitersForTest(std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep);
+    std::size_t OccupyWaitersForTest(std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>>& keep);
     std::error_code Wait(
         std::shared_ptr<Connection>& out,
-        const bbt::coroutine::WaitOptions& options,
+        const bbt::co::WaitOptions& options,
         bool allow_retry = false);
 
 private:
@@ -283,7 +283,7 @@ public:
     std::shared_ptr<HandoffReservation> TryReserveHandoff();
     void ReleaseHandoffReservation();
     bool CommitHandoff(std::shared_ptr<Connection> connection, const std::shared_ptr<HandoffReservation>& reservation);
-    std::error_code WaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
+    std::error_code WaitAccepted(std::shared_ptr<Connection>& out, const bbt::co::WaitOptions& options);
 
 private:
     /**
@@ -322,8 +322,8 @@ public:
     std::error_code ReactorOwnerIds(
         std::vector<std::uint64_t>& main_owners,
         std::vector<std::uint64_t>& sub_owners) const;
-    result<void> CoWaitRunning(const bbt::coroutine::WaitOptions& options);
-    std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::coroutine::WaitOptions& options);
+    result<void> CoWaitRunning(const bbt::co::WaitOptions& options);
+    std::error_code CoWaitAccepted(std::shared_ptr<Connection>& out, const bbt::co::WaitOptions& options);
     std::error_code StartConnect(const Address& address, std::shared_ptr<ConnectOp>& out, bool awaitable);
 
     std::shared_ptr<RawHandler> Handler() const { return handler; }
@@ -424,7 +424,7 @@ private:
     void ArmFaultForTest(std::size_t point);
     std::size_t OccupyConnectWaitersForTest(
         std::uint64_t id,
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep);
+        std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>>& keep);
     void RequestOwnerPumpForTest();
     void OverrideWaitOnceForTest(int status);
     void ClearConnectInjectionForTest();

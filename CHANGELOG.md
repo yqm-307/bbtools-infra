@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### BREAKING
+- 同步 `bbtools-coroutine` 固定版本至 `a3b2b8d`（含 #484–#487）：公共命名空间由 `bbt::coroutine` 统一收口为 `bbt::co`（无兼容别名），移除 `bbtco_defer`/`detail::Defer` 与自由函数 `Chan<T, N>()`（改用 `bbt::co::sync::Chan<T, N>::Create()`），并新增带 `argc/argv` 透传的 `RuntimeMain::RunWith*Args*` 与 `BBTCO_MAIN_WITH_*ARGS*` 宏。下游源码消费者需同步替换命名空间并全量重编译。
 - 重整仓内目录与头文件命名：新增顶层统一入口 `<bbt/infra/infra.hpp>` 与各模块统一入口 `<bbt/infra/<module>/<module>.hpp>`；原 `bbt/infra/` 根目录公共基础件收拢至 `bbt/infra/common/`（原 `ICoObject.hpp` 更名为 `common/CoWait.hpp`，`rpc/codec/PositionalCodec.*` 归入 `common/`，`NetError.*` 归入 `net/`）；接口头统一归入模块 `interface/`（`net/interface/`、`config/interface/ISource.hpp`）；去掉 `redis`/`rpc`/`mongo`/`mcp`/`debug` 模块文件名的冗余模块前缀（C++ 类名保持不变）；同步整顿 `tests/`、`examples/` 为按模块分目录布局。
 - `http::Server`、`http::Client` 和 `mcp::McpHttpTransport` 改为 `CoRuntimeOnly`；在受管协程内创建、使用、关闭并释放，`Shutdown` 调用加 `bbt_co_await`。原生宿主只推进网络执行域并在 `Engine::Run` 返回后确认物理回收。Consul 的 `Close` / `Shutdown` 委托专属 HTTP 客户端，也改在受管协程内调用。迁移示例见 [HTTP 指南](docs/guides/http-net.md)。
 - `rpc::CoRpcServer`、`rpc::CoRpcClient` 改为 `CoRuntimeOnly`。两者的 `Create`、`Close` 以及服务端 `Start` 不再接受原生调用（返回 `InvalidContext`）；在受管协程内执行生命周期入口并释放最后一个引用。参见 [RPC 指南](docs/guides/rpc-net.md)。

@@ -36,7 +36,7 @@ public:
     Impl& operator=(const Impl&) = delete;
 
 private:
-    static void RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal);
+    static void RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::co::sync::CoSignal& close_signal);
 
     SourcePtr source;
     WatchCallback callback;
@@ -47,7 +47,7 @@ private:
     const std::uint64_t m_diagId{diagnostic_detail::NextResourceGen()};
 #endif
 
-    bbt::coroutine::CoObjectInfo info;
+    bbt::co::CoObjectInfo info;
 
     /* 封口独立于回调结算和轮询退出；轮询与 IsClosed() 无需持 gate 读取。 */
     std::atomic<bool> closed{false};
@@ -75,12 +75,12 @@ private:
     bool immediate{false};
 
     /* 协程等待回调结算或中止；多个等待者通过同一谓词分片复查。 */
-    std::shared_ptr<bbt::coroutine::sync::CoWaiter> callback_signal = bbt::coroutine::sync::CoWaiter::Create();
+    std::shared_ptr<bbt::co::sync::CoWaiter> callback_signal = bbt::co::sync::CoWaiter::Create();
 
     /*
      * 关闭是一次性事实，轮询任务持有信号，在 Impl 释放后仍能安全完成等待。
      */
-    std::shared_ptr<bbt::coroutine::sync::CoSignal> close_signal;
+    std::shared_ptr<bbt::co::sync::CoSignal> close_signal;
 
     void BeginClose(Error close_reason, bool interrupted = false) noexcept
     {
@@ -176,7 +176,7 @@ private:
                 m_diagId,
                 m_diagId,
                 0,
-                bbt::coroutine::GetLocalCoroutineId(),
+                bbt::co::GetLocalCoroutineId(),
                 0,
                 0,
                 false,
@@ -240,7 +240,7 @@ private:
     std::string last_revision;
 };
 
-void Watcher::Impl::RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine::sync::CoSignal& close_signal)
+void Watcher::Impl::RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::co::sync::CoSignal& close_signal)
 {
 
     /**
@@ -248,7 +248,7 @@ void Watcher::Impl::RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine
      */
     if (auto self = weak.lock()) {
         std::lock_guard<std::mutex> lk(self->gate);
-        self->poll_co_id = bbt::coroutine::GetLocalCoroutineId();
+        self->poll_co_id = bbt::co::GetLocalCoroutineId();
     }
 
     for (;;) {
@@ -275,7 +275,7 @@ void Watcher::Impl::RunWatchLoop(const std::weak_ptr<Impl>& weak, bbt::coroutine
              */
         }
 
-        using bbt::coroutine::WaitStatus;
+        using bbt::co::WaitStatus;
         const auto status = close_signal.Wait({std::chrono::steady_clock::now() + interval});
         if (status == WaitStatus::TimedOut)
             continue;
@@ -305,14 +305,14 @@ Watcher::~Watcher() noexcept
         m_impl->BeginClose(MakeError(ErrorCode::Closed, "config watcher: closed by owner"), true);
 }
 
-bbt::coroutine::CoObjectInfo Watcher::GetObjectInfo() const
+bbt::co::CoObjectInfo Watcher::GetObjectInfo() const
 {
     return m_impl->info;
 }
 
 result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, WatchOptions options)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<SPtr>::err(
             MakeError(ErrorCode::InvalidContext, "config watcher: Create requires coroutine context"));
     }
@@ -337,7 +337,7 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
 
     auto impl = std::make_shared<Impl>();
     try {
-        impl->info = bbt::coroutine::CreateObjectInfo("config", "Watcher");
+        impl->info = bbt::co::CreateObjectInfo("config", "Watcher");
     } catch (const std::logic_error&) {
 
         /**
@@ -347,7 +347,7 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
         return result<SPtr>::err(
             MakeError(ErrorCode::RuntimeUnavailable, "config watcher: coroutine runtime unavailable"));
     }
-    impl->close_signal = std::make_shared<bbt::coroutine::sync::CoSignal>();
+    impl->close_signal = std::make_shared<bbt::co::sync::CoSignal>();
     impl->source = std::move(source);
     impl->callback = std::move(callback);
 
@@ -380,7 +380,7 @@ result<Watcher::SPtr> Watcher::Create(SourcePtr source, WatchCallback callback, 
 
 result<void> Watcher::Close(std::optional<Error> reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "config watcher: Close requires coroutine context"));
     }
@@ -397,9 +397,9 @@ std::optional<Error> Watcher::CloseReason() const noexcept
     return impl->reason;
 }
 
-bbt_co_async result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Watcher::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "config watcher: Shutdown requires coroutine context"));
     }
@@ -410,7 +410,7 @@ bbt_co_async result<void> Watcher::Shutdown(bbt::coroutine::Deadline deadline, s
     }
     const auto impl = m_impl;
     std::unique_lock<std::mutex> lk(impl->gate);
-    if (impl->callback_inflight && bbt::coroutine::GetLocalCoroutineId() == impl->poll_co_id) {
+    if (impl->callback_inflight && bbt::co::GetLocalCoroutineId() == impl->poll_co_id) {
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "config watcher: Shutdown from callback waits on itself"));
     }

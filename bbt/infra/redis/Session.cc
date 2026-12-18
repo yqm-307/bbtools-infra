@@ -348,7 +348,7 @@ bbt_co_async result<std::int64_t> RedisSession::LPush(
     std::vector<std::string> values,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
@@ -360,7 +360,7 @@ bbt_co_async result<std::int64_t> RedisSession::RPush(
     std::vector<std::string> values,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
@@ -372,7 +372,7 @@ bbt_co_async result<std::int64_t> RedisSession::SAdd(
     std::vector<std::string> values,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
@@ -384,7 +384,7 @@ bbt_co_async result<std::int64_t> RedisSession::SRem(
     std::vector<std::string> values,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
@@ -396,7 +396,7 @@ bbt_co_async result<std::int64_t> RedisSession::ZRem(
     std::vector<std::string> values,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
@@ -408,7 +408,7 @@ bbt_co_async result<std::int64_t> RedisSession::PfAdd(
     std::vector<std::string> values,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (values.empty()) {
         return Invalid<std::int64_t>();
     }
@@ -417,14 +417,14 @@ bbt_co_async result<std::int64_t> RedisSession::PfAdd(
 
 bbt_co_async result<std::optional<std::string>> RedisSession::LPop(std::string key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<std::optional<std::string>>(
         {"LPOP", std::move(key)}, options, DecodeReply<std::optional<std::string>>);
 }
 
 bbt_co_async result<std::optional<std::string>> RedisSession::RPop(std::string key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<std::optional<std::string>>(
         {"RPOP", std::move(key)}, options, DecodeReply<std::optional<std::string>>);
 }
@@ -435,7 +435,7 @@ bbt_co_async result<std::vector<std::string>> RedisSession::LRange(
     std::int64_t stop,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<std::vector<std::string>>(
         {"LRANGE", std::move(key), std::to_string(start), std::to_string(stop)}, options, DecodeReply<Args>);
 }
@@ -445,7 +445,7 @@ bbt_co_async result<std::optional<ListPop>> RedisSession::BLPop(
     std::chrono::milliseconds timeout,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (keys.empty() || timeout.count() < 0) {
         return Invalid<std::optional<ListPop>>();
     }
@@ -459,7 +459,7 @@ bbt_co_async result<std::optional<ListPop>> RedisSession::BRPop(
     std::chrono::milliseconds timeout,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (keys.empty() || timeout.count() < 0) {
         return Invalid<std::optional<ListPop>>();
     }
@@ -470,19 +470,19 @@ bbt_co_async result<std::optional<ListPop>> RedisSession::BRPop(
 
 bbt_co_async result<std::vector<std::string>> RedisSession::SMembers(std::string key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<std::vector<std::string>>({"SMEMBERS", std::move(key)}, options, Members);
 }
 
 bbt_co_async result<bool> RedisSession::SIsMember(std::string key, std::string member, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<bool>({"SISMEMBER", std::move(key), std::move(member)}, options, Bit);
 }
 
 bbt_co_async result<std::int64_t> RedisSession::ZAdd(std::string key, ScoredMember entry, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (std::isnan(entry.score)) {
         return Invalid<std::int64_t>();
     }
@@ -495,7 +495,7 @@ bbt_co_async result<std::optional<double>> RedisSession::ZScore(
     std::string member,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<std::optional<double>>(
         {"ZSCORE", std::move(key), std::move(member)}, options, OptionalScore);
 }
@@ -506,14 +506,14 @@ bbt_co_async result<std::vector<ScoredMember>> RedisSession::ZRange(
     std::int64_t stop,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<std::vector<ScoredMember>>(
         {"ZRANGE", std::move(key), std::to_string(start), std::to_string(stop), "WITHSCORES"}, options, RangeScores);
 }
 
 bbt_co_async result<bool> RedisSession::GetBit(std::string key, std::uint32_t offset, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<bool>({"GETBIT", std::move(key), std::to_string(offset)}, options, Bit);
 }
 
@@ -523,20 +523,20 @@ bbt_co_async result<bool> RedisSession::SetBit(
     bool value,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<bool>(
         {"SETBIT", std::move(key), std::to_string(offset), value ? "1" : "0"}, options, Bit);
 }
 
 bbt_co_async result<std::int64_t> RedisSession::BitCount(std::string key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<std::int64_t>({"BITCOUNT", std::move(key)}, options, Count);
 }
 
 bbt_co_async result<std::int64_t> RedisSession::PfCount(std::vector<std::string> keys, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (keys.empty()) {
         return Invalid<std::int64_t>();
     }
@@ -548,7 +548,7 @@ bbt_co_async result<void> RedisSession::PfMerge(
     std::vector<std::string> keys,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (keys.empty()) {
         return Invalid<void>();
     }
@@ -561,7 +561,7 @@ bbt_co_async result<std::string> RedisSession::XAdd(
     HashEntries fields,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (id.empty() || fields.empty()) {
         return Invalid<std::string>();
     }
@@ -579,7 +579,7 @@ bbt_co_async result<std::vector<StreamEntry>> RedisSession::XRange(
     std::string end,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (start.empty() || end.empty()) {
         return Invalid<std::vector<StreamEntry>>();
     }
@@ -594,7 +594,7 @@ bbt_co_async result<void> RedisSession::XGroupCreate(
     bool make_stream,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (id.empty()) {
         return Invalid<void>();
     }
@@ -611,7 +611,7 @@ bbt_co_async result<std::vector<StreamEntry>> RedisSession::XRead(
     StreamReadOptions read,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (id.empty() || (read.count && *read.count <= 0) || (read.block && read.block->count() < 0)) {
         return Invalid<std::vector<StreamEntry>>();
     }
@@ -630,7 +630,7 @@ bbt_co_async result<std::vector<StreamEntry>> RedisSession::XReadGroup(
     StreamReadOptions read,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (id.empty() || (read.count && *read.count <= 0) || (read.block && read.block->count() < 0)) {
         return Invalid<std::vector<StreamEntry>>();
     }
@@ -647,7 +647,7 @@ bbt_co_async result<std::int64_t> RedisSession::XAck(
     std::vector<std::string> ids,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (ids.empty() || std::any_of(ids.begin(), ids.end(), [](const auto& id) { return id.empty(); })) {
         return Invalid<std::int64_t>();
     }
@@ -660,7 +660,7 @@ bbt_co_async result<ScanPage<std::string>> RedisSession::Scan(
     ScanOptions scan,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (scan.count && *scan.count <= 0) {
         return Invalid<ScanPage<std::string>>();
     }
@@ -675,7 +675,7 @@ bbt_co_async result<ScanPage<HashEntries::value_type>> RedisSession::HScan(
     ScanOptions scan,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (scan.count && *scan.count <= 0) {
         return Invalid<ScanPage<HashEntries::value_type>>();
     }
@@ -691,7 +691,7 @@ bbt_co_async result<ScanPage<std::string>> RedisSession::SScan(
     ScanOptions scan,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (scan.count && *scan.count <= 0) {
         return Invalid<ScanPage<std::string>>();
     }
@@ -706,7 +706,7 @@ bbt_co_async result<ScanPage<ScoredMember>> RedisSession::ZScan(
     ScanOptions scan,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (scan.count && *scan.count <= 0) {
         return Invalid<ScanPage<ScoredMember>>();
     }
@@ -717,7 +717,7 @@ bbt_co_async result<ScanPage<ScoredMember>> RedisSession::ZScan(
 
 bbt_co_async result<std::string> RedisSession::ScriptLoad(std::string script, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<std::string>({"SCRIPT", "LOAD", std::move(script)}, options, DecodeReply<std::string>);
 }
 
@@ -726,7 +726,7 @@ bbt_co_async result<std::string> RedisSession::FunctionLoad(
     bool replace,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     Args args{"FUNCTION", "LOAD"};
     if (replace) {
         args.emplace_back("REPLACE");
@@ -741,7 +741,7 @@ bbt_co_async result<RespValue> RedisSession::Eval(
     std::vector<std::string> args,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Project<RespValue>(
         Invocation("EVAL", std::move(script), std::move(keys), std::move(args)), options, TakeReply);
 }
@@ -752,7 +752,7 @@ bbt_co_async result<RespValue> RedisSession::EvalSha(
     std::vector<std::string> args,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (sha.empty()) {
         return Invalid<RespValue>();
     }
@@ -766,7 +766,7 @@ bbt_co_async result<RespValue> RedisSession::FCall(
     std::vector<std::string> args,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     if (function.empty()) {
         return Invalid<RespValue>();
     }
@@ -830,7 +830,7 @@ result<void> RedisPipeline::Append(std::vector<std::string> args)
 
 bbt_co_async result<RedisPipelineResult> RedisPipeline::Execute(const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     const auto options = input_options;
     if (!state) {

@@ -7,7 +7,7 @@
 ## 固定上游 commit（本 pin）
 
 - 仓库：<https://github.com/yqm-307/bbtools-coroutine>
-- 固定 commit 由 `cmake/coroutine.sha` 指定，当前为 [`b34ea6365f67f25f17bf27371197c23883e9a24d`](https://github.com/yqm-307/bbtools-coroutine/commit/b34ea6365f67f25f17bf27371197c23883e9a24d)，即上游 [PR #483](https://github.com/yqm-307/bbtools-coroutine/pull/483) 合入 `main` 的提交。该提交引入执行域类型契约（`CoRuntimeOnly` 与跨仓静态检查插件 `D01–D06`）、常开分层基础统计（`RuntimeStats`）、编译期可裁剪按需诊断（`BBT_COROUTINE_ENABLE_DIAGNOSTICS`），并将 `bbtools-pub` 升至 `f58129e`。
+- 固定 commit 由 `cmake/coroutine.sha` 指定，当前为 [`a3b2b8dab5efe3419a275982f3db103431f13d96`](https://github.com/yqm-307/bbtools-coroutine/commit/a3b2b8dab5efe3419a275982f3db103431f13d96)，涵盖上游 [PR #484](https://github.com/yqm-307/bbtools-coroutine/pull/484)（执行栈归属视图 `stack_domain` 与 `bbtools-pub` 升至 `ea61878`）、[PR #485](https://github.com/yqm-307/bbtools-coroutine/pull/485)（README/AGENTS 拆分）、[PR #486](https://github.com/yqm-307/bbtools-coroutine/pull/486)（命名空间收口为 `bbt::co`、统一 `::Create()` 工厂并移除 `bbtco_defer`/`detail::Defer`）以及 [PR #487](https://github.com/yqm-307/bbtools-coroutine/pull/487)（新增带 `argc/argv` 透传的 `RuntimeMain::RunWith*Args*` 与 `BBTCO_MAIN_WITH_*ARGS*` 宏）。
 - 该版本用 `bbt_co_async` 标记可能挂起的声明，用空宏 `bbt_co_await` 标记调用，顺序函数直接返回原生 C++ 类型。真正延迟执行仍可用 `bbt_co_bind`，在受管协程内调用 `Run()` 或通过 `bbt_co_fire` 独立提交。
 - 语义：显式选择此 pin 时消费不可变 commit，不随 `main` 更新；本地最新模式不声明命中此 pin。
 - 消费落点使用该 commit 的干净 Git 检出。

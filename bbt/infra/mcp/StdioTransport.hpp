@@ -220,7 +220,7 @@ public:
      * 限时排空已接纳帧并等待 I/O 退出、sink 卸载与借用 fd 标志还原；不关闭 fd。
      * 排空中被 Close 打断时返回首因；Close 后新调用仍可限时等收尾。
      */
-    result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。

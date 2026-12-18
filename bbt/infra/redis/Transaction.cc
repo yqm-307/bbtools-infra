@@ -31,32 +31,32 @@ bbt_co_async result<void> RedisTransaction::ExecuteStatus(Step step, std::vector
 
 bbt_co_async result<void> RedisTransaction::Watch(std::vector<std::string> keys, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     keys.insert(keys.begin(), "WATCH");
     return bbt_co_await ExecuteStatus(Step::Watch, std::move(keys), options);
 }
 
 bbt_co_async result<void> RedisTransaction::Multi(const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await ExecuteStatus(Step::Multi, {"MULTI"}, options);
 }
 
 bbt_co_async result<void> RedisTransaction::Queue(std::vector<std::string> args, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await ExecuteStatus(Step::Queue, std::move(args), options);
 }
 
 bbt_co_async result<RespValue> RedisTransaction::Exec(const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await Execute(state_, Step::Exec, {"EXEC"}, options);
 }
 
 bbt_co_async result<void> RedisTransaction::Discard(const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return bbt_co_await ExecuteStatus(Step::Discard, {"DISCARD"}, options);
 }
 

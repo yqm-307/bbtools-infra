@@ -19,7 +19,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 using namespace bbt::infra;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
@@ -85,7 +85,7 @@ class Task {
 public:
     template <class F>
     explicit Task(F fn) :
-        done_(co::Chan<std::exception_ptr, 1>())
+        done_(co::sync::Chan<std::exception_ptr, 1>::Create())
     {
         bbtco [done = done_, fn = std::move(fn)]() mutable {
             std::exception_ptr failure;
@@ -130,7 +130,7 @@ public:
     }
 
 private:
-    decltype(co::Chan<std::exception_ptr, 1>()) done_;
+    co::sync::Chan<std::exception_ptr, 1>::SPtr done_;
 };
 
 class Gate {

@@ -197,7 +197,7 @@ std::error_code Connection::TryRead(Buffer& out)
     return m_receive->TryRead(out);
 }
 
-std::error_code Connection::Read(Buffer& out, const bbt::coroutine::WaitOptions& options)
+std::error_code Connection::Read(Buffer& out, const bbt::co::WaitOptions& options)
 {
     return m_receive->Read(out, options);
 }
@@ -237,7 +237,7 @@ std::error_code Connection::Close(std::error_code reason)
 
 std::tuple<std::size_t, std::error_code> Connection::Write(
     std::string_view data,
-    const bbt::coroutine::WaitOptions& options,
+    const bbt::co::WaitOptions& options,
     bool tls_record)
 {
     const auto wanted = data.size();
@@ -257,7 +257,7 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
             return {0, make_error_code(NetErrc::Closed)};
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
         diagnostic_detail::RelationScope relation;
-        const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+        const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::co::GetLocalCoroutineId() : 0;
 #endif
         const auto wait = WaitChange(
             *m_waiters,
@@ -279,7 +279,7 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
             });
         if (wait.problem != WaitProblem::None)
             return {0, no_buffer};
-        if (wait.status != bbt::coroutine::WaitStatus::Completed)
+        if (wait.status != bbt::co::WaitStatus::Completed)
             return {0, WaitStatusError(wait.status)};
     }
 
@@ -294,7 +294,7 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
                 return {sample.result->sent, sample.result->error};
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
             diagnostic_detail::RelationScope relation;
-            const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+            const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::co::GetLocalCoroutineId() : 0;
 #endif
             const auto wait = WaitChange(
                 *m_waiters,
@@ -324,7 +324,7 @@ std::tuple<std::size_t, std::error_code> Connection::Write(
                 });
             if (wait.problem != WaitProblem::None)
                 return CancelWrite(id, result, no_buffer);
-            if (wait.status != bbt::coroutine::WaitStatus::Completed) {
+            if (wait.status != bbt::co::WaitStatus::Completed) {
                 return CancelWrite(id, result, WaitStatusError(wait.status));
             }
         }
@@ -542,7 +542,7 @@ std::error_code Connection::TlsAdmission(std::size_t bytes)
     return m_writes->intervals.empty() ? std::error_code{} : std::make_error_code(std::errc::no_buffer_space);
 }
 
-std::error_code Connection::WaitTlsAdmission(std::size_t bytes, const bbt::coroutine::WaitOptions& options)
+std::error_code Connection::WaitTlsAdmission(std::size_t bytes, const bbt::co::WaitOptions& options)
 {
     const auto pressure = std::make_error_code(std::errc::no_buffer_space);
     for (;;) {
@@ -550,7 +550,7 @@ std::error_code Connection::WaitTlsAdmission(std::size_t bytes, const bbt::corou
             return error;
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
         diagnostic_detail::RelationScope relation;
-        const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::coroutine::GetLocalCoroutineId() : 0;
+        const auto coroutine_id = diagnostic_detail::CaptureEnabled() ? bbt::co::GetLocalCoroutineId() : 0;
 #endif
         const auto wait = WaitChange(
             *m_waiters,

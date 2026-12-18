@@ -243,7 +243,7 @@ public:
     /**
      * 本次 Send 的总期限；出站前由 Validate 要求有限且未过期。
      */
-    SendOptions& SetDeadline(bbt::coroutine::Deadline value) noexcept
+    SendOptions& SetDeadline(bbt::co::Deadline value) noexcept
     {
         m_deadline = value;
         return *this;
@@ -261,7 +261,7 @@ public:
     /**
      * 当前期限。
      */
-    bbt::coroutine::Deadline Deadline() const noexcept { return m_deadline; }
+    bbt::co::Deadline Deadline() const noexcept { return m_deadline; }
 
     /**
      * 是否需要远端接纳确认。
@@ -277,7 +277,7 @@ public:
     result<void> Validate() const;
 
 private:
-    bbt::coroutine::Deadline m_deadline{bbt::coroutine::Deadline::max()};
+    bbt::co::Deadline m_deadline{bbt::co::Deadline::max()};
     bool m_require_remote_acceptance = false;
 };
 

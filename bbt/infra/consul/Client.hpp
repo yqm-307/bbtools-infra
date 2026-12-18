@@ -173,7 +173,7 @@ struct ClientStats {
  *
  * @warning Experimental（实验性模块）：当前接口不稳定，生产使用须慎重，详见 docs/stability.md。
  */
-class Client : public bbt::coroutine::CoRuntimeOnly {
+class Client : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * @brief 创建适配器并接管专属 HTTP Client。
@@ -236,7 +236,7 @@ public:
     /**
      * @brief 在受管协程内拒新并限时等待已登记操作结算；被 Close 打断时返回首因。
      */
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。

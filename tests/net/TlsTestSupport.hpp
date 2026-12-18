@@ -29,7 +29,7 @@
 namespace tls_test {
 using namespace std::chrono_literals;
 namespace net = bbt::infra::net;
-namespace co = bbt::coroutine;
+namespace co = bbt::co;
 
 inline void Check(bool ok, const char* expression, int line)
 {

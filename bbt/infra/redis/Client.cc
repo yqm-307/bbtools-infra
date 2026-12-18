@@ -421,10 +421,10 @@ struct RedisSession::Lease {
     PushQueue pushes;
     std::optional<Error> push_error;
     bool unsubscribed{false};
-    bbt::coroutine::detail::CoroutineId executor{0};
+    bbt::co::detail::CoroutineId executor{0};
     std::optional<Error> close_reason;
     bool immediate{false};
-    bbt::coroutine::sync::CoSignal settled;
+    bbt::co::sync::CoSignal settled;
 
     Lease(std::shared_ptr<CoRedisCli::State> client, CoRedisCli::SessionRelease release) :
         owner(std::move(client)),
@@ -655,7 +655,7 @@ private:
 
     bbt_co_async result<void> Connect(CallOptions options)
     {
-        if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+        if (bbt::co::GetLocalCoroutineId() == 0) {
             return result<void>::err(ContextError());
         }
         {
@@ -877,7 +877,7 @@ private:
         return result<void>::ok();
     }
 
-    result<void> ReadFrames(net::IConnection& stream, const bbt::coroutine::WaitOptions& wait)
+    result<void> ReadFrames(net::IConnection& stream, const bbt::co::WaitOptions& wait)
     {
         auto [data, error] = stream.CoRead(wait);
         return error ? result<void>::err(CommandNetError(error)) : FeedFrames(data);
@@ -913,7 +913,7 @@ private:
         const CallOptions& options,
         SubscriptionAcks* acks = nullptr)
     {
-        const bbt::coroutine::WaitOptions wait{options.deadline};
+        const bbt::co::WaitOptions wait{options.deadline};
         for (;;) {
             auto frame = NextFrame();
             if (!frame) {
@@ -1033,7 +1033,7 @@ private:
         }
         std::string command(formatted, static_cast<std::size_t>(size));
         const auto command_size = command.size();
-        const bbt::coroutine::WaitOptions wait{options.deadline};
+        const bbt::co::WaitOptions wait{options.deadline};
         if (std::chrono::steady_clock::now() >= options.deadline) {
             return result<RespValue>::err(SettleCommandError(
                 MakeError(ErrorCode::TimedOut, "redis: deadline expired before write"), RequestPhase::NotStarted));
@@ -1100,7 +1100,7 @@ private:
         RedisSession::ReplyProjector project = {},
         bool subscription_owner = false)
     {
-        if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+        if (bbt::co::GetLocalCoroutineId() == 0) {
             return result<RespValue>::err(ContextError());
         }
         {
@@ -1185,7 +1185,7 @@ private:
             ++stats.commands_total;
             if (lease) {
                 lease->status = LeaseState::Executing;
-                lease->executor = bbt::coroutine::GetLocalCoroutineId();
+                lease->executor = bbt::co::GetLocalCoroutineId();
             }
             local = connection;
         }
@@ -1249,7 +1249,7 @@ private:
         bool subscribing,
         const CallOptions& options)
     {
-        const auto executor = bbt::coroutine::GetLocalCoroutineId();
+        const auto executor = bbt::co::GetLocalCoroutineId();
         if (executor == 0) {
             return result<void>::err(ContextError());
         }
@@ -1315,7 +1315,7 @@ private:
         const CallOptions& options,
         bool subscription_owner)
     {
-        const auto executor = bbt::coroutine::GetLocalCoroutineId();
+        const auto executor = bbt::co::GetLocalCoroutineId();
         if (executor == 0) {
             return result<RespValue>::err(ContextError());
         }
@@ -1382,7 +1382,7 @@ private:
         CallOptions options,
         std::shared_ptr<Lease> lease)
     {
-        const auto executor = bbt::coroutine::GetLocalCoroutineId();
+        const auto executor = bbt::co::GetLocalCoroutineId();
         if (executor == 0) {
             return result<RedisPipelineResult>::err(ContextError());
         }
@@ -1449,7 +1449,7 @@ private:
             return offsets[index + 1] - offsets[index];
         };
 
-        const bbt::coroutine::WaitOptions wait{options.deadline};
+        const bbt::co::WaitOptions wait{options.deadline};
         if (auto ready = BeforeWrite(*local, options); !ready) {
             output.terminal_error = SettleCommandError(std::move(ready.error()), RequestPhase::NotStarted);
             return result<RedisPipelineResult>::ok(std::move(output));
@@ -1626,7 +1626,7 @@ RedisCliStats CoRedisCli::Stats() const noexcept
 
 bbt_co_async result<void> CoRedisCli::Connect(const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     return bbt_co_await state->Connect(options);
 }
@@ -1636,7 +1636,7 @@ result<RedisSession> CoRedisCli::LeaseConnection(
     const CallOptions& options,
     SessionRelease release)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<RedisSession>::err(ContextError());
     }
     std::lock_guard<std::mutex> lock(state->mutex);
@@ -1670,7 +1670,7 @@ void CoRedisCli::PublishPoolSessionSettlement(RedisSession::Lease& lease, bool r
 
 bbt_co_async result<RedisSession> CoRedisCli::AcquireSession(const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     return LeaseConnection(state_, options);
 }
 
@@ -1758,23 +1758,23 @@ result<void> RedisSession::Close(std::optional<Error> reason)
     return CloseLease(lease_, std::nullopt, reason);
 }
 
-result<void> RedisSession::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+result<void> RedisSession::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
     return CloseLease(lease_, deadline, reason);
 }
 
 result<void> RedisSession::CloseLease(
     std::shared_ptr<Lease> lease,
-    std::optional<bbt::coroutine::Deadline> deadline,
+    std::optional<bbt::co::Deadline> deadline,
     const std::optional<Error>& reason,
     const std::shared_ptr<RedisTransaction::State>& transaction)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
+    if (deadline == bbt::co::Deadline::max()) {
         return result<void>::err(
             MakeError(ErrorCode::InvalidArgument, "redis session: Shutdown requires a finite deadline"));
     }
     const bool immediate = !deadline;
-    if (!immediate && !bbt::coroutine::IsInCoroutineContext()) {
+    if (!immediate && !bbt::co::IsInCoroutineContext()) {
         return result<void>::err(ContextError());
     }
     if (!lease) {
@@ -1795,7 +1795,7 @@ result<void> RedisSession::CloseLease(
                 return result<void>::ok();
             }
         }
-        if (!immediate && lease->executor == bbt::coroutine::GetLocalCoroutineId()) {
+        if (!immediate && lease->executor == bbt::co::GetLocalCoroutineId()) {
             return result<void>::err(
                 MakeError(ErrorCode::InvalidContext, "redis session: cannot wait for own operation"));
         }
@@ -1807,7 +1807,7 @@ result<void> RedisSession::CloseLease(
     if (immediate) {
         return result<void>::ok();
     }
-    using bbt::coroutine::WaitStatus;
+    using bbt::co::WaitStatus;
     switch (lease->settled.Wait({*deadline})) {
     case WaitStatus::Completed:
         return result<void>::ok();
@@ -1824,7 +1824,7 @@ result<void> RedisSession::CloseLease(
 
 bbt_co_async result<RespValue> RedisSession::Execute(std::vector<std::string> args, const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto lease = lease_;
     const auto options = input_options;
     if (!lease) {
@@ -1835,7 +1835,7 @@ bbt_co_async result<RespValue> RedisSession::Execute(std::vector<std::string> ar
 
 bbt_co_async result<RespValue> RedisSession::NextPush(const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto lease = lease_;
     const auto options = input_options;
     return lease ? bbt_co_await lease->owner->NextPush(lease, options, false) : result<RespValue>::err(ClosedError());
@@ -1845,7 +1845,7 @@ bbt_co_async result<RedisSubscription> RedisSession::Subscribe(
     std::vector<std::string> topics,
     const CallOptions& input_options) &&
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     auto session = std::move(*this);
     const auto options = input_options;
     const auto& lease = session.lease_;
@@ -1870,7 +1870,7 @@ RedisSubscription::~RedisSubscription() noexcept = default;
 
 bbt_co_async result<RespValue> RedisSubscription::NextPush(const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto lease = session_ ? session_->lease_ : nullptr;
     const auto options = input_options;
     return lease ? bbt_co_await lease->owner->NextPush(lease, options, true) : result<RespValue>::err(ClosedError());
@@ -1880,7 +1880,7 @@ bbt_co_async result<RespValue> RedisSubscription::Execute(
     std::vector<std::string> args,
     const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto lease = session_ ? session_->lease_ : nullptr;
     const auto options = input_options;
     if (!lease) {
@@ -1891,7 +1891,7 @@ bbt_co_async result<RespValue> RedisSubscription::Execute(
 
 bbt_co_async result<void> RedisSubscription::Unsubscribe(const CallOptions& input_options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto lease = session_ ? session_->lease_ : nullptr;
     const auto options = input_options;
     return lease ? bbt_co_await lease->owner->ChangeSubscription(lease, {}, false, options)
@@ -1912,7 +1912,7 @@ result<void> RedisSubscription::Close(std::optional<Error> reason)
     return closed;
 }
 
-result<void> RedisSubscription::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+result<void> RedisSubscription::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
     if (!session_) {
         return RedisSession::CloseLease(nullptr, deadline, reason);
@@ -1942,7 +1942,7 @@ bbt_co_async result<RespValue> RedisSession::ExecuteChecked(
 
 bbt_co_async result<void> CoRedisCli::Ping(const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"PING"}, options);
     return value ? result<void>::ok() : result<void>::err(std::move(value.error()));
@@ -1950,7 +1950,7 @@ bbt_co_async result<void> CoRedisCli::Ping(const CallOptions& options)
 
 bbt_co_async result<std::optional<std::string>> CoRedisCli::Get(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"GET", std::string(key)}, options);
     if (!value) {
@@ -1964,7 +1964,7 @@ bbt_co_async result<std::optional<std::string>> CoRedisCli::Get(std::string_view
 
 bbt_co_async result<void> CoRedisCli::Set(std::string_view key, std::string_view value, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto reply = bbt_co_await state->Execute({"SET", std::string(key), std::string(value)}, options);
     return reply ? result<void>::ok() : result<void>::err(std::move(reply.error()));
@@ -1972,7 +1972,7 @@ bbt_co_async result<void> CoRedisCli::Set(std::string_view key, std::string_view
 
 bbt_co_async result<bool> CoRedisCli::Exists(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"EXISTS", std::string(key)}, options);
     if (!value) {
@@ -1983,7 +1983,7 @@ bbt_co_async result<bool> CoRedisCli::Exists(std::string_view key, const CallOpt
 
 bbt_co_async result<std::uint64_t> CoRedisCli::Delete(std::vector<std::string> keys, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     keys.insert(keys.begin(), "DEL");
     auto value = bbt_co_await state->Execute(std::move(keys), options);
@@ -1999,7 +1999,7 @@ bbt_co_async result<bool> CoRedisCli::Set(
     const SetOptions& set_options,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     if (set_options.expire
         && (*set_options.expire <= std::chrono::milliseconds{0} || *set_options.expire > kMaxSetExpire)) {
@@ -2033,7 +2033,7 @@ bbt_co_async result<bool> CoRedisCli::Expire(
     std::chrono::milliseconds ttl,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     if (ttl <= std::chrono::milliseconds{0}) {
         return result<bool>::err(MakeError(ErrorCode::InvalidArgument, "redis: expire must be positive"));
@@ -2047,7 +2047,7 @@ bbt_co_async result<bool> CoRedisCli::Expire(
 
 bbt_co_async result<TtlResult> CoRedisCli::Ttl(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"PTTL", std::string(key)}, options);
     if (!value) {
@@ -2065,7 +2065,7 @@ bbt_co_async result<TtlResult> CoRedisCli::Ttl(std::string_view key, const CallO
 
 bbt_co_async result<std::int64_t> CoRedisCli::Incr(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"INCR", std::string(key)}, options);
     if (!value) {
@@ -2076,7 +2076,7 @@ bbt_co_async result<std::int64_t> CoRedisCli::Incr(std::string_view key, const C
 
 bbt_co_async result<std::int64_t> CoRedisCli::Decr(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"DECR", std::string(key)}, options);
     if (!value) {
@@ -2090,7 +2090,7 @@ bbt_co_async result<std::int64_t> CoRedisCli::IncrBy(
     std::int64_t delta,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"INCRBY", std::string(key), std::to_string(delta)}, options);
     if (!value) {
@@ -2104,7 +2104,7 @@ bbt_co_async result<std::int64_t> CoRedisCli::DecrBy(
     std::int64_t delta,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"DECRBY", std::string(key), std::to_string(delta)}, options);
     if (!value) {
@@ -2119,7 +2119,7 @@ bbt_co_async result<bool> CoRedisCli::HSet(
     std::string_view value,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto reply =
         bbt_co_await state->Execute({"HSET", std::string(key), std::string(field), std::string(value)}, options);
@@ -2134,7 +2134,7 @@ bbt_co_async result<std::optional<std::string>> CoRedisCli::HGet(
     std::string_view field,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"HGET", std::string(key), std::string(field)}, options);
     if (!value) {
@@ -2151,7 +2151,7 @@ bbt_co_async result<std::uint64_t> CoRedisCli::HDel(
     std::vector<std::string> fields,
     const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     if (fields.empty()) {
         return result<std::uint64_t>::err(MakeError(ErrorCode::InvalidArgument, "redis: empty field list"));
@@ -2172,7 +2172,7 @@ bbt_co_async result<std::uint64_t> CoRedisCli::HDel(
 
 bbt_co_async result<bool> CoRedisCli::HExists(std::string_view key, std::string_view field, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"HEXISTS", std::string(key), std::string(field)}, options);
     if (!value) {
@@ -2183,7 +2183,7 @@ bbt_co_async result<bool> CoRedisCli::HExists(std::string_view key, std::string_
 
 bbt_co_async result<HashEntries> CoRedisCli::HGetAll(std::string_view key, const CallOptions& options)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto state = state_;
     auto value = bbt_co_await state->Execute({"HGETALL", std::string(key)}, options);
     if (!value) {

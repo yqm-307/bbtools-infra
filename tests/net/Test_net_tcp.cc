@@ -65,7 +65,7 @@ static void Check(bool value, const char* expression, int line)
 
 #define CHECK(expression) Check(static_cast<bool>(expression), #expression, __LINE__)
 
-static bbt::coroutine::WaitOptions Until(std::chrono::milliseconds duration)
+static bbt::co::WaitOptions Until(std::chrono::milliseconds duration)
 {
     return {std::chrono::steady_clock::now() + duration};
 }
@@ -204,10 +204,10 @@ struct EchoHandler : RawHandler {
     void OnAccept(std::shared_ptr<Connection> connection) override
     {
         accepted.fetch_add(1);
-        if (auto processer = bbt::coroutine::detail::Processer::TryGetLocalProcesser()) {
+        if (auto processer = bbt::co::detail::Processer::TryGetLocalProcesser()) {
             accept_owner.store(processer->GetId());
         }
-        accept_coroutine.store(bbt::coroutine::GetLocalCoroutineId());
+        accept_coroutine.store(bbt::co::GetLocalCoroutineId());
         std::lock_guard<std::mutex> lock(mutex);
         stored = connection;
     }
@@ -215,7 +215,7 @@ struct EchoHandler : RawHandler {
     void OnRead(std::shared_ptr<Connection> connection) override
     {
         reads.fetch_add(1);
-        if (auto processer = bbt::coroutine::detail::Processer::TryGetLocalProcesser()) {
+        if (auto processer = bbt::co::detail::Processer::TryGetLocalProcesser()) {
             read_owner.store(processer->GetId());
         }
         std::string data;
@@ -637,7 +637,7 @@ static void CloseWaitersSettle()
 
     std::atomic<int> accept_result{-1};
     auto task = Task([&] {
-        const auto res = engine.CoAccept(bbt::coroutine::WaitOptions{});
+        const auto res = engine.CoAccept(bbt::co::WaitOptions{});
         accept_result.store(res.error == std::make_error_code(std::errc::operation_canceled) ? 0 : 1);
     });
     std::this_thread::sleep_for(30ms);
@@ -650,7 +650,7 @@ static void CloseWaitersSettle()
     std::atomic<int> write_result{-1};
     auto write_task = Task([&] {
         TcpConnectionHandle co_conn{connection};
-        const auto report = co_conn.CoWrite(std::string(8, 'y'), bbt::coroutine::WaitOptions{});
+        const auto report = co_conn.CoWrite(std::string(8, 'y'), bbt::co::WaitOptions{});
         if (std::get<1>(report) == make_error_code(NetErrc::Closed) && std::get<0>(report) == 0) {
             write_result.store(0);
         }
@@ -997,7 +997,7 @@ static void ReadOverloadContract()
      */
     std::atomic<bool> registered{false};
     hooks->Arm(HookPoint::AfterReadRegistered, [&] { registered.store(true); }, false);
-    std::promise<bbt::coroutine::detail::Coroutine*> self;
+    std::promise<bbt::co::detail::Coroutine*> self;
     auto self_future = self.get_future();
     auto cancelled = Task([&] {
         self.set_value(g_bbt_tls_coroutine_co);

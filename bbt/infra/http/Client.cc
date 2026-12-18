@@ -471,7 +471,7 @@ private:
 
 result<std::shared_ptr<Client>> Client::Create(std::shared_ptr<net::ISource> source, ClientOptions options)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<std::shared_ptr<Client>>::err(
             MakeError(ErrorCode::InvalidContext, "http client: Create requires coroutine context"));
     }
@@ -586,7 +586,7 @@ bbt_co_async result<Response> Client::Post(
     const RequestOptions& options,
     const CallOptions& call)
 {
-    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+    if (bbt::co::GetLocalCoroutineId() == 0) {
         return result<Response>::err(MakeError(ErrorCode::InvalidContext, "http client: coroutine context required"));
     }
     auto request = BuildRequest("POST", url, options);
@@ -608,7 +608,7 @@ bbt_co_async result<Response> Client::Request(
     const RequestOptions& options,
     const CallOptions& call)
 {
-    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+    if (bbt::co::GetLocalCoroutineId() == 0) {
         return result<Response>::err(MakeError(ErrorCode::InvalidContext, "http client: coroutine context required"));
     }
     auto request = BuildRequest(method, url, options);
@@ -625,7 +625,7 @@ bbt_co_async result<Response> Client::Send(const ClientRequest& request, const C
 
 bbt_co_async result<Response> Client::State::Send(std::shared_ptr<State> state, ClientRequest request, CallOptions call)
 {
-    if (bbt::coroutine::GetLocalCoroutineId() == 0) {
+    if (bbt::co::GetLocalCoroutineId() == 0) {
         return result<Response>::err(MakeError(ErrorCode::InvalidContext, "http client: coroutine context required"));
     }
     if (state->pool.IsClosed()) {
@@ -709,7 +709,7 @@ void Client::_BeginClose(Error reason) noexcept
 
 result<void> Client::Close(std::optional<Error> reason)
 {
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "http client: Close requires coroutine context"));
     }
     _BeginClose(bbt::infra::detail::SettleCloseError(reason, "http client: closed by owner"));
@@ -728,12 +728,12 @@ std::optional<Error> Client::CloseReason() const noexcept
     return state ? state->pool.CloseReason() : std::nullopt;
 }
 
-bbt_co_async result<void> Client::Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason)
+bbt_co_async result<void> Client::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
 {
-    if (deadline == bbt::coroutine::Deadline::max()) {
+    if (deadline == bbt::co::Deadline::max()) {
         return result<void>::err(InvalidArgument("Shutdown requires a finite deadline"));
     }
-    if (!bbt::coroutine::IsInCoroutineContext()) {
+    if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(
             MakeError(ErrorCode::InvalidContext, "http client: Shutdown requires coroutine context"));
     }

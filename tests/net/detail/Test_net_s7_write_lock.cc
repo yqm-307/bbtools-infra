@@ -79,7 +79,7 @@
 using namespace bbt::infra::net;
 using namespace std::chrono_literals;
 
-namespace co_ns = bbt::coroutine;
+namespace co_ns = bbt::co;
 
 namespace {
 

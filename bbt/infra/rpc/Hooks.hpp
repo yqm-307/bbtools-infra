@@ -52,7 +52,7 @@
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/common/Result.hpp>
 
-namespace bbt::coroutine::sync {
+namespace bbt::co::sync {
 class CoWaiter;
 }
 
@@ -169,7 +169,7 @@ public:
      * 时拒绝注册（不回绕）。新注册会解除旧 generation 的 Pause，旧在途命中
      * 只退出旧 generation。
      */
-    result<std::uint64_t> Arm(HookPoint point, HookAction action, bbt::coroutine::Deadline expires_at);
+    result<std::uint64_t> Arm(HookPoint point, HookAction action, bbt::co::Deadline expires_at);
 
     /**
      * @brief 解除匹配 generation 的注册；不等待在途命中退出。
@@ -205,7 +205,7 @@ private:
         std::uint64_t generation;
         const ServerState* server;
         const SessionCore* session;
-        std::shared_ptr<bbt::coroutine::sync::CoWaiter> waiter;
+        std::shared_ptr<bbt::co::sync::CoWaiter> waiter;
     };
 
     using PauseWaits = std::list<PauseWait>;
@@ -213,13 +213,13 @@ private:
     struct PointState {
         std::uint64_t generation{0};
         HookAction action{HookAction::Pause};
-        bbt::coroutine::Deadline expires_at{bbt::coroutine::Deadline::max()};
+        bbt::co::Deadline expires_at{bbt::co::Deadline::max()};
         bool armed{false};
         std::uint64_t entered{0};
         std::uint64_t in_flight{0};
         PauseWaits pauses;
 
-        std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>> TakeGenerationWaiters(std::uint64_t generation);
+        std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>> TakeGenerationWaiters(std::uint64_t generation);
     };
 
     SessionHooks() = default;

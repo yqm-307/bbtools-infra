@@ -23,7 +23,7 @@ struct TlsClientOptions {
 class TlsSource final : public ISource {
 public:
     TlsSource(std::shared_ptr<ISource> source, TlsClientOptions options);
-    ConnectionResult Connect(const Address& address, const bbt::coroutine::WaitOptions& options = {}) override;
+    ConnectionResult Connect(const Address& address, const bbt::co::WaitOptions& options = {}) override;
     // IsRunning、IsStopped、GetDomain 转发给下层 source
 };
 
@@ -37,7 +37,7 @@ struct TlsServerOptions {
 class TlsAcceptor final : public IAcceptor {
 public:
     TlsAcceptor(std::shared_ptr<IAcceptor> acceptor, TlsServerOptions options);
-    ConnectionResult Accept(const bbt::coroutine::WaitOptions& options = {}) override;
+    ConnectionResult Accept(const bbt::co::WaitOptions& options = {}) override;
     // Close、LocalAddresses、GetDomain 转发给下层 acceptor
 };
 ```

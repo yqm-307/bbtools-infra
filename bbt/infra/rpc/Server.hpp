@@ -64,7 +64,7 @@ bbt_co_domain_only ServerLedger ServerLedgerForTest(const CoRpcServer& server) n
  * 装配时校验接纳角色与出站来源同域、CoRpcClient owner、admission handler 与 options，
  * 不监听、不建线程。受管协程负责创建、启动和最后一次释放，原生宿主负责回收 Engine。
  */
-class CoRpcServer : public bbt::coroutine::CoRuntimeOnly {
+class CoRpcServer : public bbt::co::CoRuntimeOnly {
 public:
     /**
      * @brief 路由处理器：接收一个 owning Request，返回可挂起的 Response。
@@ -150,7 +150,7 @@ public:
     /**
      * 拒新后在受管协程内限时等待队列、已接纳回复及写责任归还。
      */
-    bbt_co_async result<void> Shutdown(bbt::coroutine::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询本 Server 是否已逻辑封口。
@@ -181,7 +181,7 @@ public:
     /**
      * @brief Returns the identity assigned when this server was created.
      */
-    bbt::coroutine::CoObjectInfo GetObjectInfo() const noexcept;
+    bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
 
     /**
      * @brief Returns process-lifetime counts of server creation and destruction, not logical closure.
@@ -203,7 +203,7 @@ private:
      */
     explicit CoRpcServer(std::shared_ptr<ServerState> state) noexcept;
     std::shared_ptr<ServerState> m_state;
-    bbt::coroutine::CoObjectInfo m_info;
+    bbt::co::CoObjectInfo m_info;
     bool m_counted{false};
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     [[maybe_unused]] std::uint8_t m_diag_flag : 1;

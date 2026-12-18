@@ -48,7 +48,7 @@ bbt_co_async result<Document> RunCollectionCommand(
 
 bbt_co_async result<Document> Database::RunCommand(const Document& command, const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     const auto database = m_name;
     return bbt_co_await RunDatabaseCommand(client->m_runtime, database, command, call);
@@ -56,7 +56,7 @@ bbt_co_async result<Document> Database::RunCommand(const Document& command, cons
 
 bbt_co_async result<Document> Database::CreateCollection(std::string name, const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     const auto database = m_name;
     return bbt_co_await RunCollectionCommand(client->m_runtime, database, "create", name, call);
@@ -64,7 +64,7 @@ bbt_co_async result<Document> Database::CreateCollection(std::string name, const
 
 bbt_co_async result<Document> Database::DropCollection(std::string name, const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     const auto database = m_name;
     return bbt_co_await RunCollectionCommand(client->m_runtime, database, "drop", name, call);
@@ -72,7 +72,7 @@ bbt_co_async result<Document> Database::DropCollection(std::string name, const C
 
 bbt_co_async result<ListCollectionNamesResult> Database::ListCollectionNames(const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     const auto database = m_name;
     auto reply = bbt_co_await client->m_runtime->Submit({database, {}}, MongoOp::Kind::ListCollections, {}, {}, call);
@@ -94,7 +94,7 @@ bbt_co_async result<std::shared_ptr<ChangeStream>> Database::Watch(
     const ChangeStreamOptions& options,
     const CallOptions& call)
 {
-    bbt::coroutine::RequireCoroutineContext();
+    bbt::co::RequireCoroutineContext();
     const auto client = m_client;
     const auto database = m_name;
     auto ready = client->m_runtime->CheckHandleAdmission();

@@ -127,7 +127,7 @@ bool EngineTestAccess::ConnectReceiverClaimed(Engine& engine, std::uint64_t id)
 std::size_t EngineTestAccess::FillConnectHub(
     Engine& engine,
     std::uint64_t id,
-    std::vector<std::shared_ptr<bbt::coroutine::sync::CoWaiter>>& keep)
+    std::vector<std::shared_ptr<bbt::co::sync::CoWaiter>>& keep)
 {
     return engine.m_impl->OccupyConnectWaitersForTest(id, keep);
 }

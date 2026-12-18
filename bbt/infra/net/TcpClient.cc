@@ -17,7 +17,7 @@ TcpClient::TcpClient(std::shared_ptr<Engine> engine) :
         throw std::invalid_argument("TcpClient requires an Engine");
 }
 
-ConnectionResult TcpClient::Connect(const Address& address, const bbt::coroutine::WaitOptions& options)
+ConnectionResult TcpClient::Connect(const Address& address, const bbt::co::WaitOptions& options)
 {
     if (const auto gate = RequireCoroutineContext())
         return {gate, {}};

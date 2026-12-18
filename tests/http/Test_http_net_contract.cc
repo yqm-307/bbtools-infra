@@ -252,7 +252,7 @@ void PoolQueueTimeout(Host& host, HttpPeer& peer)
     check_outcomes(0, 2, 1);
 
     /* 在同一 worker 取消新的排队请求，不关闭活跃租借。 */
-    auto queued_co = std::make_shared<std::promise<bbt::coroutine::detail::Coroutine*>>();
+    auto queued_co = std::make_shared<std::promise<bbt::co::detail::Coroutine*>>();
     auto queued_coroutine = queued_co->get_future();
     auto cancelled = host.Submit([client, queued_co] {
         queued_co->set_value(g_bbt_tls_coroutine_co);
@@ -337,7 +337,7 @@ void CloseCancelRace(Host& host, HttpPeer& peer)
     /**
      * b 排队；拿到协程句柄后外部取消。
      */
-    std::promise<bbt::coroutine::detail::Coroutine*> co_promise;
+    std::promise<bbt::co::detail::Coroutine*> co_promise;
     auto co_future = co_promise.get_future();
     auto b = host.Submit([&] {
         co_promise.set_value(g_bbt_tls_coroutine_co);
@@ -897,7 +897,7 @@ void ShutdownFromCoroutine(Host& host, HttpPeer& peer)
      * 需要等待的 Shutdown 必须给有限绝对期限：无期限组合在任何副作用之前拒绝；
      * 失败调用不得污染关闭位（无首因、未封口），后续合法关闭仍能工作。
      */
-    auto unbounded_shutdown = host.Call([&] { return bbt_co_await client->Shutdown(bbt::coroutine::Deadline::max()); });
+    auto unbounded_shutdown = host.Call([&] { return bbt_co_await client->Shutdown(bbt::co::Deadline::max()); });
     CHECK(!unbounded_shutdown && unbounded_shutdown.error().code == ErrorCode::InvalidArgument);
     CHECK(!client->IsClosed());
     CHECK(!client->CloseReason().has_value());
@@ -946,10 +946,10 @@ void ImmediateDuringDial(Host& host, HttpPeer& peer)
     auto pool = std::make_shared<http::detail::ConnectionPool>(host.source, http::PoolLimits{}, 1024, std::nullopt);
     auto entered = std::make_shared<std::promise<void>>();
     auto arrival = entered->get_future();
-    auto resume = std::make_shared<bbt::coroutine::sync::CoSignal>();
+    auto resume = std::make_shared<bbt::co::sync::CoSignal>();
     http::detail::ConnectionPoolTestAccess::SetBeforeDialHandoff(*pool, [entered, resume] {
         entered->set_value();
-        CHECK(resume->Wait({Until(5s).deadline}) == bbt::coroutine::WaitStatus::Completed);
+        CHECK(resume->Wait({Until(5s).deadline}) == bbt::co::WaitStatus::Completed);
     });
 
     const http::detail::Origin origin{"http", "127.0.0.1", static_cast<std::uint16_t>(peer.port())};
@@ -1039,11 +1039,11 @@ int Run(int argc, char** argv)
              */
             Host warm;
             CHECK(warm.Call([] {
-                auto waiter = bbt::coroutine::sync::CoWaiter::Create();
+                auto waiter = bbt::co::sync::CoWaiter::Create();
                 CHECK(waiter);
                 const auto status =
                     waiter->WaitWithCallback({std::chrono::steady_clock::now() + 5ms}, [] { return true; });
-                CHECK(status == bbt::coroutine::WaitStatus::TimedOut);
+                CHECK(status == bbt::co::WaitStatus::TimedOut);
                 return true;
             }));
         }

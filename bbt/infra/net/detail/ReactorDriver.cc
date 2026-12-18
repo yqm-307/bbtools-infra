@@ -35,7 +35,7 @@ void ReactorDriver::RecordUnhandledFailure(std::exception_ptr error)
     }
 }
 
-bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::RunBounded(
+bbt::co::detail::ProcesserDriverResult ReactorDriver::RunBounded(
     bool can_block,
     std::chrono::steady_clock::duration budget)
 {
@@ -85,7 +85,7 @@ bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::RunBounded(
              */
             RecordUnhandledFailure(std::current_exception());
             m_last_tick_handlers.store(ran, std::memory_order_relaxed);
-            return bbt::coroutine::detail::ProcesserDriverResult::Failed;
+            return bbt::co::detail::ProcesserDriverResult::Failed;
         }
         if (executed == 0) {
 
@@ -107,7 +107,7 @@ bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::RunBounded(
         }
     }
     m_last_tick_handlers.store(ran, std::memory_order_relaxed);
-    return bbt::coroutine::detail::ProcesserDriverResult::Ok;
+    return bbt::co::detail::ProcesserDriverResult::Ok;
 }
 
 namespace {
@@ -132,7 +132,7 @@ private:
 }
 // clang-format on
 
-bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::OnTick(bbt::coroutine::detail::ProcesserDriverPhase phase)
+bbt::co::detail::ProcesserDriverResult ReactorDriver::OnTick(bbt::co::detail::ProcesserDriverPhase phase)
 {
     OwnerCallGuard owner_guard{m_owner_call_depth};
     if (m_inject_tick_failure.exchange(false, std::memory_order_acq_rel)) {
@@ -148,8 +148,8 @@ bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::OnTick(bbt::corouti
     /**
      * AfterSchedule 只计数：真正推进 context 只在每轮调度前一次。
      */
-    if (phase == bbt::coroutine::detail::ProcesserDriverPhase::AfterSchedule) {
-        return bbt::coroutine::detail::ProcesserDriverResult::Ok;
+    if (phase == bbt::co::detail::ProcesserDriverPhase::AfterSchedule) {
+        return bbt::co::detail::ProcesserDriverResult::Ok;
     }
 
     /**
@@ -166,7 +166,7 @@ bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::OnTick(bbt::corouti
     return RunBounded(false, std::chrono::steady_clock::duration::zero());
 }
 
-bbt::coroutine::detail::ProcesserDriverResult ReactorDriver::Wait(std::chrono::microseconds timeout)
+bbt::co::detail::ProcesserDriverResult ReactorDriver::Wait(std::chrono::microseconds timeout)
 {
     OwnerCallGuard owner_guard{m_owner_call_depth};
     m_waits.fetch_add(1, std::memory_order_relaxed);

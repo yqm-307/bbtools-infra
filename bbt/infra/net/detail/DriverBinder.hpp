@@ -24,8 +24,8 @@
 namespace bbt::infra::net {
 
 struct DriverSlot {
-    bbt::coroutine::detail::ProcesserId processer_id{BBT_COROUTINE_INVALID_PROCESSER_ID};
-    bbt::coroutine::detail::ProcesserDriverToken token{};
+    bbt::co::detail::ProcesserId processer_id{BBT_COROUTINE_INVALID_PROCESSER_ID};
+    bbt::co::detail::ProcesserDriverToken token{};
     std::shared_ptr<ReactorDriver> driver;
     bool main_owner{false};
 };
@@ -48,7 +48,7 @@ public:
      */
     static std::error_code UnbindSlots(std::vector<DriverSlot>& slots, bool fail_last_for_test = false);
 
-    static std::error_code MapStatus(bbt::coroutine::detail::ProcesserDriverStatus status);
+    static std::error_code MapStatus(bbt::co::detail::ProcesserDriverStatus status);
 };
 
 // clang-format off

@@ -58,7 +58,7 @@ Error TcpCallError(std::error_code cause, const char* message, bool committed);
 result<void> WriteFrameBytes(
     net::IConnection& connection,
     std::string bytes,
-    bbt::coroutine::Deadline deadline,
+    bbt::co::Deadline deadline,
     const char* message);
 
 // clang-format off
