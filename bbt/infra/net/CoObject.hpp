@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file CoObject.hpp
  * @brief net 中登记了上游身份的协程对象基类。
@@ -15,7 +17,7 @@ namespace bbt::infra::net {
  *
  * 身份 id 沿用上游进程内唯一的编号。拷贝被禁用：一个对象只对应一个上游身份。
  */
-class CoObject : public ICoObject {
+class BBT_INFRA_API CoObject : public ICoObject {
 public:
     /**
      * @brief 构造对象并向上游登记身份。

@@ -62,8 +62,8 @@ Redis 客户端已收敛为「唯一 `CoRedisCliImpl` + 内部窄 `RedisCotcpCon
 
 ## 链接来源与接入
 
-- 构建经 `BBT_HIREDIS_PREFIX`（cache PATH，默认空）定位前缀：`find_package(hiredis CONFIG REQUIRED PATHS "${BBT_HIREDIS_PREFIX}" NO_DEFAULT_PATH)`。
-- `NO_DEFAULT_PATH` 保证不可能误链 `/usr/local` 等系统位置的同名库；未给前缀时 `bbt_infra_redis` 整体跳过，不产出半成品 target。
+- 开启 `BBT_INFRA_REDIS_NET` 后，构建只从当前 `BBT_HIREDIS_PREFIX`（cache PATH，默认空）发现 hiredis 1.4.0 的 CMake package config，不沿用旧缓存或另传的 `hiredis_DIR`。
+- 未给前缀、前缀内没有匹配配置，或解析到前缀之外的配置时，CMake 配置失败，不静默跳过 Redis。
 - 绝对前缀路径只允许经 `-DBBT_HIREDIS_PREFIX=` 配置期传入，不写入任何提交内文件。
 - 实测链接解析：`libhiredis.so.1 => <prefix>/lib/libhiredis.so.1`，可经 `ldd` 核查。
 

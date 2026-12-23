@@ -537,7 +537,7 @@ BOOST_AUTO_TEST_CASE(coaccept_physical_release)
     BOOST_REQUIRE(!ec);
     const auto conn_err = client.Connect(addresses[0]);
     BOOST_CHECK(!conn_err || conn_err.value() == EINPROGRESS || conn_err.value() == EWOULDBLOCK);
-    pollfd pfd{client.Fd(), POLLOUT, 0};
+    pollfd pfd{static_cast<int>(client.Handle()), POLLOUT, 0};
     BOOST_REQUIRE(::poll(&pfd, 1, 3000) > 0);
     BOOST_REQUIRE(!client.PendingError());
     BOOST_REQUIRE(task.wait_for(10s) == std::future_status::ready);

@@ -179,7 +179,7 @@ void ReadWire(NativeSocket& peer, std::string_view expected, Clock::time_point d
             [&] {
                 char bytes[4096];
                 const auto got =
-                    ::recv(peer.Fd(), bytes, std::min(sizeof(bytes), expected.size() - offset), MSG_DONTWAIT);
+                    ::recv(peer.Handle(), bytes, std::min(sizeof(bytes), expected.size() - offset), MSG_DONTWAIT);
                 if (got < 0) {
                     Check(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR, "peer recv error");
                     return false;
@@ -302,7 +302,7 @@ struct Fixture {
             Check(!link.peer.SetReadBuffer(kSlowReceiveBuffer), "slow peer SO_RCVBUF before connect");
         error = link.peer.Connect(address);
         Check(!error || error == std::errc::operation_in_progress, "peer connect");
-        pollfd descriptor{link.peer.Fd(), POLLOUT, 0};
+        pollfd descriptor{static_cast<int>(link.peer.Handle()), POLLOUT, 0};
         Check(::poll(&descriptor, 1, 2000) > 0 && !link.peer.PendingError(), "peer connect completion");
         Check(
             Await([&] {
@@ -663,7 +663,7 @@ struct Fixture {
         Check(engine.CountConnections() == 1, "expected only the selected slow connection");
         const int fd = EngineTestAccess::FirstConnectionFd(engine);
         staircase_tap->Select(fd);
-        const bbt_net_test::SocketIdentity socket(fd), peer(slow.peer.Fd());
+        const bbt_net_test::SocketIdentity socket(fd), peer(slow.peer.Handle());
         Check(socket.IsOpen() && peer.IsOpen(), "selected slow socket identities");
         auto steady = ConnectSteady();
 

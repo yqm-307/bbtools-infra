@@ -23,6 +23,11 @@ C++17 基础接入层：TCP 网络执行域、HTTP、Redis、RPC、Mongo 与基�
 
 ## 构建与消费
 
+Linux 和 Windows x64/MSVC 可以构建独立的 `bbt::infra_lite` 与 `bbt::infra_full`。
+lite 固定包含 common、net、HTTP、RPC、TLS 和必要的 coroutine；full 自己组装同样的底座，
+只加入显式启用的模块。开关默认关闭，不改变以下历史模块入口。两种共享库不互链，应用按进程二选一。
+参见 [构建 presets、消费与平台支持矩阵](docs/guides/shared-variants.md)。
+
 源码和公共头统一位于 `bbt/infra/`（`common/`、`net/`、`http/`、`redis/`、`rpc/`、`mongo/`、`config/`、`diagnostic/`、`consul/`、`mcp/`），接口放模块 `interface/`，私有头放模块 `detail/`。消费者只链接公开 target，include root 由 target 传播。依赖默认使用所选本地源码的当前内容；指定版本与设计要求见[依赖版本选择](docs/guides/development.md#依赖版本选择)。
 
 ```bash

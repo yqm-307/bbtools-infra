@@ -7,6 +7,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -50,7 +52,7 @@ struct RedisCliStats {
  * 地址只接受数值 IPv4/IPv6；上次拨号物理回收前不提交替代拨号。
  * 故障连接（broken）不会自动重建，须显式 Connect；关闭后不重开。
  */
-class CoRedisCli final : public IRedisCli {
+class BBT_INFRA_TYPE_API CoRedisCli final : public IRedisCli {
 public:
     /**
      * @brief 创建 client，只装配不联网。
@@ -60,7 +62,9 @@ public:
      * @param address 服务端地址，须为数值 IPv4/IPv6。
      * @return 成功返回 client 句柄；参数非法返回 InvalidArgument，reader 分配失败返回 InternalError。
      */
-    static result<std::shared_ptr<CoRedisCli>> Create(std::shared_ptr<net::ISource> source, net::Address address);
+    BBT_INFRA_API static result<std::shared_ptr<CoRedisCli>> Create(
+        std::shared_ptr<net::ISource> source,
+        net::Address address);
 
     /**
      * @brief 携带连接级握手配置的装配。
@@ -73,7 +77,7 @@ public:
      * @param handshake 连接级握手配置。
      * @return 成功返回 client 句柄；参数非法返回 InvalidArgument，reader 分配失败返回 InternalError。
      */
-    static result<std::shared_ptr<CoRedisCli>> Create(
+    BBT_INFRA_API static result<std::shared_ptr<CoRedisCli>> Create(
         std::shared_ptr<net::ISource> source,
         net::Address address,
         RedisHandshake handshake);
@@ -81,7 +85,7 @@ public:
     /**
      * @brief 只调用 Close()，不等在途操作退出。
      */
-    ~CoRedisCli() noexcept override;
+    BBT_INFRA_API ~CoRedisCli() noexcept override;
 
     /**
      * @brief 不可拷贝：句柄独占连接状态与 reader。
@@ -101,27 +105,32 @@ public:
      * @param options 绝对期限选项。
      * @return 成功表示连接可用；失败见映射后的错误分类。
      */
-    bbt_co_async result<void> Connect(const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<void> Connect(const CallOptions& options) override;
 
     /**
      * Pin the ready connection; concurrent commands and leases are rejected.
      */
-    bbt_co_async result<RedisSession> AcquireSession(const CallOptions& options);
+    BBT_INFRA_API bbt_co_async result<RedisSession> AcquireSession(const CallOptions& options);
 
     /**
      * @brief PING，期望 +PONG；其余回复形态按 ProtocolError 处理。
      */
-    bbt_co_async result<void> Ping(const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<void> Ping(const CallOptions& options) override;
 
     /**
      * @brief GET：键缺失返回 ok(nullopt)。
      */
-    bbt_co_async result<std::optional<std::string>> Get(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<std::optional<std::string>> Get(
+        std::string_view key,
+        const CallOptions& options) override;
 
     /**
      * @brief 无条件 SET：写入成功返回 ok。
      */
-    bbt_co_async result<void> Set(std::string_view key, std::string_view value, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<void> Set(
+        std::string_view key,
+        std::string_view value,
+        const CallOptions& options) override;
 
     /**
      * @brief 带选项的 SET：写入成功 ok(true)；NX/XX 条件不满足（nil 回复）
@@ -129,7 +138,7 @@ public:
      *
      * options.expire 越界在接纳前返回 InvalidArgument（零接纳，什么都不发）。空 key 同样 InvalidArgument。
      */
-    bbt_co_async result<bool> Set(
+    BBT_INFRA_API bbt_co_async result<bool> Set(
         std::string_view key,
         std::string_view value,
         const SetOptions& set_options,
@@ -138,19 +147,21 @@ public:
     /**
      * @brief EXISTS：键存在为 true。
      */
-    bbt_co_async result<bool> Exists(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<bool> Exists(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief DEL：返回服务端报告的实际删除数量。
      */
-    bbt_co_async result<std::uint64_t> Delete(std::vector<std::string> keys, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<std::uint64_t> Delete(
+        std::vector<std::string> keys,
+        const CallOptions& options) override;
 
     /**
      * @brief PEXPIRE：ok(true) 已设置过期；key 不存在 ok(false)。
      *
      * ttl 必须 >0，否则 InvalidArgument 零接纳。
      */
-    bbt_co_async result<bool> Expire(
+    BBT_INFRA_API bbt_co_async result<bool> Expire(
         std::string_view key,
         std::chrono::milliseconds ttl,
         const CallOptions& options) override;
@@ -158,24 +169,24 @@ public:
     /**
      * @brief PTTL：KeyMissing / NoExpiry / Expires 三态；不存在 -1/-2 魔数。
      */
-    bbt_co_async result<TtlResult> Ttl(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<TtlResult> Ttl(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief INCR/DECR/INCRBY/DECRBY：返回服务端整数值。
      *
      * 非整数、溢出由服务端报错映射为 RemoteError（唯一保留连接的错误），连接保持同步。
      */
-    bbt_co_async result<std::int64_t> Incr(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<std::int64_t> Incr(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief DECR 一步；错误语义同 Incr。
      */
-    bbt_co_async result<std::int64_t> Decr(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<std::int64_t> Decr(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief INCRBY 指定增量；错误语义同 Incr。
      */
-    bbt_co_async result<std::int64_t> IncrBy(
+    BBT_INFRA_API bbt_co_async result<std::int64_t> IncrBy(
         std::string_view key,
         std::int64_t delta,
         const CallOptions& options) override;
@@ -183,7 +194,7 @@ public:
     /**
      * @brief DECRBY 指定减量；错误语义同 Incr。
      */
-    bbt_co_async result<std::int64_t> DecrBy(
+    BBT_INFRA_API bbt_co_async result<std::int64_t> DecrBy(
         std::string_view key,
         std::int64_t delta,
         const CallOptions& options) override;
@@ -195,7 +206,7 @@ public:
      * HSet 的 ok(true) 是新建字段，ok(false) 是覆盖已有字段；HGet 在字段缺失或 key 不存在时
      * 返回 ok(nullopt)；HDel 返回删除数量；HExists 字段存在为 true。
      */
-    bbt_co_async result<bool> HSet(
+    BBT_INFRA_API bbt_co_async result<bool> HSet(
         std::string_view key,
         std::string_view field,
         std::string_view value,
@@ -204,7 +215,7 @@ public:
     /**
      * @brief HGET：字段缺失或 key 不存在为 ok(nullopt)。
      */
-    bbt_co_async result<std::optional<std::string>> HGet(
+    BBT_INFRA_API bbt_co_async result<std::optional<std::string>> HGet(
         std::string_view key,
         std::string_view field,
         const CallOptions& options) override;
@@ -212,7 +223,7 @@ public:
     /**
      * @brief HDEL：返回删除的字段数量。
      */
-    bbt_co_async result<std::uint64_t> HDel(
+    BBT_INFRA_API bbt_co_async result<std::uint64_t> HDel(
         std::string_view key,
         std::vector<std::string> fields,
         const CallOptions& options) override;
@@ -220,7 +231,7 @@ public:
     /**
      * @brief HEXISTS：字段存在为 true。
      */
-    bbt_co_async result<bool> HExists(
+    BBT_INFRA_API bbt_co_async result<bool> HExists(
         std::string_view key,
         std::string_view field,
         const CallOptions& options) override;
@@ -230,7 +241,7 @@ public:
      *
      * 嵌套数组、奇数元素、nil 元素或超出解码预算时返回 ProtocolError 并退役连接。
      */
-    bbt_co_async result<HashEntries> HGetAll(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<HashEntries> HGetAll(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief 立即逻辑封口并请求关闭已发布连接；不等 fd、在途拨号或 API 任务退出。
@@ -238,38 +249,38 @@ public:
      * 宿主最终须 Close 全部 client、Close(Immediate) Engine、join Run 且核 Stopped、
      * 等登记的全部 API 任务完成并释放捕获。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt) override;
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt) override;
 
     /**
      * @brief 只读查询逻辑封口：Close() 已生效为 true。
      *
      * 未连接或连接故障不等于封口；物理回收由网络宿主等待 Engine::Run() 退出确认。
      */
-    bool IsClosed() const noexcept override;
+    BBT_INFRA_API bool IsClosed() const noexcept override;
 
     /**
      * @brief 读取本地状态快照，不探测对端或等待活动操作结束。
      */
-    RedisCliStats Stats() const noexcept;
+    BBT_INFRA_API RedisCliStats Stats() const noexcept;
 
     /**
      * @brief 返回最近一次关闭记录的错误原因；未关闭或未提供原因时为空。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
 private:
-    void _CloseConnection(Error reason) noexcept;
+    BBT_INFRA_LOCAL void _CloseConnection(Error reason) noexcept;
     friend class CoRedisPool;
     friend class RedisSession;
-    bool StreamHealthy() const noexcept;
+    BBT_INFRA_LOCAL bool StreamHealthy() const noexcept;
     class State;
     using SessionRelease = std::function<void(RedisSession::Lease&)>;
-    static result<RedisSession> LeaseConnection(
+    BBT_INFRA_LOCAL static result<RedisSession> LeaseConnection(
         const std::shared_ptr<State>& state,
         const CallOptions& options,
         SessionRelease release = {});
-    static void PublishPoolSessionSettlement(RedisSession::Lease& lease, bool retired) noexcept;
-    explicit CoRedisCli(std::shared_ptr<State> state) noexcept;
+    BBT_INFRA_LOCAL static void PublishPoolSessionSettlement(RedisSession::Lease& lease, bool retired) noexcept;
+    BBT_INFRA_LOCAL explicit CoRedisCli(std::shared_ptr<State> state) noexcept;
 
 private:
     std::shared_ptr<State> state_;

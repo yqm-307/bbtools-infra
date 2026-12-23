@@ -169,7 +169,7 @@ private:
     diagnostic_detail::RelationScope CapturePoll(diagnostic_detail::RelationPhase phase, std::string_view tag)
         const noexcept
     {
-        if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+        if (diagnostic_detail::CaptureEnabled()) {
             return diagnostic_detail::RelationScope{diagnostic_detail::RecordRelationBegin(
                 diagnostic_detail::RelationKind::ConfigWatchPoll,
                 phase,

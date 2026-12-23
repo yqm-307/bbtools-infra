@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file TcpConnectionHandle.hpp
  * @brief TCP 连接的 IConnection 实现。纯值包装，不复制状态。
@@ -23,7 +25,7 @@ namespace bbt::infra::net {
 /**
  * @brief IConnection 的 TCP 实现：持有 共享连接的纯转发视图。
  */
-class TcpConnectionHandle final : public IConnection {
+class BBT_INFRA_API TcpConnectionHandle final : public IConnection {
 public:
     /**
      * @brief 构造无效视图；不持 socket，不承担资源责任。

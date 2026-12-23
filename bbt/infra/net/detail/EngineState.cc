@@ -21,14 +21,7 @@
 #include <utility>
 #include <vector>
 
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <sys/syscall.h>
-#include <sys/uio.h>
-#include <unistd.h>
-
 #include <boost/asio/post.hpp>
-#include <boost/asio/posix/stream_descriptor.hpp>
 #include <boost/asio/steady_timer.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -150,7 +143,7 @@ EngineTestSnapshot EngineImpl::InspectForTest()
         owner->InspectConnectsForTest(snapshot);
         snapshot.m_connections += owner->ConnCount();
         snapshot.m_dirty += owner->DirtyCount();
-        if (snapshot.m_firstFd < 0)
+        if (snapshot.m_firstFd == kInvalidSocketHandle)
             snapshot.m_firstFd = owner->FirstConnFd();
     }
     return snapshot;

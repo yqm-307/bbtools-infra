@@ -273,7 +273,7 @@ void CoDialTimeoutUndelivered()
     Address peer;
     NativeSocket accepted = listener.Accept(peer, accept_error);
     CHECK(!accept_error);
-    CHECK(accepted.Fd() >= 0);
+    CHECK(accepted.Handle() >= 0);
     const SocketIdentity socket(FindConnectedFd(address.Port()));
     CHECK(socket.IsOpen());
     (void)accepted.Close();
@@ -606,7 +606,7 @@ void DriverFailedWithLiveFd()
         /**
          * 真实 TCP 已完成，不是无 fd 的占位计时器。
          */
-        CHECK(!error && accepted.Fd() >= 0);
+        CHECK(!error && accepted.Handle() >= 0);
         const SocketIdentity socket(FindConnectedFd(address.Port()));
         CHECK(socket.IsOpen());
         std::atomic<bool> closed{false};

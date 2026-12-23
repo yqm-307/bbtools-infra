@@ -61,7 +61,7 @@ static int RunConsumerCases()
                     const char payload[] = "coroutine-first";
                     const auto sent = sender.SendTo(payload, sizeof(payload), bound);
                     CHECK(!sent.error && sent.bytes == sizeof(payload));
-                    pollfd ready{receiver.Fd(), POLLIN, 0};
+                    pollfd ready{static_cast<int>(receiver.Handle()), POLLIN, 0};
                     CHECK(::poll(&ready, 1, 2000) == 1);
                     char bytes[64]{};
                     Address peer;

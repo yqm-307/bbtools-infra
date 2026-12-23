@@ -15,4 +15,8 @@ if(TARGET bbt::infra_net)
     add_subdirectory(net/ico_connection)
 endif()
 
+if(_bbt_shared)
+    add_subdirectory(consumers/shared)
+endif()
+
 # http/redis/rpc/mcp 示例由各自模块 CMakeLists.txt 挂接，不在此重复注册。

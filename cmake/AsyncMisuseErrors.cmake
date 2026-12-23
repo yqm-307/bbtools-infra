@@ -3,4 +3,8 @@
 # 必须在 bbtools-coroutine 接入之后 include：directory 级 COMPILE_OPTIONS 只作用于
 # 之后创建的目标，不改变被 pin 的上游源码。依据见 bbtools-coroutine 的
 # bbt/coroutine/syntax/Async.hpp 宏处注释。
-add_compile_options(-Werror=return-type -Werror=unused-result)
+if(MSVC)
+    add_compile_options(/we4715 /we4834 /utf-8)
+else()
+    add_compile_options(-Werror=return-type -Werror=unused-result)
+endif()

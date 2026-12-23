@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * RPC 入站 admission 公共类型（ReplyCompletion /
  * AdmissionLease / AdmissionItem / AdmissionHandler / AdmissionQueue）。
@@ -75,19 +77,19 @@ public:
      * 等到 socket 真实写终态才返回：成功等价于「对端可能已经收到」。
      * 仅受管协程内可调用；非首次调用或无效凭据返回 InvalidArgument。
      */
-    bbt_co_async result<void> Complete(Response response);
+    BBT_INFRA_API bbt_co_async result<void> Complete(Response response);
 
     /**
      * @brief 发布错误终态（Call 错误 Response / SendAccepted 错误）。
      *
      * 与 Complete 同域、同等待语义；同样只有第一次调用生效。
      */
-    bbt_co_async result<void> Fail(Error error);
+    BBT_INFRA_API bbt_co_async result<void> Fail(Error error);
 
     /**
      * @brief 是否已发布过终态（观测事实，不是成功凭据）。
      */
-    bool IsTerminal() const noexcept;
+    BBT_INFRA_API bool IsTerminal() const noexcept;
 
     /**
      * @brief 本凭据是 Send 的远端接纳确认（而非 Call 回复）。
@@ -95,7 +97,7 @@ public:
      * true 时 admission 成功后由 infra worker 写一次 SendAccepted；false 时
      * 回复归 framework 发布。业务不需要消费本判别。
      */
-    bool ForSendAcceptance() const noexcept;
+    BBT_INFRA_API bool ForSendAcceptance() const noexcept;
 
 private:
     friend class detail::AdmissionAccess;
@@ -131,12 +133,12 @@ public:
      *
      * 任意域可用（不要求协程）。重复调用返回 false，不重复扣减。
      */
-    bool Release() noexcept;
+    BBT_INFRA_API bool Release() noexcept;
 
     /**
      * @brief 是否已结清（观测事实）。
      */
-    bool IsReleased() const noexcept;
+    BBT_INFRA_API bool IsReleased() const noexcept;
 
 private:
     friend class detail::AdmissionAccess;
@@ -211,7 +213,7 @@ public:
      * @return 队列；参数非法为 InvalidArgument，worker 登记失败为
      *         RuntimeUnavailable（此时没有留下常驻任务）。
      */
-    static result<std::shared_ptr<AdmissionQueue>> Create(
+    BBT_INFRA_API static result<std::shared_ptr<AdmissionQueue>> Create(
         std::size_t max_items,
         std::size_t max_bytes,
         AdmissionHandler handler);
@@ -219,17 +221,17 @@ public:
     /**
      * @brief 不可挂起；满 → Overloaded，封口后 → Closed。
      */
-    result<void> Admit(AdmissionItem item);
+    BBT_INFRA_API result<void> Admit(AdmissionItem item);
 
     /**
      * @brief 封口：拒绝后续 Admit，worker 退出；已接纳的 item 不受影响。
      */
-    void Close() noexcept;
+    BBT_INFRA_API void Close() noexcept;
 
     /**
      * @brief 是否已封口（观测事实）。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * 观察面：计数读都在队列自己的锁内完成。ServerStats/Close 只经这里拿
@@ -237,24 +239,24 @@ public:
      * per-lane 重载供分 lane 快照使用，lane 越界按 0 计。
      * @brief 当前队列条目总数（gauge，单次取锁）。
      */
-    std::size_t Queued() const noexcept;
+    BBT_INFRA_API std::size_t Queued() const noexcept;
 
     /**
      * @brief 当前队列字节总数（gauge，单次取锁）。
      */
-    std::size_t BytesQueued() const noexcept;
+    BBT_INFRA_API std::size_t BytesQueued() const noexcept;
 
     /**
      * @brief 指定 lane 的当前排队条目数（gauge；越界 lane 按 0 计）。
      */
-    std::uint64_t Queued(std::size_t lane) const noexcept;
+    BBT_INFRA_API std::uint64_t Queued(std::size_t lane) const noexcept;
 
     /**
      * @brief 指定 lane 的当前排队字节数（gauge；越界 lane 按 0 计）。
      *
      * 与 Queued(lane) 是两次独立取锁：两者不构成同一时刻的一致视图。
      */
-    std::uint64_t BytesQueued(std::size_t lane) const noexcept;
+    BBT_INFRA_API std::uint64_t BytesQueued(std::size_t lane) const noexcept;
 
 private:
     friend class detail::AdmissionAccess;

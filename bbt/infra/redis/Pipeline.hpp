@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -66,7 +68,7 @@ public:
      */
     RedisPipeline& operator=(RedisPipeline&&) noexcept = default;
 
-    ~RedisPipeline() noexcept;
+    BBT_INFRA_API ~RedisPipeline() noexcept;
 
     /**
      * @brief 向尚未封口的流水线追加一条二进制安全命令。
@@ -74,17 +76,17 @@ public:
      * @param args 命令名及参数列表，不得为空且首项不得为空串。
      * @return 流水线已封口返回 Closed；命令为空返回 InvalidArgument。
      */
-    result<void> Append(std::vector<std::string> args);
+    BBT_INFRA_API result<void> Append(std::vector<std::string> args);
 
     /**
      * @brief 执行时封口并取走整批；只接纳一次。
      */
-    bbt_co_async result<RedisPipelineResult> Execute(const CallOptions& options);
+    BBT_INFRA_API bbt_co_async result<RedisPipelineResult> Execute(const CallOptions& options);
 
     /**
      * @brief 仅支持非等待 Immediate；丢弃未接纳的整批，不中断已接纳的操作。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
 private:
     friend class RedisSession;

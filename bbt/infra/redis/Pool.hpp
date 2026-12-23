@@ -6,6 +6,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <bbt/infra/redis/Client.hpp>
 #include <bbt/infra/redis/interface/IRedisCli.hpp>
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
@@ -70,10 +72,11 @@ struct RedisPoolStats {
  * Close 并发安全幂等不可重开：立即逻辑封口并唤醒等待者，关闭持有 client，不关闭 source 背后的共享网络执行域，
  * 不假装物理排空；in-flight 命令按底层单连接语义保留 OutcomeUnknown。
  */
-class CoRedisPool final : public IRedisCli {
+class BBT_INFRA_TYPE_API CoRedisPool final : public IRedisCli {
 private:
-    void _CloseConnections() noexcept;
-    void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "redis pool: closed by owner")) noexcept;
+    BBT_INFRA_LOCAL void _CloseConnections() noexcept;
+    BBT_INFRA_LOCAL void _BeginClose(
+        Error reason = MakeError(ErrorCode::Closed, "redis pool: closed by owner")) noexcept;
 
     friend struct PoolTestAccess;
     class State;
@@ -117,12 +120,12 @@ public:
         /**
          * @brief 覆盖前先按流健康状态归还旧槽位，再接管目标借用句柄。
          */
-        Borrow& operator=(Borrow&& other) noexcept;
+        BBT_INFRA_API Borrow& operator=(Borrow&& other) noexcept;
 
         /**
          * @brief 按流健康状态归还连接，见类说明。
          */
-        ~Borrow();
+        BBT_INFRA_API ~Borrow();
 
         /**
          * @brief 借到的连接；Retire 后不再可用。
@@ -132,7 +135,7 @@ public:
         /**
          * @brief 声明本次借用发现坏流：关闭连接并退役 slot，等显式 Connect 修复。
          */
-        void Retire();
+        BBT_INFRA_API void Retire();
 
     private:
         friend class CoRedisPool;
@@ -164,7 +167,7 @@ public:
      * @param options 建池参数，见 PoolOptions。
      * @return 成功返回池句柄；参数非法返回 InvalidArgument。
      */
-    static result<std::shared_ptr<CoRedisPool>> Create(
+    BBT_INFRA_API static result<std::shared_ptr<CoRedisPool>> Create(
         std::shared_ptr<net::ISource> source,
         net::Address address,
         PoolOptions options);
@@ -172,7 +175,7 @@ public:
     /**
      * @brief 只调用 Close()，不等在途命令退出。
      */
-    ~CoRedisPool() noexcept override;
+    BBT_INFRA_API ~CoRedisPool() noexcept override;
 
     /**
      * @brief 不可拷贝：句柄独占池槽位与等待者队列。
@@ -187,45 +190,50 @@ public:
     /**
      * @brief Published master generation, incremented after a successful master switch.
      */
-    std::uint64_t Generation() const noexcept;
+    BBT_INFRA_API std::uint64_t Generation() const noexcept;
 
     /**
      * @brief Published data endpoint for the current master generation.
      */
-    net::Address DataAddress() const;
+    BBT_INFRA_API net::Address DataAddress() const;
 
     /**
      * @brief 显式建连/修复：全池就绪才 ok；部分失败回滚本次建连；已就绪且无坏
      * slot 时幂等零动作。并发 Connect 竞争返回 Overloaded。
      * @param options 绝对期限选项，同时约束建连各步。
      */
-    bbt_co_async result<void> Connect(const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<void> Connect(const CallOptions& options) override;
 
     /**
      * @brief Pin one pool slot using the same bounded FIFO as ordinary commands.
      */
-    bbt_co_async result<RedisSession> AcquireSession(const CallOptions& options);
+    BBT_INFRA_API bbt_co_async result<RedisSession> AcquireSession(const CallOptions& options);
 
     /**
      * @brief 命令方法：内部借连接执行归还，业务无需手动 Acquire；与单连接 CoRedisCli
      * 同命令方法，在当前受管协程中执行。排队与借用期限共用同一 deadline。
      */
-    bbt_co_async result<void> Ping(const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<void> Ping(const CallOptions& options) override;
 
     /**
      * @brief GET：键缺失返回 ok(nullopt)。
      */
-    bbt_co_async result<std::optional<std::string>> Get(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<std::optional<std::string>> Get(
+        std::string_view key,
+        const CallOptions& options) override;
 
     /**
      * @brief 无条件 SET：写入成功返回 ok。
      */
-    bbt_co_async result<void> Set(std::string_view key, std::string_view value, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<void> Set(
+        std::string_view key,
+        std::string_view value,
+        const CallOptions& options) override;
 
     /**
      * @brief 带选项的 SET：条件不满足（nil 回复）返回 ok(false)，不是错误。
      */
-    bbt_co_async result<bool> Set(
+    BBT_INFRA_API bbt_co_async result<bool> Set(
         std::string_view key,
         std::string_view value,
         const SetOptions& set_options,
@@ -234,17 +242,19 @@ public:
     /**
      * @brief EXISTS：键存在为 true。
      */
-    bbt_co_async result<bool> Exists(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<bool> Exists(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief DEL：返回服务端报告的实际删除数量。
      */
-    bbt_co_async result<std::uint64_t> Delete(std::vector<std::string> keys, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<std::uint64_t> Delete(
+        std::vector<std::string> keys,
+        const CallOptions& options) override;
 
     /**
      * @brief PEXPIRE：ok(true) 已设置过期；key 不存在 ok(false)。
      */
-    bbt_co_async result<bool> Expire(
+    BBT_INFRA_API bbt_co_async result<bool> Expire(
         std::string_view key,
         std::chrono::milliseconds ttl,
         const CallOptions& options) override;
@@ -252,22 +262,22 @@ public:
     /**
      * @brief PTTL：KeyMissing / NoExpiry / Expires 三态。
      */
-    bbt_co_async result<TtlResult> Ttl(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<TtlResult> Ttl(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief INCR：返回服务端整数值；错误语义同 CoRedisCli::Incr。
      */
-    bbt_co_async result<std::int64_t> Incr(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<std::int64_t> Incr(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief DECR 一步。
      */
-    bbt_co_async result<std::int64_t> Decr(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<std::int64_t> Decr(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief INCRBY 指定增量。
      */
-    bbt_co_async result<std::int64_t> IncrBy(
+    BBT_INFRA_API bbt_co_async result<std::int64_t> IncrBy(
         std::string_view key,
         std::int64_t delta,
         const CallOptions& options) override;
@@ -275,7 +285,7 @@ public:
     /**
      * @brief DECRBY 指定减量。
      */
-    bbt_co_async result<std::int64_t> DecrBy(
+    BBT_INFRA_API bbt_co_async result<std::int64_t> DecrBy(
         std::string_view key,
         std::int64_t delta,
         const CallOptions& options) override;
@@ -283,7 +293,7 @@ public:
     /**
      * @brief HSET：新建字段 ok(true)，覆盖已有字段 ok(false)。
      */
-    bbt_co_async result<bool> HSet(
+    BBT_INFRA_API bbt_co_async result<bool> HSet(
         std::string_view key,
         std::string_view field,
         std::string_view value,
@@ -292,7 +302,7 @@ public:
     /**
      * @brief HGET：字段缺失或 key 不存在为 ok(nullopt)。
      */
-    bbt_co_async result<std::optional<std::string>> HGet(
+    BBT_INFRA_API bbt_co_async result<std::optional<std::string>> HGet(
         std::string_view key,
         std::string_view field,
         const CallOptions& options) override;
@@ -300,7 +310,7 @@ public:
     /**
      * @brief HDEL：返回删除的字段数量。
      */
-    bbt_co_async result<std::uint64_t> HDel(
+    BBT_INFRA_API bbt_co_async result<std::uint64_t> HDel(
         std::string_view key,
         std::vector<std::string> fields,
         const CallOptions& options) override;
@@ -308,7 +318,7 @@ public:
     /**
      * @brief HEXISTS：字段存在为 true。
      */
-    bbt_co_async result<bool> HExists(
+    BBT_INFRA_API bbt_co_async result<bool> HExists(
         std::string_view key,
         std::string_view field,
         const CallOptions& options) override;
@@ -316,33 +326,35 @@ public:
     /**
      * @brief HGETALL：field/value 对按服务端顺序，协议异常时退役连接（见 CoRedisCli::HGetAll）。
      */
-    bbt_co_async result<HashEntries> HGetAll(std::string_view key, const CallOptions& options) override;
+    BBT_INFRA_API bbt_co_async result<HashEntries> HGetAll(std::string_view key, const CallOptions& options) override;
 
     /**
      * @brief 是否已逻辑封口，不代表连接已物理回收。
      */
-    bool IsClosed() const noexcept override;
+    BBT_INFRA_API bool IsClosed() const noexcept override;
 
     /**
      * @brief 读取连接池快照，不等待借用、建连或关闭结算。
      */
-    RedisPoolStats Stats() const noexcept;
+    BBT_INFRA_API RedisPoolStats Stats() const noexcept;
 
     /**
      * @brief 立即拒绝新借用并关闭持有连接，不等在途命令。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt) override;
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt) override;
 
     /**
      * 封口并在有限期限内等待连接归还及建连结算；超时不会强制关闭。
      */
-    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 private:
     /**
      * @brief 池内借出一条连接（快路径或 FIFO 等待 handoff），命令包装共用。
      */
-    bbt_co_async static result<Borrow> Acquire(std::shared_ptr<State> state, const CallOptions& options);
+    BBT_INFRA_LOCAL bbt_co_async static result<Borrow> Acquire(
+        std::shared_ptr<State> state,
+        const CallOptions& options);
 
     /**
      * 命令包装共用样板（定义在 .cc，仅本翻译单元实例化）：借还语义与 Acquire/
@@ -351,7 +363,7 @@ private:
     template <typename R, typename Invoke>
     bbt_co_async static R RunBorrowed(std::shared_ptr<State> state, CallOptions options, Invoke invoke);
 
-    explicit CoRedisPool(std::shared_ptr<State> state) noexcept;
+    BBT_INFRA_LOCAL explicit CoRedisPool(std::shared_ptr<State> state) noexcept;
     std::shared_ptr<State> state_;
 };
 

@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -71,24 +73,24 @@ struct ChangeEvent {
  */
 class ChangeStream final {
 public:
-    ~ChangeStream();
+    BBT_INFRA_API ~ChangeStream();
     ChangeStream(const ChangeStream&) = delete;
     ChangeStream& operator=(const ChangeStream&) = delete;
 
     /**
      * @brief 读取下一个事件；等待内暂无事件时 event 为空。
      */
-    bbt_co_async result<ChangeEvent> Next(const CallOptions& call);
+    BBT_INFRA_API bbt_co_async result<ChangeEvent> Next(const CallOptions& call);
 
     /**
      * @brief 封口并请求固定 worker 释放 driver stream，不等待资源释放；reason 保留接口一致性，不改变已接纳操作的结果。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 只读查询本句柄是否已逻辑封口。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
 private:
     friend class MongoClient;

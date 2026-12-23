@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file SchemaValidator.hpp
  * @brief MCP 私有 JSON Schema adapter。
@@ -181,7 +183,7 @@ struct ValidationResult {
 /**
  * @brief 已编译 schema：不可变，可被多线程并发 Validate。
  */
-class SchemaValidator {
+class BBT_INFRA_API SchemaValidator {
 public:
     /**
      * @brief 不透明编译产物：完整类型定义在实现 TU（PIMPL）。

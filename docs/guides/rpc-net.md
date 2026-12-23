@@ -97,6 +97,10 @@ auto completed = bbt_co_await item.reply->Complete(std::move(response));
 
 ## 构建与配置
 
+RPC 固定纳入 [lite/full 共享变体](shared-variants.md)，不要求消费者接触 protobuf 类型。
+Windows 生成工具与 runtime 由同一来源的 MSVC 构建提供，详见
+[protobuf 版本与来源](../dependencies/protobuf-3.21.12.provenance.md#windows-x64--msvc)。
+
 ```bash
 flock /tmp/bbt-build.lock cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \

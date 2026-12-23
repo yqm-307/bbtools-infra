@@ -7,6 +7,18 @@
 #   label  smoke（快速冒烟）/ unit（模块内行为与边界）/
 #          integration（构建/消费面门禁）/ perf（基准 harness 冒烟）
 
+add_executable(net_foundation_consumer
+    ${PROJECT_SOURCE_DIR}/examples/consumers/net_foundation/main.cc)
+target_link_libraries(net_foundation_consumer PRIVATE bbt::infra_net)
+add_test(NAME net.consumer COMMAND net_foundation_consumer)
+set_tests_properties(net.consumer PROPERTIES TIMEOUT 30 LABELS "integration")
+
+# Linux suites below use poll/fcntl, hook interposition or GNU linker wrappers.
+if(WIN32)
+    return()
+endif()
+target_compile_options(net_foundation_consumer PRIVATE -Wall -Wextra -Wpedantic)
+
 find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL)
 add_library(bbt_infra_tls_test_support INTERFACE)
 target_link_libraries(bbt_infra_tls_test_support INTERFACE bbt::infra_net OpenSSL::SSL)
@@ -347,15 +359,6 @@ foreach(_case read_copy_oom_no_loss grant_copy_append_oom_no_throw
     set_tests_properties(net.buffer_oom_${_case} PROPERTIES TIMEOUT 60
         LABELS "unit")
 endforeach()
-
-# 仓外式最小消费：只依赖新 target，不包含旧 infra 头。
-add_executable(net_foundation_consumer
-    ${PROJECT_SOURCE_DIR}/examples/consumers/net_foundation/main.cc)
-target_link_libraries(net_foundation_consumer PRIVATE bbt::infra_net)
-target_compile_options(net_foundation_consumer PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME net.consumer COMMAND net_foundation_consumer)
-set_tests_properties(net.consumer PROPERTIES TIMEOUT 30
-    LABELS "integration")
 
 # network-only 的 CTest 不能退化成零测试；目标名也不应带入旧模块。
 if(NOT TARGET Test_net_foundation OR NOT TARGET net_foundation_consumer OR NOT TARGET Test_net_tcp)

@@ -19,6 +19,7 @@
 
 #include <bbt/infra/net/Buffer.hpp>
 #include <bbt/infra/net/Error.hpp>
+#include <bbt/infra/net/NativeSocket.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <bbt/infra/net/Types.hpp>
 
@@ -55,7 +56,7 @@ public:
     /**
      * WouldBlock + no_buffer_space 表示满；Busy 表示未触碰 fd。
      */
-    ReadResult Receive(int fd, std::size_t budget);
+    ReadResult Receive(SocketHandle socket, std::size_t budget);
 
     void MarkEof();
     void MarkError(std::error_code error);

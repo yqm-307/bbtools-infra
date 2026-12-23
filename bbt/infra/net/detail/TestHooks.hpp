@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <unordered_map>
+#include <bbt/infra/net/NativeSocket.hpp>
 
 namespace bbt::infra::net {
 
@@ -64,7 +65,7 @@ struct EngineTestSnapshot {
     std::size_t m_dirty{0};
     std::size_t m_connects{0};
     std::size_t m_pendingConnects{0};
-    int m_firstFd{-1};
+    SocketHandle m_firstFd{kInvalidSocketHandle};
 };
 
 struct ConnectTestSnapshot {

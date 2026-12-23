@@ -63,3 +63,4 @@ target_link_libraries(bbt_infra_mcp_schema
     PRIVATE Threads::Threads
             ${BBT_MCP_ICU_icui18n_LIB} ${BBT_MCP_ICU_icuuc_LIB} ${BBT_MCP_ICU_icudata_LIB})
 target_compile_options(bbt_infra_mcp_schema PRIVATE -Wall -Wextra -Wpedantic)
+bbt_share_module(bbt_infra_mcp_schema FULL)

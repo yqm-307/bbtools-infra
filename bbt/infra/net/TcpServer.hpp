@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file TcpServer.hpp
  * @brief 在宿主 Engine 上装配 TCP listener 的协程接纳面。
@@ -15,7 +17,7 @@ class Engine;
 /**
  * @brief 复用同代 Engine 的 listener 和有界交付队列；析构不隐式封口。
  */
-class TcpServer final : public IAcceptor {
+class BBT_INFRA_API TcpServer final : public IAcceptor {
 public:
     /**
      * @brief 绑定现有 Engine，不启动执行域。

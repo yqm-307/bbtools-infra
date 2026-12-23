@@ -85,9 +85,9 @@ static NativeSocket Open(AddressFamily family, SocketType type)
 {
     std::error_code error;
     auto result = NativeSocket::Open(family, type, error);
-    CHECK(!error && result.Fd() >= 0);
-    CHECK((::fcntl(result.Fd(), F_GETFL) & O_NONBLOCK) != 0);
-    CHECK((::fcntl(result.Fd(), F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK(!error && result.Handle() >= 0);
+    CHECK((::fcntl(result.Handle(), F_GETFL) & O_NONBLOCK) != 0);
+    CHECK((::fcntl(result.Handle(), F_GETFD) & FD_CLOEXEC) != 0);
     return result;
 }
 
@@ -123,7 +123,7 @@ static int GetIntOption(const NativeSocket& socket, int level, int option)
 {
     int result = 0;
     socklen_t size = sizeof(result);
-    CHECK(::getsockopt(socket.Fd(), level, option, &result, &size) == 0);
+    CHECK(::getsockopt(socket.Handle(), level, option, &result, &size) == 0);
     CHECK(size == sizeof(result));
     return result;
 }
@@ -204,8 +204,8 @@ static void AddressAndOwnership()
     CHECK(Unix("sample").ToString() == "sample");
     CHECK(Unix("sample", true).ToString() == "@sample");
     CHECK(Address{}.Family() == AddressFamily::Unspecified);
-    CHECK(NativeSocket::Open(AddressFamily::Unspecified, SocketType::Stream, error).Fd() == -1 && error);
-    CHECK(NativeSocket::Open(AddressFamily::IPv4, static_cast<SocketType>(123), error).Fd() == -1 && error);
+    CHECK(NativeSocket::Open(AddressFamily::Unspecified, SocketType::Stream, error).Handle() == -1 && error);
+    CHECK(NativeSocket::Open(AddressFamily::IPv4, static_cast<SocketType>(123), error).Handle() == -1 && error);
     {
         auto socket = Open(AddressFamily::IPv4, SocketType::Stream);
         CHECK(socket.SetReadBuffer(0) == std::errc::invalid_argument);
@@ -232,7 +232,7 @@ static void AddressAndOwnership()
         CHECK(socket.SetLinger(1) == std::errc::operation_not_supported);
         linger linger_value{};
         socklen_t linger_size = sizeof(linger_value);
-        CHECK(::getsockopt(socket.Fd(), SOL_SOCKET, SO_LINGER, &linger_value, &linger_size) == 0);
+        CHECK(::getsockopt(socket.Handle(), SOL_SOCKET, SO_LINGER, &linger_value, &linger_size) == 0);
         CHECK(linger_value.l_onoff == 0);
         CHECK(!socket.SetLinger(0));
         CHECK(!socket.SetLinger(-1));
@@ -243,25 +243,25 @@ static void AddressAndOwnership()
         CHECK(socket.Sendv(nullptr, 1).error == std::errc::invalid_argument);
         CHECK(socket.Sendv(nullptr, 1025).error == std::errc::invalid_argument);
         auto duplicate = socket.Dup(error);
-        CHECK(!error && duplicate.Fd() != socket.Fd());
-        CHECK((::fcntl(duplicate.Fd(), F_GETFD) & FD_CLOEXEC) != 0);
-        CHECK((::fcntl(duplicate.Fd(), F_GETFL) & O_NONBLOCK) != 0);
-        const int original_fd = socket.Fd();
+        CHECK(!error && duplicate.Handle() != socket.Handle());
+        CHECK((::fcntl(duplicate.Handle(), F_GETFD) & FD_CLOEXEC) != 0);
+        CHECK((::fcntl(duplicate.Handle(), F_GETFL) & O_NONBLOCK) != 0);
+        const int original_fd = socket.Handle();
         CHECK(!socket.Close() && !socket.Close());
         CHECK(::fcntl(original_fd, F_GETFD) == -1 && errno == EBADF);
-        CHECK(::fcntl(duplicate.Fd(), F_GETFD) >= 0);
+        CHECK(::fcntl(duplicate.Handle(), F_GETFD) >= 0);
         CHECK(socket.SetNoDelay(true).value() == EBADF);
         auto destination = Open(AddressFamily::IPv4, SocketType::Datagram);
-        const int replaced_fd = destination.Fd();
-        const int kept_fd = duplicate.Fd();
+        const int replaced_fd = destination.Handle();
+        const int kept_fd = duplicate.Handle();
         destination = std::move(duplicate);
-        CHECK(duplicate.Fd() == -1 && destination.Fd() == kept_fd);
+        CHECK(duplicate.Handle() == -1 && destination.Handle() == kept_fd);
         CHECK(::fcntl(replaced_fd, F_GETFD) == -1 && errno == EBADF);
         const int released = destination.Release();
-        CHECK(released == kept_fd && destination.Fd() == -1);
+        CHECK(released == kept_fd && destination.Handle() == -1);
         CHECK(::close(released) == 0);
         CHECK(socket.Send("x", 1).error.value() == EBADF);
-        CHECK(socket.Dup(error).Fd() == -1 && error.value() == EBADF);
+        CHECK(socket.Dup(error).Handle() == -1 && error.value() == EBADF);
     }
     {
         auto original = Open(AddressFamily::IPv4, SocketType::Datagram);
@@ -272,7 +272,7 @@ static void AddressAndOwnership()
         CHECK(!error && !original.Close());
         auto sender = Open(AddressFamily::IPv4, SocketType::Datagram);
         CHECK(!sender.SendTo("d", 1, bound).error);
-        Ready(duplicate.Fd(), POLLIN);
+        Ready(duplicate.Handle(), POLLIN);
         char data = 0;
         CHECK(!duplicate.Receive(&data, 1).error && data == 'd');
         CHECK(!duplicate.Close() && !sender.Close());
@@ -306,7 +306,7 @@ static StreamPair ConnectPair(const Address& address, OwnedPath* path = nullptr)
     Address peer = Ip("127.0.0.1", 42);
     const auto old_peer = peer.ToString();
     std::error_code error;
-    CHECK(listener.Accept(peer, error).Fd() == -1 && WouldBlock(error));
+    CHECK(listener.Accept(peer, error).Handle() == -1 && WouldBlock(error));
     CHECK(peer.ToString() == old_peer);
     const auto bound = listener.LocalAddress(error);
     CHECK(!error && bound.Valid());
@@ -321,13 +321,13 @@ static StreamPair ConnectPair(const Address& address, OwnedPath* path = nullptr)
     if (address.Family() != AddressFamily::Unix) {
         CHECK(error.value() == EINPROGRESS);
     }
-    Ready(client.Fd(), POLLOUT);
+    Ready(client.Handle(), POLLOUT);
     CHECK(!client.PendingError());
-    Ready(listener.Fd(), POLLIN);
+    Ready(listener.Handle(), POLLIN);
     auto server = listener.Accept(peer, error);
-    CHECK(!error && server.Fd() >= 0);
-    CHECK((::fcntl(server.Fd(), F_GETFL) & O_NONBLOCK) != 0);
-    CHECK((::fcntl(server.Fd(), F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK(!error && server.Handle() >= 0);
+    CHECK((::fcntl(server.Handle(), F_GETFL) & O_NONBLOCK) != 0);
+    CHECK((::fcntl(server.Handle(), F_GETFD) & FD_CLOEXEC) != 0);
     CHECK(client.RemoteAddress(error).Valid() && !error);
     CHECK(!listener.Close());
     return {std::move(client), std::move(server)};
@@ -342,7 +342,7 @@ static std::vector<char> ReceiveExact(NativeSocket& socket, std::size_t size)
         CHECK(std::chrono::steady_clock::now() < until);
         auto part = socket.Receive(received.data() + position, size - position);
         if (WouldBlock(part.error)) {
-            Ready(socket.Fd(), POLLIN);
+            Ready(socket.Handle(), POLLIN);
             continue;
         }
         CHECK(!part.error && !part.eof && part.bytes > 0);
@@ -364,8 +364,8 @@ static void StreamRoundtrip(const Address& address, OwnedPath* path = nullptr)
     const auto reply = pair.server.Send(received.data(), received.size());
     CHECK(!reply.error && reply.bytes == received.size());
     CHECK(ReceiveExact(pair.client, 9) == received);
-    CHECK(!pair.client.Shutdown(SHUT_WR));
-    Ready(pair.server.Fd(), POLLIN);
+    CHECK(!pair.client.Shutdown(ShutdownDirection::Write));
+    Ready(pair.server.Handle(), POLLIN);
     const auto eof = pair.server.Receive(&byte, 1);
     CHECK(!eof.error && eof.eof && eof.bytes == 0);
 
@@ -396,23 +396,23 @@ static void DatagramRoundtrip(const Address& first, const Address& second)
     CHECK(WouldBlock(b.ReceiveFrom(data, sizeof(data), source).error));
     const auto sent = a.SendTo("data", 4, b_bound);
     CHECK(!sent.error && sent.bytes == 4);
-    Ready(b.Fd(), POLLIN);
+    Ready(b.Handle(), POLLIN);
     const auto received = b.ReceiveFrom(data, sizeof(data), source);
     CHECK(!received.error && !received.truncated && !received.eof && received.bytes == 4);
     CHECK(source.ToString() == a_bound.ToString());
     CHECK(std::memcmp(data, "data", 4) == 0);
     const auto replied = b.SendTo(data, 4, source);
     CHECK(!replied.error && replied.bytes == 4);
-    Ready(a.Fd(), POLLIN);
+    Ready(a.Handle(), POLLIN);
     const auto echoed = a.Receive(data, sizeof(data));
     CHECK(!echoed.error && echoed.bytes == 4 && std::memcmp(data, "data", 4) == 0);
     CHECK(!a.Connect(b_bound));
     CHECK(!a.Send("truncate", 8).error);
-    Ready(b.Fd(), POLLIN);
+    Ready(b.Handle(), POLLIN);
     const auto truncated = b.ReceiveFrom(data, 2, source);
     CHECK(!truncated.error && truncated.truncated && truncated.bytes == 2);
     CHECK(!a.Send(nullptr, 0).error);
-    Ready(b.Fd(), POLLIN);
+    Ready(b.Handle(), POLLIN);
     const auto empty = b.ReceiveFrom(data, sizeof(data), source);
     CHECK(!empty.error && !empty.eof && !empty.truncated && empty.bytes == 0);
     CHECK(!a.Close() && !b.Close());
@@ -461,7 +461,7 @@ static void PartialAndErrors()
     error = failing.Connect(bound);
     CHECK(error.value() == EINPROGRESS || error.value() == ECONNREFUSED);
     if (error.value() == EINPROGRESS) {
-        Ready(failing.Fd(), POLLOUT);
+        Ready(failing.Handle(), POLLOUT);
         CHECK(failing.PendingError().value() == ECONNREFUSED);
     }
     auto duplicate_bind = Open(AddressFamily::IPv4, SocketType::Stream);
@@ -607,7 +607,7 @@ static void NativeAcceptConnect()
     CHECK(!error && bound.Valid());
     Address peer = Ip("127.0.0.1", 42);
     const auto ordinary_started = std::chrono::steady_clock::now();
-    CHECK(listener.Accept(peer, error).Fd() == -1 && error.value() == EAGAIN);
+    CHECK(listener.Accept(peer, error).Handle() == -1 && error.value() == EAGAIN);
     CHECK(std::chrono::steady_clock::now() - ordinary_started < 200ms);
     static std::atomic_bool probe_ran{false};
 
@@ -632,7 +632,7 @@ static void NativeAcceptConnect()
                 /**
                  * TLS 受管许可下空 listener：不设 SO_RCVTIMEO 也必须立即 EAGAIN，不能被 Hook 改为等待。
                  */
-                CHECK(listener.Accept(inner_peer, inner).Fd() == -1 && inner.value() == EAGAIN);
+                CHECK(listener.Accept(inner_peer, inner).Handle() == -1 && inner.value() == EAGAIN);
                 CHECK(std::chrono::steady_clock::now() - empty_started < 200ms);
 
                 /**
@@ -643,11 +643,11 @@ static void NativeAcceptConnect()
                 /**
                  * yield 次数不能保证原生客户端线程获得 CPU；先确认连接就绪再接纳。
                  */
-                Ready(listener.Fd(), POLLIN);
+                Ready(listener.Handle(), POLLIN);
                 auto accepted = listener.Accept(inner_peer, inner);
-                CHECK(accepted.Fd() >= 0);
-                CHECK((::fcntl(accepted.Fd(), F_GETFL) & O_NONBLOCK) != 0);
-                CHECK((::fcntl(accepted.Fd(), F_GETFD) & FD_CLOEXEC) != 0);
+                CHECK(accepted.Handle() >= 0);
+                CHECK((::fcntl(accepted.Handle(), F_GETFL) & O_NONBLOCK) != 0);
+                CHECK((::fcntl(accepted.Handle(), F_GETFD) & FD_CLOEXEC) != 0);
 
                 /**
                  * 受管 Connect → 真实 listener：pending 可见，readiness 后真正完成。
@@ -660,7 +660,7 @@ static void NativeAcceptConnect()
                 CHECK(!inner);
                 const auto connected = connector.Connect(completed_bound);
                 CHECK(!connected || connected.value() == EINPROGRESS);
-                Ready(connector.Fd(), POLLOUT);
+                Ready(connector.Handle(), POLLOUT);
                 CHECK(!connector.PendingError());
 
                 /**
@@ -675,7 +675,7 @@ static void NativeAcceptConnect()
                 const auto refused_connect = failing.Connect(silent_bound);
                 CHECK(refused_connect.value() == EINPROGRESS || refused_connect.value() == ECONNREFUSED);
                 if (refused_connect.value() == EINPROGRESS) {
-                    Ready(failing.Fd(), POLLOUT);
+                    Ready(failing.Handle(), POLLOUT);
                     CHECK(failing.PendingError().value() == ECONNREFUSED);
                 }
                 CHECK(!accepted.Close() && !connector.Close() && !completed.Close());
@@ -705,7 +705,7 @@ static void NativeAcceptConnect()
             const auto connect_error = pair_client.Connect(bound);
             CHECK(!connect_error || connect_error.value() == EINPROGRESS);
             if (connect_error.value() == EINPROGRESS) {
-                pollfd ready{pair_client.Fd(), POLLOUT, 0};
+                pollfd ready{static_cast<int>(pair_client.Handle()), POLLOUT, 0};
                 CHECK(::poll(&ready, 1, 2000) == 1);
                 CHECK(!pair_client.PendingError());
             }
@@ -739,28 +739,15 @@ static void NativeAcceptConnect()
 static void FlagsContract()
 {
 
-    /**
-     * flags 只承诺保守 allowlist；未列出位在任何系统调用前拒绝（bytes=0，
-     * 不发出/不消费报文），数据报 TRUNC 返回值只计拷贝字节。
-     */
+    /* 无效读取模式不消费数据，截断只计实际拷贝字节。 */
     auto pair = ConnectPair(Ip("127.0.0.1"));
-    CHECK(pair.client.Send("x", 1, 0x80000000).error == std::errc::operation_not_supported);
-    CHECK(pair.client.Send("x", 1, MSG_OOB).error == std::errc::operation_not_supported);
-    CHECK(pair.client.Send("x", 1, MSG_MORE).error == std::errc::operation_not_supported);
-    const ConstBuffer buffers[]{{"v", 1}};
-    CHECK(pair.client.Sendv(buffers, 1, MSG_ZEROCOPY).error == std::errc::operation_not_supported);
     char byte = 0;
-
-    /**
-     * 被拒 send 未发出任何数据
-     */
+    const auto invalid = static_cast<ReceiveMode>(99);
     CHECK(WouldBlock(pair.server.Receive(&byte, 1).error));
     CHECK(!pair.client.Send("abc", 3).error);
-    Ready(pair.server.Fd(), POLLIN);
-    CHECK(pair.server.Receive(&byte, 1, MSG_TRUNC).error == std::errc::operation_not_supported);
-    CHECK(pair.server.Receive(&byte, 1, MSG_WAITALL).error == std::errc::operation_not_supported);
-    CHECK(pair.server.Receive(&byte, 1, 0x80000000).error == std::errc::operation_not_supported);
-    const auto peeked = pair.server.Receive(&byte, 1, MSG_PEEK);
+    Ready(pair.server.Handle(), POLLIN);
+    CHECK(pair.server.Receive(&byte, 1, invalid).error == std::errc::operation_not_supported);
+    const auto peeked = pair.server.Receive(&byte, 1, ReceiveMode::Peek);
     CHECK(!peeked.error && peeked.bytes == 1 && byte == 'a');
     CHECK(!pair.server.Receive(&byte, 1).error && byte == 'a');
     CHECK(!pair.client.Close() && !pair.server.Close());
@@ -775,20 +762,11 @@ static void FlagsContract()
     CHECK(!error);
     Address source;
     char data[8]{};
-    CHECK(a.SendTo("truncate-me", 11, b_bound, MSG_ZEROCOPY).error == std::errc::operation_not_supported);
-    CHECK(a.SendTo("truncate-me", 11, b_bound, MSG_TRUNC).error == std::errc::operation_not_supported);
-
-    /**
-     * 被拒 SendTo 未发出
-     */
     CHECK(WouldBlock(b.ReceiveFrom(data, sizeof(data), source).error));
-
-    /**
-     * NOSIGNAL 用户可传
-     */
-    CHECK(!a.SendTo("truncate-me-long", 16, b_bound, MSG_NOSIGNAL).error);
-    Ready(b.Fd(), POLLIN);
-    const auto truncated = b.ReceiveFrom(data, 4, source, MSG_TRUNC);
+    CHECK(!a.SendTo("truncate-me-long", 16, b_bound).error);
+    Ready(b.Handle(), POLLIN);
+    const auto truncated = b.ReceiveFrom(data, 4, source);
+    CHECK(source.ToString() == a_bound.ToString());
 
     /**
      * bytes 只计拷贝
@@ -796,8 +774,8 @@ static void FlagsContract()
     CHECK(!truncated.error && truncated.truncated && truncated.bytes == 4);
     CHECK(std::memcmp(data, "trun", 4) == 0);
     CHECK(!a.SendTo("keep", 4, b_bound).error);
-    Ready(b.Fd(), POLLIN);
-    CHECK(b.ReceiveFrom(data, 4, source, 0x80000000).error == std::errc::operation_not_supported);
+    Ready(b.Handle(), POLLIN);
+    CHECK(b.ReceiveFrom(data, 4, source, invalid).error == std::errc::operation_not_supported);
     const auto kept = b.ReceiveFrom(data, 4, source);
 
     /**
@@ -805,13 +783,13 @@ static void FlagsContract()
      */
     CHECK(!kept.error && kept.bytes == 4 && std::memcmp(data, "keep", 4) == 0);
     CHECK(!a.SendTo("peek", 4, b_bound).error);
-    Ready(b.Fd(), POLLIN);
-    const auto peek_one = b.ReceiveFrom(data, 4, source, MSG_PEEK);
+    Ready(b.Handle(), POLLIN);
+    const auto peek_one = b.ReceiveFrom(data, 4, source, ReceiveMode::Peek);
     CHECK(!peek_one.error && peek_one.bytes == 4);
-    const auto peek_twice = b.ReceiveFrom(data, 4, source, MSG_PEEK);
+    const auto peek_twice = b.ReceiveFrom(data, 4, source, ReceiveMode::Peek);
     CHECK(!peek_twice.error && peek_twice.bytes == 4 && std::memcmp(data, "peek", 4) == 0);
     CHECK(!a.Close() && !b.Close());
-    std::cout << "flags contract: allowlist rejected before syscall, PEEK keeps, datagram TRUNC counts copied bytes\n";
+    std::cout << "receive modes: invalid mode keeps data, peek keeps data, truncation counts copied bytes\n";
 }
 
 #include "ProcessRuntimeTestMain.hpp"

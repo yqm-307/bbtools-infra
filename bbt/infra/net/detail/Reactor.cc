@@ -4,7 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
+#include <climits>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -20,14 +20,7 @@
 #include <utility>
 #include <vector>
 
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <sys/syscall.h>
-#include <sys/uio.h>
-#include <unistd.h>
-
 #include <boost/asio/post.hpp>
-#include <boost/asio/posix/stream_descriptor.hpp>
 #include <boost/asio/steady_timer.hpp>
 
 #include <bbt/coroutine/coroutine.hpp>
@@ -40,6 +33,7 @@
 #include <bbt/infra/net/detail/OptionsNormalize.hpp>
 #include <bbt/infra/net/detail/ReactorDriver.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
+#include <bbt/infra/net/detail/SocketSystem.hpp>
 #include <bbt/infra/net/detail/WaitSet.hpp>
 
 namespace bbt::infra::net {
@@ -62,74 +56,36 @@ void Reactor::KickPumpOwner()
     (void)TryPostInternal([self] { self->PumpAllConnsOwner(); });
 }
 
-std::error_code FromBoost(const boost::system::error_code& error)
-{
-    if (!error) {
-        return {};
-    }
-    return std::error_code(error.value(), std::system_category());
-}
-
 namespace {
 
 constexpr std::size_t kPumpBudget = 32;
 
-int GetSocketError(int fd)
+std::error_code ApplyStreamOptions(SocketHandle socket, const NormalizedOptions& options)
 {
-    int value = 0;
-    socklen_t length = sizeof(value);
-    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &length) != 0) {
-        return errno;
-    }
-    return value;
-}
-
-std::error_code ApplyStreamOptions(int fd, const NormalizedOptions& options)
-{
+    using detail::SocketOption;
     std::error_code first;
-    auto note = [&first](std::error_code error) {
+    auto set = [&](SocketOption option, int value) {
+        const auto error = detail::SetIntOption(socket, option, value);
         if (error && !first) {
-            first = error;
+            first = detail::ToEngineSocketError(error);
         }
     };
     if (options.tcp_no_delay) {
-        int one = 1;
-        if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
-            note(std::error_code(errno, std::system_category()));
-        }
+        set(SocketOption::NoDelay, 1);
     }
     if (options.socket_recv_buffer != 0) {
-        int value =
-            static_cast<int>(std::min<std::size_t>(options.socket_recv_buffer, static_cast<std::size_t>(INT_MAX)));
-        if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &value, sizeof(value)) != 0) {
-            note(std::error_code(errno, std::system_category()));
-        }
+        set(SocketOption::ReadBuffer, static_cast<int>(std::min<std::size_t>(options.socket_recv_buffer, INT_MAX)));
     }
     if (options.socket_send_buffer != 0) {
-        int value =
-            static_cast<int>(std::min<std::size_t>(options.socket_send_buffer, static_cast<std::size_t>(INT_MAX)));
-        if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &value, sizeof(value)) != 0) {
-            note(std::error_code(errno, std::system_category()));
-        }
+        set(SocketOption::WriteBuffer, static_cast<int>(std::min<std::size_t>(options.socket_send_buffer, INT_MAX)));
     }
     if (options.tcp_keep_alive.count() > 0) {
-        int one = 1;
-        if (::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) != 0) {
-            note(std::error_code(errno, std::system_category()));
-        }
-        int idle = static_cast<int>(std::min<std::int64_t>(options.tcp_keep_alive.count(), INT_MAX));
-        if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) != 0) {
-            note(std::error_code(errno, std::system_category()));
-        }
-        int interval = static_cast<int>(
-            std::min<std::int64_t>(std::max<std::int64_t>(1, options.tcp_keep_interval.count()), INT_MAX));
-        if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) != 0) {
-            note(std::error_code(errno, std::system_category()));
-        }
-        int count = static_cast<int>(std::min<std::size_t>(options.tcp_keep_count, static_cast<std::size_t>(INT_MAX)));
-        if (count > 0 && ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count)) != 0) {
-            note(std::error_code(errno, std::system_category()));
-        }
+        set(SocketOption::KeepAlive, 1);
+        set(SocketOption::KeepIdle, static_cast<int>(std::min<std::int64_t>(options.tcp_keep_alive.count(), INT_MAX)));
+        set(SocketOption::KeepInterval,
+            static_cast<int>(std::clamp<std::int64_t>(options.tcp_keep_interval.count(), 1, INT_MAX)));
+        if (options.tcp_keep_count > 0)
+            set(SocketOption::KeepCount, static_cast<int>(std::min<std::size_t>(options.tcp_keep_count, INT_MAX)));
     }
     return first;
 }
@@ -197,12 +153,8 @@ std::size_t Reactor::ReadLowWater() const
 std::error_code Reactor::InstallOnOwner(const std::vector<Address>& addresses)
 {
     const auto install_delay = m_impl->DelayCount(DelayPoint::Install);
-    if (install_delay > 0) {
-        timespec ts{};
-        ts.tv_sec = install_delay / 1000;
-        ts.tv_nsec = (install_delay % 1000) * 1000000L;
-        (void)::syscall(SYS_nanosleep, &ts, nullptr);
-    }
+    if (install_delay > 0)
+        detail::PauseOwnerForTest(std::chrono::milliseconds(install_delay));
     if (!addresses.empty() && m_impl->AcceptStopRequested()) {
         return std::make_error_code(std::errc::operation_canceled);
     }
@@ -237,19 +189,19 @@ std::error_code Reactor::InstallOnOwner(const std::vector<Address>& addresses)
             first = error;
             break;
         }
-        const int fd = socket.Release();
-        boost::system::error_code boost_error;
-        listener->desc.assign(fd, boost_error);
-        if (boost_error) {
-            ::close(fd);
-            first = FromBoost(boost_error);
+        first = AssignListenerWait(listener->desc, socket.Handle());
+        if (first) {
             break;
         }
+        (void)socket.Release();
+#ifndef _WIN32
+        boost::system::error_code boost_error;
         listener->desc.non_blocking(true, boost_error);
         if (boost_error) {
             first = FromBoost(boost_error);
             break;
         }
+#endif
         m_listeners.push_back(std::move(listener));
         m_impl->Metrics()->listeners_active.fetch_add(1, std::memory_order_relaxed);
     }
@@ -350,20 +302,15 @@ void Reactor::DoAccept(const std::shared_ptr<Listener>& listener, std::shared_pt
     if (m_sealed.load() || !m_installed.load() || m_impl->IsSealed()) {
         return;
     }
-    sockaddr_storage storage{};
-    socklen_t length = sizeof(storage);
-
     /**
      * 每次只接纳一个：等 sub 完成登记后再重挂 main（LB 看到真实活跃数）。
      */
-    const int fd = static_cast<int>(::syscall(
-        SYS_accept4,
-        listener->desc.native_handle(),
-        reinterpret_cast<sockaddr*>(&storage),
-        &length,
-        SOCK_NONBLOCK | SOCK_CLOEXEC));
-    if (fd < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    Address peer;
+    std::error_code error;
+    FdHandle handle(detail::AcceptSocket(ObserveTcpWait(listener->desc), peer, error));
+    if (error) {
+        if (error == std::errc::operation_would_block || error == std::errc::resource_unavailable_try_again
+            || error == std::errc::interrupted) {
 
             /**
              * 虚假就绪：释放预留后重挂（封口后 ArmAccept 不再重挂）
@@ -371,14 +318,9 @@ void Reactor::DoAccept(const std::shared_ptr<Listener>& listener, std::shared_pt
             ArmAccept(listener);
             return;
         }
-        if (errno == EINTR) {
-            ArmAccept(listener);
-            return;
-        }
-        RecordAcceptError(std::error_code(errno, std::system_category()));
+        RecordAcceptError(detail::ToEngineSocketError(error));
         return;
     }
-    FdHandle handle(fd);
     m_impl->Metrics()->accept_total.fetch_add(1, std::memory_order_relaxed);
     if (m_impl->AcceptStopRequested()) {
 
@@ -387,7 +329,6 @@ void Reactor::DoAccept(const std::shared_ptr<Listener>& listener, std::shared_pt
          */
         return;
     }
-    Address peer = Address::FromNative(reinterpret_cast<sockaddr*>(&storage), length);
     std::shared_ptr<Reactor> target = m_impl->PickSub(peer);
     if (!target) {
 
@@ -423,7 +364,8 @@ void Reactor::AdoptFdOnOwner(
     const std::shared_ptr<ConnectOp>& op,
     const std::shared_ptr<HandoffReservation>& reservation)
 {
-    if (m_sealed.load() || m_impl->IsSealed() || fd.Get() < 0 || (op && op->m_cancel_requested.load())) {
+    if (m_sealed.load() || m_impl->IsSealed() || fd.Get() == kInvalidSocketHandle
+        || (op && op->m_cancel_requested.load())) {
         if (op) {
             (void)fd.Close();
             FailConnectOnOwner(op, std::make_error_code(std::errc::operation_canceled));
@@ -527,15 +469,14 @@ void Reactor::AdoptFdOnOwner(
 std::error_code Reactor::RegisterConnectionOnOwner(FdHandle& fd, std::shared_ptr<Connection>& out)
 {
     TcpWait descriptor(Ctx());
-    boost::system::error_code error;
-    descriptor.assign(fd.Get(), error);
-    if (error)
-        return FromBoost(error);
+    if (const auto error = AssignTcpWait(descriptor, fd.Get()))
+        return error;
     (void)fd.Release();
+    boost::system::error_code error;
     descriptor.non_blocking(true, error);
     if (error)
         return FromBoost(error);
-    if (const auto option_error = ApplyStreamOptions(descriptor.native_handle(), m_impl->Options()))
+    if (const auto option_error = ApplyStreamOptions(ObserveTcpWait(descriptor), m_impl->Options()))
         m_impl->RecordError(option_error);
 
     const auto id = m_impl->NextConnectionId();
@@ -597,14 +538,16 @@ void Reactor::StartConnectSocketOnOwner(const Address& address, const std::share
     std::error_code error;
     NativeSocket socket = NativeSocket::Open(address.Family(), SocketType::Stream, error);
     if (!error) {
-        error = ApplyStreamOptions(socket.Fd(), m_impl->Options());
+        error = ApplyStreamOptions(socket.Handle(), m_impl->Options());
     }
+#ifndef _WIN32
     if (!error) {
         error = socket.Connect(address);
-        if (error.value() == EINPROGRESS || error.value() == EWOULDBLOCK) {
+        if (error == std::errc::operation_in_progress || error == std::errc::operation_would_block) {
             error.clear();
         }
     }
+#endif
     if (error) {
         (void)socket.Close();
         FailConnectOnOwner(op, error);
@@ -613,35 +556,44 @@ void Reactor::StartConnectSocketOnOwner(const Address& address, const std::share
 
     try {
         auto descriptor = std::make_unique<TcpWait>(Ctx());
-        boost::system::error_code boost_error;
-        descriptor->assign(socket.Fd(), boost_error);
-        if (!boost_error) {
+        error = AssignTcpWait(*descriptor, socket.Handle());
+        if (!error) {
             (void)socket.Release();
+            boost::system::error_code boost_error;
             descriptor->non_blocking(true, boost_error);
+            error = FromBoost(boost_error);
         }
-        error = FromBoost(boost_error);
         if (!error) {
             op->m_descriptor = std::move(descriptor);
-            op->m_descriptor->async_wait(
-                TcpWait::wait_write, [self = shared_from_this(), op](const boost::system::error_code& wait_error) {
-                    auto descriptor = std::move(op->m_descriptor);
-                    std::error_code error = FromBoost(wait_error);
-                    if (self->m_impl->IsSealed() || op->m_cancel_requested.load()) {
-                        error = std::make_error_code(std::errc::operation_canceled);
-                    } else if (!error) {
-                        const int socket_error = GetSocketError(descriptor->native_handle());
-                        if (socket_error) {
-                            error = {socket_error, std::system_category()};
-                        }
-                    }
-                    if (error) {
-                        boost::system::error_code ignored;
-                        descriptor->close(ignored);
-                        self->FailConnectOnOwner(op, error);
-                        return;
-                    }
-                    self->DeliverConnectOnOwner(FdHandle(descriptor->release()), op);
-                });
+            auto complete = [self = shared_from_this(), op](const boost::system::error_code& wait_error) {
+                auto descriptor = std::move(op->m_descriptor);
+                std::error_code error = FromBoost(wait_error);
+                if (self->m_impl->IsSealed() || op->m_cancel_requested.load()) {
+                    error = std::make_error_code(std::errc::operation_canceled);
+                }
+#ifndef _WIN32
+                else if (!error) {
+                    error = detail::ToEngineSocketError(detail::PendingSocketError(ObserveTcpWait(*descriptor)));
+                }
+#endif
+                FdHandle handle(error ? kInvalidSocketHandle : ReleaseTcpWait(*descriptor, error));
+                if (error) {
+                    boost::system::error_code ignored;
+                    descriptor->close(ignored);
+                    self->FailConnectOnOwner(op, error);
+                    return;
+                }
+                self->DeliverConnectOnOwner(std::move(handle), op);
+            };
+#ifdef _WIN32
+
+            /**
+             * Winsock 非阻塞连接失败可能只触发 exceptfds，不能只等可写。
+             */
+            op->m_descriptor->async_connect(TcpEndpoint(address), std::move(complete));
+#else
+            op->m_descriptor->async_wait(TcpWait::wait_write, std::move(complete));
+#endif
             return;
         }
     } catch (const std::bad_alloc&) {
@@ -866,16 +818,8 @@ void Reactor::_SealMembers()
 bool Reactor::SealServiceOnOwner(std::function<void()> on_done)
 {
     const auto seal_delay = m_impl->DelayCount(DelayPoint::Seal);
-    if (seal_delay > 0) {
-
-        /**
-         * owner 线程在 coroutine hook 覆盖下，用原始 nanosleep 避免 hook 断言。
-         */
-        timespec ts{};
-        ts.tv_sec = seal_delay / 1000;
-        ts.tv_nsec = (seal_delay % 1000) * 1000000L;
-        (void)::syscall(SYS_nanosleep, &ts, nullptr);
-    }
+    if (seal_delay > 0)
+        detail::PauseOwnerForTest(std::chrono::milliseconds(seal_delay));
     _SealMembers();
 
     /**
@@ -1085,7 +1029,7 @@ void Reactor::RequestConnectCancel(const std::shared_ptr<ConnectOp>& op)
 void Reactor::CancelConnectOnOwner(ConnectOp& op)
 {
     boost::system::error_code ignored;
-    if (op.m_timer && op.m_delivery_fd.Get() < 0) {
+    if (op.m_timer && op.m_delivery_fd.Get() == kInvalidSocketHandle) {
 
         /**
          * 只撤销拨号起点的测试计时器。交付计时器保留 fd，供故障测试验证解绑后的物理回收。
@@ -1132,13 +1076,13 @@ std::size_t Reactor::DirtyCount()
     return count;
 }
 
-int Reactor::FirstConnFd()
+SocketHandle Reactor::FirstConnFd()
 {
     std::lock_guard<std::mutex> lock(m_membersMutex);
     for (auto& entry : m_conns) {
-        return entry.second.core->Fd();
+        return entry.second.core->ObservedHandle();
     }
-    return -1;
+    return kInvalidSocketHandle;
 }
 
 // clang-format off

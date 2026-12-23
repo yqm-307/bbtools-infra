@@ -10,6 +10,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -221,7 +223,7 @@ private:
  * @param message 面向人的说明，按值移入。
  * @return 新构造的 Error。
  */
-Error MakeError(ErrorCode code, std::string message);
+BBT_INFRA_API Error MakeError(ErrorCode code, std::string message);
 
 namespace detail {
 
@@ -246,7 +248,7 @@ template <> class result<void>;
  * @param error 待校验的错误体。
  * @return 通过返回 ok；违规返回 ProtocolError。
  */
-result<void> ValidateErrorDetails(const Error& error);
+BBT_INFRA_API result<void> ValidateErrorDetails(const Error& error);
 
 /**
  * @brief 成功值 T 或错误体 Error 二选一的结果类型。
@@ -320,12 +322,12 @@ public:
     /**
      * @brief 构造无值的成功结果。
      */
-    static result ok();
+    BBT_INFRA_API static result ok();
 
     /**
      * @brief 构造错误结果；error 按值移入。
      */
-    static result err(Error error);
+    BBT_INFRA_API static result err(Error error);
 
     /**
      * @brief 成功时为 true。
@@ -335,12 +337,12 @@ public:
     /**
      * @brief 取错误体的引用；在成功分支调用会抛出 std::logic_error。
      */
-    Error& error() &;
+    BBT_INFRA_API Error& error() &;
 
     /**
      * @brief 取错误体的 const 引用；在成功分支调用会抛出 std::logic_error。
      */
-    const Error& error() const&;
+    BBT_INFRA_API const Error& error() const&;
 
 private:
     result() = default;

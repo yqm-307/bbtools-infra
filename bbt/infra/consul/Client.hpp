@@ -9,6 +9,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -183,12 +185,14 @@ public:
      * @param options agent 地址、期限与查询选项。
      * @return 成功返回适配器句柄；域外返回 InvalidContext，参数非法返回 InvalidArgument。
      */
-    static result<std::shared_ptr<Client>> Create(std::shared_ptr<bbt::infra::http::Client> http, Options options);
+    BBT_INFRA_API static result<std::shared_ptr<Client>> Create(
+        std::shared_ptr<bbt::infra::http::Client> http,
+        Options options);
 
     /**
      * @brief 只调用 Close()。
      */
-    ~Client() noexcept;
+    BBT_INFRA_API ~Client() noexcept;
 
     /**
      * @brief 不可拷贝：适配器独占专属 HTTP Client 的关闭责任。
@@ -207,7 +211,7 @@ public:
      * 本层不判重。
      * @param registration 本实例描述。
      */
-    bbt_co_async result<void> Register(ServiceRegistration registration);
+    BBT_INFRA_API bbt_co_async result<void> Register(ServiceRegistration registration);
 
     /**
      * @brief PUT /v1/agent/service/deregister/\<id\>：幂等。
@@ -216,7 +220,7 @@ public:
      * 其它非 2xx 仍是 TransportError。
      * @param id 注册时使用的实例 id。
      */
-    bbt_co_async result<void> Deregister(std::string_view id);
+    BBT_INFRA_API bbt_co_async result<void> Deregister(std::string_view id);
 
     /**
      * @brief GET /v1/health/service/\<name\>?passing=true[&dc=..][&index=N&wait=..]。
@@ -226,32 +230,36 @@ public:
      * @param service 逻辑服务名。
      * @param index 上一轮的 X-Consul-Index；0 表示不阻塞，只取一次权威快照。
      */
-    bbt_co_async result<ServiceSnapshot> HealthyInstances(std::string_view service, std::uint64_t index = 0);
+    BBT_INFRA_API bbt_co_async result<ServiceSnapshot> HealthyInstances(
+        std::string_view service,
+        std::uint64_t index = 0);
 
     /**
      * @brief 立即封口并中断专属 HTTP 交换；限受管协程，首因固定，不等待在途操作。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 在受管协程内拒新并限时等待已登记操作结算；被 Close 打断时返回首因。
      */
-    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API bbt_co_async result<void> Shutdown(
+        bbt::co::Deadline deadline,
+        std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
     /**
      * @brief 只读查询是否已封口。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 读取操作与 HTTP 池的诊断快照，不发请求也不等待在途操作结束。
      */
-    ClientStats Stats() const noexcept;
+    BBT_INFRA_API ClientStats Stats() const noexcept;
 
 private:
     friend struct ClientTestAccess;

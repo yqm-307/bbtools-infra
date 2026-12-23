@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file Response.hpp
  * @brief RPC 值层 Response。
@@ -27,7 +29,7 @@ namespace bbt::infra::rpc {
  *
  * 关联字段与 Request 相等性由 Server 在回复完成边界校验，值层只承载。
  */
-class Response {
+class BBT_INFRA_API Response {
 public:
     Response() = default;
 

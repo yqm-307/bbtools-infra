@@ -38,6 +38,10 @@ URL 中的路径与查询串须已按 URI 规则转义。原有的 `%2F` 会原�
 
 ## 构建与消费
 
+使用 [lite/full 共享变体](shared-variants.md) 时 HTTP 固定内置，Windows 与 Linux 都通过
+同一 `Client`/`Server` 契约消费。TLS 由 `TlsSource`/`TlsAcceptor` 装配，URL 语法仍按本文；
+不能把传入 `https://` 当作自动建立 TLS 的开关。
+
 ```bash
 # network-only 闭包：新 HTTP + net + 精确 pin 的 bbtools-coroutine
 cmake -S <infra 工作树> -B <私有 build 目录> \

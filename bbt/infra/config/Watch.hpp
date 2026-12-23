@@ -9,6 +9,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -107,44 +109,46 @@ public:
      * @param callback 消费者回调。
      * @param options 选项。
      */
-    static result<SPtr> Create(SourcePtr source, WatchCallback callback, WatchOptions options = {});
+    BBT_INFRA_API static result<SPtr> Create(SourcePtr source, WatchCallback callback, WatchOptions options = {});
 
     /**
      * @brief 请求封口（不等待），见类说明。
      */
-    ~Watcher() noexcept;
+    BBT_INFRA_API ~Watcher() noexcept;
 
     /**
      * @brief 返回对象标识，用于运行时诊断。
      */
-    bbt::co::CoObjectInfo GetObjectInfo() const;
+    BBT_INFRA_API bbt::co::CoObjectInfo GetObjectInfo() const;
 
     /**
      * @brief 在受管协程内立即封口，不等待 callback。域外返回 InvalidContext，不封口。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 在受管协程内限时等待已获准的 callback，不等待轮询任务退出。
      * 域外调用与回调自等待均在封口前返回 InvalidContext。
      * 正在排空时被 Close 打断则返回首因。
      */
-    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API bbt_co_async result<void> Shutdown(
+        bbt::co::Deadline deadline,
+        std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
     /**
      * 只表示不再接纳回调，不证明轮询任务已退出。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 读取诊断快照，不读源也不等待回调结束。
      */
-    WatchStats Stats() const noexcept;
+    BBT_INFRA_API WatchStats Stats() const noexcept;
 
     /**
      * @brief 实现细节类型，在 .cc 中定义；此处仅前向声明，消费者不可使用其成员。

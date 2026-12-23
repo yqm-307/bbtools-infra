@@ -26,5 +26,8 @@ std::string CoReadBytes(net::IConnection& conn, std::size_t size, const bbt::co:
 }
 // clang-format on
 
-void setup_runtime();
+bbt::co::RuntimeOptions loopback_runtime_options();
+
+inline void setup_runtime() {}
+
 int bbtco_main_host_hook(bbt::co::HostHookContext& ctx);

@@ -150,7 +150,7 @@ void SessionCore::AdmitInbound(const SessionFrame& frame, Request request)
     lease_impl->lane = item.request.Traffic();
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     item.local_attempt_id = diagnostic_detail::NextAttemptId();
-    if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+    if (diagnostic_detail::CaptureEnabled()) {
         item.diag = std::shared_ptr<detail::InboundDiagState>(lease_impl, &lease_impl->diag);
     }
 #endif

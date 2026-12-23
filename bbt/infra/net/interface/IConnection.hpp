@@ -15,6 +15,7 @@
 #include <utility>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
+#include <bbt/infra/Export.hpp>
 #include <bbt/infra/net/Buffer.hpp>
 
 #include <bbt/infra/net/Types.hpp>
@@ -79,7 +80,7 @@ public:
      * @param options 本次等待的选项；deadline 只约束本次等待。
      * @return 包含读取缓冲区和错误码的 tuple；失败时缓冲区为空。
      */
-    std::tuple<Buffer, std::error_code> CoRead(const bbt::co::WaitOptions& options = {});
+    BBT_INFRA_API std::tuple<Buffer, std::error_code> CoRead(const bbt::co::WaitOptions& options = {});
 
     /**
      * @brief 任意合法调用域；不等待、不校验协程上下文。
@@ -91,7 +92,7 @@ public:
      *
      * @return 包含读取缓冲区和错误码的 tuple；失败时缓冲区为空。
      */
-    std::tuple<Buffer, std::error_code> TryRead();
+    BBT_INFRA_API std::tuple<Buffer, std::error_code> TryRead();
 
     /**
      * ---- 写：非挂起提交 ----

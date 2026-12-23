@@ -5,11 +5,9 @@
 #include <bbt/infra/net/detail/OutboundQueue.hpp>
 #include <bbt/infra/net/detail/Reactor.hpp>
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
+#include <bbt/infra/net/detail/SocketSystem.hpp>
 #include <bbt/infra/net/detail/TestAccess.hpp>
 #include <boost/circular_buffer.hpp>
-#include <pthread.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
 
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
 #include <algorithm>
@@ -25,27 +23,20 @@ constexpr int kReadBudget = 8;
 constexpr std::size_t kWriteRounds = 8;
 constexpr std::size_t kWriteByteBudget = 64 * 1024;
 
-ssize_t SendViewsRaw(int fd, const std::string_view* views, std::size_t count, std::size_t budget)
+IoResult SendViewsRaw(SocketHandle socket, const std::string_view* views, std::size_t count, std::size_t budget)
 {
-    struct iovec iov[kMaxViews];
+    ConstBuffer parts[kMaxViews];
     std::size_t used = 0;
     std::size_t remaining = budget;
     for (std::size_t i = 0; i < count && i < kMaxViews && remaining != 0; ++i) {
         if (!views[i].empty()) {
             const std::size_t take = std::min(views[i].size(), remaining);
-            iov[used].iov_base = const_cast<char*>(views[i].data());
-            iov[used].iov_len = take;
+            parts[used] = {views[i].data(), take};
             remaining -= take;
             ++used;
         }
     }
-    if (used == 0) {
-        return 0;
-    }
-    msghdr message{};
-    message.msg_iov = iov;
-    message.msg_iovlen = used;
-    return ::sendmsg(fd, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
+    return used ? detail::SendBuffers(socket, parts, used) : IoResult{};
 }
 
 // clang-format off
@@ -130,7 +121,7 @@ Connection::Connection(
     m_diag_flag(0),
 #endif
     m_socket(std::move(socket)),
-    m_observedFd(m_socket ? m_socket->descriptor.native_handle() : -1),
+    m_observedHandle(m_socket ? ObserveTcpWait(m_socket->descriptor) : kInvalidSocketHandle),
     m_handler(std::move(handler))
 {
 }
@@ -364,15 +355,15 @@ bool Connection::_TryWriteLock()
 
     /*
      * std::mutex::try_lock 允许虚假失败：若此时没有持锁者，就无人接手 retry。
-     * POSIX trylock 对这把普通 mutex 只在锁已被占用时报告 EBUSY。
+     * 私有适配器只在实际占用时报告 Busy。
      */
-    const int error = pthread_mutex_trylock(m_write_mutex.native_handle());
-    if (error == 0) {
+    const auto error = detail::TryLockContended(m_write_mutex);
+    if (!error) {
         m_writeRetry.store(false);
         return true;
     }
-    if (error != EBUSY) {
-        throw std::system_error(error, std::system_category());
+    if (error != std::errc::device_or_resource_busy) {
+        throw std::system_error(error);
     }
     return false;
 }
@@ -736,8 +727,10 @@ void Connection::ShutdownOwner(std::error_code reason)
     if (m_socket) {
         if (fault(FaultPoint::CloseBackend))
             return;
+        if (!reason)
+            PrepareOrderlyTcpClose(m_socket->descriptor);
         m_socket.reset();
-        m_observedFd.store(-1);
+        m_observedHandle.store(kInvalidSocketHandle);
     }
     if (!m_receive->ReadClosed() && fault(FaultPoint::PublishCloseState))
         return;
@@ -757,7 +750,7 @@ void Connection::CancelControl()
     if (Released())
         return;
     m_socket.reset();
-    m_observedFd.store(-1);
+    m_observedHandle.store(kInvalidSocketHandle);
     PublishClose(m_shutdownReason.value_or(std::make_error_code(std::errc::operation_canceled)), false);
     m_handler.reset();
     m_owner_released.store(true, std::memory_order_release);
@@ -788,7 +781,7 @@ void Connection::DoReadsOwner()
     bool changed = false;
     m_read_busy = false;
     for (int i = 0; i < kReadBudget && !m_close_requested; ++i) {
-        const auto result = m_receive->Receive(Fd(), kReadChunk);
+        const auto result = m_receive->Receive(ObservedHandle(), kReadChunk);
         if (result.status == ReadStatus::Ok) {
             if (m_metrics)
                 m_metrics->bytes_read_total.fetch_add(result.bytes, std::memory_order_relaxed);
@@ -929,25 +922,25 @@ void Connection::PumpWritesOwner()
             break;
         std::string_view views[kMaxViews];
         const auto count = m_writes->queue.GatherViews(views, kMaxViews);
-        const auto sent = SendViewsRaw(Fd(), views, count, budget);
-        if (sent < 0 && errno == EINTR)
+        const auto sent = SendViewsRaw(ObservedHandle(), views, count, budget);
+        if (sent.error == std::errc::interrupted)
             continue;
-        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (sent.error == std::errc::operation_would_block || sent.error == std::errc::resource_unavailable_try_again) {
             lock.Unlock();
             ArmWriteOwner();
             break;
         }
-        if (sent <= 0) {
+        if (sent.error || sent.bytes == 0) {
             if (m_metrics)
                 m_metrics->write_errors_total.fetch_add(1, std::memory_order_relaxed);
             FailCurrentLocked(
-                sent < 0 ? std::error_code(errno, std::system_category()) : std::make_error_code(std::errc::io_error));
+                sent.error ? detail::ToEngineSocketError(sent.error) : std::make_error_code(std::errc::io_error));
             lock.Unlock();
             m_waiters->Notify(WaitLane::Write);
             WakeOwner();
             break;
         }
-        const auto bytes = static_cast<std::size_t>(sent);
+        const auto bytes = sent.bytes;
         m_writes->queue.ConsumeSent(bytes);
         if (m_metrics) {
             m_metrics->pending_write_bytes.fetch_sub(bytes, std::memory_order_relaxed);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file Engine.hpp
  * @brief 公共 Engine：宿主控制线程上的网络执行域（listener、连接、Co 消费面）。
@@ -184,20 +186,20 @@ public:
      * @param handler raw 接收者，可为空。client-only 布局允许没有 raw 接收者（纯 Co 消费）；
      *        server 布局必须另有 handoff 接收者，见 `Run`。
      */
-    explicit Engine(std::shared_ptr<RawHandler> handler);
-    ~Engine();
+    BBT_INFRA_API explicit Engine(std::shared_ptr<RawHandler> handler);
+    BBT_INFRA_API ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
     /**
      * @brief 返回对象身份；未经 `Create()` 直接构造的实例没有分配身份。
      */
-    bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
+    BBT_INFRA_API bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
 
     /**
      * @brief 返回经 `Create()` 创建的 Engine 的进程级生命周期计数。
      */
-    static bbt::infra::ObjectLifecycleStats LifecycleStats() noexcept;
+    BBT_INFRA_API static bbt::infra::ObjectLifecycleStats LifecycleStats() noexcept;
 
     /**
      * @brief 应用入口 native host hook 的执行入口；控制循环结束并尝试收口后返回。
@@ -210,14 +212,14 @@ public:
      * @return 空表示正常收口，否则返回校验、启动、运行或收口错误。返回后若仍为
      *         Closing，宿主持有本代引擎并通过 `FinalizeNative()` 重试。
      */
-    std::error_code Run(const EngineConfig& config);
+    BBT_INFRA_API std::error_code Run(const EngineConfig& config);
 
     /**
      * @brief 请求关闭。任意线程可调用，非阻塞、幂等。
      *
      * 只封口并唤醒控制域。等待 `Run` 返回后，通过 Stopped 确认本代已收口。
      */
-    std::error_code Close() noexcept;
+    BBT_INFRA_API std::error_code Close() noexcept;
 
     /**
      * @brief 由原生宿主线程在 Run 退出后重试同代物理收口。
@@ -229,31 +231,31 @@ public:
      * Closing 和剩余责任，成功发布 Stopped。`LastError()` 保留 Run 首因。
      * 本调用无解绑时限。
      */
-    std::error_code FinalizeNative() noexcept;
+    BBT_INFRA_API std::error_code FinalizeNative() noexcept;
 
     /**
      * @brief 当前阶段快照。
      */
-    EnginePhase Phase() const noexcept;
+    BBT_INFRA_API EnginePhase Phase() const noexcept;
 
     /**
      * @brief 返回本实例的诊断快照；可在任意线程采样，不用于准入或收口仲裁。
      */
-    EngineStats Stats() const noexcept;
+    BBT_INFRA_API EngineStats Stats() const noexcept;
 
     /**
      * @brief 启动失败或 `Run` 收口的错误。
      *
      * 无错误时为空。可在 `Run` 返回后查询。
      */
-    std::error_code LastError() const;
+    BBT_INFRA_API std::error_code LastError() const;
 
     /**
      * @brief driver 进入 Failed 时保留的异常。
      *
      * 无异常时为空。不伪调 owner 用户回调。
      */
-    std::exception_ptr LastFailure() const;
+    BBT_INFRA_API std::exception_ptr LastFailure() const;
 
     /**
      * @brief 实际绑定地址快照。端口为 0 时返回内核分配的端口。
@@ -263,21 +265,21 @@ public:
      *   「无监听」，完整语义只在 Running 之后成立。
      * - Idle/Stopped：返回 operation_not_permitted，且不改写 `out`。
      */
-    std::error_code LocalAddresses(std::vector<Address>& out) const;
+    BBT_INFRA_API std::error_code LocalAddresses(std::vector<Address>& out) const;
 
     /**
      * @brief 当前在册的连接数。
      *
      * 计数包含建立中、尚未收口的连接；注册时加一，移除时减一。
      */
-    std::size_t CountConnections() const;
+    BBT_INFRA_API std::size_t CountConnections() const;
 
     /**
      * @brief 用户原始回调抛出异常的累计次数。
      *
      * 这些异常在调用点被隔离计数，属于用户回调故障，不是 Engine 故障，不影响 `Run` 的返回值。
      */
-    std::size_t HandlerErrorCount() const;
+    BBT_INFRA_API std::size_t HandlerErrorCount() const;
 
     /**
      * @brief 观测用：本代各 owner 绑定的 ProcesserId。
@@ -285,7 +287,7 @@ public:
      * server 的 main 是 `main_owners` 的第一项；client-only 的 `main_owners` 为空。
      * 未运行时返回空。
      */
-    std::error_code ReactorOwnerIds(
+    BBT_INFRA_API std::error_code ReactorOwnerIds(
         std::vector<std::uint64_t>& main_owners,
         std::vector<std::uint64_t>& sub_owners) const;
 
@@ -302,7 +304,7 @@ public:
      *   `out_connect_id` 原值，且不产生本次 `OnConnect`。
      * - driver 进入 Failed 时不伪调 owner 回调，只能通过 `LastError`/`LastFailure` 与收口状态观测。
      */
-    std::error_code AsyncConnect(const Address& address, std::uint64_t& out_connect_id);
+    BBT_INFRA_API std::error_code AsyncConnect(const Address& address, std::uint64_t& out_connect_id);
 
     /**
      * @brief 在 `Run` 之前开启 CoAccept handoff，并预留 `capacity` 个有界槽位。
@@ -311,13 +313,13 @@ public:
      * 与 raw handler 可以共存：同一连接既会触发 `OnAccept`，也会进入 handoff 队列。两个读取者同时存在时，
      * 只保证字节前缀的线性化，不做自动路由。
      */
-    std::error_code EnableAcceptHandoff(std::size_t capacity);
+    BBT_INFRA_API std::error_code EnableAcceptHandoff(std::size_t capacity);
 
     /**
      * @brief 不可逆地停止监听和接纳，唤醒等待者；任意线程可调、非阻塞、幂等。
      * 已交付连接与出站拨号不受影响。宿主仍须 Close 并等待 Run 收口。
      */
-    void Shutdown() noexcept;
+    BBT_INFRA_API void Shutdown() noexcept;
 
     /**
      * @brief 底层 TCP 交付结果；协议使用角色层的 ConnectionResult。
@@ -337,12 +339,12 @@ public:
      * CoDial 在 Reactor 接纳后直接等待本次拨号，CoAccept 从 handoff 队列领取。
      * @brief 取一条已接纳的连接。必须在受管协程内调用，可挂起。
      */
-    TcpResult CoAccept(const bbt::co::WaitOptions& options = {});
+    BBT_INFRA_API TcpResult CoAccept(const bbt::co::WaitOptions& options = {});
 
     /**
      * @brief 拨号并等待结果。必须在受管协程内调用，可挂起。
      */
-    TcpResult CoDial(const Address& address, const bbt::co::WaitOptions& options = {});
+    BBT_INFRA_API TcpResult CoDial(const Address& address, const bbt::co::WaitOptions& options = {});
 
     /**
      * @brief 受管协程内等待本代进入 Running。
@@ -354,7 +356,7 @@ public:
      *   `InvalidContext` 且无副作用。
      * - 用既有 CoWaiter 与 50ms 分片等待，不阻塞 worker，也不退回 native CV/join。
      */
-    result<void> CoWaitRunning(const bbt::co::WaitOptions& options);
+    BBT_INFRA_API result<void> CoWaitRunning(const bbt::co::WaitOptions& options);
 
 private:
     friend class EngineTestAccess;
@@ -362,7 +364,10 @@ private:
     friend class TcpServer;
     friend struct CoAccess;
 
-    void _CommitCreated();
+    /**
+     * Engine::Create 在消费端实例化，需跨库调用此入口。
+     */
+    BBT_INFRA_API void _CommitCreated();
 
     /**
      * 从有界 handoff 队列取已接纳的连接。配置或生命周期错误立即返回，不等待。

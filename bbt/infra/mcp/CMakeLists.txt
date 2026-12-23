@@ -13,6 +13,7 @@ target_link_libraries(bbt_infra_mcp_core
     PUBLIC  bbt::infra_common
     PRIVATE bbt_infra_boost_json Boost::headers Threads::Threads)
 target_compile_options(bbt_infra_mcp_core PRIVATE -Wall -Wextra -Wpedantic)
+bbt_share_module(bbt_infra_mcp_core FULL)
 
 add_library(bbt_infra_mcp_stdio STATIC StdioTransport.cc)
 add_library(bbt::infra_mcp_stdio ALIAS bbt_infra_mcp_stdio)
@@ -23,6 +24,7 @@ target_link_libraries(bbt_infra_mcp_stdio
     PUBLIC  bbt::infra_mcp_core
     PRIVATE Boost::headers Threads::Threads)
 target_compile_options(bbt_infra_mcp_stdio PRIVATE -Wall -Wextra -Wpedantic)
+bbt_share_module(bbt_infra_mcp_stdio FULL)
 
 if(BBT_INFRA_MCP_HTTP)
     add_library(bbt_infra_mcp_http STATIC HttpTransport.cc)
@@ -35,6 +37,7 @@ if(BBT_INFRA_MCP_HTTP)
         PUBLIC  bbt::infra_mcp_core bbt::infra_http_net
         PRIVATE Boost::headers Threads::Threads)
     target_compile_options(bbt_infra_mcp_http PRIVATE -Wall -Wextra -Wpedantic)
+    bbt_share_module(bbt_infra_mcp_http FULL)
 endif()
 
 foreach(_mcp_target IN ITEMS bbt_infra_mcp_core bbt_infra_mcp_stdio)

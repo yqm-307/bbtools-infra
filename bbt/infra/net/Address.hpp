@@ -6,26 +6,33 @@
  *
  * 只做数字地址的解析与保存，不做 DNS 查询，也不做任何 I/O。
  */
-#include <sys/socket.h>
-
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <system_error>
 
+#include <bbt/infra/Export.hpp>
+
 namespace bbt::infra::net {
 
+namespace detail {
+struct SocketAddress;
+}
+
 /**
- * @brief 地址族。Unix 指 AF_UNIX 路径，包括 Linux 抽象命名空间。
+ * @brief 地址族。Unix 指 Unix 域路径，包括 Linux 抽象命名空间。
  */
 enum class AddressFamily { Unspecified, IPv4, IPv6, Unix };
 
 /**
  * @brief 网络端点地址值。
  *
- * 值语义：内部保存一份 sockaddr 快照，不保留调用方传入的指针。解析只接受数字字面量，
+ * @par 职责 / 不负责 / 约束
+ * 地址自持，不保留调用方传入的指针，不做 I/O。解析只接受数字字面量，
  * 主机名直接失败，因此同一输入得到的地址与宿主的 DNS 和网卡配置无关。
  */
-class Address {
+class BBT_INFRA_API Address {
 public:
     /**
      * @brief 由数字主机字面量与端口构造 IPv4 或 IPv6 地址。
@@ -46,23 +53,11 @@ public:
      * @brief 构造 Unix 域路径地址。
      *
      * @param path 文件系统路径；abstract 为 true 时表示 Linux 抽象命名空间，此时 path 不对应文件系统节点。
-     * @param[out] error 成功时清空；空串、含 '\0' 或超过 sun_path 容量时写入 invalid_argument。
+     * @param[out] error 成功时清空；空串、含 '\0' 或超过路径容量时为 invalid_argument；Windows 为 operation_not_supported。
      * @param abstract 是否放入抽象命名空间。
      * @return 解析得到的地址；失败时 Valid() 为 false。
      */
     static Address Unix(const std::string& path, std::error_code& error, bool abstract = false);
-
-    /**
-     * @brief 从 native sockaddr 构造地址快照，通常用于 accept 或 getsockname 之后。
-     *
-     * 数据按值拷贝，返回后 addr 指针即可失效。addr 为空、length 为 0，或超出 sockaddr_storage 时
-     * 返回无效地址。
-     *
-     * @param addr 指向 native sockaddr 的指针。
-     * @param length addr 的有效长度，单位为字节。
-     * @return 地址快照；无效时 Valid() 为 false。
-     */
-    static Address FromNative(const sockaddr* addr, socklen_t length);
 
     /**
      * @brief 地址族；无效地址返回 Unspecified。
@@ -83,9 +78,9 @@ public:
     std::string ToString() const;
 
     /**
-     * @brief 地址是否有效，即保存了非零长度的 sockaddr。
+     * @brief 是否保存已识别的地址族。
      */
-    bool Valid() const noexcept { return m_size != 0; }
+    bool Valid() const noexcept { return m_family != AddressFamily::Unspecified; }
 
     /**
      * @brief 地址是否仅限本机可达。
@@ -97,9 +92,13 @@ public:
     bool IsLoopback() const noexcept;
 
 private:
-    friend class NativeSocket;
-    sockaddr_storage m_storage{};
-    socklen_t m_size{0};
+    friend struct detail::SocketAddress;
+    std::array<unsigned char, 108> m_bytes{};
+    std::size_t m_size{0};
+    std::uint32_t m_scope{0};
+    std::uint16_t m_port{0};
+    AddressFamily m_family{AddressFamily::Unspecified};
+    bool m_abstract{false};
 };
 
 // clang-format off

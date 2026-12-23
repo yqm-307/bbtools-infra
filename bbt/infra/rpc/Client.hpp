@@ -9,6 +9,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -62,18 +64,24 @@ public:
      * @brief 通过底层 CoRpcClient 发起受管协程出站 Call；owner 已释放时返回 Closed。
      * @throws std::logic_error 在受管协程外调用。
      */
-    bbt_co_async result<Response> Call(std::string_view target, Request request, const CallOptions& options) const;
+    BBT_INFRA_API bbt_co_async result<Response> Call(
+        std::string_view target,
+        Request request,
+        const CallOptions& options) const;
 
     /**
      * @brief 通过底层 CoRpcClient 发起受管协程出站 Send；owner 已释放时返回 Closed。
      * @throws std::logic_error 在受管协程外调用。
      */
-    bbt_co_async result<void> Send(std::string_view target, Request message, const SendOptions& options) const;
+    BBT_INFRA_API bbt_co_async result<void> Send(
+        std::string_view target,
+        Request message,
+        const SendOptions& options) const;
 
     /**
      * @brief 底层会话 owner 状态是否已全部销毁（只观测弱引用失效，不代表 CoRpcClient 门面或封口状态）。
      */
-    bool Expired() const noexcept;
+    BBT_INFRA_API bool Expired() const noexcept;
 
 private:
     friend class CoRpcClient;
@@ -96,7 +104,9 @@ public:
      * SetTrustedNetworkPlaintext(true) 且当前没有 verifier API 时返回
      * UnsupportedRoute。域外调用直接返回 InvalidContext，不登记对象。
      */
-    static result<std::shared_ptr<CoRpcClient>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
+    BBT_INFRA_API static result<std::shared_ptr<CoRpcClient>> Create(
+        std::shared_ptr<net::ISource> source,
+        ClientOptions options);
 
     /**
      * @brief 会话出站 RPC 调用（仅在受管协程内调用，调用处标记 `bbt_co_await`）。
@@ -112,7 +122,10 @@ public:
      *         Overloaded/UnsupportedRoute/OutcomeUnknown（committed 后无可信终态）。
      * @throws std::logic_error 在受管协程外调用，不接纳工作。
      */
-    bbt_co_async result<Response> Call(std::string_view target, Request request, const CallOptions& options);
+    BBT_INFRA_API bbt_co_async result<Response> Call(
+        std::string_view target,
+        Request request,
+        const CallOptions& options);
 
     /**
      * @brief 会话出站单向发送（仅受管协程内调用）。
@@ -124,7 +137,7 @@ public:
      * 成功（或拒绝）的 SendAccepted 才返回。false 在本地 lane 接纳后返回。
      * @throws std::logic_error 在受管协程外调用，不接纳工作。
      */
-    bbt_co_async result<void> Send(std::string_view target, Request message, const SendOptions& options);
+    BBT_INFRA_API bbt_co_async result<void> Send(std::string_view target, Request message, const SendOptions& options);
 
     /**
      * @brief 本 owner 实例的受控检查点控制器。
@@ -133,12 +146,12 @@ public:
      * 持有有界的控制状态，不延长 owner、Engine、连接或业务对象的寿命。
      * 注册、注销、快照与故障动作的语义见 bbt/infra/rpc/Hooks.hpp。
      */
-    std::shared_ptr<SessionHooks> Hooks() const noexcept;
+    BBT_INFRA_API std::shared_ptr<SessionHooks> Hooks() const noexcept;
 
     /**
      * @brief 获取非拥有出站转发句柄，供原生宿主与协程业务间传递调用能力而不延长 owner 寿命。
      */
-    RpcInvoker Invoker() const noexcept;
+    BBT_INFRA_API RpcInvoker Invoker() const noexcept;
 
     /**
      * @brief 会话 owner 观测快照（owner 汇总）。
@@ -146,19 +159,19 @@ public:
      * 逐 peer/epoch/link 观测缺口见 docs/decisions/0014-app-session.md；
      * 本结构不声称完整 AppSession 监控。
      */
-    ClientStats Stats() const noexcept;
+    BBT_INFRA_API ClientStats Stats() const noexcept;
 
     /**
      * @brief Returns the identity assigned when this client was created.
      */
-    bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
+    BBT_INFRA_API bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
 
     /**
      * @brief Returns process-lifetime counts of client creation and destruction, not logical closure.
      */
-    static ObjectLifecycleStats LifecycleStats() noexcept;
+    BBT_INFRA_API static ObjectLifecycleStats LifecycleStats() noexcept;
 
-    ~CoRpcClient() noexcept;
+    BBT_INFRA_API ~CoRpcClient() noexcept;
     CoRpcClient(const CoRpcClient&) = delete;
     CoRpcClient& operator=(const CoRpcClient&) = delete;
 
@@ -166,22 +179,24 @@ public:
      * @brief 在受管协程内立即封口并失败在途调用；保留首因，不等待物理回收。
      * 域外返回 InvalidContext，不改变状态。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * 拒新后在受管协程内限时等待已接纳调用结算；超时不升级为立即关闭。
      */
-    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API bbt_co_async result<void> Shutdown(
+        bbt::co::Deadline deadline,
+        std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询当前是否已逻辑封口。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 已发布的首个关闭原因；未发布为空。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
 private:
     explicit CoRpcClient(std::shared_ptr<SessionOwnerState> owner) noexcept;

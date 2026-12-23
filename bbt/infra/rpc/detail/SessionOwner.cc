@@ -391,7 +391,7 @@ result<void> ParseTarget(std::string_view target, std::string& host, std::uint16
  */
 diagnostic_detail::RelationScope BeginOutboundRelation(const SessionOwnerState& owner, const Request& request) noexcept
 {
-    if (!__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+    if (!diagnostic_detail::CaptureEnabled()) {
         return {};
     }
 

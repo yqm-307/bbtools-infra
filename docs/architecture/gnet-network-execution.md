@@ -1,5 +1,7 @@
 # gnet 风格网络：执行域、物理线程与所有权
 
+平台支持、Windows 系统差异与 lite/full 的消费方式见 [共享变体指南](../guides/shared-variants.md)。共享形态不改变本文的执行域或收口责任。
+
 读取职责：`Connection::TryRead(Buffer&)` 与 `IConnection::CoRead(Buffer&, options)` 把数据复制到调用方 Buffer 后消费，失败不改输出、不消费字节。旧 raw string 入口仍保留；TCP/TLS 不再提供非消费的借用视图。需要跨调用保存字节时持有已交付的 Buffer。
 
 **状态：R2 TCP 契约与实现已合入主线**（PR #84，合入提交 `99d0821a0175c43d9ec2fff78de1f90af068f92b`）。本文描述执行模型与生命周期约束；当前实现落点与已知缺口见第 7 节。旧线程、事件快照及局部验证记录在文末历史区保留，不作为当前实施约束或新版本验收证据。

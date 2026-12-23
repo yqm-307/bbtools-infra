@@ -83,6 +83,9 @@ RPC 的现行面见 [ADR 0022](../decisions/0022-rpc-single-protocol.md)与 [RPC
 
 ## 本地验证
 
+新增共享库、双平台工具链与 DLL 消费见 [lite/full 指南](shared-variants.md)。Windows
+在 x64 Developer 环境中运行原生 CMake/Ninja，不用 Linux 模拟或交叉编译结果替代运行证据。
+
 本地必走冒烟 + 本次开发功能的单测 + 直接耦合功能的单测；本地不跑全量，全量走 PR CI。新 configure 加 `-DCMAKE_CXX_COMPILER_LAUNCHER=ccache`。增量限定 `--target`；禁止 bare `--parallel`、bare `ninja` 或 `make -j$(nproc)`。
 
 本地编译固定最多 2 个并行任务，增量与全量均适用，显式写 `--parallel 2` 或 `-j2`，不按逻辑核数放大。宿主是 12 核 / 15 GiB 的共享 WSL，编译峰值吃内存而非 CPU：按核数推导的并发会让单次构建耗尽内存，并把同机并行工作的其他 agent 一起卡死。并发是内存预算，不是吞吐调优。

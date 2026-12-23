@@ -176,7 +176,7 @@ static NativeSocket ConnectClient(const Address& address)
     CHECK(!error);
     const auto connect_error = client.Connect(address);
     CHECK(!connect_error || connect_error.value() == EINPROGRESS || connect_error.value() == EWOULDBLOCK);
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     CHECK(::poll(&descriptor, 1, 3000) > 0);
     CHECK(!client.PendingError());
     (void)client.SetNoDelay(true);

@@ -1,9 +1,9 @@
 #include <bbt/infra/net/NativeSocket.hpp>
 
-#include <poll.h>
-
+#include <chrono>
 #include <cstring>
 #include <iostream>
+#include <thread>
 
 int main()
 {
@@ -40,14 +40,18 @@ int main()
         std::cerr << "send failed";
         return 1;
     }
-    pollfd ready{receiver.Fd(), POLLIN, 0};
-    if (::poll(&ready, 1, 2000) != 1) {
-        std::cerr << "readiness failed";
-        return 1;
-    }
     char bytes[64]{};
     Address peer;
-    const auto received = receiver.ReceiveFrom(bytes, sizeof(bytes), peer);
+    auto received = receiver.ReceiveFrom(bytes, sizeof(bytes), peer);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((received.error == std::errc::operation_would_block
+            || received.error == std::errc::resource_unavailable_try_again)
+           && std::chrono::steady_clock::now() < deadline) {
+
+        // NOLINTNEXTLINE(blocking-in-coroutine) 独立 UDP 示例只在原生 main 轮询，不启动协程调度器。
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        received = receiver.ReceiveFrom(bytes, sizeof(bytes), peer);
+    }
     if (received.error || received.truncated || received.bytes != sizeof(payload)
         || std::memcmp(payload, bytes, sizeof(payload)) != 0) {
         std::cerr << "roundtrip failed";

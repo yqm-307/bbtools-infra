@@ -1,0 +1,61 @@
+# Only the explicitly selected artifacts are packaged. Historical module targets
+# remain source-build interfaces, not aliases of a particular shared variant.
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+set(_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/BbtInfra")
+set(_headers common net http rpc diagnostic)
+if(BBT_INFRA_BUILD_FULL)
+    foreach(_module IN ITEMS config mongo redis consul mcp)
+        if(_module STREQUAL "redis")
+            set(_flag REDIS_NET)
+        else()
+            string(TOUPPER "${_module}" _flag)
+        endif()
+        if(BBT_INFRA_${_flag})
+            list(APPEND _headers "${_module}")
+        endif()
+    endforeach()
+endif()
+foreach(_variant IN ITEMS lite full)
+    set(_target "bbt_infra_${_variant}")
+    if(TARGET ${_target})
+        set_target_properties(${_target} PROPERTIES EXPORT_NAME infra_${_variant})
+        target_include_directories(${_target} INTERFACE "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+        if(NOT WIN32)
+            set_target_properties(${_target} PROPERTIES INSTALL_RPATH "$ORIGIN")
+        endif()
+        install(TARGETS ${_target} EXPORT BbtInfraTargets)
+    endif()
+endforeach()
+install(FILES bbt/infra/Export.hpp bbt/infra/infra.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bbt/infra")
+foreach(_module IN LISTS _headers)
+    install(DIRECTORY "bbt/infra/${_module}" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bbt/infra"
+        FILES_MATCHING PATTERN "*.hpp" PATTERN "detail" EXCLUDE)
+endforeach()
+if(BBT_INFRA_BUILD_FULL AND BBT_INFRA_REDIS_NET)
+    # Pool.hpp includes these inline diagnostic declarations.
+    install(FILES bbt/infra/diagnostic/detail/DiagHooks.hpp bbt/infra/diagnostic/detail/RelationScope.hpp
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bbt/infra/diagnostic/detail")
+endif()
+install(DIRECTORY "${BBT_COROUTINE_SOURCE_DIR}/bbt/" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bbt"
+    FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h")
+install(FILES "${BBT_COROUTINE_SOURCE_DIR}/LICENSE" DESTINATION "${CMAKE_INSTALL_DATADIR}/bbt-infra/licenses"
+    RENAME coroutine.txt)
+if(NOT WIN32)
+    set_target_properties(bbt_coroutine PROPERTIES EXPORT_NAME infra_coroutine_runtime)
+    install(TARGETS bbt_coroutine EXPORT BbtInfraTargets)
+    # Infra's RUNPATH names the versioned SONAME, not the dev symlink.
+    get_target_property(_protobuf protobuf::libprotobuf IMPORTED_LOCATION)
+    get_filename_component(_protobuf "${_protobuf}" REALPATH)
+    install(FILES "${_protobuf}" DESTINATION "${CMAKE_INSTALL_LIBDIR}" RENAME libprotobuf.so.32)
+    install(FILES "${BBT_PROTOBUF_PREFIX}/usr/share/doc/libprotobuf32t64/copyright"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/bbt-infra/licenses" RENAME protobuf.txt)
+else()
+    get_target_property(_protobuf_source libprotobuf SOURCE_DIR)
+    install(FILES "${_protobuf_source}/LICENSE"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/bbt-infra/licenses" RENAME protobuf.txt)
+endif()
+configure_package_config_file("${CMAKE_CURRENT_LIST_DIR}/BbtInfraConfig.cmake.in"
+    "${PROJECT_BINARY_DIR}/BbtInfraConfig.cmake" INSTALL_DESTINATION "${_package_dir}")
+install(FILES "${PROJECT_BINARY_DIR}/BbtInfraConfig.cmake" DESTINATION "${_package_dir}")
+install(EXPORT BbtInfraTargets DESTINATION "${_package_dir}" NAMESPACE bbt::)

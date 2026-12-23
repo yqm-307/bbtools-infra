@@ -1,5 +1,5 @@
 # Config 动态配置模块测试（随 BBT_INFRA_CONFIG 开关注册）。
-if(BBT_INFRA_CONFIG)
+if(BBT_INFRA_CONFIG AND NOT WIN32)
     if(NOT TARGET Boost::boost)
         find_package(Boost 1.90 REQUIRED)
     endif()

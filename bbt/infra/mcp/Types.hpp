@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file Types.hpp
  * @brief MCP 协议基础类型与 wire 常量（公共面）。
@@ -184,7 +186,7 @@ struct ProtocolFailure {
  * null / float / 其他类型在输入校验层被拒。本类型自有字符串与整数，不借用
  * 被解析帧的内存（帧析构后仍有效）。
  */
-class RequestId {
+class BBT_INFRA_API RequestId {
 public:
     RequestId() = default;
 
@@ -296,7 +298,7 @@ public:
      * @param text 文本内容（合法 UTF-8）
      * @return 校验失败时为 InvalidArgument
      */
-    static result<ResourceContents> Text(std::string uri, std::string mime_type, std::string text);
+    BBT_INFRA_API static result<ResourceContents> Text(std::string uri, std::string mime_type, std::string text);
 
     /**
      * @brief 构造二进制资源内容。
@@ -306,7 +308,7 @@ public:
      * @param base64 规范 base64 编码的载荷
      * @return 校验失败时为 InvalidArgument
      */
-    static result<ResourceContents> Blob(std::string uri, std::string mime_type, std::string base64);
+    BBT_INFRA_API static result<ResourceContents> Blob(std::string uri, std::string mime_type, std::string base64);
 
     /**
      * @brief 资源 URI。
@@ -402,7 +404,7 @@ enum class ContentKind { Text };
  *
  * 构造即校验 UTF-8（非法序列抛 std::invalid_argument，与 JsonValue 一致）。
  */
-class Content {
+class BBT_INFRA_API Content {
 public:
     /**
      * @brief 空 text 块
@@ -520,7 +522,7 @@ struct PromptResult {
  * 置位，不提供取消/超时/deadline API，也不强杀任何 stack——它只让已在执行的
  * 回调能协作式退出。
  */
-class CancellationView {
+class BBT_INFRA_API CancellationView {
 public:
     /**
      * @brief 未关联（永不取消）。
@@ -584,7 +586,7 @@ public:
      * @param request_state opaque 状态字符串
      * @return 两者皆空时为 InvalidArgument
      */
-    static result<InputRequired> Create(
+    BBT_INFRA_API static result<InputRequired> Create(
         std::map<std::string, ClientInputRequest> input_requests,
         std::optional<std::string> request_state);
 
@@ -734,7 +736,7 @@ private:
  * 本请求期限、modern MRTR 重试携带的 inputResponses/requestState。
  * 不暴露 fd/Beast/jsoncons/coroutine 内部类型。
  */
-class RequestContext {
+class BBT_INFRA_API RequestContext {
 public:
     /**
      * @brief 由库构造（业务只读消费，不需要自行构造）。

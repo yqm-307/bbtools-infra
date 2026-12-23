@@ -18,7 +18,16 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # 新协议模块共用 NetworkTypes/Result 等公共值类型，common
 # 属于公共面而非旧栈——因此「新 HTTP + common + config」可在同一
 # add_subdirectory 消费里链接，不再被开关互斥断开。
+option(BBT_INFRA_BUILD_LITE "Build the independent lite shared library" OFF)
+option(BBT_INFRA_BUILD_FULL "Build the independent full shared library" OFF)
 option(BBT_INFRA_NETWORK_ONLY "只构建新 gnet 网络基础及其实际依赖闭包" OFF)
+set(_bbt_shared OFF)
+if(BBT_INFRA_BUILD_LITE OR BBT_INFRA_BUILD_FULL)
+    set(_bbt_shared ON)
+    if(BBT_INFRA_NETWORK_ONLY)
+        message(FATAL_ERROR "Shared variants cannot be combined with BBT_INFRA_NETWORK_ONLY")
+    endif()
+endif()
 option(BBT_INFRA_REDIS_NET "构建基于新 net 的 Redis 窄适配及其依赖闭包" OFF)
 if(BBT_INFRA_NETWORK_ONLY)
     set(_bbt_http_default OFF)
@@ -32,14 +41,8 @@ option(BBT_INFRA_CONSUL "构建 Consul agent HTTP adapter（bbt::infra_consul）
 option(BBT_INFRA_MCP_HTTP "构建 MCP Streamable HTTP transport（bbt::infra_mcp_http）；需 BBT_INFRA_MCP 与 BBT_INFRA_HTTP_NET 同开" OFF)
 option(BBT_INFRA_MCP_SCHEMA "构建 MCP JSON Schema 校验器私有 adapter（需 BBT_JSONCONS_PREFIX 与 BBT_ICU_PREFIX）" OFF)
 
-# Consul 消费 HTTP Client；缺 HTTP 闭包时不能静默跳过。
-if(BBT_INFRA_CONSUL AND NOT BBT_INFRA_HTTP_NET)
-    message(FATAL_ERROR
-        "BBT_INFRA_CONSUL=ON 需要 BBT_INFRA_HTTP_NET=ON；开关 fail-closed，不静默跳过。")
-endif()
-
 option(BBT_INFRA_NET "构建 net 网络基础" ON)
-if(BBT_INFRA_NETWORK_ONLY)
+if(BBT_INFRA_NETWORK_ONLY OR _bbt_shared)
     set(_bbt_module_default OFF)
 else()
     set(_bbt_module_default ON)
@@ -47,6 +50,39 @@ endif()
 option(BBT_INFRA_CONFIG "构建 config 动态配置模块" ${_bbt_module_default})
 option(BBT_INFRA_MONGO "构建 Mongo 模块（需显式 driver 前缀）" ${_bbt_module_default})
 option(BBT_INFRA_MIXED_SOAK "Build the manual same-process mixed soak test" OFF)
+
+include(cmake/SharedVariants.cmake)
+if(_bbt_shared)
+    bbt_check_net_platform()
+    # A shared variant cannot drop any base protocol via a legacy module flag.
+    set(BBT_INFRA_HTTP_NET ON)
+    set(BBT_INFRA_RPC_NET ON)
+    set(BBT_INFRA_NET ON)
+    foreach(_extra CONFIG MONGO REDIS_NET CONSUL MCP MCP_HTTP MCP_SCHEMA)
+        if(BBT_INFRA_${_extra} AND NOT BBT_INFRA_BUILD_FULL)
+            message(FATAL_ERROR "BBT_INFRA_${_extra}=ON requires BBT_INFRA_BUILD_FULL with shared variants")
+        endif()
+    endforeach()
+    if(BBT_INFRA_MONGO AND (NOT BBT_MONGOCXX_PREFIX OR NOT BBT_MONGOC_PREFIX))
+        message(FATAL_ERROR "Shared full with Mongo requires BBT_MONGOCXX_PREFIX and BBT_MONGOC_PREFIX")
+    endif()
+    if(WIN32 AND (BBT_INFRA_MCP OR BBT_INFRA_MCP_HTTP OR BBT_INFRA_MCP_SCHEMA))
+        message(FATAL_ERROR "MCP stdio and schema in full are not supported on Windows")
+    endif()
+    if(WIN32)
+        # The explicit bridge uses this pinned upstream's MSVC mangled names.
+        file(STRINGS "${PROJECT_SOURCE_DIR}/cmake/coroutine.sha" _bbt_shared_pin LIMIT_COUNT 1)
+        if(BBT_COROUTINE_PINNED_SHA AND NOT BBT_COROUTINE_PINNED_SHA STREQUAL _bbt_shared_pin)
+            message(FATAL_ERROR "Windows shared variants require the coroutine.sha revision for the MSVC export bridge")
+        endif()
+        set(BBT_COROUTINE_PINNED_SHA "${_bbt_shared_pin}")
+    endif()
+    bbt_declare_shared_variants()
+endif()
+if(BBT_INFRA_CONSUL AND NOT BBT_INFRA_HTTP_NET)
+    message(FATAL_ERROR
+        "BBT_INFRA_CONSUL=ON 需要 BBT_INFRA_HTTP_NET=ON；开关 fail-closed，不静默跳过。")
+endif()
 if(BBT_INFRA_MIXED_SOAK AND (NOT BUILD_TESTING OR BBT_INFRA_NETWORK_ONLY))
     message(FATAL_ERROR "BBT_INFRA_MIXED_SOAK requires BUILD_TESTING=ON and the full module build")
 endif()
@@ -65,24 +101,14 @@ if(BBT_INFRA_NETWORK_ONLY)
 endif()
 
 # --- mongo-cxx-driver 依赖接入（Issue #7，Mongo 模块）-----------------------
-# 与 coroutine 同规约：仅允许经显式前缀接入，禁止把本机私有绝对路径
-# 写进默认值或任何提交内容。bbt/infra/CMakeLists.txt 内 find_package 限定
-# NO_DEFAULT_PATH，杜绝误链系统位置 mongocxx/libmongoc；mongocxx 的
-# package config 依赖 mongoc/bsoncxx 包，C driver 前缀经独立变量限定。
-# 未设置时跳过 Mongo 模块。
 set(BBT_MONGOCXX_PREFIX "" CACHE PATH
     "mongo-cxx-driver 安装前缀（含 include/mongocxx 与 lib/cmake/mongocxx）")
 set(BBT_MONGOC_PREFIX "" CACHE PATH
     "mongo-c-driver 安装前缀（含 include/mongoc 与 lib/cmake/mongoc）；mongocxxConfig.cmake 内 find_dependency(mongoc) 需要")
 
-# find_package 放在顶层作用域：包导出的 mongo::mongocxx_shared 等
-# IMPORTED target 只有目录级可见性，bbt/infra/ 与 tests/ 都需要引用。
-# mongocxxConfig.cmake 内 find_dependency(mongoc/bsoncxx) 的嵌套
-# find_package 经 <pkg>_DIR 钉到私有前缀唯一版本目录（NO_DEFAULT_PATH
-# 会传播给嵌套调用使 CMAKE_PREFIX_PATH 失效，故不用 CMAKE_PREFIX_PATH）。
 # 成对门禁：两个前缀必须同时给或同时不给——只给 mongocxx 前缀会让
 # find_dependency(mongoc) 回落默认搜索路径，可能误链系统 libmongoc。
-if(BBT_MONGOCXX_PREFIX OR BBT_MONGOC_PREFIX)
+if((NOT _bbt_shared OR BBT_INFRA_MONGO) AND (BBT_MONGOCXX_PREFIX OR BBT_MONGOC_PREFIX))
     if(NOT BBT_MONGOCXX_PREFIX OR NOT BBT_MONGOC_PREFIX)
         message(FATAL_ERROR
             "BBT_MONGOCXX_PREFIX 与 BBT_MONGOC_PREFIX 必须成对设置："
@@ -91,62 +117,7 @@ if(BBT_MONGOCXX_PREFIX OR BBT_MONGOC_PREFIX)
     endif()
 endif()
 if(BBT_INFRA_MONGO AND BBT_MONGOCXX_PREFIX)
-    if(BBT_MONGOC_PREFIX)
-        # file(GLOB) 返回列表：多命中时 IS_DIRECTORY 对整条列表为假，旧写法
-        # 会把「命中多个版本目录」误报成「未找到」。这里按命中数区分：0 命中
-        # = 前缀无效，多命中 = 版本不确定；均 fail-closed，诊断必须可区分
-        # （Issue #12 M3）。单命中仍须通过原有目录检查，禁止包搜索静默回退。
-        file(GLOB mongoc_DIR "${BBT_MONGOC_PREFIX}/lib/cmake/mongoc-*")
-        file(GLOB bson_DIR   "${BBT_MONGOC_PREFIX}/lib/cmake/bson-*")
-        list(LENGTH mongoc_DIR _bbt_mongoc_n)
-        list(LENGTH bson_DIR   _bbt_bson_n)
-        if(_bbt_mongoc_n EQUAL 0)
-            message(FATAL_ERROR
-                "BBT_MONGOC_PREFIX='${BBT_MONGOC_PREFIX}' 无效：未找到 "
-                "lib/cmake/mongoc-*")
-        elseif(NOT _bbt_mongoc_n EQUAL 1)
-            message(FATAL_ERROR
-                "BBT_MONGOC_PREFIX='${BBT_MONGOC_PREFIX}' 无效：命中多个版本目录。\n"
-                "lib/cmake/mongoc-* 命中 ${_bbt_mongoc_n} 个目录\n"
-                "命中目录：${mongoc_DIR}")
-        elseif(NOT IS_DIRECTORY "${mongoc_DIR}")
-            message(FATAL_ERROR
-                "BBT_MONGOC_PREFIX='${BBT_MONGOC_PREFIX}' 无效："
-                "lib/cmake/mongoc-* 命中路径不是目录")
-        endif()
-        if(_bbt_bson_n EQUAL 0)
-            message(FATAL_ERROR
-                "BBT_MONGOC_PREFIX='${BBT_MONGOC_PREFIX}' 无效：未找到 "
-                "lib/cmake/bson-*")
-        elseif(NOT _bbt_bson_n EQUAL 1)
-            message(FATAL_ERROR
-                "BBT_MONGOC_PREFIX='${BBT_MONGOC_PREFIX}' 无效：命中多个版本目录。\n"
-                "lib/cmake/bson-* 命中 ${_bbt_bson_n} 个目录\n"
-                "命中目录：${bson_DIR}")
-        elseif(NOT IS_DIRECTORY "${bson_DIR}")
-            message(FATAL_ERROR
-                "BBT_MONGOC_PREFIX='${BBT_MONGOC_PREFIX}' 无效："
-                "lib/cmake/bson-* 命中路径不是目录")
-        endif()
-    endif()
-    file(GLOB bsoncxx_DIR "${BBT_MONGOCXX_PREFIX}/lib/cmake/bsoncxx-*")
-    list(LENGTH bsoncxx_DIR _bbt_bsoncxx_n)
-    if(_bbt_bsoncxx_n EQUAL 0)
-        message(FATAL_ERROR
-            "BBT_MONGOCXX_PREFIX='${BBT_MONGOCXX_PREFIX}' 无效：未找到 "
-            "lib/cmake/bsoncxx-*")
-    elseif(NOT _bbt_bsoncxx_n EQUAL 1)
-        message(FATAL_ERROR
-            "BBT_MONGOCXX_PREFIX='${BBT_MONGOCXX_PREFIX}' 无效：命中多个版本目录。\n"
-            "lib/cmake/bsoncxx-* 命中 ${_bbt_bsoncxx_n} 个目录\n"
-            "命中目录：${bsoncxx_DIR}")
-    elseif(NOT IS_DIRECTORY "${bsoncxx_DIR}")
-        message(FATAL_ERROR
-            "BBT_MONGOCXX_PREFIX='${BBT_MONGOCXX_PREFIX}' 无效："
-            "lib/cmake/bsoncxx-* 命中路径不是目录")
-    endif()
-    find_package(mongocxx CONFIG REQUIRED
-        PATHS "${BBT_MONGOCXX_PREFIX}" NO_DEFAULT_PATH)
+    include(cmake/MongoDriver.cmake)
 endif()
 
 add_subdirectory(bbt/infra)
@@ -167,6 +138,13 @@ if(BBT_INFRA_MCP)
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/McpCore.cmake")
 endif()
 
+if(_bbt_shared)
+    bbt_finish_shared_variants()
+    if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+        include(cmake/InstallVariants.cmake)
+    endif()
+endif()
+
 # Issue #27：最小真实消费示例（examples/）；不影响库目标与测试注册。
 add_subdirectory(examples)
 
@@ -176,8 +154,7 @@ bbt_add_header_selfcheck(
     LINK_TARGET bbt::infra_common
     PREFIX "bbt/infra"
     HEADERS infra.hpp
-    INCLUDE_DIRS "${PROJECT_SOURCE_DIR}"
-    COMPILE_OPTIONS -Wall -Wextra)
+    INCLUDE_DIRS "${PROJECT_SOURCE_DIR}")
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

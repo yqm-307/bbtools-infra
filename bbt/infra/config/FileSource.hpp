@@ -16,6 +16,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <memory>
 #include <string>
 
@@ -26,7 +28,7 @@ namespace bbt::infra::config {
 /**
  * @brief 本地文件配置源。
  */
-class FileSource final : public ISource {
+class BBT_INFRA_TYPE_API FileSource final : public ISource {
 public:
     /**
      * @brief 共享句柄类型。
@@ -40,25 +42,25 @@ public:
      * @param key 命名空间内的键。
      * @return 成功返回文件源句柄；参数为空时返回 InvalidArgument。
      */
-    static result<SPtr> Create(std::string path, std::string ns, std::string key);
+    BBT_INFRA_API static result<SPtr> Create(std::string path, std::string ns, std::string key);
 
     /**
      * @brief 解析文件并返回快照；失败返回错误结果。
      */
-    result<Snapshot> Read() override;
+    BBT_INFRA_API result<Snapshot> Read() override;
 
     /**
      * @brief 源标识，形如 "file:<path>"。
      */
-    std::string SourceId() const noexcept override;
+    BBT_INFRA_API std::string SourceId() const noexcept override;
 
     /**
      * @brief 文件路径。
      */
-    const std::string& Path() const noexcept;
+    BBT_INFRA_API const std::string& Path() const noexcept;
 
 private:
-    FileSource(std::string path, std::string ns, std::string key);
+    BBT_INFRA_LOCAL FileSource(std::string path, std::string ns, std::string key);
 
     std::string m_path;
     std::string m_ns;

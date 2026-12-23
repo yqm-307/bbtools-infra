@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file JsonValue.hpp
  * @brief MCP 协议核：Boost.JSON 的轻值语义封装。
@@ -45,17 +47,17 @@ public:
     /**
      * @brief null
      */
-    JsonValue() noexcept;
+    BBT_INFRA_API JsonValue() noexcept;
 
     /**
      * @brief 显式 null。
      */
-    JsonValue(std::nullptr_t) noexcept;
+    BBT_INFRA_API JsonValue(std::nullptr_t) noexcept;
 
     /**
      * @brief 布尔值。
      */
-    JsonValue(bool value);
+    BBT_INFRA_API JsonValue(bool value);
 
     /**
      * @brief int 字面量专用重载：按 int64 存储。
@@ -63,65 +65,65 @@ public:
      * 避免 JsonValue(0) 在 bool/int64/uint64/double/nullptr 之间产生歧义（尤其不能被
      * 静默解释成 null）。
      */
-    JsonValue(int value);
+    BBT_INFRA_API JsonValue(int value);
 
     /**
      * @brief 有符号 64 位整数。
      */
-    JsonValue(std::int64_t value);
+    BBT_INFRA_API JsonValue(std::int64_t value);
 
     /**
      * @brief 无符号 64 位整数。
      */
-    JsonValue(std::uint64_t value);
+    BBT_INFRA_API JsonValue(std::uint64_t value);
 
     /**
      * @brief 浮点值；非有限值（NaN/±Inf）抛 std::invalid_argument（JSON 无法表达）。
      */
-    JsonValue(double value);
+    BBT_INFRA_API JsonValue(double value);
 
     /**
      * @brief 字符串值；非法 UTF-8 抛 std::invalid_argument。
      *
      * 严格校验复用内部 UTF-8 校验实现，不把坏字节静默写进值。
      */
-    JsonValue(std::string_view value);
+    BBT_INFRA_API JsonValue(std::string_view value);
 
     /**
      * @brief 字符串值（C 字符串）；非法 UTF-8 抛 std::invalid_argument。
      */
-    JsonValue(const char* value);
+    BBT_INFRA_API JsonValue(const char* value);
 
     /**
      * @brief copy 构造：深复制，与源互不影响。
      */
-    JsonValue(const JsonValue& other);
+    BBT_INFRA_API JsonValue(const JsonValue& other);
 
     /**
      * @brief move 构造：转移内部值，源对象变为 null 且仍可用。
      */
-    JsonValue(JsonValue&& other) noexcept;
+    BBT_INFRA_API JsonValue(JsonValue&& other) noexcept;
 
     /**
      * @brief copy 赋值：深复制，与源互不影响。
      */
-    JsonValue& operator=(const JsonValue& other);
+    BBT_INFRA_API JsonValue& operator=(const JsonValue& other);
 
     /**
      * @brief move 赋值：转移内部值，源对象变为 null 且仍可用。
      */
-    JsonValue& operator=(JsonValue&& other) noexcept;
-    ~JsonValue();
+    BBT_INFRA_API JsonValue& operator=(JsonValue&& other) noexcept;
+    BBT_INFRA_API ~JsonValue();
 
     /**
      * @brief 构造空 object。
      */
-    static JsonValue Object();
+    BBT_INFRA_API static JsonValue Object();
 
     /**
      * @brief 构造空 array。
      */
-    static JsonValue Array();
+    BBT_INFRA_API static JsonValue Array();
 
     /**
      * @brief 严格解析单一完整 JSON 文档。
@@ -137,12 +139,12 @@ public:
      * @param max_depth 嵌套深度上限
      * @return 解析出的值或协议错误
      */
-    static result<JsonValue> Parse(std::string_view text, std::size_t max_bytes, std::size_t max_depth);
+    BBT_INFRA_API static result<JsonValue> Parse(std::string_view text, std::size_t max_bytes, std::size_t max_depth);
 
     /**
      * @brief 当前值的 kind。
      */
-    JsonKind Kind() const noexcept;
+    BBT_INFRA_API JsonKind Kind() const noexcept;
 
     /**
      * @name kind 判定系
@@ -155,42 +157,42 @@ public:
     /**
      * @brief 是否为 null。
      */
-    bool IsNull() const noexcept;
+    BBT_INFRA_API bool IsNull() const noexcept;
 
     /**
      * @brief 是否为 bool。
      */
-    bool IsBool() const noexcept;
+    BBT_INFRA_API bool IsBool() const noexcept;
 
     /**
      * @brief 是否为有符号整数。
      */
-    bool IsInt64() const noexcept;
+    BBT_INFRA_API bool IsInt64() const noexcept;
 
     /**
      * @brief 是否为无符号整数。
      */
-    bool IsUInt64() const noexcept;
+    BBT_INFRA_API bool IsUInt64() const noexcept;
 
     /**
      * @brief 是否为浮点。
      */
-    bool IsDouble() const noexcept;
+    BBT_INFRA_API bool IsDouble() const noexcept;
 
     /**
      * @brief 是否为字符串。
      */
-    bool IsString() const noexcept;
+    BBT_INFRA_API bool IsString() const noexcept;
 
     /**
      * @brief 是否为 array。
      */
-    bool IsArray() const noexcept;
+    BBT_INFRA_API bool IsArray() const noexcept;
 
     /**
      * @brief 是否为 object。
      */
-    bool IsObject() const noexcept;
+    BBT_INFRA_API bool IsObject() const noexcept;
 
     // clang-format off
 
@@ -202,7 +204,7 @@ public:
     /**
      * @brief object/array 元素数；标量返回 0。
      */
-    std::size_t Size() const noexcept;
+    BBT_INFRA_API std::size_t Size() const noexcept;
 
     /**
      * @brief 按键取值（拥有型 copy，返回值与本源对象互不影响）。
@@ -210,7 +212,7 @@ public:
      * @return 值的副本；非 object → InvalidArgument("mcp.json.not_object")，
      *         键不存在 → NotFound
      */
-    result<JsonValue> Find(std::string_view key) const;
+    BBT_INFRA_API result<JsonValue> Find(std::string_view key) const;
 
     /**
      * @brief 按下标取值（拥有型 copy）。
@@ -218,7 +220,7 @@ public:
      * @return 值的副本；非 array → InvalidArgument("mcp.json.not_array")，
      *         越界 → NotFound
      */
-    result<JsonValue> At(std::size_t index) const;
+    BBT_INFRA_API result<JsonValue> At(std::size_t index) const;
 
     /**
      * @brief object 的键列表（owned copy，按对象插入顺序）。
@@ -228,7 +230,7 @@ public:
      * 的键枚举入口，不引入 DOM/visitor。
      * @return 键列表或类型错误
      */
-    result<std::vector<std::string>> Keys() const;
+    BBT_INFRA_API result<std::vector<std::string>> Keys() const;
 
     /**
      * @brief 写入 object 成员；目标不是 object 或键非法 UTF-8 时失败且不修改本对象
@@ -238,7 +240,7 @@ public:
      * @param value 值
      * @return 成功或类型/编码错误
      */
-    result<void> Set(std::string_view key, JsonValue value);
+    BBT_INFRA_API result<void> Set(std::string_view key, JsonValue value);
 
     /**
      * @brief 追加 array 元素；目标不是 array 时失败且不修改本对象。
@@ -246,7 +248,7 @@ public:
      * @param value 值
      * @return 成功或类型错误
      */
-    result<void> Push(JsonValue value);
+    BBT_INFRA_API result<void> Push(JsonValue value);
 
     /**
      * @name 取值系
@@ -260,28 +262,28 @@ public:
     /**
      * @brief 取 bool 值；类型不符 → TypeMismatch。
      */
-    result<bool> AsBool() const;
+    BBT_INFRA_API result<bool> AsBool() const;
 
     /**
      * @brief 取 int64 值；UInt64 超出 int64 可表示范围 → TypeMismatch（不静默回绕）。
      */
-    result<std::int64_t> AsInt64() const;
+    BBT_INFRA_API result<std::int64_t> AsInt64() const;
 
     /**
      * @brief 取 uint64 值；负 Int64 → TypeMismatch。
      */
-    result<std::uint64_t> AsUInt64() const;
+    BBT_INFRA_API result<std::uint64_t> AsUInt64() const;
 
     /**
      * @brief 取 double 值；仅 Double，或可精确表示为 double 的整数（|v| ≤ 2^53）；
      * 超出 → TypeMismatch("mcp.json.precision")，不静默丢精度。
      */
-    result<double> AsDouble() const;
+    BBT_INFRA_API result<double> AsDouble() const;
 
     /**
      * @brief 取字符串值；类型不符 → TypeMismatch。
      */
-    result<std::string> AsString() const;
+    BBT_INFRA_API result<std::string> AsString() const;
 
     // clang-format off
 
@@ -293,7 +295,7 @@ public:
     /**
      * @brief 紧凑序列化（UTF-8）。null 值序列化为 "null"。
      */
-    std::string Serialize() const;
+    BBT_INFRA_API std::string Serialize() const;
 
 private:
     /**

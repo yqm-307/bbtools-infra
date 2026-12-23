@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -123,7 +125,7 @@ struct IncomingCallContext {
  * @param limits 待校验的装配值。
  * @return 通过返回 ok；违规返回 InvalidArgument。
  */
-result<void> ValidateNetworkLimits(const NetworkLimits& limits);
+BBT_INFRA_API result<void> ValidateNetworkLimits(const NetworkLimits& limits);
 
 // clang-format off
 }

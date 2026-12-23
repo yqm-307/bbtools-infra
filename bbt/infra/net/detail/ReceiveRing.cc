@@ -1,8 +1,7 @@
 #include <bbt/infra/net/detail/ReceiveRing.hpp>
 
 #include <bbt/infra/net/Connection.hpp>
-#include <sys/socket.h>
-#include <pthread.h>
+#include <bbt/infra/net/detail/SocketSystem.hpp>
 
 #include <bbt/infra/net/detail/CoInternal.hpp>
 
@@ -31,18 +30,18 @@ void ReceiveRing::SetAppendFaultForTest(std::function<void()> hook)
     m_testHooks->Arm(HookPoint::BeforeOutputAppend, std::move(hook), false);
 }
 
-ReadResult ReceiveRing::Receive(int fd, std::size_t budget)
+ReadResult ReceiveRing::Receive(SocketHandle socket, std::size_t budget)
 {
 
-    /* POSIX trylock 只在实际占用时报告 Busy；消费者解锁后唤醒 owner。 */
-    const int acquired = pthread_mutex_trylock(m_mutex.native_handle());
-    if (acquired == EBUSY) {
+    /* 实际占用时才报告 Busy；消费者解锁后唤醒 owner。 */
+    const auto acquired = detail::TryLockContended(m_mutex);
+    if (acquired == std::errc::device_or_resource_busy) {
         if (m_testHooks)
             m_testHooks->Invoke(HookPoint::ReceiveLockBusy);
         return {ReadStatus::Busy, 0, {}};
     }
-    if (acquired != 0)
-        return {ReadStatus::Error, 0, {acquired, std::system_category()}};
+    if (acquired)
+        return {ReadStatus::Error, 0, acquired};
     std::unique_lock<std::mutex> lock(m_mutex, std::adopt_lock);
     const auto want = std::min(budget, m_max_bytes - m_ring.size());
     ReadResult result;
@@ -51,15 +50,18 @@ ReadResult ReceiveRing::Receive(int fd, std::size_t budget)
     } else {
         try {
             const auto space = m_ring.prepare(want);
-            const auto bytes = ::recv(fd, space.data(), space.size(), MSG_DONTWAIT);
-            if (bytes > 0) {
-                m_ring.commit(static_cast<std::size_t>(bytes));
+            const auto received = detail::ReceiveBytes(socket, space.data(), space.size(), ReceiveMode::Consume);
+            if (received.bytes > 0) {
+                m_ring.commit(received.bytes);
                 m_size.store(m_ring.size(), std::memory_order_release);
-                result = {ReadStatus::Ok, static_cast<std::size_t>(bytes), {}};
-            } else if (bytes == 0) {
+                result = {ReadStatus::Ok, received.bytes, {}};
+            } else if (!received.error) {
                 result.status = ReadStatus::Eof;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                result = {ReadStatus::Error, 0, {errno, std::system_category()}};
+            } else if (
+                received.error != std::errc::operation_would_block
+                && received.error != std::errc::resource_unavailable_try_again
+                && received.error != std::errc::interrupted) {
+                result = {ReadStatus::Error, 0, detail::ToEngineSocketError(received.error)};
             }
         } catch (const std::bad_alloc&) {
             result = {ReadStatus::Error, 0, std::make_error_code(std::errc::not_enough_memory)};
@@ -83,7 +85,9 @@ void ReceiveRing::MarkEof()
 
 void ReceiveRing::MarkError(std::error_code error)
 {
-    const std::uint64_t kind = error.category() == NetErrorCategory() ? 2u : 1u;
+    const std::uint64_t kind = error.category() == NetErrorCategory()        ? 2u
+                               : error.category() == std::generic_category() ? 3u
+                                                                             : 1u;
     m_error.store((kind << 32) | static_cast<std::uint32_t>(error.value()), std::memory_order_release);
     NotifyDataChanged();
     NotifyRelease();
@@ -307,7 +311,7 @@ std::error_code ReceiveRing::ReadError() const
     if (kind == 2) {
         return make_error_code(static_cast<NetErrc>(value));
     }
-    return std::error_code(value, std::system_category());
+    return std::error_code(value, kind == 3 ? std::generic_category() : std::system_category());
 }
 
 std::error_code ReceiveRing::CopyConsumeLocked(std::string& out, std::size_t& consumed)

@@ -5,7 +5,9 @@
 # 协作收口、检查两端退出码与关键断言；try/finally 兜底仅用于异常/超时路径。
 add_executable(rpc_v2_session_example session_main.cc)
 target_link_libraries(rpc_v2_session_example PRIVATE bbt::infra_rpc_net)
-target_compile_options(rpc_v2_session_example PRIVATE -Wall -Wextra -Wpedantic)
+if(NOT MSVC)
+    target_compile_options(rpc_v2_session_example PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME rpc.net.v2_session_consumer

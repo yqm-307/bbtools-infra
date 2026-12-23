@@ -249,7 +249,7 @@ static NativeSocket ConnectClient(const Address& address)
     CHECK(!error);
     const auto connect_error = client.Connect(address);
     CHECK(!connect_error || connect_error.value() == EINPROGRESS || connect_error.value() == EWOULDBLOCK);
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     CHECK(::poll(&descriptor, 1, 3000) > 0);
     CHECK(!client.PendingError());
     return client;
@@ -425,7 +425,7 @@ static void CoContextGate()
             [&] { return RunAllCoEntries(connection, server, host, server_addresses[0]); });
         owner_probe = handler->probe.get_future();
     }
-    CHECK(::send(client.Fd(), "g", 1, MSG_NOSIGNAL) == 1);
+    CHECK(::send(client.Handle(), "g", 1, MSG_NOSIGNAL) == 1);
     CHECK(owner_probe.wait_for(3s) == std::future_status::ready);
     CheckGateProbe(owner_probe.get(), "raw_owner_on_read");
 
@@ -847,7 +847,7 @@ static void WriteOutputReuse()
     CHECK(WaitUntil(
         [&] {
             char chunk[8192];
-            const auto n = ::recv(peer.Fd(), chunk, sizeof(chunk), MSG_DONTWAIT);
+            const auto n = ::recv(peer.Handle(), chunk, sizeof(chunk), MSG_DONTWAIT);
             if (n > 0)
                 wire.append(chunk, static_cast<std::size_t>(n));
             return wire.size() >= 5 + prefix + 1;
@@ -857,7 +857,7 @@ static void WriteOutputReuse()
 
     /* After recv observes the peer's reset, the next real send fails with EPIPE and zero bytes. */
     linger reset{1, 0};
-    CHECK(::setsockopt(peer.Fd(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+    CHECK(::setsockopt(peer.Handle(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
     CHECK(!peer.Close());
     CHECK(WaitUntil([&] { return raw->ReadError() == std::errc::connection_reset; }, 3000ms));
     auto failed = Task([&] {
@@ -1410,7 +1410,7 @@ static void ConnectDelivery()
 
     Address peer;
     std::error_code ignored;
-    while (listener.Accept(peer, ignored).Fd() >= 0) {
+    while (listener.Accept(peer, ignored).Handle() >= 0) {
     }
     std::cout << "connect_delivery raw/nohandler/sealed/cap/codial_matrix=ok\n";
 }
@@ -1456,7 +1456,7 @@ static void ConnectFailureCleanup()
             Address peer;
             std::error_code error;
             auto accepted = listener.Accept(peer, error);
-            CHECK(!error && accepted.Fd() >= 0);
+            CHECK(!error && accepted.Handle() >= 0);
             CHECK(!accepted.Close());
         }
         const auto fds_baseline = CountFds();
@@ -1662,7 +1662,7 @@ static void ConnectFailureCleanup()
             auto drain_listener = [&listener] {
                 Address peer;
                 std::error_code ignored;
-                while (listener.Accept(peer, ignored).Fd() >= 0) {
+                while (listener.Accept(peer, ignored).Handle() >= 0) {
                 }
                 (void)peer;
             };
@@ -1843,7 +1843,7 @@ static void ConnectFailureCleanup()
 
     Address peer;
     std::error_code ignored;
-    while (listener.Accept(peer, ignored).Fd() >= 0) {
+    while (listener.Accept(peer, ignored).Handle() >= 0) {
     }
     std::cout << "connect_failure_cleanup create/hub/timeout/cancel/raw_intact=ok\n";
 }

@@ -19,6 +19,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <string>
 #include <system_error>
 
@@ -33,13 +35,13 @@ namespace detail {
  * @brief 表驱动基础分类：同一底层 cause 在所有 adapter 得到同一基础 code。
  * 只覆盖「底层分类」，不掺入协议阶段判断。
  */
-ErrorCode NetBaseErrorCode(const std::error_code& ec) noexcept;
+BBT_INFRA_API ErrorCode NetBaseErrorCode(const std::error_code& ec) noexcept;
 
 /**
  * @brief bbt.net 类别的稳定 domain_code 语义名；与 NetErrc 枚举一一对应，
  * 只表达「net 域内发生了什么」，不携带协议阶段含义。
  */
-const char* NetDomainCode(const std::error_code& ec) noexcept;
+BBT_INFRA_API const char* NetDomainCode(const std::error_code& ec) noexcept;
 
 // clang-format off
 }
@@ -51,7 +53,7 @@ const char* NetDomainCode(const std::error_code& ec) noexcept;
  * @param message 描述调用方这一层正在做什么。阶段结算、重试、退役都由调用方决定，本函数不做。
  * @return 基础分类的 Error，backend_category 与 backend_code 保留后端事实。
  */
-Error NetToError(const std::error_code& ec, std::string message);
+BBT_INFRA_API Error NetToError(const std::error_code& ec, std::string message);
 
 // clang-format off
 }

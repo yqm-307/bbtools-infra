@@ -215,7 +215,7 @@ struct Link {
         RequireFixture(!error, "peer_socket");
         error = peer.Connect(addresses.front());
         RequireFixture(!error || error.value() == EINPROGRESS || error.value() == EWOULDBLOCK, "peer_connect");
-        pollfd descriptor{peer.Fd(), POLLOUT, 0};
+        pollfd descriptor{static_cast<int>(peer.Handle()), POLLOUT, 0};
         RequireFixture(
             ::poll(&descriptor, 1, static_cast<int>(kWait.count()) * 1000) > 0 && !peer.PendingError(),
             "peer_connect_completion");
@@ -248,7 +248,7 @@ struct Link {
 
     void Stage(std::string_view data, std::size_t expected_bytes)
     {
-        const auto sent = ::send(peer.Fd(), data.data(), data.size(), MSG_NOSIGNAL);
+        const auto sent = ::send(peer.Handle(), data.data(), data.size(), MSG_NOSIGNAL);
         RequireFixture(sent == static_cast<ssize_t>(data.size()), "peer_send");
         Expect(Await([&] { return conn->ReadableBytes() >= expected_bytes; }), "published_read_progress");
         Expect(conn->ReadableBytes() == expected_bytes, "published_read_size");
@@ -276,7 +276,7 @@ struct Link {
         Expect(
             Await([&] {
                 char chunk[kMaxPayload];
-                const auto got = ::recv(peer.Fd(), chunk, sizeof(chunk), MSG_DONTWAIT);
+                const auto got = ::recv(peer.Handle(), chunk, sizeof(chunk), MSG_DONTWAIT);
                 if (got > 0)
                     bytes.append(chunk, static_cast<std::size_t>(got));
                 return bytes.size() >= expected.size() || got == 0
@@ -370,7 +370,7 @@ struct Link {
         Expect(
             Await([&] {
                 char extra;
-                const auto got = ::recv(peer.Fd(), &extra, 1, MSG_DONTWAIT);
+                const auto got = ::recv(peer.Handle(), &extra, 1, MSG_DONTWAIT);
                 if (got == 0)
                     return true;
                 Expect(got < 0, "wire_extra_bytes");
