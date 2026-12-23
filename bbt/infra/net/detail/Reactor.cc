@@ -309,16 +309,20 @@ void Reactor::DoAccept(const std::shared_ptr<Listener>& listener, std::shared_pt
     std::error_code error;
     FdHandle handle(detail::AcceptSocket(ObserveTcpWait(listener->desc), peer, error));
     if (error) {
-        if (error == std::errc::operation_would_block || error == std::errc::resource_unavailable_try_again
-            || error == std::errc::interrupted) {
+        const bool spurious = error == std::errc::operation_would_block
+                              || error == std::errc::resource_unavailable_try_again || error == std::errc::interrupted;
+        if (!spurious) {
+            RecordAcceptError(detail::ToEngineSocketError(error));
+        }
+        if (spurious || error == std::errc::connection_reset || error == std::errc::connection_aborted) {
 
             /**
-             * 虚假就绪：释放预留后重挂（封口后 ArmAccept 不再重挂）
+             * 对端在就绪后撤销的只是本次连接。纯 Raw 模式没有 handoff 额度归还来唤醒监听，
+             * 必须主动重挂；由 ArmAccept 检查封口，不在这里循环重试。
              */
+            reservation.reset();
             ArmAccept(listener);
-            return;
         }
-        RecordAcceptError(detail::ToEngineSocketError(error));
         return;
     }
     m_impl->Metrics()->accept_total.fetch_add(1, std::memory_order_relaxed);
