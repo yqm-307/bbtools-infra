@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file Error.hpp
  * @brief net 自有错误码。
@@ -56,12 +58,12 @@ enum class NetErrc {
  *
  * 未知枚举值的 message 为 "unknown net error"，不抛异常。
  */
-const std::error_category& NetErrorCategory();
+BBT_INFRA_API const std::error_category& NetErrorCategory();
 
 /**
  * @brief 把 NetErrc 转为 std::error_code，供 ADL 与 std::error_code 构造使用。
  */
-std::error_code make_error_code(NetErrc value) noexcept;
+BBT_INFRA_API std::error_code make_error_code(NetErrc value) noexcept;
 
 // clang-format off
 }

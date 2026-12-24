@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file Server.hpp
  * @brief MCP 公共业务接入面：用自有类型注册 resources / prompts / tools 与
@@ -125,7 +127,7 @@ class McpServer;
  * @param server 目标服务实例
  * @return 重复接通/已 Start 时为错误
  */
-result<void> EnableToolsSchemaValidation(McpServer& server);
+BBT_INFRA_API result<void> EnableToolsSchemaValidation(McpServer& server);
 
 /**
  * @brief 进程级核心：生命周期 + 注册快照 + 业务方法分派。
@@ -144,8 +146,8 @@ public:
      * @param options 服务配置
      * @return 服务实例或配置错误
      */
-    static result<std::shared_ptr<McpServer>> Create(ServerOptions options);
-    ~McpServer();
+    BBT_INFRA_API static result<std::shared_ptr<McpServer>> Create(ServerOptions options);
+    BBT_INFRA_API ~McpServer();
 
     /**
      * @name 注册系
@@ -165,7 +167,7 @@ public:
      * @param handler 资源读取回调
      * @return 成功或上述注册错误
      */
-    result<void> AddResource(ResourceDefinition definition, ResourceHandler handler);
+    BBT_INFRA_API result<void> AddResource(ResourceDefinition definition, ResourceHandler handler);
 
     /**
      * @brief 注册一个提示词及其 handler。
@@ -176,7 +178,7 @@ public:
      * @param handler 提示词回调
      * @return 成功或上述注册错误
      */
-    result<void> AddPrompt(PromptDefinition definition, PromptHandler handler);
+    BBT_INFRA_API result<void> AddPrompt(PromptDefinition definition, PromptHandler handler);
 
     /**
      * @brief 注册一个工具及其 handler。
@@ -189,7 +191,7 @@ public:
      * @param handler 工具回调
      * @return 成功或上述注册错误
      */
-    result<void> AddTool(ToolDefinition definition, ToolHandler handler);
+    BBT_INFRA_API result<void> AddTool(ToolDefinition definition, ToolHandler handler);
 
     // clang-format off
 
@@ -204,7 +206,7 @@ public:
      * 重复 Start → InvalidContext；Close 之后 Start → Closed（不重开）。
      * @return 重复 Start 或已关闭时为错误
      */
-    result<void> Start();
+    BBT_INFRA_API result<void> Start();
 
     /**
      * @brief 幂等 noexcept 封口：拒绝后续注册与准入，丢弃在册订阅。
@@ -212,7 +214,7 @@ public:
      * 无 transport/队列资源，故不声称已物理 teardown。封口同时释放在途长请求名额；
      * per-subscription 流结束响应的 wire 发送属 transport 面。
      */
-    void Close() noexcept;
+    BBT_INFRA_API void Close() noexcept;
 
     /**
      * @brief 资源更新显式发布入口（规范 notifications/resources/updated）。
@@ -224,22 +226,22 @@ public:
      * @param uri 已注册的资源 URI
      * @return 实际投递的订阅数或状态错误
      */
-    result<std::size_t> PublishResourceChanged(const std::string& uri);
+    BBT_INFRA_API result<std::size_t> PublishResourceChanged(const std::string& uri);
 
     /**
      * @brief 是否已 Start。
      */
-    bool IsStarted() const noexcept;
+    BBT_INFRA_API bool IsStarted() const noexcept;
 
     /**
      * @brief 是否已 Close。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 当前服务配置。
      */
-    const ServerOptions& Options() const noexcept;
+    BBT_INFRA_API const ServerOptions& Options() const noexcept;
 
     /**
      * @brief 对外声明的 revision 列表：现代 `2026-07-28` 与 legacy `2025-11-25`。
@@ -247,7 +249,7 @@ public:
      * discover 的 supportedVersions 与 -32022 的 data.supported 回显同一列表；与「modern
      * 接受集」（仅 2026-07-28）不同概念，2025-06-18 不在此列。
      */
-    const std::vector<std::string>& AdvertisedVersions() const noexcept;
+    BBT_INFRA_API const std::vector<std::string>& AdvertisedVersions() const noexcept;
 
 private:
     friend class McpSession;

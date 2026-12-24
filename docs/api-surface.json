@@ -3568,9 +3568,20 @@
     },
     "infra": {
       "headers": [
+        "bbt/infra/Export.hpp",
         "bbt/infra/infra.hpp"
       ],
-      "symbols": {}
+      "symbols": {
+        "file:define:bbt/infra/Export.hpp:BBT_INFRA_API": {
+          "id": "bbt/infra/Export.hpp::BBT_INFRA_API",
+          "kind": "define",
+          "header": "bbt/infra/Export.hpp",
+          "signatures": [
+            "#define BBT_INFRA_API"
+          ],
+          "deprecated": false
+        }
+      }
     },
     "mongo": {
       "headers": [
@@ -5918,15 +5929,6 @@
           ],
           "deprecated": false
         },
-        "member:function:bbt::infra::net::Address::FromNative": {
-          "id": "bbt::infra::net::Address::FromNative",
-          "kind": "function",
-          "header": "bbt/infra/net/Address.hpp",
-          "signatures": [
-            "static Address FromNative( const sockaddr*, socklen_t)"
-          ],
-          "deprecated": false
-        },
         "member:function:bbt::infra::net::Address::Ip": {
           "id": "bbt::infra::net::Address::Ip",
           "kind": "function",
@@ -6793,12 +6795,12 @@
           ],
           "deprecated": false
         },
-        "member:function:bbt::infra::net::NativeSocket::Fd": {
-          "id": "bbt::infra::net::NativeSocket::Fd",
+        "member:function:bbt::infra::net::NativeSocket::Handle": {
+          "id": "bbt::infra::net::NativeSocket::Handle",
           "kind": "function",
           "header": "bbt/infra/net/NativeSocket.hpp",
           "signatures": [
-            "int Fd() const noexcept"
+            "SocketHandle Handle() const noexcept"
           ],
           "deprecated": false
         },
@@ -6854,7 +6856,7 @@
           "kind": "function",
           "header": "bbt/infra/net/NativeSocket.hpp",
           "signatures": [
-            "IoResult Receive(void*, std::size_t, int=0) noexcept"
+            "IoResult Receive(void*, std::size_t, ReceiveMode=ReceiveMode::Consume) noexcept"
           ],
           "deprecated": false
         },
@@ -6863,7 +6865,7 @@
           "kind": "function",
           "header": "bbt/infra/net/NativeSocket.hpp",
           "signatures": [
-            "IoResult ReceiveFrom(void*, std::size_t, Address&, int=0) noexcept"
+            "IoResult ReceiveFrom(void*, std::size_t, Address&, ReceiveMode=ReceiveMode::Consume) noexcept"
           ],
           "deprecated": false
         },
@@ -6872,7 +6874,7 @@
           "kind": "function",
           "header": "bbt/infra/net/NativeSocket.hpp",
           "signatures": [
-            "int Release() noexcept"
+            "SocketHandle Release() noexcept"
           ],
           "deprecated": false
         },
@@ -6890,7 +6892,7 @@
           "kind": "function",
           "header": "bbt/infra/net/NativeSocket.hpp",
           "signatures": [
-            "IoResult Send( const void*, std::size_t, int=0) noexcept"
+            "IoResult Send( const void*, std::size_t) noexcept"
           ],
           "deprecated": false
         },
@@ -6899,7 +6901,7 @@
           "kind": "function",
           "header": "bbt/infra/net/NativeSocket.hpp",
           "signatures": [
-            "IoResult SendTo( const void*, std::size_t, const Address&, int=0) noexcept"
+            "IoResult SendTo( const void*, std::size_t, const Address&) noexcept"
           ],
           "deprecated": false
         },
@@ -6908,7 +6910,7 @@
           "kind": "function",
           "header": "bbt/infra/net/NativeSocket.hpp",
           "signatures": [
-            "IoResult Sendv( const ConstBuffer*, std::size_t, int=0)"
+            "IoResult Sendv( const ConstBuffer*, std::size_t)"
           ],
           "deprecated": false
         },
@@ -6989,7 +6991,7 @@
           "kind": "function",
           "header": "bbt/infra/net/NativeSocket.hpp",
           "signatures": [
-            "std::error_code Shutdown(int) noexcept"
+            "std::error_code Shutdown(ShutdownDirection) noexcept"
           ],
           "deprecated": false
         },
@@ -8050,12 +8052,30 @@
           ],
           "deprecated": false
         },
+        "ns:enum:bbt::infra::net::ReceiveMode": {
+          "id": "bbt::infra::net::ReceiveMode",
+          "kind": "enum",
+          "header": "bbt/infra/net/NativeSocket.hpp",
+          "signatures": [
+            "enum class ReceiveMode{Consume, Peek}"
+          ],
+          "deprecated": false
+        },
         "ns:enum:bbt::infra::net::RuntimeProgress": {
           "id": "bbt::infra::net::RuntimeProgress",
           "kind": "enum",
           "header": "bbt/infra/net/Engine.hpp",
           "signatures": [
             "enum class RuntimeProgress{Unspecified, Independent}"
+          ],
+          "deprecated": false
+        },
+        "ns:enum:bbt::infra::net::ShutdownDirection": {
+          "id": "bbt::infra::net::ShutdownDirection",
+          "kind": "enum",
+          "header": "bbt/infra/net/NativeSocket.hpp",
+          "signatures": [
+            "enum class ShutdownDirection{Read, Write, Both}"
           ],
           "deprecated": false
         },
@@ -8101,6 +8121,24 @@
           "header": "bbt/infra/net/interface/IConnection.hpp",
           "signatures": [
             "using ConnectionResult=std::tuple<std::error_code, std::shared_ptr<IConnection>>"
+          ],
+          "deprecated": false
+        },
+        "ns:typedef:bbt::infra::net::SocketHandle": {
+          "id": "bbt::infra::net::SocketHandle",
+          "kind": "typedef",
+          "header": "bbt/infra/net/NativeSocket.hpp",
+          "signatures": [
+            "using SocketHandle=std::intptr_t"
+          ],
+          "deprecated": false
+        },
+        "ns:variable:bbt::infra::net::kInvalidSocketHandle": {
+          "id": "bbt::infra::net::kInvalidSocketHandle",
+          "kind": "variable",
+          "header": "bbt/infra/net/NativeSocket.hpp",
+          "signatures": [
+            "SocketHandle kInvalidSocketHandle"
           ],
           "deprecated": false
         },

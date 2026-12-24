@@ -206,7 +206,7 @@ void EngineTestAccess::SetReceiveCommitHook(Engine& engine, std::function<void()
     engine.m_impl->ArmHookForTest(static_cast<std::size_t>(HookPoint::AfterReceiveCommit), std::move(hook), false);
 }
 
-int EngineTestAccess::FirstConnectionFd(Engine& engine)
+SocketHandle EngineTestAccess::FirstConnectionFd(Engine& engine)
 {
     return engine.m_impl->InspectForTest().m_firstFd;
 }

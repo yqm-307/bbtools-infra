@@ -83,7 +83,7 @@ public:
 
     void ResumeMainAccept();
     std::size_t DirtyCount();
-    int FirstConnFd();
+    SocketHandle FirstConnFd();
 
     void InvokeReceiveCommitHook() { InvokeHook(HookPoint::AfterReceiveCommit); }
 

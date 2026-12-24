@@ -11,6 +11,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -28,7 +30,7 @@ template <class T> class Codec;
 /**
  * @brief void 消息的编解码：编码结果为空载荷，解码要求载荷为空。
  */
-template <> class Codec<void> {
+template <> class BBT_INFRA_API Codec<void> {
 public:
     /**
      * @brief schema ID，静态寿命。
@@ -49,7 +51,7 @@ public:
 /**
  * @brief std::string 的编解码：载荷为原始 UTF-8 字节，编码与解码都校验 UTF-8 良构。
  */
-template <> class Codec<std::string> {
+template <> class BBT_INFRA_API Codec<std::string> {
 public:
     /**
      * @brief schema ID，静态寿命。

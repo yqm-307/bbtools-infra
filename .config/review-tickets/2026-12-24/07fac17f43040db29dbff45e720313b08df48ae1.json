@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-24",
+  "commit": "07fac17f43040db29dbff45e720313b08df48ae1",
+  "base": "dfd0a261584b0fecdcbe941e54dde5667276799b",
+  "result": "pass",
+  "reviewer": "独立 reviewer (gpt-6.3-astra)",
+  "summary": "Windows 回环测试证书配置修复增量审查通过，P0/P1 均为零；不改变 TLS 检查及失败语义。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "已核对固定 SHA256 的压缩包内 ssl/openssl.cnf 与 x64 工具同源。脚本仅增加 req -config；SAN、真实 TLS 消费者、非零退出抛错和上传边界不变。预筛零候选，diff --check 通过；审查者未重跑 Windows。",
+      "evidence": {
+        "reviewer": "独立 reviewer (gpt-6.3-astra)，deleg_372d4768",
+        "scope": "dfd0a261584b0fecdcbe941e54dde5667276799b..07fac17f43040db29dbff45e720313b08df48ae1 全部增量：scripts/ci/windows_lite_smoke.ps1:56-57；核查该脚本 13-16、33-38、56-59 行及 windows-smoke.yml:42-50。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": []
+  }
+}

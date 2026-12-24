@@ -6,6 +6,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -20,7 +22,7 @@ namespace bbt::infra::config {
  * version 由源给出（单调版本或内容推导），revision 为内容指纹（etag 等价）；
  * observed_at 只作观测元数据，不参与去重。
  */
-struct Snapshot {
+struct BBT_INFRA_API Snapshot {
 
     /* 配置命名空间。 */
     std::string ns;

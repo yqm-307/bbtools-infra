@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+if(WIN32)
+    find_dependency(Boost 1.90 CONFIG)
+else()
+    find_dependency(Boost 1.90 CONFIG COMPONENTS context)
+    find_dependency(Threads)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/BbtInfraTargets.cmake")

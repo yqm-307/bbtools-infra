@@ -19,7 +19,7 @@ int bbtco_main()
     error = client.Connect(address);
     if (error == std::errc::operation_in_progress) {
         sync_co::CombinedWaitOptions wait;
-        wait.fd = client.Fd();
+        wait.fd = static_cast<decltype(wait.fd)>(client.Handle());
         wait.want_writeable = true;
         wait.deadline = Soon().deadline;
         Check(sync_co::CoWaiter::Create()->Wait(wait) == sync_co::CombinedWaitStatus::FdWriteable, "connect readiness");
@@ -50,7 +50,7 @@ int bbtco_main()
     Check(!conn.Close(), "server close");
 
     sync_co::CombinedWaitOptions wait;
-    wait.fd = client.Fd();
+    wait.fd = static_cast<decltype(wait.fd)>(client.Handle());
     wait.want_readable = true;
     wait.deadline = Soon().deadline;
     std::string echoed;
@@ -69,4 +69,4 @@ int bbtco_main()
     return 0;
 }
 
-BBTCO_MAIN_WITH_SETUP_AND_HOST_HOOK()
+BBTCO_MAIN_WITH_SETUP_HOST_HOOK_AND_OPTIONS(loopback_runtime_options())

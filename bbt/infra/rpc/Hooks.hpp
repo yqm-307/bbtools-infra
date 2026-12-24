@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * RPC：owner 实例级的受控检查点。
  *
@@ -169,7 +171,7 @@ public:
      * 时拒绝注册（不回绕）。新注册会解除旧 generation 的 Pause，旧在途命中
      * 只退出旧 generation。
      */
-    result<std::uint64_t> Arm(HookPoint point, HookAction action, bbt::co::Deadline expires_at);
+    BBT_INFRA_API result<std::uint64_t> Arm(HookPoint point, HookAction action, bbt::co::Deadline expires_at);
 
     /**
      * @brief 解除匹配 generation 的注册；不等待在途命中退出。
@@ -177,7 +179,7 @@ public:
      * 重复、已过期或不属于当前配置的 token 是成功的 no-op，不会清掉后来的
      * 注册。未知 point 返回 InvalidArgument。
      */
-    result<void> Clear(HookPoint point, std::uint64_t generation);
+    BBT_INFRA_API result<void> Clear(HookPoint point, std::uint64_t generation);
 
     /**
      * @brief 读取该点当前的控制状态。
@@ -185,7 +187,7 @@ public:
      * 只返回固定值：generation/action/armed/closed/entered/in_flight，没有
      * 连接、帧或业务对象引用。未知 point 返回 InvalidArgument。
      */
-    result<HookSnapshot> Snapshot(HookPoint point) const;
+    BBT_INFRA_API result<HookSnapshot> Snapshot(HookPoint point) const;
 
 private:
     friend class detail::SessionHookAccess;

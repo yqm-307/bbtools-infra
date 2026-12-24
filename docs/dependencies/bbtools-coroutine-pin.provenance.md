@@ -7,7 +7,7 @@
 ## 固定上游 commit（本 pin）
 
 - 仓库：<https://github.com/yqm-307/bbtools-coroutine>
-- 固定 commit 由 `cmake/coroutine.sha` 指定，当前为 [`a3b2b8dab5efe3419a275982f3db103431f13d96`](https://github.com/yqm-307/bbtools-coroutine/commit/a3b2b8dab5efe3419a275982f3db103431f13d96)，涵盖上游 [PR #484](https://github.com/yqm-307/bbtools-coroutine/pull/484)（执行栈归属视图 `stack_domain` 与 `bbtools-pub` 升至 `ea61878`）、[PR #485](https://github.com/yqm-307/bbtools-coroutine/pull/485)（README/AGENTS 拆分）、[PR #486](https://github.com/yqm-307/bbtools-coroutine/pull/486)（命名空间收口为 `bbt::co`、统一 `::Create()` 工厂并移除 `bbtco_defer`/`detail::Defer`）以及 [PR #487](https://github.com/yqm-307/bbtools-coroutine/pull/487)（新增带 `argc/argv` 透传的 `RuntimeMain::RunWith*Args*` 与 `BBTCO_MAIN_WITH_*ARGS*` 宏）。
+- 固定 commit 由 `cmake/coroutine.sha` 指定，当前为 [`65da45e885c77ad9445d3d45abd8b0cdc89f59a1`](https://github.com/yqm-307/bbtools-coroutine/commit/65da45e885c77ad9445d3d45abd8b0cdc89f59a1)。上游 #489–#493 补齐 Windows x64/MSVC、socket 等待后端和句柄宽度；Windows 保持静态接入，不单独发布 coroutine DLL。
 - 该版本用 `bbt_co_async` 标记可能挂起的声明，用空宏 `bbt_co_await` 标记调用，顺序函数直接返回原生 C++ 类型。真正延迟执行仍可用 `bbt_co_bind`，在受管协程内调用 `Run()` 或通过 `bbt_co_fire` 独立提交。
 - 语义：显式选择此 pin 时消费不可变 commit，不随 `main` 更新；本地最新模式不声明命中此 pin。
 - 消费落点使用该 commit 的干净 Git 检出。
@@ -69,7 +69,8 @@ hex 字符，不做规范化/截断）。本地默认不会读取它：
 
 下述旧版本仅作历史出处。
 
-- 上一 pin [`bf327234b9389cece654739a986240aac2132a1d`](https://github.com/yqm-307/bbtools-coroutine/commit/bf327234b9389cece654739a986240aac2132a1d)（[PR #481](https://github.com/yqm-307/bbtools-coroutine/pull/481) 合入提交）将 `bbtools-pub` 升至 `8fb648c`，是当前 pin 的直接父提交。
+- 上一 pin [`a3b2b8dab5efe3419a275982f3db103431f13d96`](https://github.com/yqm-307/bbtools-coroutine/commit/a3b2b8dab5efe3419a275982f3db103431f13d96)（#484–#487）收口 `bbt::co` 命名空间和工厂，扩展 RuntimeMain 参数透传。
+- 旧 pin [`bf327234b9389cece654739a986240aac2132a1d`](https://github.com/yqm-307/bbtools-coroutine/commit/bf327234b9389cece654739a986240aac2132a1d)（[PR #481](https://github.com/yqm-307/bbtools-coroutine/pull/481) 合入提交）将 `bbtools-pub` 升至 `8fb648c`。
 - 更早的 pin [`d3a26ddc19a9a7340847e406b7a91b77de8f0fc7`](https://github.com/yqm-307/bbtools-coroutine/commit/d3a26ddc19a9a7340847e406b7a91b77de8f0fc7)（[PR #480](https://github.com/yqm-307/bbtools-coroutine/pull/480) 合入提交）引入显式挂起标记及安全检查。
 - `82ae91a849da5f2a184291685e960b9f2cc5eb39`（PR #447 merge）引入顺序 async 函数体的 `bbt_co_return(...)`。
 - `e1ab697c70d3a8ac705fb32563c10ea76d2cd376`（PR #443 merge）引入惰性 async 操作；不包含 `bbt_co_return`。

@@ -62,11 +62,12 @@ std::string loopback::CoReadBytes(net::IConnection& conn, std::size_t size, cons
     return data;
 }
 
-void setup_runtime()
+bbt::co::RuntimeOptions loopback_runtime_options()
 {
-    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
-    g_bbt_coroutine_config->m_cfg_stack_size = 128 * 1024;
-    g_bbt_coroutine_config->m_cfg_processer_auto_scale = false;
+    bbt::co::RuntimeOptions options;
+    options.initial_workers = 4;
+    options.default_stack = bbt::co::StackRequest{128 * 1024, true};
+    return options;
 }
 
 int bbtco_main_host_hook(bbt::co::HostHookContext& ctx)

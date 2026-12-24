@@ -137,7 +137,7 @@ NativeSocket ConnectClient(const Address& address, bool& ok)
     if (connect_error && connect_error.value() != EINPROGRESS && connect_error.value() != EWOULDBLOCK) {
         return client;
     }
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     if (::poll(&descriptor, 1, 3000) <= 0) {
         return client;
     }
@@ -163,7 +163,7 @@ bool SendAll(NativeSocket& client, const std::string& payload, std::chrono::mill
             continue;
         }
         if (result.error.value() == EAGAIN || result.error.value() == EWOULDBLOCK) {
-            pollfd descriptor{client.Fd(), POLLOUT, 0};
+            pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
             (void)::poll(&descriptor, 1, 10);
             continue;
         }
@@ -264,7 +264,7 @@ void CheckOneBytePauseRecovery()
     const auto conn = DeliverOne(*handler, addresses[0], client);
 
     BOOST_REQUIRE(SendAll(client, "AB", 5000ms));
-    BOOST_REQUIRE(!client.Shutdown(SHUT_WR));
+    BOOST_REQUIRE(!client.Shutdown(ShutdownDirection::Write));
 
     /**
      * OnRead 在本轮 recv 结束后才发布；等回调而非仅等字节入库，避免在 owner 判满前抢读。

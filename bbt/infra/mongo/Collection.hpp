@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/mongo/Aggregate.hpp>
@@ -66,7 +68,7 @@ struct BulkWriteOptions {
  *     例如 `{"_id":{"$exists":true}}`；
  *   - Find / CountDocuments 的空 filter 表示「全集合」谓词，合法。
  */
-class Collection {
+class BBT_INFRA_API Collection {
 public:
     virtual ~Collection() = default;
 

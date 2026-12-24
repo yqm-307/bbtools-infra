@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <memory>
 #include <string>
@@ -31,7 +33,7 @@ struct TlsServerOptions {
  * and returns protocol_error, allowing the accept loop to continue. The handshake has a bounded budget.
  * Native TLS types are private. See IConnection::CoWrite for TLS retirement.
  */
-class TlsAcceptor final : public IAcceptor {
+class BBT_INFRA_API TlsAcceptor final : public IAcceptor {
 public:
     /**
      * @brief 在已有 TCP 接纳角色之上构造 TLS 接纳器。

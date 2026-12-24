@@ -8,6 +8,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -94,7 +96,7 @@ public:
      * Server 不另建 session registry——完成握手的入站 link 交给同一
      * session_owner（CoRpcClient owner），实现一条双向 link 的 Call/Send 复用。
      */
-    static result<std::shared_ptr<CoRpcServer>> Create(
+    BBT_INFRA_API static result<std::shared_ptr<CoRpcServer>> Create(
         std::shared_ptr<net::IAcceptor> acceptor,
         std::shared_ptr<CoRpcClient> session_owner,
         AdmissionHandler admission_handler,
@@ -108,7 +110,7 @@ public:
      * 已注册路由接收 `ReplyMode::Required` 的 Call；Send 继续交给 framework
      * admission handler。
      */
-    result<void> RegisterRpc(std::string rpc_name, RpcHandler handler);
+    BBT_INFRA_API result<void> RegisterRpc(std::string rpc_name, RpcHandler handler);
 
     /**
      * @brief 注册一条带单路由限流配置的 service/method 路由。
@@ -121,12 +123,12 @@ public:
      * @param options 单路由令牌桶配置；两字段均为零表示不限流
      * @return 成功或参数/状态错误
      */
-    result<void> RegisterRpc(std::string rpc_name, RpcHandler handler, RouteOptions options);
+    BBT_INFRA_API result<void> RegisterRpc(std::string rpc_name, RpcHandler handler, RouteOptions options);
 
     /**
      * @brief 删除一条路由；不存在时返回 NotFound。
      */
-    result<void> UnregisterRpc(std::string_view rpc_name);
+    BBT_INFRA_API result<void> UnregisterRpc(std::string_view rpc_name);
 
     /**
      * @brief 启动 RPC 接纳任务。
@@ -139,56 +141,58 @@ public:
      * 任务登记失败时启动权与队列全部回滚。
      * @return 服务端已关闭、任务登记或运行时不可用时返回错误。
      */
-    result<void> Start();
+    BBT_INFRA_API result<void> Start();
 
     /**
      * @brief 在受管协程内立即停止接纳并封口在途连接，不等待物理回收。
      * 域外返回 InvalidContext，不改变状态。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * 拒新后在受管协程内限时等待队列、已接纳回复及写责任归还。
      */
-    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API bbt_co_async result<void> Shutdown(
+        bbt::co::Deadline deadline,
+        std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询本 Server 是否已逻辑封口。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 已发布的首个关闭原因；未发布为空。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
     /**
      * @brief 实际绑定地址（Start() 成功后有效）。
      *
      * 动态端口返回内核分配的 net::Address；未启动或已不可观察时返回错误。
-     * net::Address 是 sockaddr 快照值类型（无物理栈泄漏，leak-check 白名单），
+     * net::Address 是中性地址快照值类型（无物理栈泄漏，leak-check 白名单），
      * 所以公共面直接以值返回。
      */
-    result<bbt::infra::net::Address> LocalAddress() const;
+    BBT_INFRA_API result<bbt::infra::net::Address> LocalAddress() const;
 
     /**
      * @brief 入站观测快照（会话 owner 汇总）。
      *
      * 逐 peer/epoch 观测缺口见 docs/decisions/0014-app-session.md。
      */
-    ServerStats Stats() const noexcept;
+    BBT_INFRA_API ServerStats Stats() const noexcept;
 
     /**
      * @brief Returns the identity assigned when this server was created.
      */
-    bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
+    BBT_INFRA_API bbt::co::CoObjectInfo GetObjectInfo() const noexcept;
 
     /**
      * @brief Returns process-lifetime counts of server creation and destruction, not logical closure.
      */
-    static ObjectLifecycleStats LifecycleStats() noexcept;
+    BBT_INFRA_API static ObjectLifecycleStats LifecycleStats() noexcept;
 
-    ~CoRpcServer() noexcept;
+    BBT_INFRA_API ~CoRpcServer() noexcept;
     CoRpcServer(const CoRpcServer&) = delete;
     CoRpcServer& operator=(const CoRpcServer&) = delete;
 

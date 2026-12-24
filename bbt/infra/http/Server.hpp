@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -175,7 +177,7 @@ class ServerTestAccess;
  */
 class Server : public bbt::co::CoRuntimeOnly {
 public:
-    ~Server() noexcept;
+    BBT_INFRA_API ~Server() noexcept;
 
     Server(const Server&) = delete;
 
@@ -189,7 +191,7 @@ public:
      * @param options 会话/头/体上限与超时
      * @return 装配失败时为错误
      */
-    static result<std::shared_ptr<Server>> Create(
+    BBT_INFRA_API static result<std::shared_ptr<Server>> Create(
         std::shared_ptr<net::IAcceptor> acceptor,
         ServerHandler handler,
         ServerOptions options = {});
@@ -206,7 +208,7 @@ public:
      * @param streaming 流式回复的限额
      * @return 装配失败或流式限额非法时为错误
      */
-    static result<std::shared_ptr<Server>> CreateStreaming(
+    BBT_INFRA_API static result<std::shared_ptr<Server>> CreateStreaming(
         std::shared_ptr<net::IAcceptor> acceptor,
         StreamingServerHandler handler,
         ServerOptions options = {},
@@ -218,12 +220,12 @@ public:
      * 一次性；登记失败封口并显式报错。接纳执行失败由 Accept 返回并按服务端生命周期处理。
      * @return 调度器、绑定地址或任务登记不可用时返回错误。
      */
-    result<void> Start();
+    BBT_INFRA_API result<void> Start();
 
     /**
      * @brief 同门封新 handler；已授权 handler 及回复可继续。idle/半包会话被关闭。
      */
-    void StopAccepting() noexcept;
+    BBT_INFRA_API void StopAccepting() noexcept;
 
     /**
      * @brief 在受管协程内立即封口并取消活动流，不等待 handler 退出或物理回收。
@@ -231,7 +233,7 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed，重复调用不改首因
      * @return 成功或 InvalidContext（未封口）
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 在受管协程内停止接纳，等待已接纳任务退出及在途回复结算。
@@ -242,17 +244,19 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed
      * @return 成功表示逻辑排空，不表示物理回收；非法域和自等待返回 InvalidContext 且不封口
      */
-    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API bbt_co_async result<void> Shutdown(
+        bbt::co::Deadline deadline,
+        std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
     /**
      * @brief 当前服务端观测快照（只读）。
      */
-    ServerStats Stats() const noexcept;
+    BBT_INFRA_API ServerStats Stats() const noexcept;
 
 private:
     friend class ServerTestAccess;

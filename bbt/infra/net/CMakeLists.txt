@@ -1,6 +1,6 @@
 find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL)
 add_library(bbt_infra_net STATIC
-    CoObject.cc Address.cc NativeSocket.cc LoadBalancing.cc
+    CoObject.cc Address.cc NativeSocket.cc detail/SocketSystem.cc LoadBalancing.cc
     Connection.cc TcpConnectionHandle.cc TcpClient.cc TcpServer.cc detail/CoInternal.cc detail/EngineSupport.cc
     Engine.cc detail/EngineState.cc detail/Reactor.cc
     detail/EngineTestAccess.cc detail/ReactorDriver.cc detail/DriverBinder.cc detail/OptionsNormalize.cc
@@ -13,7 +13,13 @@ target_include_directories(bbt_infra_net PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>")
 target_compile_features(bbt_infra_net PUBLIC cxx_std_17)
 target_link_libraries(bbt_infra_net PUBLIC bbt_coroutine bbt::infra_common PRIVATE Boost::headers OpenSSL::SSL)
-target_compile_options(bbt_infra_net PRIVATE -Wall -Wextra -Wpedantic)
+if(WIN32)
+    target_compile_definitions(bbt_infra_net PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    target_link_libraries(bbt_infra_net PRIVATE ws2_32)
+else()
+    target_compile_options(bbt_infra_net PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+bbt_share_module(bbt_infra_net BASE)
 
 # 白名单单头 C++17 自检；detail/* 与 Udp.hpp（显式 #error 拒绝入口）不列入。
 bbt_add_header_selfcheck(
@@ -26,6 +32,12 @@ bbt_add_header_selfcheck(
             interface/IConnection.hpp TcpConnectionHandle.hpp RoleDomain.hpp
             interface/ISource.hpp interface/IAcceptor.hpp TcpClient.hpp
             TcpServer.hpp TlsSource.hpp TlsAcceptor.hpp)
+
+bbt_add_header_selfcheck(
+    TARGET bbt_infra_export_header_selfcheck
+    LINK_TARGET bbt::infra_net
+    PREFIX "bbt/infra"
+    HEADERS Export.hpp)
 
 # 额外核验 TLS 角色头未泄漏 OpenSSL 头与基础类型契约。
 foreach(_tls_hdr IN ITEMS TlsSource.hpp TlsAcceptor.hpp)

@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <system_error>
+#include <bbt/infra/net/NativeSocket.hpp>
 #include <vector>
 
 namespace bbt::co::sync {
@@ -38,7 +39,7 @@ public:
     /**
      * 第一条已接纳连接的 fd（仅观察/getsockopt）；无连接返回 -1。
      */
-    static int FirstConnectionFd(Engine& engine);
+    static SocketHandle FirstConnectionFd(Engine& engine);
 
     /**
      * 只借弱引用观察本代已绑定的 driver；测试线程不得成为 context 的保活方。

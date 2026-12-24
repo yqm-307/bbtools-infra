@@ -1,0 +1,40 @@
+; Windows x64 coroutine functions needed at the public consumption boundary.
+; Exact coroutine pin: cmake/coroutine.sha. Never link its archive into the consumer.
+EXPORTS
+    ?Run@RuntimeMain@co@bbt@@SA?AUCompletion@123@P6AHXZ0AEBURuntimeOptions@23@@Z
+    ?RunWithArgs@RuntimeMain@co@bbt@@SA?AUCompletion@123@HPEAPEADP6AHH0@ZP6AHXZAEBURuntimeOptions@23@@Z
+    ?RunWithSetup@RuntimeMain@co@bbt@@SA?AUCompletion@123@P6AXXZP6AHXZ1AEBURuntimeOptions@23@@Z
+    ?RunWithSetupAndArgs@RuntimeMain@co@bbt@@SA?AUCompletion@123@HPEAPEADP6AXXZP6AHH0@ZP6AHXZAEBURuntimeOptions@23@@Z
+    ?RunWithSetupAndHostHook@RuntimeMain@co@bbt@@SA?AUCompletion@123@P6AXXZP6AHXZP6AHAEAVHostHookContext@23@@ZAEBURuntimeOptions@23@@Z
+    ?RunWithSetupArgsAndHostHook@RuntimeMain@co@bbt@@SA?AUCompletion@123@HPEAPEADP6AXXZP6AHH0@ZP6AHAEAVHostHookContext@23@@ZAEBURuntimeOptions@23@@Z
+    ?RunWithFactory@RuntimeMain@co@bbt@@CA?AUCompletion@123@P6AXXZP6AHXZ1P6AHAEAVHostHookContext@23@@ZPEBXP6A?AURuntimeOptions@23@4@Z@Z
+    ?RunWithFactoryArgs@RuntimeMain@co@bbt@@CA?AUCompletion@123@P6AXXZP6AHXZP6AHHPEAPEAD@ZH21P6AHAEAVHostHookContext@23@@ZPEBXP6A?AURuntimeOptions@23@6@Z@Z
+    ?GetLocalCoroutineId@co@bbt@@YA_KXZ
+    ?GetLocalCoroutineStackSize@co@bbt@@YA_KXZ
+    ?IsInCoroutineContext@co@bbt@@YA_NXZ
+    ?RequireCoroutineContext@co@bbt@@YAXXZ
+    ?OnMainTaskDone@HostHookContext@co@bbt@@QEAAXV?$function@$$A6AXXZ@std@@@Z
+    ?MainTaskDone@HostHookContext@co@bbt@@QEBA_NXZ
+    ?GetInstance@Scheduler@detail@co@bbt@@SAAEAV?$unique_ptr@VScheduler@detail@co@bbt@@U?$default_delete@VScheduler@detail@co@bbt@@@std@@@std@@XZ
+    ?RegistCoroutineTask@Scheduler@detail@co@bbt@@QEAAXAEBV?$function@$$A6AXXZ@std@@AEA_N@Z
+    ?RegistCoroutineTask@Scheduler@detail@co@bbt@@QEAAXAEBV?$function@$$A6AXXZ@std@@PEBD@Z
+    ?GetLocalProcesser@Processer@detail@co@bbt@@SA?AV?$shared_ptr@VProcesser@detail@co@bbt@@@std@@XZ
+    ?GetCurrentCoroutine@Processer@detail@co@bbt@@QEAAPEAVCoroutine@234@XZ
+    ?RequestCancel@Coroutine@detail@co@bbt@@QEAAXXZ
+    ?CoSleepMs@detail@co@bbt@@YAHH@Z
+
+; Public out-of-line CoWaiter members exposed through infra/common/CoWait.hpp.
+    ??0CoWaiter@sync@co@bbt@@QEAA@XZ
+    ??1CoWaiter@sync@co@bbt@@QEAA@XZ
+    ?Create@CoWaiter@sync@co@bbt@@SA?AV?$shared_ptr@VCoWaiter@sync@co@bbt@@@std@@XZ
+    ?Notify@CoWaiter@sync@co@bbt@@QEAAHAEBVCoEventValue@34@@Z
+    ?Notify@CoWaiter@sync@co@bbt@@QEAAHXZ
+    ?Wait@CoWaiter@sync@co@bbt@@QEAA?AW4CombinedWaitStatus@234@AEBUCombinedWaitOptions@234@@Z
+    ?Wait@CoWaiter@sync@co@bbt@@QEAA?AW4CombinedWaitStatus@234@AEBUCombinedWaitOptions@234@AEBV?$function@$$A6A_NXZ@std@@@Z
+    ?Wait@CoWaiter@sync@co@bbt@@QEAA?AW4CombinedWaitStatus@234@AEBUCombinedWaitOptions@234@AEBV?$function@$$A6A_NXZ@std@@PEAVCoEventValue@34@@Z
+    ?Wait@CoWaiter@sync@co@bbt@@QEAA?AW4WaitStatus@34@AEBUWaitOptions@34@@Z
+    ?Wait@CoWaiter@sync@co@bbt@@QEAAHXZ
+    ?WaitWithCallback@CoWaiter@sync@co@bbt@@QEAA?AW4WaitStatus@34@AEBUWaitOptions@34@AEBV?$function@$$A6A_NXZ@std@@PEAVCoEventValue@34@@Z
+    ?WaitWithCallback@CoWaiter@sync@co@bbt@@QEAAHAEBV?$function@$$A6A_NXZ@std@@@Z
+    ?WaitWithTimeout@CoWaiter@sync@co@bbt@@QEAAHH@Z
+    ?WaitWithTimeoutAndCallback@CoWaiter@sync@co@bbt@@QEAAHHAEBV?$function@$$A6A_NXZ@std@@@Z

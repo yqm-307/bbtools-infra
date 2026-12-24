@@ -157,7 +157,7 @@ static NativeSocket ConnectClient(const Address& address)
     CHECK(!error);
     const auto connect_error = client.Connect(address);
     CHECK(!connect_error || connect_error.value() == EINPROGRESS || connect_error.value() == EWOULDBLOCK);
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     CHECK(::poll(&descriptor, 1, 3000) > 0);
     CHECK(!client.PendingError());
     return client;
@@ -294,7 +294,7 @@ static double PingPong(const Address& address, int iterations, long long& p99_ns
                 continue;
             }
             if (result.error.value() == EAGAIN || result.error.value() == EWOULDBLOCK) {
-                pollfd descriptor{client.Fd(), POLLOUT, 0};
+                pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
                 (void)::poll(&descriptor, 1, 10);
                 continue;
             }
@@ -314,7 +314,7 @@ static double PingPong(const Address& address, int iterations, long long& p99_ns
                 continue;
             }
             if (result.error.value() == EAGAIN || result.error.value() == EWOULDBLOCK) {
-                pollfd descriptor{client.Fd(), POLLIN, 0};
+                pollfd descriptor{static_cast<int>(client.Handle()), POLLIN, 0};
                 (void)::poll(&descriptor, 1, 10);
                 continue;
             }
@@ -788,7 +788,7 @@ static void WriteFifoPrefix()
 
         /* RST：SO_LINGER=0，尚未读走的字节触发内核复位写方向。 */
         linger reset_linger{1, 0};
-        CHECK(::setsockopt(client.Fd(), SOL_SOCKET, SO_LINGER, &reset_linger, sizeof(reset_linger)) == 0);
+        CHECK(::setsockopt(client.Handle(), SOL_SOCKET, SO_LINGER, &reset_linger, sizeof(reset_linger)) == 0);
         CHECK(!client.Close());
         CHECK(WaitUntil([&] { return handler->probe.Count() >= 2; }, 5000ms));
         const auto snapshot = handler->probe.Snapshot();
@@ -1075,7 +1075,7 @@ static void ReadOverloadContract()
 
         /* RST 复位：SO_LINGER=0 关闭立刻发 RST，errnofirst 读错误入库。 */
         linger reset_linger{1, 0};
-        CHECK(::setsockopt(client.Fd(), SOL_SOCKET, SO_LINGER, &reset_linger, sizeof(reset_linger)) == 0);
+        CHECK(::setsockopt(client.Handle(), SOL_SOCKET, SO_LINGER, &reset_linger, sizeof(reset_linger)) == 0);
         CHECK(!client.Close());
         CHECK(WaitUntil([&] { return bool(retained->ReadError()); }, 3000ms));
         out.Clear();

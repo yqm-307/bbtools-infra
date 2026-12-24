@@ -1,229 +1,115 @@
 #include <bbt/infra/net/Address.hpp>
+#include <bbt/infra/net/detail/SocketSystem.hpp>
 
-#include <cstring>
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/un.h>
-
+#include <algorithm>
 #include <charconv>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-
 #include <boost/asio/ip/address.hpp>
-
-namespace {
-
-/**
- * L3：Boost 的 scope 解析带 atoi 回退（%4294967296→0、%-1→u32max、%3garbage→3），
- * 因此 scope 在进入 Boost 前自行严格校验：只支持完整十进制数字（C++17 from_chars，
- * u32 范围），拒绝负号、空、尾随垃圾、溢出、重复 '%' 与 IPv4/主机名带 scope；
- * 不支持接口名（无 if_nametoindex/atoi 回退）。返回 false 表示已置 error。
- */
-bool SplitV6Scope(const std::string& host, std::string* body, std::uint32_t* scope, std::error_code& error)
-{
-    const auto percent = host.find('%');
-    if (percent == std::string::npos) {
-        return true;
-    }
-    const auto invalid = std::make_error_code(std::errc::invalid_argument);
-    if (host.find('%', percent + 1) != std::string::npos) {
-
-        /**
-         * 拒绝重复的 scope 分隔符。
-         */
-        error = invalid;
-        return false;
-    }
-    *body = host.substr(0, percent);
-    if (body->find(':') == std::string::npos) {
-
-        /**
-         * IPv4 地址和主机名不支持 scope。
-         */
-        error = invalid;
-        return false;
-    }
-    const std::string suffix = host.substr(percent + 1);
-    if (suffix.empty()) {
-        error = invalid;
-        return false;
-    }
-    const char* first = suffix.data();
-    const char* last = first + suffix.size();
-    std::uint32_t value = 0;
-    const auto parsed = std::from_chars(first, last, value, 10);
-    if (parsed.ec != std::errc{} || parsed.ptr != last) {
-
-        /**
-         * scope 必须是完整的十进制数字且不能溢出 uint32。
-         */
-        error = invalid;
-        return false;
-    }
-    *scope = value;
-    return true;
-}
-
-// clang-format off
-}
-// clang-format on
 
 namespace bbt::infra::net {
 
 Address Address::Ip(const std::string& host, int port, std::error_code& error)
 {
-    error.clear();
-    Address result;
-    if (host.empty() || host.find('\0') != std::string::npos || port < 0 || port > 65535) {
-        error = std::make_error_code(std::errc::invalid_argument);
-        return result;
-    }
-    std::string body = host;
+    error = std::make_error_code(std::errc::invalid_argument);
+    if (host.empty() || host.find('\0') != std::string::npos || port < 0 || port > 65535)
+        return {};
+
+    const auto percent = host.find('%');
+    auto body = host.substr(0, percent);
     std::uint32_t scope = 0;
-    if (!SplitV6Scope(host, &body, &scope, error)) {
-        return result;
+    if (percent != std::string::npos) {
+
+        /* Boost 接受接口名和带尾缀的数字，地址值只接受完整数字 scope。 */
+        const auto* begin = host.data() + percent + 1;
+        const auto* end = host.data() + host.size();
+        const auto parsed = std::from_chars(begin, end, scope);
+        if (body.find(':') == std::string::npos || parsed.ec != std::errc{} || parsed.ptr != end)
+            return {};
     }
     boost::system::error_code parsed_error;
     const auto parsed = boost::asio::ip::make_address(body, parsed_error);
-    if (parsed_error) {
-        error = std::make_error_code(std::errc::invalid_argument);
-        return result;
-    }
+    if (parsed_error)
+        return {};
+
+    Address out;
+    out.m_port = static_cast<std::uint16_t>(port);
     if (parsed.is_v4()) {
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(static_cast<std::uint16_t>(port));
         const auto bytes = parsed.to_v4().to_bytes();
-        std::memcpy(&addr.sin_addr, bytes.data(), bytes.size());
-        std::memcpy(&result.m_storage, &addr, sizeof(addr));
-        result.m_size = sizeof(addr);
+        std::copy(bytes.begin(), bytes.end(), out.m_bytes.begin());
+        out.m_family = AddressFamily::IPv4;
     } else {
-        sockaddr_in6 addr{};
-        addr.sin6_family = AF_INET6;
-        addr.sin6_port = htons(static_cast<std::uint16_t>(port));
-        const auto v6 = parsed.to_v6();
-        const auto bytes = v6.to_bytes();
-        addr.sin6_scope_id = scope;
-        std::memcpy(&addr.sin6_addr, bytes.data(), bytes.size());
-        std::memcpy(&result.m_storage, &addr, sizeof(addr));
-        result.m_size = sizeof(addr);
+        const auto bytes = parsed.to_v6().to_bytes();
+        std::copy(bytes.begin(), bytes.end(), out.m_bytes.begin());
+        out.m_scope = scope;
+        out.m_family = AddressFamily::IPv6;
     }
-    return result;
+    error.clear();
+    return out;
 }
 
 Address Address::Unix(const std::string& path, std::error_code& error, bool abstract)
 {
-    error.clear();
-    Address result;
-    sockaddr_un addr{};
-    if (path.empty() || path.find('\0') != std::string::npos || path.size() >= sizeof(addr.sun_path)) {
-        error = std::make_error_code(std::errc::invalid_argument);
-        return result;
+    if (!detail::UnixSocketsSupported()) {
+        error = std::make_error_code(std::errc::operation_not_supported);
+        return {};
     }
-    addr.sun_family = AF_UNIX;
-    const std::size_t offset = abstract ? 1 : 0;
-    std::memcpy(addr.sun_path + offset, path.data(), path.size());
-    result.m_size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
-    std::memcpy(&result.m_storage, &addr, sizeof(addr));
-    return result;
+    Address out;
+    if (path.empty() || path.find('\0') != std::string::npos || path.size() >= out.m_bytes.size()) {
+        error = std::make_error_code(std::errc::invalid_argument);
+        return {};
+    }
+    std::copy(path.begin(), path.end(), out.m_bytes.begin());
+    out.m_size = path.size();
+    out.m_family = AddressFamily::Unix;
+    out.m_abstract = abstract;
+    error.clear();
+    return out;
 }
 
 AddressFamily Address::Family() const noexcept
 {
-    switch (m_storage.ss_family) {
-    case AF_INET:
-        return AddressFamily::IPv4;
-    case AF_INET6:
-        return AddressFamily::IPv6;
-    case AF_UNIX:
-        return AddressFamily::Unix;
-    default:
-        return AddressFamily::Unspecified;
-    }
+    return m_family;
 }
 
 std::uint16_t Address::Port() const noexcept
 {
-    if (Family() == AddressFamily::IPv4) {
-        sockaddr_in addr{};
-        std::memcpy(&addr, &m_storage, sizeof(addr));
-        return ntohs(addr.sin_port);
-    }
-    if (Family() == AddressFamily::IPv6) {
-        sockaddr_in6 addr{};
-        std::memcpy(&addr, &m_storage, sizeof(addr));
-        return ntohs(addr.sin6_port);
-    }
-    return 0;
+    return m_port;
 }
 
 std::string Address::ToString() const
 {
-    char text[INET6_ADDRSTRLEN]{};
-    if (Family() == AddressFamily::IPv4) {
-        sockaddr_in addr{};
-        std::memcpy(&addr, &m_storage, sizeof(addr));
-        if (!inet_ntop(AF_INET, &addr.sin_addr, text, sizeof(text))) {
-            return {};
-        }
-        return std::string(text) + ':' + std::to_string(Port());
+    namespace ip = boost::asio::ip;
+    switch (m_family) {
+    case AddressFamily::IPv4: {
+        ip::address_v4::bytes_type bytes{};
+        std::copy_n(m_bytes.begin(), bytes.size(), bytes.begin());
+        return ip::address_v4(bytes).to_string() + ':' + std::to_string(m_port);
     }
-    if (Family() == AddressFamily::IPv6) {
-        sockaddr_in6 addr{};
-        std::memcpy(&addr, &m_storage, sizeof(addr));
-        if (!inet_ntop(AF_INET6, &addr.sin6_addr, text, sizeof(text))) {
-            return {};
-        }
-        const std::string scope = addr.sin6_scope_id ? '%' + std::to_string(addr.sin6_scope_id) : "";
-        return '[' + std::string(text) + scope + "]:" + std::to_string(Port());
+    case AddressFamily::IPv6: {
+        ip::address_v6::bytes_type bytes{};
+        std::copy_n(m_bytes.begin(), bytes.size(), bytes.begin());
+        const auto scope = m_scope ? '%' + std::to_string(m_scope) : std::string{};
+        return '[' + ip::address_v6(bytes).to_string() + scope + "]:" + std::to_string(m_port);
     }
-    if (Family() == AddressFamily::Unix) {
-        sockaddr_un addr{};
-        std::memcpy(&addr, &m_storage, sizeof(addr));
-        const auto size = m_size > offsetof(sockaddr_un, sun_path) ? m_size - offsetof(sockaddr_un, sun_path) : 0;
-        if (!size) {
-            return {};
-        }
-        if (!addr.sun_path[0]) {
-            return '@' + std::string(addr.sun_path + 1, size - 1);
-        }
-        return std::string(addr.sun_path, strnlen(addr.sun_path, size));
+    case AddressFamily::Unix:
+        return (m_abstract ? "@" : "") + std::string(reinterpret_cast<const char*>(m_bytes.data()), m_size);
+    default:
+        return {};
     }
-    return {};
 }
 
 bool Address::IsLoopback() const noexcept
 {
-    if (Family() == AddressFamily::Unix)
+    switch (m_family) {
+    case AddressFamily::IPv4:
+        return m_bytes[0] == 127;
+    case AddressFamily::IPv6:
+        return std::all_of(m_bytes.begin(), m_bytes.begin() + 15, [](unsigned char b) { return b == 0; })
+               && m_bytes[15] == 1;
+    case AddressFamily::Unix:
         return true;
-    if (Family() == AddressFamily::IPv4) {
-        sockaddr_in addr{};
-        std::memcpy(&addr, &m_storage, sizeof(addr));
-        return (ntohl(addr.sin_addr.s_addr) >> 24) == 127;
+    default:
+        return false;
     }
-    if (Family() == AddressFamily::IPv6) {
-        sockaddr_in6 addr{};
-        std::memcpy(&addr, &m_storage, sizeof(addr));
-        const auto& bytes = addr.sin6_addr.s6_addr;
-        for (int i = 0; i < 15; ++i)
-            if (bytes[i] != 0)
-                return false;
-        return bytes[15] == 1;
-    }
-    return false;
-}
-
-Address Address::FromNative(const sockaddr* addr, socklen_t length)
-{
-    Address out;
-    if (addr == nullptr || length == 0 || static_cast<std::size_t>(length) > sizeof(sockaddr_storage)) {
-        return out;
-    }
-    std::memcpy(&out.m_storage, addr, static_cast<std::size_t>(length));
-    out.m_size = length;
-    return out;
 }
 
 // clang-format off

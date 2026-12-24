@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file TcpClient.hpp
  * @brief 在宿主 Engine 上装配出站 TCP 连接来源。
@@ -14,7 +16,7 @@ class Engine;
 /**
  * @brief 复用同代 Engine，既不推进执行域，也不在析构时封口。
  */
-class TcpClient final : public ISource {
+class BBT_INFRA_API TcpClient final : public ISource {
 public:
     /**
      * @brief 绑定现有 Engine，不启动执行域。

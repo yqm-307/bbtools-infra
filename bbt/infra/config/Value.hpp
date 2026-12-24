@@ -7,6 +7,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -34,12 +36,12 @@ public:
     /**
      * @brief 由映射构造，按值移入。
      */
-    static Value FromMap(Map entries) noexcept;
+    BBT_INFRA_API static Value FromMap(Map entries) noexcept;
 
     /**
      * @brief 键是否存在。
      */
-    bool Has(std::string_view key) const noexcept;
+    BBT_INFRA_API bool Has(std::string_view key) const noexcept;
 
     /**
      * @brief 键的数量。
@@ -59,34 +61,34 @@ public:
     /**
      * @brief 取原始字符串；键缺失返回 nullptr，与「值为空串」区分。
      */
-    const std::string* Find(std::string_view key) const noexcept;
+    BBT_INFRA_API const std::string* Find(std::string_view key) const noexcept;
 
     /**
      * @brief 取字符串值；键缺失返回 NotFound。
      */
-    result<std::string> GetString(std::string_view key) const;
+    BBT_INFRA_API result<std::string> GetString(std::string_view key) const;
 
     /**
      * @brief 解析为 int64；格式非法返回 TypeMismatch。
      */
-    result<std::int64_t> GetInt64(std::string_view key) const;
+    BBT_INFRA_API result<std::int64_t> GetInt64(std::string_view key) const;
 
     /**
      * @brief 解析为布尔：接受 true/1/yes/on 与 false/0/no/off，忽略大小写。
      */
-    result<bool> GetBool(std::string_view key) const;
+    BBT_INFRA_API result<bool> GetBool(std::string_view key) const;
 
     /**
      * @brief 解析为 double；格式非法或溢出返回 TypeMismatch。
      */
-    result<double> GetDouble(std::string_view key) const;
+    BBT_INFRA_API result<double> GetDouble(std::string_view key) const;
 
     /**
      * @brief 内容指纹：FNV-1a 64 作用于按键排序后逐行的 key=value 换行序列化，十六进制小写。
      *
      * 用作快照的 revision/etag；同一 Value 恒得同一指纹，不依赖墙钟。
      */
-    std::string Fingerprint() const noexcept;
+    BBT_INFRA_API std::string Fingerprint() const noexcept;
 
 private:
     /**

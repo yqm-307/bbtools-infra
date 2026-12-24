@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -131,7 +133,7 @@ struct MongoClientOptions {
  * @param cfg 待校验的装配参数。
  * @return 通过返回 ok；违规返回 InvalidArgument。
  */
-result<void> ValidateMongoClientOptions(const MongoClientOptions& cfg);
+BBT_INFRA_API result<void> ValidateMongoClientOptions(const MongoClientOptions& cfg);
 
 /**
  * @brief 多文档 Find 的谓词选项。

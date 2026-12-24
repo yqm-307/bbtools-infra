@@ -5,6 +5,8 @@
 > 协议连接角色和协议层 `ConnectionResult` 已由 [ADR 0025](0025-tcp-role-layer.md) 修订。本文中的 `Engine::CoAccept`/`Engine::CoDial` 是低层入口，返回 `Engine::TcpResult`。
 
 > 拨号内部实现以[网络执行域设计](../architecture/gnet-network-execution.md)为准。迁移表里的 `CoWaitConnect` 是历史私有入口，现由 `CoDial` 提交并等待同一个拨号操作对象。
+>
+> `Address` / `NativeSocket` 的 Linux 原语签名保留为历史记录；现行跨平台契约见 [ADR 0033](0033-cross-platform-lite-full.md)。
 
 ## 当前范围与版本
 

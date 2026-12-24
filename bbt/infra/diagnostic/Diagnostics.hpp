@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +60,9 @@ struct ControlStatus {
  * @param options 窗口时长和每分片采样率。
  * @return 成功或未编入；非正时长返回 InvalidArgument，控制竞争或分配失败返回 Busy。
  */
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+BBT_INFRA_API
+#endif
 SwitchStatus Enable(const EnableOptions& options = {}) noexcept;
 
 /**
@@ -65,6 +70,9 @@ SwitchStatus Enable(const EnableOptions& options = {}) noexcept;
  *
  * @return 成功、未编入或控制竞争时的 Busy。
  */
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+BBT_INFRA_API
+#endif
 SwitchStatus Disable() noexcept;
 
 /**
@@ -72,6 +80,9 @@ SwitchStatus Disable() noexcept;
  *
  * @return 控制状态；未编入时 compiled 为 false。
  */
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+BBT_INFRA_API
+#endif
 ControlStatus Status() noexcept;
 
 /**
@@ -179,6 +190,9 @@ struct RelationSnapshot {
  * @param opts 数量、时间预算和过滤条件。
  * @return 窗口关闭时返回成功的空快照，未编入返回 NotCompiled，并发限额或资源不足返回 Busy。
  */
+#ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
+BBT_INFRA_API
+#endif
 RelationSnapshot QueryRelations(const QueryOptions& opts = {}) noexcept;
 
 #ifndef BBT_INFRA_ENABLE_DIAGNOSTICS

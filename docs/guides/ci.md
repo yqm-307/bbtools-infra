@@ -4,6 +4,11 @@
 
 ## 触发与结果
 
+独立的 [Windows lite smoke](../../.github/workflows/windows-smoke.yml) 使用 `windows-2025`、
+原生 MSVC x64、固定 coroutine/Boost 和同源 protobuf。它构建 DLL 与只链接公开 target
+的 TCP/HTTP/RPC 程序，检查 PE 导入导出、公开头与 TLS loopback，并保留日志/JUnit。
+不改变 Linux `result` 门禁，也不替 Windows optional 模块作支持承诺。
+
 `changes` 判定变更分类；`docs-check`（链接/命名/README）与 `api-contract`（三段版本同源、Stable 与根公共头的非变量接口零告警、Stable HTML 不泄漏内部源码或 `detail::` 符号、双基线 Stable 公开 API 守门）恒执行且与构建并行；`build-and-gates` 与 `live` 按分类与 `test-depth` 执行或按计划跳过；`result` 汇总判定，是唯一 required check。完整文档和 Experimental 页面警示由独立 `Docs` workflow 检查，不进入 `result`。触发矩阵见 [测试策略](testing.md) §4。docs-only 才能跳过构建；未知分类保守执行。`result.py` 只容许显式声明的计划跳过，结果键缺失、失败、取消或意外跳过一律失败。
 
 日常 PR / `main` push 的 `smoke` 路径下，`build-and-gates` 跳过仅供 `live` 使用的 `deps-bundle` 打包与 artifact 上传，保持平时开发快速反馈；仅在 `workflow_dispatch` 且 `test-depth=full|live` 时才打包上传供 `live` 作业解包复用。

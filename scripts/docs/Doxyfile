@@ -18,7 +18,8 @@ EXCLUDE                = $(DOCS_EXCLUDE)
 # impl/ 与 __T*.hpp 是实现头（模板/内联实现），只由父头末尾包含，不是公共入口，不进文档。
 EXCLUDE_PATTERNS       = */detail/* */debug/* */impl/* */net/Udp.hpp */__T*.hpp
 # 排除公开头中内嵌的 detail / *_detail 命名空间与测试接缝，防止内部实现进入公开 API 文档与基线。
-EXCLUDE_SYMBOLS        = *::detail *::detail::* *::*_detail *::*_detail::* *TestAccess
+EXCLUDE_SYMBOLS        = *::detail *::detail::* *::*_detail *::*_detail::* *TestAccess \
+                         BBT_INFRA_TYPE_API BBT_INFRA_LOCAL
 
 EXTRACT_ALL            = NO
 # 函数体内的说明块不进文档：模板/热路径实现集中在 __TXxx.hpp，体内注释若被
@@ -32,7 +33,10 @@ ENABLE_PREPROCESSING   = YES
 MACRO_EXPANSION        = YES
 EXPAND_ONLY_PREDEF     = YES
 PREDEFINED             = "bbt_co_async=" \
-                         "bbt_co_await="
+                         "bbt_co_await=" \
+                         "BBT_INFRA_API=" \
+                         "BBT_INFRA_TYPE_API=" \
+                         "BBT_INFRA_LOCAL="
 
 GENERATE_XML           = YES
 GENERATE_HTML          = YES

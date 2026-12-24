@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file LoadBalancing.hpp
  * @brief 连接在 owner 之间分配的选择逻辑。
@@ -48,7 +50,7 @@ enum class LoadBalancing : int {
  * 构造时校验参数：loop_count 不能为零，mode 必须是已定义的枚举值。失败时对象保持不可用，
  * 之后的 Next 都会报错。
  */
-class LoadBalancer {
+class BBT_INFRA_API LoadBalancer {
 public:
     /**
      * @brief 构造选择器。

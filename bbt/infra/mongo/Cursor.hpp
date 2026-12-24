@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/common/NetworkTypes.hpp>
@@ -65,7 +67,7 @@ struct CursorBatch {
  */
 class Cursor {
 public:
-    ~Cursor();
+    BBT_INFRA_API ~Cursor();
     Cursor(const Cursor&) = delete;
     Cursor& operator=(const Cursor&) = delete;
 
@@ -76,7 +78,7 @@ public:
      * @param call 绝对期限与取消选项
      * @return 本批文档及原始回执；耗尽时 documents 为空且 exhausted 为 true
      */
-    bbt_co_async result<CursorBatch> NextBatch(const CursorOptions& options, const CallOptions& call);
+    BBT_INFRA_API bbt_co_async result<CursorBatch> NextBatch(const CursorOptions& options, const CallOptions& call);
 
     /**
      * @brief 拉取下一条文档（等价于 batch_size=1 的 NextBatch，调用前标记 bbt_co_await）。
@@ -85,17 +87,19 @@ public:
      * @param call 绝对期限与取消选项
      * @return 下一条文档；游标已耗尽时返回 std::nullopt
      */
-    bbt_co_async result<std::optional<Document>> Next(const CursorOptions& options, const CallOptions& call);
+    BBT_INFRA_API bbt_co_async result<std::optional<Document>> Next(
+        const CursorOptions& options,
+        const CallOptions& call);
 
     /**
      * @brief 封口并请求固定 worker 回收，不等待资源释放；reason 保留接口一致性，不改变已接纳操作的结果。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询本游标或所属客户端是否已封口。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
 private:
     friend class bbt::infra::mongo_detail::MongoCollImpl;

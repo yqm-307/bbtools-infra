@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file ICoObject.hpp
  * @brief net 对上游协程对象接口的扩展：当前执行环境查询。
@@ -35,7 +37,7 @@ struct CoEnvironment {
 /**
  * @brief 在上游 ICoObject 之上增加 infra 的执行环境查询。
  */
-class ICoObject : public bbt::co::ICoObject {
+class BBT_INFRA_API ICoObject : public bbt::co::ICoObject {
 public:
     /**
      * @brief 读取当前执行环境。

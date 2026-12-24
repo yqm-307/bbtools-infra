@@ -319,7 +319,7 @@ NativeSocket ConnectClient(const Address& address, bool& ok)
     if (connect_error && connect_error.value() != EINPROGRESS && connect_error.value() != EWOULDBLOCK) {
         return client;
     }
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     if (::poll(&descriptor, 1, 3000) <= 0) {
         return client;
     }

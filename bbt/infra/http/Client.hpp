@@ -31,6 +31,8 @@
 #include <utility>
 #include <vector>
 
+#include <bbt/infra/Export.hpp>
+
 #include <bbt/infra/common/NetworkTypes.hpp>
 #include <bbt/infra/common/Result.hpp>
 #include <bbt/infra/net/interface/ISource.hpp>
@@ -76,7 +78,7 @@ struct PoolLimits {
  *
  * 超时配置只在 Create 前有意义，Create 后不再读取改动。
  */
-struct ClientOptions {
+struct BBT_INFRA_API ClientOptions {
     std::string base_url;
     Headers headers;
     QueryParams params;
@@ -171,7 +173,7 @@ struct RequestBody {
  * headers 按「client 打底、同名覆盖」合并；params 按「client 在前、请求级追加
  * 在后」拼接；四个 timeout 字段 nullopt 表示继承 Client 配置。
  */
-struct RequestOptions {
+struct BBT_INFRA_API RequestOptions {
     Headers headers;
     QueryParams params;
     std::optional<std::chrono::milliseconds> connect_timeout;
@@ -325,8 +327,10 @@ public:
      * @param options 默认地址、头/参数、分档超时与池配额
      * @return 装配失败时为错误（参数非法等）
      */
-    static result<std::shared_ptr<Client>> Create(std::shared_ptr<net::ISource> source, ClientOptions options);
-    ~Client() noexcept;
+    BBT_INFRA_API static result<std::shared_ptr<Client>> Create(
+        std::shared_ptr<net::ISource> source,
+        ClientOptions options);
+    BBT_INFRA_API ~Client() noexcept;
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
@@ -339,7 +343,7 @@ public:
      * @param options 请求级覆盖项
      * @return 已解析的待发请求；解析失败（非法 URL、非正值超时等）为错误
      */
-    result<ClientRequest> BuildRequest(
+    BBT_INFRA_API result<ClientRequest> BuildRequest(
         std::string_view method,
         std::string_view url,
         const RequestOptions& options) const;
@@ -366,7 +370,7 @@ public:
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
-    bbt_co_async result<Response> Get(
+    BBT_INFRA_API bbt_co_async result<Response> Get(
         std::string_view url,
         const RequestOptions& options,
         const CallOptions& call = {bbt::co::Deadline::max()});
@@ -380,7 +384,7 @@ public:
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
-    bbt_co_async result<Response> Post(
+    BBT_INFRA_API bbt_co_async result<Response> Post(
         std::string_view url,
         RequestBody body,
         const RequestOptions& options,
@@ -395,7 +399,7 @@ public:
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
-    bbt_co_async result<Response> Request(
+    BBT_INFRA_API bbt_co_async result<Response> Request(
         std::string_view method,
         std::string_view url,
         const RequestOptions& options,
@@ -408,7 +412,7 @@ public:
      * @param call 总期限，省略表示无总期限
      * @return 有效响应（含 4xx/5xx）或传输/排队/装配错误
      */
-    bbt_co_async result<Response> Send(
+    BBT_INFRA_API bbt_co_async result<Response> Send(
         const ClientRequest& request,
         const CallOptions& call = {bbt::co::Deadline::max()});
 
@@ -425,7 +429,7 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed
      * @return 成功或 InvalidContext（未封口）
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 在受管协程内封口并限时等待在途责任结算；超时保留未结算责任。
@@ -434,22 +438,24 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed
      * @return 成功表示逻辑排空；非法域和自等待返回 InvalidContext 且不封口
      */
-    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API bbt_co_async result<void> Shutdown(
+        bbt::co::Deadline deadline,
+        std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 非 Open 即 true：优雅关闭置 Draining 后同样报已封口。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
     /**
      * @brief 当前池占用快照（只读，不阻塞）。
      */
-    PoolStats Stats() const noexcept;
+    BBT_INFRA_API PoolStats Stats() const noexcept;
 
 private:
     void _BeginClose(Error reason = MakeError(ErrorCode::Closed, "http client: closed by owner")) noexcept;

@@ -97,6 +97,11 @@ unit/focused；状态转换→unit/integration；取消超时→focused/integrat
 
 ## 6. 本地等价
 
+共享变体的公开消费者在 `variant-smoke` 标签下，各进程只加载一种变体；完整 Linux
+模块回归使用原有 smoke/focused。闭包检查用 `cmake --graphviz=...` 生成目标图，再以
+`scripts/ci/check_shared_variant.py` 检查目标图、链接闭包、ELF/PE 动态依赖及代表符号。
+参见 [平台矩阵](shared-variants.md#验证边界)。
+
 ```bash
 flock /tmp/bbt-build.lock bash scripts/ci/run_test_profile.sh \
     --build-dir <build> --profile smoke \

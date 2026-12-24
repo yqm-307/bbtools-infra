@@ -408,7 +408,7 @@ bbt_co_async result<mongo::CursorBatch> MongoRuntime::SubmitCursor(
  */
 void MongoRuntime::_CaptureOpQueued(MongoOp& op) noexcept
 {
-    if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+    if (diagnostic_detail::CaptureEnabled()) {
         const auto caller_id = bbt::co::GetLocalCoroutineId();
         op.m_diagRelation = diagnostic_detail::RelationScope{
             diagnostic_detail::RecordRelationBegin(

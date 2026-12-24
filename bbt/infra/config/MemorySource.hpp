@@ -6,6 +6,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <mutex>
 #include <string>
 #include <utility>
@@ -17,7 +19,7 @@ namespace bbt::infra::config {
 /**
  * @brief 内存配置源，可在运行时用 Set 更新内容。
  */
-class MemorySource final : public ISource {
+class BBT_INFRA_API MemorySource final : public ISource {
 public:
     /**
      * @brief 以命名空间与键构造，初始版本为 0。

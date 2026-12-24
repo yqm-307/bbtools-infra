@@ -3,7 +3,7 @@
  * @brief RPC 装配值层：ClientOptions / SendOptions / ServerOptions。
  *
  * 纯值类型 + Validate()：setter 只存值，Validate 在 Create/Start 边界由
- * owner 调用；本头不联网、不创建线程。net::Address 是值类型（sockaddr 快照，
+ * owner 调用；本头不联网、不创建线程。net::Address 是值类型（中性地址快照，
  * 无物理栈泄漏，见 cmake 的 rpc_public_header_leak_check 白名单注释）。
  *
  * trusted-network 明文模式（ADR 0014 §3.2）：未显式 SetTrustedNetworkPlaintext(true)
@@ -13,6 +13,8 @@
  * 契约来源：docs/decisions/0014-app-session.md §2.2/§2.3。
  */
 #pragma once
+
+#include <bbt/infra/Export.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -51,7 +53,7 @@ inline constexpr std::size_t kMaxQueueBytes = 256 * 1024 * 1024;
  * SetTrustedNetworkPlaintext(true) 是启用明文模式的唯一入口；未设置时
  * CoRpcClient::Create 返回 UnsupportedRoute（ADR 0014 §3.2）。
  */
-class ClientOptions {
+class BBT_INFRA_API ClientOptions {
 public:
     /**
      * @name 身份、容量与调度配置
@@ -238,7 +240,7 @@ private:
  * 该值只编码为 Send frame 的 acceptance_requested presence/value（false 时 wire 上 presence=false）。
  * traffic class 不在本类型携带，唯一真源是 Request::Traffic()。
  */
-class SendOptions {
+class BBT_INFRA_API SendOptions {
 public:
     /**
      * 本次 Send 的总期限；出站前由 Validate 要求有限且未过期。
@@ -288,7 +290,7 @@ private:
  * listen_address 须 Valid()，incoming_timeout 须有限且 ≤24h；其余字段须有限
  * 正数且不超 NetworkLimits 硬上限。
  */
-class ServerOptions {
+class BBT_INFRA_API ServerOptions {
 public:
     /**
      * 监听地址（须 Valid()，否则 Validate 失败）。

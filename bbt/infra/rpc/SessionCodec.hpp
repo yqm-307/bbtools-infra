@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file SessionCodec.hpp
  * @brief SessionFrame wire codec 与 u32be 分帧（RPC core，不依赖任何物理
@@ -205,7 +207,7 @@ struct SessionFrame {
  * @param frame 待校验帧
  * @return 违规时为对应错误
  */
-result<void> ValidateSessionFrame(const SessionFrame& frame);
+BBT_INFRA_API result<void> ValidateSessionFrame(const SessionFrame& frame);
 
 /**
  * @name SessionFrame 编解码
@@ -220,24 +222,24 @@ result<void> ValidateSessionFrame(const SessionFrame& frame);
  * @param frame 已校验的帧
  * @return body 字节或编码错误
  */
-result<std::vector<std::uint8_t>> EncodeSessionFrame(const SessionFrame& frame);
+BBT_INFRA_API result<std::vector<std::uint8_t>> EncodeSessionFrame(const SessionFrame& frame);
 
 /**
  * @param data body 起始地址
  * @param size body 字节数
  * @return 解出的帧；字段级违规为 ProtocolError
  */
-result<SessionFrame> DecodeSessionFrame(const std::uint8_t* data, std::size_t size);
+BBT_INFRA_API result<SessionFrame> DecodeSessionFrame(const std::uint8_t* data, std::size_t size);
 
 /**
  * @param bytes 同上，输入为字节数组
  */
-result<SessionFrame> DecodeSessionFrame(const std::vector<std::uint8_t>& bytes);
+BBT_INFRA_API result<SessionFrame> DecodeSessionFrame(const std::vector<std::uint8_t>& bytes);
 
 /**
  * @param bytes 同上，输入为字符串视图（HTTP body 场景减少一次拷贝）
  */
-result<SessionFrame> DecodeSessionFrame(const std::string& bytes);
+BBT_INFRA_API result<SessionFrame> DecodeSessionFrame(const std::string& bytes);
 
 /**
  * @}
@@ -253,7 +255,7 @@ result<SessionFrame> DecodeSessionFrame(const std::string& bytes);
  * @param acceptance_requested 远端接纳确认的显式 presence
  * @return 数据帧或编码错误
  */
-result<SessionFrame> ToSessionFrame(
+BBT_INFRA_API result<SessionFrame> ToSessionFrame(
     const Request& request,
     FrameKind kind,
     std::uint64_t session_epoch,
@@ -269,7 +271,7 @@ result<SessionFrame> ToSessionFrame(
  * @param context 入站期限与对端身份
  * @return 请求或字段错误
  */
-result<Request> RequestFromSessionFrame(const SessionFrame& frame, RequestContext context = {});
+BBT_INFRA_API result<Request> RequestFromSessionFrame(const SessionFrame& frame, RequestContext context = {});
 
 /**
  * @brief RESPONSE → SessionFrame。
@@ -280,7 +282,7 @@ result<Request> RequestFromSessionFrame(const SessionFrame& frame, RequestContex
  * @param session_epoch 当前会话代号
  * @return 响应帧或编码错误
  */
-result<SessionFrame> ResponseToSessionFrame(const Response& response, std::uint64_t session_epoch);
+BBT_INFRA_API result<SessionFrame> ResponseToSessionFrame(const Response& response, std::uint64_t session_epoch);
 
 /**
  * @brief RESPONSE → Response（入站方向）。
@@ -289,17 +291,17 @@ result<SessionFrame> ResponseToSessionFrame(const Response& response, std::uint6
  * @param frame 入站响应帧
  * @return 响应或字段错误
  */
-result<Response> ResponseFromSessionFrame(const SessionFrame& frame);
+BBT_INFRA_API result<Response> ResponseFromSessionFrame(const SessionFrame& frame);
 
 /**
  * @brief 写 4 字节大端长度前缀（无状态）。
  */
-void EncodeFramePrefix(std::uint32_t payload_length, std::uint8_t out[4]) noexcept;
+BBT_INFRA_API void EncodeFramePrefix(std::uint32_t payload_length, std::uint8_t out[4]) noexcept;
 
 /**
  * @brief 读 4 字节大端长度前缀（无状态；length==0 在解码端拒绝）。
  */
-std::uint32_t DecodeFramePrefix(const std::uint8_t in[4]) noexcept;
+BBT_INFRA_API std::uint32_t DecodeFramePrefix(const std::uint8_t in[4]) noexcept;
 
 /**
  * @brief 完整编码一帧：u32be 前缀 + protobuf body。
@@ -310,7 +312,7 @@ std::uint32_t DecodeFramePrefix(const std::uint8_t in[4]) noexcept;
  * @param max_frame_bytes 数据帧上限
  * @return 完整帧字节或错误
  */
-result<std::vector<std::uint8_t>> EncodeFramedSessionFrame(
+BBT_INFRA_API result<std::vector<std::uint8_t>> EncodeFramedSessionFrame(
     const SessionFrame& frame,
     std::size_t max_frame_bytes = kRpcV2DefaultMaxFrameBytes);
 
@@ -326,7 +328,7 @@ result<std::vector<std::uint8_t>> EncodeFramedSessionFrame(
  * 提前按 min(max,64KiB) 拒绝（ADR 0014 §5.2：检查长度后才允许分配 body），
  * 跃迁到数据阶段后合法首数据合包不误拒。
  */
-class SessionFrameDecoder {
+class BBT_INFRA_API SessionFrameDecoder {
 public:
     /**
      * @param max_frame_bytes 数据帧上限

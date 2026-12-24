@@ -11,6 +11,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <functional>
 #include <map>
 #include <memory>
@@ -64,7 +66,7 @@ namespace detail {
 /**
  * @brief 包装下游 handler 的中间件链；先注册先进入，逆序退出，Next 只可调用一次。
  */
-Handler ComposeMiddleware(Handler downstream, const std::vector<Middleware>& middlewares);
+BBT_INFRA_API Handler ComposeMiddleware(Handler downstream, const std::vector<Middleware>& middlewares);
 
 // clang-format off
 }
@@ -73,7 +75,7 @@ Handler ComposeMiddleware(Handler downstream, const std::vector<Middleware>& mid
 /**
  * @brief 构造 text/plain 缓冲响应。
  */
-Reply Text(int status, std::string body);
+BBT_INFRA_API Reply Text(int status, std::string body);
 
 /**
  * @brief 装配期注册的轻量路由表。
@@ -83,7 +85,7 @@ Reply Text(int status, std::string body);
  * 销毁或继续装配均不改变已发出的 handler。Include 复制组的当前路由与
  * 中间件，不保持对原组的动态引用。
  */
-class Router {
+class BBT_INFRA_API Router {
 public:
     /**
      * @brief 返回单路由链式装配器：Get(path).Use(...).Depend(...).Handle(handler)。

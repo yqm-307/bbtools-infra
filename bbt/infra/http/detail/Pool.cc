@@ -418,7 +418,7 @@ result<ConnectionPool::Lease> ConnectionPool::AcquireLease(
     const PhaseDeadlines& deadlines)
 {
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
-    const bool capture = __builtin_expect(diagnostic_detail::CaptureEnabled(), false);
+    const bool capture = diagnostic_detail::CaptureEnabled();
     const auto diag_coro_id = capture ? bbt::co::GetLocalCoroutineId() : 0;
     diagnostic_detail::RelationScope diag_relation;
     diagnostic_detail::RelationPhase diag_phase{diagnostic_detail::RelationPhase::Retired};

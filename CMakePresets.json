@@ -1,0 +1,61 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "variant-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": true,
+        "BBT_INFRA_NETWORK_ONLY": false,
+        "BBT_COROUTINE_SOURCE_DIR": "$penv{BBT_COROUTINE_SOURCE_DIR}",
+        "BBT_PROTOBUF_PREFIX": "$penv{BBT_PROTOBUF_PREFIX}"
+      }
+    },
+    {
+      "name": "linux-native",
+      "hidden": true,
+      "inherits": "variant-base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
+      "name": "windows-native",
+      "hidden": true,
+      "inherits": "variant-base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "architecture": { "value": "x64", "strategy": "external" },
+      "cacheVariables": { "Boost_USE_STATIC_LIBS": true, "Boost_USE_STATIC_RUNTIME": false }
+    },
+    {
+      "name": "lite",
+      "hidden": true,
+      "cacheVariables": { "BBT_INFRA_BUILD_LITE": true, "BBT_INFRA_BUILD_FULL": false }
+    },
+    {
+      "name": "full",
+      "hidden": true,
+      "cacheVariables": { "BBT_INFRA_BUILD_LITE": false, "BBT_INFRA_BUILD_FULL": true }
+    },
+    {
+      "name": "all",
+      "hidden": true,
+      "cacheVariables": { "BBT_INFRA_BUILD_LITE": true, "BBT_INFRA_BUILD_FULL": true }
+    },
+    { "name": "linux-lite", "inherits": ["linux-native", "lite"] },
+    { "name": "linux-full", "inherits": ["linux-native", "full"] },
+    { "name": "linux-all", "inherits": ["linux-native", "all"] },
+    { "name": "windows-lite", "inherits": ["windows-native", "lite"] },
+    { "name": "windows-full", "inherits": ["windows-native", "full"] },
+    { "name": "windows-all", "inherits": ["windows-native", "all"] }
+  ],
+  "buildPresets": [
+    { "name": "linux-lite", "configurePreset": "linux-lite", "jobs": 2 },
+    { "name": "linux-full", "configurePreset": "linux-full", "jobs": 2 },
+    { "name": "linux-all", "configurePreset": "linux-all", "jobs": 2 },
+    { "name": "windows-lite", "configurePreset": "windows-lite", "jobs": 2 },
+    { "name": "windows-full", "configurePreset": "windows-full", "jobs": 2 },
+    { "name": "windows-all", "configurePreset": "windows-all", "jobs": 2 }
+  ]
+}

@@ -162,7 +162,7 @@ static NativeSocket ConnectClient(const Address& address)
     CHECK(!error);
     const auto connect_error = client.Connect(address);
     CHECK(!connect_error || connect_error.value() == EINPROGRESS || connect_error.value() == EWOULDBLOCK);
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     CHECK(::poll(&descriptor, 1, 3000) > 0);
     CHECK(!client.PendingError());
     return client;
@@ -309,7 +309,7 @@ static void ExpectWire(RealLink& link, const std::string& expected)
     std::string received;
     CHECK(WaitUntil(
         [&] {
-            received += DrainPeer(link.peer.Fd());
+            received += DrainPeer(link.peer.Handle());
             return received.size() >= expected.size();
         },
         3000ms));
@@ -498,7 +498,7 @@ static void OpWaitPartialError()
 
     /* 先由读侧观察到 RST，下一次真实 sendmsg 才确定是 EPIPE，而不是尚未取走的 ECONNRESET。 */
     linger abort_close{1, 0};
-    CHECK(::setsockopt(link.peer.Fd(), SOL_SOCKET, SO_LINGER, &abort_close, sizeof(abort_close)) == 0);
+    CHECK(::setsockopt(link.peer.Handle(), SOL_SOCKET, SO_LINGER, &abort_close, sizeof(abort_close)) == 0);
     CHECK(!link.peer.Close());
     CHECK(WaitUntil([&] { return link.raw->ReadError() == std::errc::connection_reset; }, 3000ms));
     gate.Open();

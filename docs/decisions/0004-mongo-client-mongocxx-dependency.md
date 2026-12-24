@@ -43,16 +43,11 @@ superseded by [0002 修订记录](0002-co-network-contract.md)。本契约（进
 
 ## 链接来源与接入
 
-- 构建经 `BBT_MONGOCXX_PREFIX`/`BBT_MONGOC_PREFIX`（cache PATH，默认空）
-  定位前缀；`find_package(mongocxx CONFIG REQUIRED PATHS ... NO_DEFAULT_PATH)`
-  杜绝误链系统位置同名库。
-- `mongocxxConfig.cmake` 内 `find_dependency(mongoc/bsoncxx)` 的嵌套
-  `find_package` 不吃 `CMAKE_PREFIX_PATH`（外层 `NO_DEFAULT_PATH` 会
-  传播），改为在顶层作用域把 `mongoc_DIR`/`bson_DIR`/`bsoncxx_DIR`
-  钉到私有前缀下 glob 出的版本目录。
-- imported target 只有目录级可见性：`find_package` 必须放在根
-  CMakeLists 顶层，`src/` 与 `tests/` 才都能引用。
-- 未给前缀时 `bbt_infra_mongo` 整体跳过，公共头仍经 selfcheck 验证自给。
+- `cmake/MongoDriver.cmake` 每次配置都从当前 `BBT_MONGOCXX_PREFIX` 和
+  `BBT_MONGOC_PREFIX` 解析 `mongocxx`、`bsoncxx`、`mongoc`、`bson` 的唯一版本目录，
+  先检查配置文件，再固定 `<pkg>_DIR`。缺包不从系统、外部 `<pkg>_DIR` 或旧缓存补齐。
+- imported target 在根目录作用域创建，供 `bbt/infra/` 和 `tests/` 共用。
+- 历史模块模式未给前缀时跳过 Mongo，仍执行公共头 selfcheck；full 显式启用 Mongo 时缺前缀即报错。
 - 实测链接解析（`ldd`）：`libmongocxx1.so.1`/`libbsoncxx1.so.1` →
   `mongo-cxx-driver` 前缀，`libmongoc2.so.2`/`libbson2.so.2` →
   `mongo-c-driver` 前缀。

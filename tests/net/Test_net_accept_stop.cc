@@ -159,7 +159,7 @@ static NativeSocket ConnectClient(const Address& address)
     CHECK(!error);
     const auto connect_error = client.Connect(address);
     CHECK(!connect_error || connect_error.value() == EINPROGRESS || connect_error.value() == EWOULDBLOCK);
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     CHECK(::poll(&descriptor, 1, 3000) > 0);
     CHECK(!client.PendingError());
     return client;
@@ -188,7 +188,7 @@ static bool PortRefused(const Address& address)
         (void)sock.Close();
         return false;
     }
-    pollfd descriptor{sock.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(sock.Handle()), POLLOUT, 0};
     if (::poll(&descriptor, 1, 3000) <= 0) {
         (void)sock.Close();
         return false;
@@ -303,7 +303,7 @@ void StopRunningDeliveredConnRW()
             sent += result.bytes;
             continue;
         }
-        pollfd pd{client.Fd(), POLLOUT, 0};
+        pollfd pd{static_cast<int>(client.Handle()), POLLOUT, 0};
         CHECK(::poll(&pd, 1, 1000) > 0);
     }
     Get(rw_task);
@@ -531,7 +531,7 @@ void StopClientOnlyDialContinues(bool before_run = false)
         [&] {
             Address remote;
             peer = listener.Accept(remote, error);
-            return !error && peer.Fd() >= 0;
+            return !error && peer.Handle() != kInvalidSocketHandle;
         },
         3000ms));
     std::string request;

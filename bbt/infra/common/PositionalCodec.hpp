@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file PositionalCodec.hpp
  * @brief RPC 位置参数 payload codec 的公共面（infra 唯一实现）。
@@ -125,27 +127,27 @@ inline constexpr bool scalar_supported_v =
 /**
  * @brief 长度是否放得进 wire 的 32 位长度字段。用 64 位比较，32 位平台上恒真。
  */
-bool FitsU32(std::size_t n) noexcept;
+BBT_INFRA_API bool FitsU32(std::size_t n) noexcept;
 
 /**
  * @brief 追加 4 字节小端长度。
  */
-void PutU32(std::vector<std::uint8_t>& out, std::uint32_t v);
+BBT_INFRA_API void PutU32(std::vector<std::uint8_t>& out, std::uint32_t v);
 
 /**
  * @brief 从 pos 处读取 4 字节小端长度并前移 pos；越界返回 false 且不改 pos。
  */
-bool TakeU32(const std::vector<std::uint8_t>& in, std::size_t& pos, std::uint32_t& v);
+BBT_INFRA_API bool TakeU32(const std::vector<std::uint8_t>& in, std::size_t& pos, std::uint32_t& v);
 
 /**
  * @brief 构造结构/字节错误（ProtocolError，前缀 "rpc payload: "）。
  */
-Error Bad(const char* what);
+BBT_INFRA_API Error Bad(const char* what);
 
 /**
  * @brief 编码端长度超出 32 位字段：调用方的值无法在 wire 上表达。
  */
-Error LengthOverflow();
+BBT_INFRA_API Error LengthOverflow();
 
 /**
  * @brief 整数按 sizeof(D) 写字节的限制：超过 8 字节会在 len<8 的符号扩展处

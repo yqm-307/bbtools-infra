@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file HttpTransport.hpp
  * @brief MCP Streamable HTTP transport 公共接入面。
@@ -147,11 +149,11 @@ public:
      * @param options 安全门禁、请求体上限与 SSE 流配额
      * @return transport 或装配失败原因
      */
-    static result<std::shared_ptr<McpHttpTransport>> Create(
+    BBT_INFRA_API static result<std::shared_ptr<McpHttpTransport>> Create(
         std::shared_ptr<McpServer> server,
         std::shared_ptr<net::IAcceptor> acceptor,
         McpHttpOptions options);
-    ~McpHttpTransport();
+    BBT_INFRA_API ~McpHttpTransport();
 
     /**
      * @brief 开始接纳（一次性；要求 acceptor 正在运行且有监听地址，与 http::Server::Start 同契约）。
@@ -161,7 +163,7 @@ public:
      * （domain_code mcp.http.non_loopback）。
      * @return 状态不满足或非 loopback 未 opt-in 时为错误
      */
-    result<void> Start();
+    BBT_INFRA_API result<void> Start();
 
     /**
      * @brief 在受管协程内立即封口并请求取消在途流，与 HTTP 服务端共享关闭状态。
@@ -169,7 +171,7 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed
      * @return 成功或 InvalidContext（未封口）
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 在受管协程内委托 HTTP 服务端限时排空，不等待 socket 或 listener 回收。
@@ -178,22 +180,24 @@ public:
      * @param reason 首次封口的原因；省略时用 Closed
      * @return HTTP 服务端排空结果；被 Close 打断时返回首因
      */
-    bbt_co_async result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API bbt_co_async result<void> Shutdown(
+        bbt::co::Deadline deadline,
+        std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 关闭原因；任意模式首次发布后固定。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
     /**
      * @brief 是否已封口。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 读取专属 HTTP 服务端的诊断快照，不另行统计连接。
      */
-    bbt::infra::http::ServerStats HttpStats() const noexcept;
+    BBT_INFRA_API bbt::infra::http::ServerStats HttpStats() const noexcept;
 
 private:
     class Impl;

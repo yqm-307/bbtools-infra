@@ -38,7 +38,7 @@
 | net::Engine | `Shutdown()` 只停监听与接纳；`Close()` 请求整代引擎封口 | `Run()` 返回后检查 `Stopped`；若仍为 `Closing`，由原生宿主按[宿主契约](native-lifecycle-seam-contract.md#4-关闭与回收)重试 |
 | net::ISource / TcpClient / TlsSource | 不拥有已交付连接；不提供 `Close` 或 `Shutdown` | 未交付拨号与交付后的网络资源最终由 net owner 收口 |
 
-连接关闭接受原生 `std::error_code` 并保留首因，协议对象接受 `Error`，两者不隐式映射。连接关闭不新增 TCP/TLS 半关闭；`NativeSocket::Shutdown(int)` 的底层 POSIX 含义不变。MCP core 的 `Close()` 只封自身入口。
+连接关闭接受 `std::error_code` 并保留首因，协议对象接受 `Error`，两者不隐式映射。连接关闭不新增 TCP/TLS 半关闭；只在独占原语 `NativeSocket::Shutdown(ShutdownDirection)` 上提供方向关闭。MCP core 的 `Close()` 只封自身入口。
 
 RPC 拨号与握手在逻辑任务收尾时撤销登记：未移交的连接先请求关闭，已移交的连接由会话负责。握手移交不代表任务已退出，关闭也不免除已接纳的写责任。失败的出站建立任务撤销登记后，同址调用可重新尝试建立连接，不等旧 socket 回收，也不自动重放业务请求。
 

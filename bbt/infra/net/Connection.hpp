@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file Connection.hpp
  * @brief 已建 TCP 连接。调用方共享实体而不共享 socket 的回收责任。
@@ -14,6 +16,7 @@
 #include <tuple>
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 #include <bbt/infra/net/Buffer.hpp>
+#include <bbt/infra/net/NativeSocket.hpp>
 #include <bbt/infra/net/Types.hpp>
 
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
@@ -42,14 +45,14 @@ struct WriteResult;
  */
 class Connection final : public std::enable_shared_from_this<Connection> {
 public:
-    ~Connection();
+    BBT_INFRA_API ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
     /**
      * @brief 连接身份，仅在创建它的 Engine 内唯一。
      */
-    std::uint64_t Id() const noexcept;
+    BBT_INFRA_API std::uint64_t Id() const noexcept;
 
     /**
      * @brief 非挂起提交一次写，全量接纳或零接纳。
@@ -59,12 +62,12 @@ public:
      * 后续终态经 raw OnWrite/LastWriteError 观察；需要等待时使用 TcpConnectionHandle::CoWrite。
      * 按值接管输入，move 后即使被拒绝也不保证调用方原字符串内容保留。
      */
-    std::error_code AsyncWrite(std::string data);
+    BBT_INFRA_API std::error_code AsyncWrite(std::string data);
 
     /**
      * @brief 复制并消费当前已发布数据到调用方自己的 Buffer；成功不移交内部存储。
      */
-    std::error_code TryRead(Buffer& out);
+    BBT_INFRA_API std::error_code TryRead(Buffer& out);
 
     /**
      * @brief 非挂起读取并以 tuple 返回缓冲区和结果。
@@ -73,49 +76,49 @@ public:
      *
      * @return 包含读取缓冲区和错误码的 tuple；成功时错误码为空。
      */
-    std::tuple<Buffer, std::error_code> TryRead();
+    BBT_INFRA_API std::tuple<Buffer, std::error_code> TryRead();
 
     /**
      * @brief 兼容复制入口：竞争 Busy（零消费）；空且无终态 WouldBlock。
      */
-    ReadResult TryRead(std::string& out);
+    BBT_INFRA_API ReadResult TryRead(std::string& out);
 
     /**
      * @brief 已发布、尚未交付的字节数采样。
      */
-    std::size_t ReadableBytes() const;
+    BBT_INFRA_API std::size_t ReadableBytes() const;
 
     /**
      * @brief 持久读错误，可与尾部字节共存。
      */
-    std::error_code ReadError() const;
+    BBT_INFRA_API std::error_code ReadError() const;
 
     /**
      * @brief 读方向是否已见 EOF，可与尾部字节共存。
      */
-    bool ReadEof() const;
+    BBT_INFRA_API bool ReadEof() const;
 
     /**
      * @brief 最近一次写失败的原因。
      *
      * operation 非空时写入对应操作身份，无对应操作时为 0。
      */
-    std::error_code LastWriteError(std::uint64_t* operation = nullptr);
+    BBT_INFRA_API std::error_code LastWriteError(std::uint64_t* operation = nullptr);
 
     /**
      * @brief 写方向接纳状态的真源采样。
      */
-    AcceptanceState WriteAcceptance() const;
+    BBT_INFRA_API AcceptanceState WriteAcceptance() const;
 
     /**
      * @brief 逻辑关闭终态。
      */
-    bool Closed() const;
+    BBT_INFRA_API bool Closed() const;
 
     /**
      * @brief 第一次请求封口的关闭原因。
      */
-    std::error_code CloseReason() const;
+    BBT_INFRA_API std::error_code CloseReason() const;
 
     /**
      * @brief 请求封口：立即拒绝新写并唤醒 owner。
@@ -124,7 +127,7 @@ public:
      * 可能短暂返回 WouldBlock，在已接收字节交付之前不会返回 EOF。该操作幂等。首次请求的 reason
      * （包括默认的 {}）被固定，之后的请求不覆盖，已达到的关闭状态不会回退。
      */
-    std::error_code Close(std::error_code reason = {});
+    BBT_INFRA_API std::error_code Close(std::error_code reason = {});
 
 private:
     friend class Engine;
@@ -204,7 +207,7 @@ private:
      */
     void NoteReclaimed();
 
-    int Fd() const noexcept { return m_observedFd.load(); }
+    SocketHandle ObservedHandle() const noexcept { return m_observedHandle.load(); }
 
     const std::uint64_t m_id;
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
@@ -238,7 +241,7 @@ private:
 
     /* 仅 owner 或同步解绑后的控制域访问；在发布 Released 之前销毁。 */
     std::unique_ptr<ConnectionSocket> m_socket;
-    std::atomic<int> m_observedFd;
+    std::atomic<SocketHandle> m_observedHandle;
     std::shared_ptr<RawHandler> m_handler;
     std::optional<std::error_code> m_shutdownReason;
     bool m_read_waiting{false};

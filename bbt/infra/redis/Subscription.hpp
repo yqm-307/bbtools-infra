@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,39 +31,39 @@ public:
     /**
      * @brief 移动构造，转移订阅及其底层 Session 所有权。
      */
-    RedisSubscription(RedisSubscription&&) noexcept;
+    BBT_INFRA_API RedisSubscription(RedisSubscription&&) noexcept;
 
     /**
      * @brief 移动赋值，转移订阅及其底层 Session 所有权。
      */
-    RedisSubscription& operator=(RedisSubscription&&) noexcept;
+    BBT_INFRA_API RedisSubscription& operator=(RedisSubscription&&) noexcept;
 
-    ~RedisSubscription() noexcept;
+    BBT_INFRA_API ~RedisSubscription() noexcept;
 
     /**
      * Read an owning Push (including attributes). Wait timeout is retryable; cancellation retires the stream.
      */
-    bbt_co_async result<RespValue> NextPush(const CallOptions& options);
+    BBT_INFRA_API bbt_co_async result<RespValue> NextPush(const CallOptions& options);
 
     /**
      * Run an ordinary command on the subscribed connection; interleaved Push is queued for NextPush.
      */
-    bbt_co_async result<RespValue> Execute(std::vector<std::string> args, const CallOptions& options);
+    BBT_INFRA_API bbt_co_async result<RespValue> Execute(std::vector<std::string> args, const CallOptions& options);
 
     /**
      * Release the Session only after all unsubscribe acks. Previously queued Push remains readable.
      */
-    bbt_co_async result<void> Unsubscribe(const CallOptions& options);
+    BBT_INFRA_API bbt_co_async result<void> Unsubscribe(const CallOptions& options);
 
     /**
      * Close without sending UNSUBSCRIBE. An unsettled subscription retires; Close clears queued Push.
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 在协程域内于有限截止时间前排空并关闭订阅会话，成功后清空已排队的 Push。
      */
-    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
 private:
     friend class RedisSession;

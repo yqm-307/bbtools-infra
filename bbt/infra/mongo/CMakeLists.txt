@@ -28,7 +28,10 @@ if(BBT_INFRA_MONGO AND BBT_MONGOCXX_PREFIX)
     target_link_libraries(bbt_infra_mongo
         PUBLIC  bbt::infra_common bbt::infra_internal_debug
         PRIVATE Boost::boost Threads::Threads mongo::mongocxx_shared)
-    target_compile_options(bbt_infra_mongo PRIVATE -Wall -Wextra)
+    if(NOT MSVC)
+        target_compile_options(bbt_infra_mongo PRIVATE -Wall -Wextra)
+    endif()
+    bbt_share_module(bbt_infra_mongo FULL)
 else()
     message(STATUS
         "BBT_MONGOCXX_PREFIX 未设置：跳过 bbt_infra_mongo 模块。"
@@ -36,11 +39,12 @@ else()
         " 与 -DBBT_MONGOC_PREFIX=<mongo-c-driver 安装前缀>")
 endif()
 
+if(NOT _bbt_shared OR BBT_INFRA_MONGO)
 bbt_add_header_selfcheck(
     TARGET bbt_infra_mongo_header_selfcheck
     LINK_TARGET bbt::infra_common
     PREFIX "bbt/infra/mongo"
     HEADERS mongo.hpp Bson.hpp Client.hpp Database.hpp Collection.hpp
             Index.hpp Aggregate.hpp Cursor.hpp Concern.hpp Session.hpp
-            ChangeStream.hpp Types.hpp
-    COMPILE_OPTIONS -Wall -Wextra)
+            ChangeStream.hpp Types.hpp)
+endif()

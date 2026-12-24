@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 /**
  * @file StdioTransport.hpp
  * @brief MCP stdio transport 公共接入面。
@@ -206,46 +208,46 @@ public:
      * @param options I/O fd 与有界队列配置
      * @return transport 或启动失败原因
      */
-    static result<std::shared_ptr<McpStdioTransport>> Start(
+    BBT_INFRA_API static result<std::shared_ptr<McpStdioTransport>> Start(
         std::shared_ptr<McpServer> server,
         StdioOptions options = {});
-    ~McpStdioTransport();
+    BBT_INFRA_API ~McpStdioTransport();
 
     /**
      * 立即封口，放弃未发帧并保留首因；不等待 I/O 任务退出。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * 限时排空已接纳帧并等待 I/O 退出、sink 卸载与借用 fd 标志还原；不关闭 fd。
      * 排空中被 Close 打断时返回首因；Close 后新调用仍可限时等收尾。
      */
-    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 首个关闭原因；封口前为空，封口后固定。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
     /**
      * @brief 是否已逻辑封口（Close 生效）；不代表协程已退出或物理回收。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 读取当前传输快照，不访问 fd，也不等待读写或关闭结算。
      */
-    StdioStats Stats() const noexcept;
+    BBT_INFRA_API StdioStats Stats() const noexcept;
 
     /**
      * @brief 有界输出观测：当前挂起字节数。
      */
-    std::size_t PendingOutputBytes() const noexcept;
+    BBT_INFRA_API std::size_t PendingOutputBytes() const noexcept;
 
     /**
      * @brief 有界输出观测：满队/封队丢弃的帧数。
      */
-    std::size_t DroppedOutputFrames() const noexcept;
+    BBT_INFRA_API std::size_t DroppedOutputFrames() const noexcept;
 
     /**
      * @brief 收口当刻的资源状态快照拷贝；Close 尚未落定时为默认构造（全 false/0）。
@@ -253,7 +255,7 @@ public:
      * 线程契约：任意线程可调用，与 IsClosed() 同一锁域；返回值拷贝（非内部引用），与
      * 并发 Close 落定无数据竞争。
      */
-    StdioCloseEvidence LastCloseEvidence() const noexcept;
+    BBT_INFRA_API StdioCloseEvidence LastCloseEvidence() const noexcept;
 
 private:
     friend struct StdioTestAccess;

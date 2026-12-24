@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -72,8 +74,8 @@ public:
      * @param options 连接 URI、池限额与超时配置
      * @return 成功返回客户端实例；配置非法或对象信息初始化失败时返回错误
      */
-    static result<std::shared_ptr<MongoClient>> Create(MongoClientOptions options);
-    ~MongoClient();
+    BBT_INFRA_API static result<std::shared_ptr<MongoClient>> Create(MongoClientOptions options);
+    BBT_INFRA_API ~MongoClient();
 
     MongoClient(const MongoClient&) = delete;
     MongoClient& operator=(const MongoClient&) = delete;
@@ -83,12 +85,12 @@ public:
      *
      * @return 已启动、已关闭或启动失败时返回错误
      */
-    result<void> Start();
+    BBT_INFRA_API result<void> Start();
 
     /**
      * @brief 只校验名称和客户端状态，不发起网络操作。
      */
-    result<std::shared_ptr<Database>> GetDatabase(std::string name);
+    BBT_INFRA_API result<std::shared_ptr<Database>> GetDatabase(std::string name);
 
     /**
      * @brief 创建 client 级 Session（调用前标记 bbt_co_await）。
@@ -97,42 +99,44 @@ public:
      * InvalidArgument，owner 未启动/关闭按句柄接纳拒绝；后端不可达时
      * session 池申请按 server selection 超时上界返回 Unavailable。
      */
-    bbt_co_async result<std::shared_ptr<Session>> StartSession(const SessionOptions& options, const CallOptions& call);
+    BBT_INFRA_API bbt_co_async result<std::shared_ptr<Session>> StartSession(
+        const SessionOptions& options,
+        const CallOptions& call);
 
     /**
      * @brief 创建 client 级 change stream，事件覆盖所有数据库（调用前标记 bbt_co_await）。
      */
-    bbt_co_async result<std::shared_ptr<ChangeStream>> Watch(
+    BBT_INFRA_API bbt_co_async result<std::shared_ptr<ChangeStream>> Watch(
         const ChangeStreamOptions& options,
         const CallOptions& call);
 
     /**
      * 立即封口并通知自有 worker 收尾，不等待 worker 或驱动调用退出。
      */
-    result<void> Close(std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Close(std::optional<Error> reason = std::nullopt);
 
     /**
      * 封口并等待 native finalizer 完成 worker join 与 lease 归还，直到有限绝对期限。
      * 协程只等待完成信号；并发 Close 不打断此等待，首因固定。
      */
-    result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
+    BBT_INFRA_API result<void> Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason = std::nullopt);
 
     /**
      * @brief 查询客户端是否已封口并完成 worker 与 lease 回收。
      */
-    bool IsClosed() const noexcept;
+    BBT_INFRA_API bool IsClosed() const noexcept;
 
     /**
      * @brief 返回首个发布的关闭原因；尚未关闭时为空。
      */
-    std::optional<Error> CloseReason() const noexcept;
+    BBT_INFRA_API std::optional<Error> CloseReason() const noexcept;
 
     /**
      * @brief 在任意线程采样；字段独立读取，不用于关闭或准入仲裁。
      *
      * @return 本实例的实时用量及单调累计计数；closed 与 IsClosed() 同义。
      */
-    MongoStats Stats() const noexcept;
+    BBT_INFRA_API MongoStats Stats() const noexcept;
 
 private:
     friend class Database;

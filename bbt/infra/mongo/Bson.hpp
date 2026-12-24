@@ -17,6 +17,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -85,7 +87,7 @@ class Bson;
  * `Document{{...}}` 仍可直接构造字节；合法性（结构良构）在提交/读取时校验，非法输入返回
  * InvalidArgument。字节通过 `Bytes()` 读取，通过 `MutableBytes()` 在构造和测试接缝修改。
  */
-class Document {
+class BBT_INFRA_API Document {
 public:
     Document() = default;
 
@@ -225,7 +227,7 @@ public:
      * @param json 一个完整值，可带前后空白。
      * @return 拥有型值；格式或值不合法时返回 InvalidArgument。
      */
-    static result<Bson> FromJson(std::string_view json);
+    BBT_INFRA_API static result<Bson> FromJson(std::string_view json);
 
     /**
      * @brief 序列化单个值，不添加外围文档；默认保留 BSON 类型。
@@ -233,7 +235,7 @@ public:
      * @param mode Extended JSON 输出形态。
      * @return Extended JSON 值或序列化错误。
      */
-    result<std::string> ToJson(MongoJsonMode mode = MongoJsonMode::k_canonical) const;
+    BBT_INFRA_API result<std::string> ToJson(MongoJsonMode mode = MongoJsonMode::k_canonical) const;
 
     /**
      * @brief 返回原始 BSON 类型，不折叠数组、文档或数值类型。
@@ -245,7 +247,7 @@ public:
      *
      * @return 独立拥有的文档，类型不符为 TypeMismatch。
      */
-    result<Document> AsDocument() const;
+    BBT_INFRA_API result<Document> AsDocument() const;
 
 private:
     friend struct mongo_detail::BsonAccess;

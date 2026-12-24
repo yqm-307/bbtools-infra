@@ -16,8 +16,6 @@
 
 #include <boost/json.hpp>
 
-#include <arpa/inet.h>
-
 #include <bbt/coroutine/coroutine.hpp>
 #include <bbt/coroutine/syntax/Async.hpp>
 
@@ -25,6 +23,7 @@
  * 关闭等待的执行域与协程分片
  */
 #include <bbt/infra/common/detail/CloseWait.hpp>
+#include <bbt/infra/net/Address.hpp>
 
 namespace bbt::infra::consul {
 namespace {
@@ -85,22 +84,13 @@ std::string PercentEncode(std::string_view value)
 
 bool IsNumericIpv4(std::string_view address)
 {
-    if (address.empty()) {
-        return false;
-    }
-    in_addr parsed{};
-    const std::string text(address);
-    return ::inet_pton(AF_INET, text.c_str(), &parsed) == 1;
+    std::error_code error;
+    return net::Address::Ip(std::string(address), 0, error).Family() == net::AddressFamily::IPv4 && !error;
 }
 
 bool IsLoopbackIpv4(std::string_view address)
 {
-    in_addr parsed{};
-    const std::string text(address);
-    if (::inet_pton(AF_INET, text.c_str(), &parsed) != 1) {
-        return false;
-    }
-    return (ntohl(parsed.s_addr) >> 24) == 127;
+    return IsNumericIpv4(address) && address.substr(0, 4) == "127.";
 }
 
 /**

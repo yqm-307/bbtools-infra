@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -36,7 +38,7 @@ struct TlsClientOptions {
  * identity is used for mutual TLS when configured by the server. Only a successful handshake delivers a connection.
  * Native TLS types are private. See IConnection::CoWrite for TLS retirement.
  */
-class TlsSource final : public ISource {
+class BBT_INFRA_API TlsSource final : public ISource {
 public:
     /**
      * @brief 在已有 TCP 连接源之上构造 TLS 连接源。

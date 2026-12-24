@@ -1,0 +1,50 @@
+# Independent smoke lane; does not change the Linux `result` required check.
+name: Windows lite smoke
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: windows-lite-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  windows-lite:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Read exact coroutine pin
+        id: pin
+        shell: pwsh
+        run: |
+          $pin = Get-Content cmake/coroutine.sha -Raw
+          if ($pin -cnotmatch '\A[0-9a-f]{40}\n?\z') { throw 'Invalid cmake/coroutine.sha' }
+          "sha=$($pin.TrimEnd())" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: yqm-307/bbtools-coroutine
+          ref: ${{ steps.pin.outputs.sha }}
+          path: build/coroutine-pin
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+      - name: Configure, link and run public DLL consumers
+        shell: pwsh
+        run: ./scripts/ci/windows_lite_smoke.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-lite-smoke
+          path: |
+            build/windows-lite-logs/
+            build/windows-lite/Testing/Temporary/LastTest.log
+            build/windows-lite/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: error

@@ -7,6 +7,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -30,7 +32,7 @@ namespace detail {
  * identity 取自 Dependency 构造时分配的稳定节点身份；同一声明在同一 Scope 内只
  * 构造一次，第二次 Find 命中缓存。Scope 是请求级 owner，请求结束即整体释放。
  */
-class DependencyScope {
+class BBT_INFRA_API DependencyScope {
 public:
     DependencyScope() = default;
     DependencyScope(const DependencyScope&) = delete;

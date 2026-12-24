@@ -7,7 +7,10 @@ target_compile_features(bbt_infra_consul PUBLIC cxx_std_17)
 target_link_libraries(bbt_infra_consul
     PUBLIC bbt::infra_http_net bbt::infra_common
     PRIVATE bbt_infra_boost_json Boost::headers Threads::Threads)
-target_compile_options(bbt_infra_consul PRIVATE -Wall -Wextra -Wpedantic)
+if(NOT MSVC)
+    target_compile_options(bbt_infra_consul PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+bbt_share_module(bbt_infra_consul FULL)
 
 bbt_add_header_selfcheck(
     TARGET bbt_infra_consul_header_selfcheck
@@ -22,6 +25,6 @@ if(_consul_links MATCHES "infra_rpc|infra_redis|infra_mongo|infra_transport|infr
         "Consul adapter 依赖方向破坏：接口闭包含禁项（${_consul_links}）")
 endif()
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT WIN32)
     add_subdirectory("${PROJECT_SOURCE_DIR}/tests/consul" consul_tests)
 endif()

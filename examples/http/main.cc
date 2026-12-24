@@ -7,6 +7,8 @@
 #include <bbt/infra/infra.hpp>
 #include <bbt/infra/net/net.hpp>
 #include <bbt/infra/http/http.hpp>
+#include <bbt/infra/net/TlsAcceptor.hpp>
+#include <bbt/infra/net/TlsSource.hpp>
 #include <bbt/coroutine/coroutine.hpp>
 
 #include <atomic>
@@ -29,6 +31,7 @@ namespace {
 void Check(bool condition, const char* message)
 {
     if (!condition) {
+        std::cerr << message << '\n';
         throw std::runtime_error(message);
     }
 }
@@ -48,20 +51,6 @@ struct HostGate {
 };
 
 HostGate g_gate;
-
-/**
- * Start 前冻结 runtime 配置；bbtco_main 与所有业务任务都运行在受管协程域。
- */
-void setup_runtime()
-{
-
-    /**
-     * server 2 driver 槽 + 业务与回调
-     */
-    g_bbt_coroutine_config->m_cfg_static_thread_num = 4;
-    g_bbt_coroutine_config->m_cfg_stack_size = 128 * 1024;
-    g_bbt_coroutine_config->m_cfg_processer_auto_scale = false;
-}
 
 bbt::infra::result<http::Response> Handle(
     IncomingCallContext ctx,
@@ -90,8 +79,9 @@ bbt::co::Deadline Soon()
 }
 // clang-format on
 
-bbt_co_async int bbtco_main()
+bbt_co_async int bbtco_main(int argc, char* argv[])
 {
+    const bool tls = argc == 3;
 
     /**
      * 已准入的 handler 可能晚于主任务退栈：计数器的所有权放在堆上，由 handler
@@ -99,10 +89,18 @@ bbt_co_async int bbtco_main()
      */
     auto peer_requests = std::make_shared<std::atomic<unsigned>>(0u);
     auto engine = net::Engine::Create(std::shared_ptr<net::RawHandler>{});
-    auto source = std::make_shared<net::TcpClient>(engine);
-    auto acceptor = std::make_shared<net::TcpServer>(engine);
+    std::shared_ptr<net::ISource> source = std::make_shared<net::TcpClient>(engine);
+    const auto tcp_acceptor = std::make_shared<net::TcpServer>(engine);
+    Check(!tcp_acceptor->EnableAcceptHandoff(16), "accept handoff configuration");
+    std::shared_ptr<net::IAcceptor> acceptor = tcp_acceptor;
+    if (tls) {
+        net::TlsClientOptions client_tls;
+        client_tls.server_name = "127.0.0.1";
+        client_tls.ca_file = argv[1];
+        source = std::make_shared<net::TlsSource>(std::move(source), std::move(client_tls));
+        acceptor = std::make_shared<net::TlsAcceptor>(std::move(acceptor), net::TlsServerOptions{argv[1], argv[2]});
+    }
     Check(source->GetDomain().SameDomain(acceptor->GetDomain()), "shared network domain");
-    Check(!acceptor->EnableAcceptHandoff(16), "accept handoff configuration");
     auto made = http::Server::Create(acceptor, [peer_requests](IncomingCallContext ctx, http::IncomingRequest request) {
         return Handle(std::move(ctx), std::move(request), *peer_requests);
     });
@@ -135,6 +133,10 @@ bbt_co_async int bbtco_main()
     Check(!acceptor->LocalAddresses(addresses) && addresses.size() == 1, "bound address");
 
     http::ClientOptions options;
+
+    /**
+     * TLS 由 source 和 acceptor 选择，HTTP URL 的写法不变。
+     */
     options.base_url = "http://127.0.0.1:" + std::to_string(addresses.front().Port());
     auto created = http::Client::Create(source, options);
     Check(static_cast<bool>(created), "Client Create");
@@ -151,7 +153,7 @@ bbt_co_async int bbtco_main()
     Check(stats.accepted == 1 && stats.requests == 3 && peer_requests->load() == 3, "same-connection reuse evidence");
     Check(client->Stats().idle == 1 && client->Stats().budget == 1, "client pool reuse");
     std::cout << "new Client -> new Server accepted=" << stats.accepted << " requests=" << stats.requests
-              << " peer_requests=" << peer_requests->load() << " GET=200,404 POST=echo reuse=1\n";
+              << " peer_requests=" << peer_requests->load() << " GET=200,404 POST=echo reuse=1 TLS=" << tls << '\n';
 
     Check(static_cast<bool>(bbt_co_await client->Shutdown(Soon())), "client shutdown");
     Check(static_cast<bool>(bbt_co_await server->Shutdown(Soon())), "drain includes replies");
@@ -221,4 +223,16 @@ int bbtco_main_host_hook(bbt::co::HostHookContext& ctx)
     return 0;
 }
 
-BBTCO_MAIN_WITH_SETUP_AND_HOST_HOOK()
+int main(int argc, char* argv[])
+{
+    if (argc != 1 && argc != 3) {
+        std::cerr << "usage: http_net_example [loopback-certificate.pem loopback-key.pem]\n";
+        return 2;
+    }
+    bbt::co::RuntimeOptions options;
+    options.initial_workers = 4;
+    options.default_stack = bbt::co::StackRequest{128 * 1024, true};
+    return bbt::co::RuntimeMain::RunWithSetupArgsAndHostHook(
+               argc, argv, nullptr, &bbtco_main, &bbtco_main_host_hook, options)
+        .exit_code;
+}

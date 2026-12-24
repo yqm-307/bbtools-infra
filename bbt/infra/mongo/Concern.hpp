@@ -9,6 +9,8 @@
  */
 #pragma once
 
+#include <bbt/infra/Export.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -89,7 +91,7 @@ struct ConcernOptions {
  * @brief 校验单层 concern 配置的内部一致性。
  * @return majority 与 nodes 同给、tag 名/值为空或 max_staleness 越界返回 InvalidArgument。
  */
-result<void> ValidateConcernOptions(const ConcernOptions& options);
+BBT_INFRA_API result<void> ValidateConcernOptions(const ConcernOptions& options);
 
 /**
  * @brief 逐字段合成两层覆盖：内层显式给出的字段胜出，其余取外层。
@@ -98,7 +100,7 @@ result<void> ValidateConcernOptions(const ConcernOptions& options);
  * 由本函数从内到外逐层调用实现；两层都显式给出同一字段时取内层，两层都空
  * 时保持为空（继续继承）。
  */
-ConcernOptions ResolveConcernPrecedence(const ConcernOptions& inner, const ConcernOptions& outer);
+BBT_INFRA_API ConcernOptions ResolveConcernPrecedence(const ConcernOptions& inner, const ConcernOptions& outer);
 
 // clang-format off
 }

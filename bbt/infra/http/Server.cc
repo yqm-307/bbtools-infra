@@ -1305,7 +1305,7 @@ bool Server::State::Dispatch(
                     try {
                         [[maybe_unused]] HandlerExitGuard exit_guard{state, session, record};
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
-                        if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+                        if (diagnostic_detail::CaptureEnabled()) {
                             std::lock_guard<std::mutex> lock(state->mutex);
                             if (!record->settled) {
                                 record->diag = diagnostic_detail::RelationScope{

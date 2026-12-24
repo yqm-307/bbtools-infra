@@ -199,7 +199,7 @@ NativeSocket ConnectClient(const Address& address, bool& ok)
     if (connect_error && connect_error.value() != EINPROGRESS && connect_error.value() != EWOULDBLOCK) {
         return client;
     }
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     if (::poll(&descriptor, 1, 3000) <= 0) {
         return client;
     }
@@ -225,7 +225,7 @@ bool SendAll(NativeSocket& client, const std::string& payload, std::chrono::mill
             continue;
         }
         if (result.error.value() == EAGAIN || result.error.value() == EWOULDBLOCK) {
-            pollfd descriptor{client.Fd(), POLLOUT, 0};
+            pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
             (void)::poll(&descriptor, 1, 10);
             continue;
         }
@@ -552,7 +552,7 @@ static void S5WakeReactorDestroyed()
          * 尾部数据 + 半关闭：EOF 与尾字节同窗口到达。
          */
         CHECK(SendAll(client, tail, 5000ms));
-        CHECK(::shutdown(client.Fd(), SHUT_WR) == 0);
+        CHECK(::shutdown(client.Handle(), SHUT_WR) == 0);
         CHECK(WaitUntil([&] { return conn->ReadEof(); }, 10000ms));
 
         /**
@@ -1021,7 +1021,7 @@ static void S5RemoveConnDirtyWindow()
      * 触发收口：EOF 只终结读方向，连接收口须显式 Close；ShutdownOwner 完成
      * 后 RemoveConn 进入窗口并被扣住。
      */
-    CHECK(::shutdown(client.Fd(), SHUT_WR) == 0);
+    CHECK(::shutdown(client.Handle(), SHUT_WR) == 0);
     const auto first_reason = std::make_error_code(std::errc::operation_canceled);
     CHECK(!conn->Close(first_reason));
     CHECK(WaitUntil([&] { return remove_entered.load(); }, 10000ms));

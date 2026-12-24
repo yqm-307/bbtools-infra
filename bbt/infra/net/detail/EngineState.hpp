@@ -80,7 +80,7 @@ struct Listener {
     {
     }
 
-    TcpWait desc;
+    ListenerWait desc;
     Address local;
     std::atomic<bool> armed{false};
 };

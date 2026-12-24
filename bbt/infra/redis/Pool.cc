@@ -951,7 +951,7 @@ bbt_co_async result<CoRedisPool::Borrow> CoRedisPool::Acquire(
     }
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
     auto relation = diagnostic_detail::RelationScope{};
-    if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false)) {
+    if (diagnostic_detail::CaptureEnabled()) {
         const auto token = diagnostic_detail::RecordRelationBegin(
             diagnostic_detail::RelationKind::RedisPoolBorrow,
             diagnostic_detail::RelationPhase::Queued,

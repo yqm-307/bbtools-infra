@@ -347,7 +347,7 @@ static NativeSocket ConnectClient(const Address& address)
     CHECK(!error);
     const auto connect_error = client.Connect(address);
     CHECK(!connect_error || connect_error.value() == EINPROGRESS || connect_error.value() == EWOULDBLOCK);
-    pollfd descriptor{client.Fd(), POLLOUT, 0};
+    pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
     CHECK(::poll(&descriptor, 1, 3000) > 0);
     CHECK(!client.PendingError());
     return client;
@@ -367,7 +367,7 @@ static bool SendAll(NativeSocket& client, const std::string& payload, std::chron
             continue;
         }
         if (result.error.value() == EAGAIN || result.error.value() == EWOULDBLOCK) {
-            pollfd descriptor{client.Fd(), POLLOUT, 0};
+            pollfd descriptor{static_cast<int>(client.Handle()), POLLOUT, 0};
             (void)::poll(&descriptor, 1, 10);
             continue;
         }
@@ -391,7 +391,7 @@ static bool RecvExact(NativeSocket& client, std::size_t size, std::string& out, 
             continue;
         }
         if (result.error.value() == EAGAIN || result.error.value() == EWOULDBLOCK) {
-            pollfd descriptor{client.Fd(), POLLIN, 0};
+            pollfd descriptor{static_cast<int>(client.Handle()), POLLIN, 0};
             (void)::poll(&descriptor, 1, 10);
             continue;
         }
@@ -4522,7 +4522,7 @@ static void RequestCloseWriteErrorIntent()
     const std::string big(128 * 1024, 'w');
     CHECK(!connection->AsyncWrite(big));
     linger reset_linger{1, 0};
-    CHECK(::setsockopt(client.Fd(), SOL_SOCKET, SO_LINGER, &reset_linger, sizeof(reset_linger)) == 0);
+    CHECK(::setsockopt(client.Handle(), SOL_SOCKET, SO_LINGER, &reset_linger, sizeof(reset_linger)) == 0);
     CHECK(!client.Close());
     CHECK(WaitUntil([&] { return handler->probe.Count() >= 1; }, 3000ms));
     const auto settled = handler->probe.At(0);

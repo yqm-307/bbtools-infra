@@ -39,4 +39,4 @@ int bbtco_main()
     return 0;
 }
 
-BBTCO_MAIN_WITH_SETUP_AND_HOST_HOOK()
+BBTCO_MAIN_WITH_SETUP_HOST_HOOK_AND_OPTIONS(loopback_runtime_options())

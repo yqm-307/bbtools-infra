@@ -293,7 +293,7 @@ result<void> AdmissionQueue::Admit(AdmissionItem item)
         return ErrV(ErrorCode::Closed, "admission queue invalid");
     }
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
-    if (__builtin_expect(diagnostic_detail::CaptureEnabled(), false) && item.diag) {
+    if (diagnostic_detail::CaptureEnabled() && item.diag) {
         auto server = m_impl->server.lock();
         char tag[48]{};
         const auto tag_view = SelectInboundTag(server, item.request, tag);

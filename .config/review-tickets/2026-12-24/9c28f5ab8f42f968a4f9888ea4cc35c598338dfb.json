@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-24",
+  "commit": "9c28f5ab8f42f968a4f9888ea4cc35c598338dfb",
+  "base": "c65c77bd711ec8eccba0061dfa6c53a460f9e8c0",
+  "result": "pass",
+  "reviewer": "独立 reviewer (gpt-6.3-astra)",
+  "summary": "BBT-1 全量独立审查及定向复核通过，R-502 已修复，无未解决 P0/P1。仅供推送：与 main 可信基线相比仍有 9 项 net Stable API 破坏性变化，未获豁免，合入前须处理。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "初审 a12fd7a 覆盖网络生命周期、取消、错误映射、独立共享库闭包、导出与安装、消费者及 Windows CI。复核 9c28f5a 的 Reactor.cc:264-326：待接连接复位或中止后归还预留并主动重挂，保留错误记账、封口检查及 armed 去重。核对 Linux smoke 22/22、focused 27/27、变体 6/6、停止接纳及角色 14/14。审查者未实跑 Windows 故障注入；预筛有 57 项词法覆盖限制，未跑 clang-tidy。",
+      "evidence": {
+        "reviewer": "独立 reviewer (gpt-6.3-astra)，初审 deleg_2ea72801，复核 deleg_493e683a",
+        "scope": "c65c77bd711ec8eccba0061dfa6c53a460f9e8c0..9c28f5ab8f42f968a4f9888ea4cc35c598338dfb，167 个文件；全量审查至 a12fd7a，定向复核后续唯一改动 Reactor.cc，完整预筛包仅范围 SHA 变化。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-205",
+        "priority": "P3",
+        "path": "bbt/infra/net/detail/EngineState.hpp",
+        "line": 77,
+        "summary": "Listener 的构造器与公开 armed 状态为存量设计；本次仅替换等待类型，后续可封装状态转换。"
+      },
+      {
+        "rule_id": "R-201",
+        "priority": "P3",
+        "path": "bbt/infra/net/detail/SocketSystem.cc",
+        "line": 665,
+        "summary": "锁竞争适配和测试暂停不属于套接字操作，可在后续整理平台接缝时迁出。"
+      }
+    ]
+  }
+}
