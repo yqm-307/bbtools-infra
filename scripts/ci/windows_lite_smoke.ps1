@@ -53,6 +53,7 @@ Invoke-Logged ctest.log ctest @('--test-dir', $build, '--no-tests=error', '--out
 # This ephemeral loopback identity is not deployed or uploaded with the logs.
 $cert = Join-Path $deps.FullName 'loopback.pem'
 $key = Join-Path $deps.FullName 'loopback-key.pem'
-Invoke-Logged tls-setup.log (Join-Path $sslBin 'openssl.exe') @('req', '-x509', '-newkey', 'rsa:2048', '-noenc',
+$sslConfig = Join-Path $ssl 'ssl/openssl.cnf'
+Invoke-Logged tls-setup.log (Join-Path $sslBin 'openssl.exe') @('req', '-config', $sslConfig, '-x509', '-newkey', 'rsa:2048', '-noenc',
     '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-out', $cert, '-keyout', $key)
 Invoke-Logged tls.log "$build/infra_lite_http_consumer.exe" @($cert, $key)
