@@ -704,7 +704,8 @@ void HeaderSecurityMatrix(http_net_test::EngineHosts& hosts)
         const auto response = peer.ReadResponse();
         if (response.empty())
             return peer.Eof() ? 0 : -1;
-        return StatusOf(response);
+        const int parsed = StatusOf(response);
+        return parsed > 0 ? parsed : -1;
     };
     for (const char* authority :
          {"localhost",

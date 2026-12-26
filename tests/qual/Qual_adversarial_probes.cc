@@ -1065,11 +1065,11 @@ void CaseMcpHttpHostBypass()
                              "Content-Type: application/json\r\n"
                              "Content-Length: "
                              + std::to_string(body.size()) + "\r\n\r\n" + body;
-    (void)SendAllRaw(fd, wire);
+    const bool sent = SendAllRaw(fd, wire);
     std::string resp(4096, '\0');
-    const ssize_t n = ::recv(fd, resp.data(), resp.size(), 0);
-    const int recv_errno = n < 0 ? errno : 0;
-    const bool closed_reject = (n == 0) || (n < 0 && recv_errno == ECONNRESET);
+    const ssize_t n = sent ? ::recv(fd, resp.data(), resp.size(), 0) : -1;
+    const int recv_errno = (sent && n < 0) ? errno : 0;
+    const bool closed_reject = sent && ((n == 0) || (n < 0 && recv_errno == ECONNRESET));
     resp.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
     ::close(fd);
 
@@ -1080,9 +1080,10 @@ void CaseMcpHttpHostBypass()
     host.Close();
 
     Require(
-        closed_reject || resp.find("HTTP/1.1 421") == 0 || resp.find("HTTP/1.1 400") == 0,
+        sent && (closed_reject || resp.find("HTTP/1.1 421") == 0 || resp.find("HTTP/1.1 400") == 0),
         "McpHttpTransport HostOk + Server ValidHost accepted invalid Host port 'localhost:0' (HttpTransport.cc:564-608): "
-            + (n < 0 ? ("recv_errno=" + std::to_string(recv_errno)) : resp.substr(0, 80)));
+            + (!sent ? std::string("send_failed")
+                     : (n < 0 ? ("recv_errno=" + std::to_string(recv_errno)) : resp.substr(0, 80))));
 }
 
 void CaseMcpStdioOversizedLineTruncation()
