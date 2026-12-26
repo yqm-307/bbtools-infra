@@ -113,12 +113,11 @@ result<void> WriteFrameBytes(
     } while (!cause);
     if (!cause && total_sent == total)
         return result<void>::ok();
+    if (!cause)
+        cause = std::make_error_code(std::errc::io_error);
     auto error = TcpCallError(cause, message, total_sent == total);
     if (!error.request_phase.has_value())
         error.request_phase = RequestPhase::Writing;
-    if (total_sent > 0 && total_sent < total && error.code != ErrorCode::Cancelled) {
-        error.code = ErrorCode::OutcomeUnknown;
-    }
     return result<void>::err(std::move(error));
 }
 

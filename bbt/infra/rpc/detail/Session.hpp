@@ -97,11 +97,6 @@ struct HandshakeTraffic {
  * 握手成功后，reader 按 decoder、tail、新读入字节的顺序消费。
  */
 struct HandshakeReadAhead {
-    explicit HandshakeReadAhead(std::size_t max_frame_bytes) :
-        decoder(max_frame_bytes)
-    {
-    }
-
     SessionFrameDecoder decoder;
     std::vector<std::uint8_t> tail;
 };

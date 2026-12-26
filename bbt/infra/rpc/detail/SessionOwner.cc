@@ -215,7 +215,7 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     std::string peer_identity;
     const auto proposal = owner->NextEpoch();
     const auto nonce = owner->NextNonce();
-    detail::HandshakeReadAhead read_ahead(owner->options.MaxFrameBytes());
+    detail::HandshakeReadAhead read_ahead{SessionFrameDecoder(owner->options.MaxFrameBytes()), {}};
     auto epoch = detail::OutboundHandshakeOnConnection(
         *connection, owner->options, proposal, nonce, peer_identity, read_ahead, deadline, {owner->handshake_bytes});
     if (!epoch) {
@@ -338,7 +338,7 @@ void detail::ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<n
     std::string peer_identity;
     const auto proposal = owner->NextEpoch();
     const auto nonce = owner->NextNonce();
-    detail::HandshakeReadAhead read_ahead(owner->options.MaxFrameBytes());
+    detail::HandshakeReadAhead read_ahead{SessionFrameDecoder(owner->options.MaxFrameBytes()), {}};
     auto epoch = detail::InboundHandshakeOnConnection(
         *connection,
         owner->options,
@@ -457,7 +457,45 @@ void AttachOwnerCloseReason(const std::shared_ptr<SessionOwnerState>& owner, Err
     AttachCloseReason(error, *reason);
 }
 
-result<Response> CallImpl(
+using PendingPhase = SessionCore::PendingWrite::Phase;
+
+template <class Table, class Pending>
+bbt_co_async auto TakePendingOutcome(
+    SessionCore& session,
+    Table& table,
+    const std::string& key,
+    const std::shared_ptr<Pending>& pending,
+    bool withdraw_queued,
+    bool shared_write_deadline,
+    WaitStatus& status,
+    PendingPhase& phase) -> std::optional<decltype(pending->outcome)>
+{
+    std::unique_lock<std::mutex> lock(session.pending_mu);
+    if (status == WaitStatus::TimedOut && shared_write_deadline && !pending->done
+        && pending->phase == PendingPhase::Writing) {
+
+        /**
+         * 同一 deadline 已触发写结算；只等最终字节数，不再等回复，也不续写预算。
+         */
+        lock.unlock();
+        const auto settled = bbt_co_await pending->write_settled.Wait();
+        if (settled != WaitStatus::Completed) {
+            status = settled;
+        }
+        lock.lock();
+    }
+    phase = pending->phase;
+    if (pending->done) {
+        return std::move(pending->outcome);
+    }
+    ErasePending(table, key, pending);
+    if (withdraw_queued && phase == PendingPhase::Queued) {
+        pending->phase = PendingPhase::Withdrawn;
+    }
+    return std::nullopt;
+}
+
+bbt_co_async result<Response> CallImpl(
     const std::shared_ptr<SessionOwnerState>& owner,
     std::string_view target,
     Request request,
@@ -596,44 +634,31 @@ result<Response> CallImpl(
     }
     const auto request_id = request.RequestId();
 
-    const auto status = session->WaitPending(*pending, options.deadline);
-    std::optional<R> published;
-    bool committed;
+    auto status = session->WaitPending(*pending, options.deadline);
+    PendingPhase phase;
     const bool withdraw = request.Sequence() == 0;
-    {
-        std::lock_guard<std::mutex> lock(session->pending_mu);
-        committed = pending->phase == SessionCore::PendingWrite::Phase::Committed;
-        if (pending->done) {
-            published.emplace(std::move(pending->outcome));
-        } else {
-            ErasePending(session->calls, request_id, pending);
-
-            /**
-             * 有序帧须由 writer 结算，否则后继帧会在对端形成序号缺口。
-             */
-            if (!committed && withdraw) {
-                pending->phase = SessionCore::PendingWrite::Phase::Withdrawn;
-            }
-        }
-    }
+    auto published = bbt_co_await TakePendingOutcome(
+        *session, session->calls, request_id, pending, withdraw, withdraw, status, phase);
     session->NoteOperationFinished(request.Traffic());
     if (published) {
         return std::move(*published);
     }
+    const bool committed = phase == PendingPhase::Committed;
+    const bool withdrawn = withdraw && phase == PendingPhase::Queued;
     if (status == bbt::co::WaitStatus::Cancelled) {
-        if (!committed && !withdraw) {
-            return R::err(Err(ErrorCode::Cancelled, "ordered call cancelled while queued"));
+        if (committed) {
+            return R::err(ErrPhase(ErrorCode::Cancelled, "call cancelled", RequestPhase::RequestCommitted));
         }
-        return R::err(ErrPhase(
-            ErrorCode::Cancelled,
-            "call cancelled",
-            committed ? RequestPhase::RequestCommitted : RequestPhase::NotStarted));
+        if (withdrawn) {
+            return R::err(ErrPhase(ErrorCode::Cancelled, "call cancelled", RequestPhase::NotStarted));
+        }
+        return R::err(Err(ErrorCode::Cancelled, "call cancelled before write settled"));
     }
     if (status != WaitStatus::TimedOut) {
         auto error = WaitFailure(status, "call wait failed");
         if (committed) {
             error.request_phase = RequestPhase::RequestCommitted;
-        } else if (withdraw) {
+        } else if (withdrawn) {
             error.request_phase = RequestPhase::NotStarted;
         }
         return R::err(std::move(error));
@@ -646,7 +671,7 @@ result<Response> CallImpl(
     return R::err(Err(ErrorCode::TimedOut, "call timed out"));
 }
 
-result<void> SendImpl(
+bbt_co_async result<void> SendImpl(
     const std::shared_ptr<SessionOwnerState>& owner,
     std::string_view target,
     Request message,
@@ -787,32 +812,25 @@ result<void> SendImpl(
     }
 
     owner->acceptance_pending.fetch_add(1);
-    const auto status = session->WaitPending(*pending, options.Deadline());
-    owner->acceptance_pending.fetch_sub(1);
-    std::optional<R> published;
-    bool committed = false;
-    {
-        std::lock_guard<std::mutex> lock(session->pending_mu);
-        committed = pending->phase == SessionCore::PendingWrite::Phase::Committed;
-        if (pending->done) {
-            published.emplace(std::move(pending->outcome));
-        } else {
+    auto status = session->WaitPending(*pending, options.Deadline());
+    PendingPhase phase;
 
-            /**
-             * 入队已经接纳发送，取消只解除确认等待。
-             */
-            ErasePending(session->sends, message_id, pending);
-        }
-    }
+    /**
+     * 入队已经接纳发送，取消只解除确认等待。
+     */
+    auto published =
+        bbt_co_await TakePendingOutcome(*session, session->sends, message_id, pending, false, true, status, phase);
+    owner->acceptance_pending.fetch_sub(1);
     session->NoteOperationFinished(message.Traffic());
     if (published) {
         return std::move(*published);
     }
+    const bool committed = phase == PendingPhase::Committed;
     if (status == bbt::co::WaitStatus::Cancelled) {
         if (committed) {
             return R::err(ErrPhase(ErrorCode::Cancelled, "send cancelled", RequestPhase::RequestCommitted));
         }
-        return R::err(Err(ErrorCode::Cancelled, "send acceptance wait cancelled while queued"));
+        return R::err(Err(ErrorCode::Cancelled, "send acceptance wait cancelled before write settled"));
     }
     if (status != WaitStatus::TimedOut) {
         auto error = WaitFailure(status, "send acceptance wait failed");

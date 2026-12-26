@@ -159,12 +159,7 @@ void SessionCore::NoteWriteSettled(OutItem& item, result<void> outcome)
     }
 }
 
-/**
- * 把本条关联的 pending 结算成 error 并唤醒等待方。写失败与「写前钩子抛出」
- * 共用同一条责任路径：两者都发生在真实写终态之前，等待方必须拿到确定失败
- * 而不是等到自己的 deadline。
- */
-void SessionCore::FailItemPending(const OutItem& item, const Error& error)
+void SessionCore::SettleItemPending(const OutItem& item, const std::optional<Error>& failure)
 {
     if (!item.pending) {
         return;
@@ -172,18 +167,36 @@ void SessionCore::FailItemPending(const OutItem& item, const Error& error)
     std::shared_ptr<CoWaiter> waiter;
     {
         std::lock_guard<std::mutex> lock(pending_mu);
-        if (auto it = calls.find(item.key); it != calls.end() && it->second == item.pending) {
-            it->second->outcome = result<Response>::err(error);
-            it->second->done = true;
-            waiter = it->second->waiter;
-            calls.erase(it);
-        } else if (auto si = sends.find(item.key); si != sends.end() && si->second == item.pending) {
-            si->second->outcome = result<void>::err(error);
-            si->second->done = true;
-            waiter = si->second->waiter;
-            sends.erase(si);
+        if (!failure) {
+            item.pending->phase = PendingWrite::Phase::Committed;
+        }
+        const auto settle = [&](auto& table) {
+            const auto it = table.find(item.key);
+            if (it == table.end() || it->second != item.pending) {
+                return false;
+            }
+            auto& pending = *it->second;
+            const bool committed = !failure || failure->request_phase == RequestPhase::RequestCommitted;
+            if (!(committed && pending.reply_ready)) {
+                if (failure) {
+                    pending.outcome = decltype(pending.outcome)::err(*failure);
+                } else if (dead.load()) {
+                    pending.outcome = decltype(pending.outcome)::err(ErrPhase(
+                        ErrorCode::OutcomeUnknown, "session lost after commit", RequestPhase::RequestCommitted));
+                } else {
+                    return true;
+                }
+            }
+            pending.done = true;
+            waiter = pending.waiter;
+            table.erase(it);
+            return true;
+        };
+        if (!settle(calls)) {
+            settle(sends);
         }
     }
+    item.pending->write_settled.Notify();
     if (waiter) {
         waiter->Notify();
     }
@@ -270,15 +283,13 @@ void SessionCore::WriterLoop()
         }
         auto deadline = item.deadline == RpcClock::time_point::max() ? RpcClock::now() + 30s : item.deadline;
 
-        /**
-         * 已出队项的写责任区间：检查点、committed 标记、conn.Write 与结果
-         * 映射同属一份责任。任何出口都先结算这一条（关联 pending + reply
-         * settle + writes_outstanding 恰好一次）；Kill 只清扫仍在队列里的
-         * 条目，替已出队项结不了账，漏掉这一笔会让 writes_outstanding 永不
-         * 归零，Drain/Close 只能等到超时。
+        /*
+         * Kill 不能代为结算已出队项的写责任。检查点、socket 写入或结果映射失败，
+         * 都须由 writer 发布写终态并归还 writes_outstanding。
          */
         std::optional<Error> failure;
         bool write_attempted = false;
+        const auto wire_bytes = item.bytes.size();
         try {
 
             /**
@@ -295,7 +306,7 @@ void SessionCore::WriterLoop()
                     std::lock_guard<std::mutex> lock(pending_mu);
                     withdrawn = item.pending->phase == PendingWrite::Phase::Withdrawn || item.pending->done;
                     if (!withdrawn && gate) {
-                        item.pending->phase = PendingWrite::Phase::Committed;
+                        item.pending->phase = PendingWrite::Phase::Writing;
                     }
                 }
                 if (withdrawn) {
@@ -308,35 +319,28 @@ void SessionCore::WriterLoop()
                 failure = gate.error();
             } else {
                 write_attempted = true;
-                const auto wire_bytes = item.bytes.size();
                 const auto settled =
                     detail::WriteFrameBytes(*connection, std::move(item.bytes), deadline, "frame write failed");
                 if (!settled) {
                     failure = settled.error();
-                } else {
-                    NoteFrameTransferred(item.lane, wire_bytes);
                 }
             }
         } catch (...) {
 
             /**
-             * 提交前：确定失败。已承担 conn.Write：字节可能已发出，按既有
-             * RequestCommitted/OutcomeUnknown 语义结算，不假装零提交、不重试。
+             * 写路径异常没有可靠字节数，不冒充已提交或确定未提交。
              */
-            failure =
-                write_attempted
-                    ? ErrPhase(
-                          ErrorCode::OutcomeUnknown, "write path threw after commit", RequestPhase::RequestCommitted)
-                    : Err(ErrorCode::InternalError, "write path threw before commit");
+            failure = write_attempted ? Err(ErrorCode::TransportError, "write path threw without a byte count")
+                                      : Err(ErrorCode::InternalError, "write path threw before commit");
         }
 
         /**
-         * 请求关联只在失败时结束；写成功仍须等可信回复。无论成功或失败，
-         * writer 持有项都在同一处交还写责任，Kill 只负责队列中其余条目。
+         * 完整写出后才能发布回复或已提交失联；writer 始终交还已出队项的写责任。
          */
-        if (failure) {
-            FailItemPending(item, *failure);
+        if (!failure) {
+            NoteFrameTransferred(item.lane, wire_bytes);
         }
+        SettleItemPending(item, failure);
         NoteWriteSettled(item, failure ? result<void>::err(*failure) : result<void>::ok());
         if (failure) {
             Kill(std::make_error_code(std::errc::io_error));
@@ -348,17 +352,26 @@ void SessionCore::WriterLoop()
 void SessionCore::FailPendingOnLinkLoss()
 {
     std::vector<std::shared_ptr<CoWaiter>> wake;
+    std::vector<std::shared_ptr<PendingWrite>> settled_writes;
     {
         std::lock_guard<std::mutex> lock(pending_mu);
-        const auto fail_all = [&wake](auto& table) {
+        const auto fail_all = [&wake, &settled_writes](auto& table) {
             for (auto it = table.begin(); it != table.end();) {
                 auto& pending = it->second;
-                const bool committed = pending->phase == PendingWrite::Phase::Committed;
-                auto error =
-                    committed
-                        ? ErrPhase(
-                              ErrorCode::OutcomeUnknown, "session lost after commit", RequestPhase::RequestCommitted)
-                        : Err(ErrorCode::Closed, "session closed before commit");
+                Error error;
+                if (pending->phase == PendingWrite::Phase::Committed) {
+                    error = ErrPhase(
+                        ErrorCode::OutcomeUnknown, "session lost after commit", RequestPhase::RequestCommitted);
+                } else if (pending->phase == PendingWrite::Phase::Writing) {
+
+                    /**
+                     * 写协程仍在 socket 写调用内：不能阻塞 Close，也无法证明整帧已提交或未提交。
+                     */
+                    error = Err(ErrorCode::OutcomeUnknown, "session lost while writing");
+                    settled_writes.push_back(pending);
+                } else {
+                    error = Err(ErrorCode::Closed, "session closed before commit");
+                }
                 pending->outcome = decltype(pending->outcome)::err(std::move(error));
                 pending->done = true;
                 wake.push_back(pending->waiter);
@@ -367,6 +380,9 @@ void SessionCore::FailPendingOnLinkLoss()
         };
         fail_all(calls);
         fail_all(sends);
+    }
+    for (const auto& pending : settled_writes) {
+        pending->write_settled.Notify();
     }
     for (auto& waiter : wake) {
         waiter->Notify();
@@ -396,6 +412,13 @@ void SessionCore::Kill(std::error_code reason)
          */
         NoteWriteSettled(item, result<void>::err(Err(ErrorCode::Closed, "session killed before reply write")));
     }
+
+    /**
+     * 先于底层 connection->Close 结算在途 pending：已提交 → OutcomeUnknown+RequestCommitted，
+     * 写中 → OutcomeUnknown（不带 RequestCommitted，也不阻塞等待 event loop），未认领 → Closed。
+     */
+    FailPendingOnLinkLoss();
+
     if (out_signal) {
         out_signal->Notify();
     }
@@ -407,11 +430,6 @@ void SessionCore::Kill(std::error_code reason)
      * reader 观察到底层关闭也会走 Kill；先发布 dead 和连接封口，再唤醒写前 Pause。
      */
     detail::SessionHookAccess::NotifyClosing(*owner->hooks, nullptr, this);
-
-    /**
-     * committed 但无可信终态 → OutcomeUnknown；未提交 → Closed。
-     */
-    FailPendingOnLinkLoss();
 
     if (auto server = this->server.lock()) {
         std::lock_guard<std::mutex> lock(server->mu);

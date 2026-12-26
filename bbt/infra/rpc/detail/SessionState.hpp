@@ -157,12 +157,15 @@ private:
 class SessionCore final : public std::enable_shared_from_this<SessionCore> {
 public:
     /**
-     * 入队和等待共用同一操作对象。认领与撤回均在 pending_mu 下裁定。
+     * 认领、完整写出与终态均在 pending_mu 下发布。Writing 由 writer 独占，
+     * 早到回复暂存于 outcome，不设 done；写失败可覆盖该暂存值。
      */
     struct PendingWrite {
-        enum class Phase { Queued, Committed, Withdrawn };
+        enum class Phase { Queued, Writing, Committed, Withdrawn };
         Phase phase{Phase::Queued};
         bool done{false};
+        bool reply_ready{false};
+        bbt::co::sync::CoSignal write_settled;
         std::shared_ptr<bbt::co::sync::CoWaiter> waiter = bbt::co::sync::CoWaiter::Create();
     };
 
@@ -231,8 +234,8 @@ public:
 
     /**
      * 唯一「失败在途」入口：幂等（dead.exchange），丢弃出站队列、请求关闭
-     * 连接、结算全部未终结 pending。关闭原因不在此附加——统一由 Call/Send
-     * 调用方可见的返回点读取 owner 原因后附加。
+     * 连接并结算未终结 pending；正在写的交给 writer 按真实字节数结算。
+     * owner 关闭原因统一由 Call/Send 的调用方可见返回点附加。
      */
     void Kill(std::error_code reason);
 
@@ -261,9 +264,9 @@ private:
     void NoteWriteSettled(OutItem& item, result<void> outcome);
 
     /**
-     * 按操作对象结算本条写失败。ID 可在 Call 与 Send 之间重名。
+     * 按操作对象发布写终态；ID 可在 Call 与 Send 之间重名。
      */
-    void FailItemPending(const OutItem& item, const Error& error);
+    void SettleItemPending(const OutItem& item, const std::optional<Error>& failure);
     void FailPendingOnLinkLoss();
     void NoteFrameDropped(TrafficClass traffic);
     void NoteFrameTransferred(TrafficClass traffic, std::size_t bytes);
