@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-26",
+  "commit": "b337700984766ad6c9880875e274944ba70b2135",
+  "base": "8d11b5939b2cc52892fa402d77b05a275e69299a",
+  "result": "pass",
+  "reviewer": "独立 reviewer (acpx reviewer)",
+  "summary": "修复 Issue #231：bbt::infra::config::Value::Fingerprint() 改为流式 FNV-1a 64 作用于按键排序后的定长前缀单射规范编码（u64 LE 条目数 + 逐项 u64 LE 键长/键字节/值长/值字节，16 字符小写十六进制），消除含 '='、'\\n'、'\\0' 与切分边界的确定性碰撞并移除中间大块 canonical 字符串分配，保持公开签名 noexcept 不变；同步更新 Value.hpp 与 docs/guides/config-watch.md 并补充碰撞边界回归。独立只读审查 PASS（0 P0 / 0 P1 / 1 P2 / 2 P3）。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读核验 8d11b5939b2c..b33770098476 全部 4 文件变更、定长前缀编码单射性（含独立 Python 参考计算复现旧碰撞与新区分值）、生产调用链与 ABI 边界及测试区分度；review_prep.py 预筛 0 候选；结论 PASS（0 P0 / 0 P1 / 1 P2 / 2 P3）。本地验证 config.unit、config.watch、未修改的 Qual_adversarial_probes config.fingerprint_collision、bbt_infra_header_selfcheck、check_docs.py 及 pre-commit 12/12 PASS。",
+      "evidence": {
+        "reviewer": "独立 reviewer (acpx reviewer)，单轮只读核验 b337700984766ad6c9880875e274944ba70b2135",
+        "scope": "8d11b5939b2cc52892fa402d77b05a275e69299a..b337700984766ad6c9880875e274944ba70b2135（bbt/infra/config/Value.{hpp,cc}、docs/guides/config-watch.md、tests/config/Test_config_unit.cc）。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-102",
+        "priority": "P2",
+        "path": "CHANGELOG.md",
+        "line": 5,
+        "summary": "P2-01：Fingerprint 改用定长前缀编码会改变既有配置映射的 revision 指纹值，建议在后续发布说明 CHANGELOG.md [Unreleased] 下补充 Fixed 条目提示跨版本消费者重建比较基准。"
+      },
+      {
+        "rule_id": "R-604",
+        "priority": "P3",
+        "path": "tests/config/Test_config_unit.cc",
+        "line": 130,
+        "summary": "P3-01：后续可补充固定输入的已知答案测试（如 {} -> a8c7f832281a39c5、{\"a\":\"1\",\"b\":\"2\"} -> f345f7f17eb3c395）以锁定小端定长前缀编码与字节序。"
+      },
+      {
+        "rule_id": "R-305",
+        "priority": "P3",
+        "path": "bbt/infra/config/Value.hpp",
+        "line": 95,
+        "summary": "P3-02：Value.hpp 私有辅助声明上方仍保留旧“实现辅助留在类内”泛化说明，而指纹辅助已迁至 Value.cc 匿名命名空间，后续可清理该段注释。"
+      }
+    ]
+  }
+}
