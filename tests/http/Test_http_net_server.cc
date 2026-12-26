@@ -1,6 +1,7 @@
 #include "TestSupport.hpp"
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/http/detail/ServerTestAccess.hpp>
+#include <bbt/infra/net/detail/TestHooks.hpp>
 #include <boost/beast/http.hpp>
 #include "../net/ProcessRuntimeTestMain.hpp"
 
@@ -122,6 +123,21 @@ struct Peer {
             out.headers.emplace_back(std::string(field.name_string()), std::string(field.value()));
         }
         return out;
+    }
+
+    std::string ReadToClose()
+    {
+        std::string response;
+        char buffer[1024];
+        for (;;) {
+            CHECK(PollPeer(fd, POLLIN, 3s) == 1);
+            const auto n = ::recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+            if (n == 0 || (n < 0 && errno == ECONNRESET)) {
+                return response;
+            }
+            CHECK(n > 0);
+            response.append(buffer, static_cast<std::size_t>(n));
+        }
     }
 
     bool Eof()
@@ -541,6 +557,85 @@ void Security(EngineHosts& hosts)
     bbt_co_await host.Finish();
 }
 
+http::ServerHandler CountingEcho(std::shared_ptr<std::atomic<unsigned>> hits)
+{
+    return [hits = std::move(hits)](IncomingCallContext, http::IncomingRequest request) {
+        ++*hits;
+        return result<http::Response>::ok({200, {}, std::move(request.body)});
+    };
+}
+
+void HostPorts(EngineHosts& hosts)
+{
+    auto hits = std::make_shared<std::atomic<unsigned>>(0);
+    ServerFixture host(hosts, CountingEcho(hits));
+    for (const std::string authority :
+         {"example.com:0",
+          "example.com:00",
+          "example.com:080",
+          "example.com:",
+          "[::1]:0",
+          "[::1]:",
+          "example.com:65536"}) {
+        Peer peer(host.address);
+        peer.Send("GET / HTTP/1.1\r\nHost: " + authority + "\r\nConnection: close\r\n\r\n");
+        CHECK(peer.ReadToClose().empty());
+        CHECK(hits->load() == 0u);
+    }
+    unsigned valid = 0;
+    for (const std::string authority : {"example.com:80", "[::1]:8080", "example.com:65535", "example.com", "[::1]"}) {
+        Peer peer(host.address);
+        peer.Send("GET / HTTP/1.1\r\nHost: " + authority + "\r\nConnection: close\r\n\r\n");
+        CHECK(peer.ReadToClose().find("HTTP/1.1 200") == 0u);
+        ++valid;
+        CHECK(hits->load() == valid);
+    }
+    bbt_co_await host.Finish();
+}
+
+void ObsFoldAndBodyBoundary(EngineHosts& hosts)
+{
+    auto hits = std::make_shared<std::atomic<unsigned>>(0);
+    ServerFixture host(hosts, CountingEcho(hits));
+    const std::string head = "GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: first";
+    {
+        Peer peer(host.address);
+        peer.Send(head + "\r\n second\r\n\r\n");
+        CHECK(peer.ReadToClose().find("HTTP/1.1 400") == 0u);
+    }
+    for (const auto& prefix : {std::string("\r\n"), std::string("\r")}) {
+        auto waits = std::make_shared<std::atomic<unsigned>>(0);
+        Access::ArmHook(*host.engine, net::HookPoint::BeforeDataWaiter, [waits] { ++*waits; });
+        Peer peer(host.address);
+        CHECK(WaitUntil([&] { return waits->load() != 0; }, 2s));
+        const auto before = waits->load();
+        peer.Send(head + prefix);
+
+        /**
+         * 后缀要等 reader 耗尽前缀并重新等待读，避免 TCP 合并两次发送。
+         */
+        CHECK(WaitUntil([&] { return waits->load() > before; }, 2s));
+        peer.Send(prefix.size() == 2 ? "\tsecond\r\n\r\n" : "\n second\r\n\r\n");
+        CHECK(peer.ReadToClose().find("HTTP/1.1 400") == 0u);
+    }
+    CHECK(hits->load() == 0u);
+    {
+        Peer peer(host.address);
+        const std::string body = "\r\n text\r\n\tmore";
+        peer.Send(
+            "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body
+            + head + "\r\n second\r\n\r\n");
+        const auto response = peer.ReadToClose();
+        CHECK(response.find("HTTP/1.1 200") == 0u);
+        const auto head_end = response.find("\r\n\r\n");
+        CHECK(head_end != std::string::npos);
+        CHECK(response.substr(head_end + 4, body.size()) == body);
+        CHECK(response.find("HTTP/1.1 400", head_end + 4) == head_end + 4 + body.size());
+        CHECK(hits->load() == 1u);
+    }
+    bbt_co_await host.Finish();
+}
+
 void IncomingDeadline(EngineHosts& hosts)
 {
     Gate gate;
@@ -954,6 +1049,10 @@ int Run(int argc, char** argv)
                 ShutdownInterruptedByClose(hosts);
             } else if (name == "server_security") {
                 Security(hosts);
+            } else if (name == "host_ports") {
+                HostPorts(hosts);
+            } else if (name == "obs_fold_and_body_boundary") {
+                ObsFoldAndBodyBoundary(hosts);
             } else if (name == "server_incoming_deadline") {
                 IncomingDeadline(hosts);
             } else if (name == "server_start_capacity") {

@@ -618,7 +618,8 @@ void PerReadAndTotal(ClientHost& native)
     });
     http::RequestOptions options;
     options.SetReadTimeout(200ms);
-    auto reading = f.host.Submit([client = f.client, options] { return bbt_co_await client->Get("/slow-chunks", options, Until()); });
+    auto reading = f.host.Submit(
+        [client = f.client, options] { return bbt_co_await client->Get("/slow-chunks", options, Until()); });
     CHECK(WaitUntil([&] { return request_seen->load(); }));
     auto response = Get(reading);
     CHECK(response && response.value().body == "xxxxxx");
@@ -635,7 +636,9 @@ void PerReadAndTotal(ClientHost& native)
         ready.wait();
     });
     options.DisableTimeout();
-    auto total = f.host.Submit([client = f.client, options] { return bbt_co_await client->Post("/total", {"effect", ""}, options, Until(150ms)); });
+    auto total = f.host.Submit([client = f.client, options] {
+        return bbt_co_await client->Post("/total", {"effect", ""}, options, Until(150ms));
+    });
     CHECK(WaitUntil([&] { return committed->load(); }));
     auto expired = Get(total);
     ExpectCode(expired, ErrorCode::OutcomeUnknown);
@@ -677,7 +680,8 @@ void HandoffConcurrency(ClientHost& native)
     CHECK(WaitUntil([&] { return first_seen->load(); }));
     std::vector<std::future<result<http::Response>>> waiting;
     for (unsigned i = 0; i != 8; ++i) {
-        waiting.push_back(f.host.Submit([client = f.client] { return bbt_co_await client->Get("/handoff", {}, Until()); }));
+        waiting.push_back(
+            f.host.Submit([client = f.client] { return bbt_co_await client->Get("/handoff", {}, Until()); }));
     }
     CHECK(WaitUntil([&] { return f.client->Stats().waiting == waiting.size(); }));
     release.set_value();
@@ -966,6 +970,43 @@ void PhysicalCancel(ClientHost& native)
     f.Close();
 }
 
+void LargePostAndBufferedResponse(EngineHosts& engines)
+{
+    auto& host = *engines.emplace_back(std::make_unique<EngineHost>());
+    net::EngineConfig config;
+    config.runtime_progress = net::RuntimeProgress::Independent;
+    config.options.num_event_loop = 1;
+    config.options.max_outbound_bytes = 1024 * 1024;
+    std::error_code error;
+    config.listen_addresses = {net::Address::Ip("127.0.0.1", 0, error)};
+    CHECK(!error);
+    host.Start(std::move(config));
+
+    std::string payload(1200 * 1024, 'a');
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>('a' + i % 23);
+    }
+    auto made = http::Server::Create(host.acceptor, [](IncomingCallContext, http::IncomingRequest request) {
+        return result<http::Response>::ok({request.method == "POST" ? 200 : 405, {}, std::move(request.body)});
+    });
+    CHECK(made && made.value()->Start());
+    http::ClientOptions options;
+    options.base_url = "http://127.0.0.1:" + std::to_string(host.address.Port());
+    options.SetTimeout(5s);
+    auto client = http::Client::Create(std::make_shared<net::TcpClient>(host.engine), options);
+    CHECK(client);
+    const auto reply = bbt_co_await client.value()->Post("/echo", {payload, "application/octet-stream"}, {}, Until(5s));
+    CHECK(bbt_co_await client.value()->Shutdown(Until(3s).deadline));
+    CHECK(bbt_co_await made.value()->Shutdown(Until(3s).deadline));
+    if (!reply) {
+        std::cerr << reply.error().message << '\n';
+    }
+    CHECK(reply);
+    CHECK(reply.value().status_code == 200);
+    CHECK(reply.value().body.size() == payload.size());
+    CHECK(reply.value().body == payload);
+}
+
 int Run(int argc, char** argv)
 {
     Watchdog watchdog;
@@ -987,7 +1028,7 @@ int Run(int argc, char** argv)
         const std::string mode = argv[1];
         const auto baseline = SocketCount();
         std::optional<ClientHost> native;
-        if (mode != "abandon_holds_inflight") {
+        if (mode != "abandon_holds_inflight" && mode != "large_post_and_buffered_response") {
             native.emplace();
             if (mode == "cross_origin") {
                 native->other.emplace();
@@ -1022,6 +1063,8 @@ int Run(int argc, char** argv)
                 PhysicalCancel(*native);
             } else if (mode == "abandon_holds_inflight") {
                 AbandonHoldsInflight(engines);
+            } else if (mode == "large_post_and_buffered_response") {
+                LargePostAndBufferedResponse(engines);
             } else if (mode == "failed_dial_releases_budget") {
                 FailedDialReleasesBudget(native->host);
             } else if (mode == "source_connect_only") {

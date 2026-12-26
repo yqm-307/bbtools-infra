@@ -1175,6 +1175,56 @@ void PipelineStreamOrder(EngineHosts& hosts)
     bbt_co_await host.Finish();
 }
 
+void StreamLifetimeAfterCommit(EngineHosts& hosts)
+{
+    using Clock = std::chrono::steady_clock;
+    auto good = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, {}, "first"}, {Pause("second"), Eof()});
+    auto expires = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, {}, "first"}, {Pause("late"), Eof()});
+    auto incoming_deadline = std::make_shared<std::atomic<bbt::co::Deadline>>();
+    http::ServerOptions options;
+    options.limits.incoming_timeout = 300ms;
+    options.limits.max_inflight = 1;
+    http::StreamingOptions streaming;
+    streaming.max_stream_lifetime = 1200ms;
+    ServerFixture host(
+        hosts,
+        Route([good, expires, incoming_deadline](IncomingCallContext ctx, http::IncomingRequest request) {
+            incoming_deadline->store(ctx.deadline);
+            return Stream(request.target == "/finish" ? good : expires);
+        }),
+        options,
+        streaming);
+
+    Peer finishing(host.address);
+    finishing.Send("GET /finish HTTP/1.1\r\nHost: a\r\n\r\n");
+    CHECK(WaitUntil([&] { return good->pauses.load() == 1; }));
+    CHECK(WaitUntil([&] { return Clock::now() >= incoming_deadline->load() + 50ms; }));
+    CHECK(host.server->Stats().streaming_active == 1 && good->cancels == 0);
+    good->Release();
+    const auto complete = finishing.Read();
+    CHECK(finishing.Eof());
+    CHECK(host.server->Stats().streaming_completed_total == 1);
+
+    Peer expiring(host.address);
+    const auto sent_at = Clock::now();
+    expiring.Send("GET /expire HTTP/1.1\r\nHost: a\r\n\r\n");
+    CHECK(WaitUntil([&] { return expires->pauses.load() == 1; }));
+    CHECK(WaitUntil([&] { return Clock::now() >= incoming_deadline->load() + 50ms; }));
+    CHECK(host.server->Stats().streaming_active == 1 && expires->cancels == 0);
+    const auto truncated = expiring.Drain(3s);
+    CHECK(expiring.Eof());
+    CHECK(WaitUntil([&] { return expires->cancels.load() == 1; }));
+    const auto elapsed = Clock::now() - sent_at;
+    CHECK(elapsed >= streaming.max_stream_lifetime && elapsed < streaming.max_stream_lifetime + 1s);
+    bbt_co_await host.Finish();
+
+    CHECK(complete.status_code == 200);
+    CHECK(complete.body == "firstsecond");
+    CHECK(truncated.find("HTTP/1.1 200") == 0u);
+    CHECK(truncated.find("5\r\nfirst\r\n") != std::string::npos);
+    CHECK(truncated.find("0\r\n\r\n") == std::string::npos);
+}
+
 int Run(int argc, char** argv)
 {
     Watchdog watchdog;
@@ -1210,6 +1260,8 @@ int Run(int argc, char** argv)
                 LifecycleDrain(hosts);
             } else if (name == "stream_lifetime") {
                 StreamLifetime(hosts);
+            } else if (name == "stream_lifetime_after_commit") {
+                StreamLifetimeAfterCommit(hosts);
             } else if (name == "stream_start_deadline") {
                 StartDeadline(hosts);
             } else if (name == "stream_eof_deadline") {

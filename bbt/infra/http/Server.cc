@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -121,6 +123,9 @@ bool ValidHost(boost::beast::string_view host)
             }
         }
     }
+    if (!port.empty() && port.front() == '0') {
+        return false;
+    }
     unsigned number = 0;
     for (const unsigned char c : port) {
         if (c < '0' || c > '9') {
@@ -132,6 +137,26 @@ bool ValidHost(boost::beast::string_view host)
         }
     }
     return true;
+}
+
+enum class HeadScan { Incomplete, Complete, ObsFold, TooLarge };
+
+/**
+ * Beast 会展开 obs-fold。先扫原始头，游标随 pending 增长而推进，遇到头尾即停。
+ */
+HeadScan ScanRequestHead(std::string_view pending, std::size_t limit, std::size_t& cursor)
+{
+    const auto head = pending.substr(0, limit);
+    for (; cursor < head.size(); ++cursor) {
+        const auto c = head[cursor];
+        if (c == '\n' && cursor >= 3 && head.substr(cursor - 3, 4) == "\r\n\r\n") {
+            return HeadScan::Complete;
+        }
+        if ((c == ' ' || c == '\t') && cursor >= 2 && head.substr(cursor - 2, 2) == "\r\n") {
+            return HeadScan::ObsFold;
+        }
+    }
+    return head.size() == limit ? HeadScan::TooLarge : HeadScan::Incomplete;
 }
 
 bool ValidRequestHead(const wire::request<wire::string_body>& request, std::size_t max_target)
@@ -365,6 +390,10 @@ private:
          */
         std::deque<std::shared_ptr<RequestRecord>> queue;
         std::uint64_t next_seq{0};
+
+        /* 非法折行只交给 writer 收尾，不进入请求队列或 handler。 */
+        std::optional<bbt::co::Deadline> bad_request_deadline;
+
         bool reader_done{false};
         bool writer_done{false};
         bool task_done{false};
@@ -1095,16 +1124,16 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
         if (!bbt_co_await WaitAdmission(session, deadline)) {
 
             /**
-             * 封口保留 writer 已接纳责任；期限到期/取消才放弃整条连接。
+             * 新请求尚未开始解析；接纳等待超时不应截断 writer 已提交的流。
+             * 协程取消已由 WaitAdmission 收口。
              */
-            if (!IsSealed(session)) {
-                AbandonSession(session);
-            }
             return;
         }
         wire::request_parser<wire::string_body> parser;
         parser.header_limit(static_cast<std::uint32_t>(options.limits.max_header_bytes));
         parser.body_limit(options.limits.max_body_bytes);
+        std::size_t head_cursor = 0;
+        auto head_scan = HeadScan::Incomplete;
         bool checked_header = false;
         bool parsed = false;
 
@@ -1121,10 +1150,26 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
                     break;
                 }
             }
-            if (detail::CheckCall(deadline)) {
+            if (const auto gate = detail::CheckCall(deadline)) {
+                if (gate == std::errc::timed_out && !started && pending.empty()) {
+                    return;
+                }
                 break;
             }
-            if (!pending.empty()) {
+            if (!pending.empty() && head_scan == HeadScan::Incomplete) {
+                head_scan = ScanRequestHead(pending, options.limits.max_header_bytes, head_cursor);
+                if (head_scan == HeadScan::ObsFold) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!stopping && !session->closed) {
+                        session->bad_request_deadline = deadline;
+                    }
+                    return;
+                }
+                if (head_scan == HeadScan::TooLarge) {
+                    break;
+                }
+            }
+            if (!pending.empty() && head_scan == HeadScan::Complete) {
                 boost::system::error_code error;
                 const auto consumed = parser.put(boost::asio::buffer(pending), error);
                 pending.erase(0, consumed);
@@ -1465,6 +1510,7 @@ bbt_co_async void Server::State::WriterLoop(const std::shared_ptr<Session>& sess
 {
     for (;;) {
         std::shared_ptr<RequestRecord> record;
+        std::optional<bbt::co::Deadline> bad_request_deadline;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (session->closed) {
@@ -1472,13 +1518,25 @@ bbt_co_async void Server::State::WriterLoop(const std::shared_ptr<Session>& sess
             }
             if (session->queue.empty()) {
                 if (session->reader_done) {
-                    CloseSessionLocked(session);
-                    NotifyLocked();
-                    return;
+                    bad_request_deadline = session->bad_request_deadline;
+                    if (!bad_request_deadline) {
+                        CloseSessionLocked(session);
+                        NotifyLocked();
+                        return;
+                    }
                 }
             } else {
                 record = session->queue.front();
             }
+        }
+        if (bad_request_deadline) {
+            (void)bbt_co_await Write(
+                session,
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                *bad_request_deadline,
+                options.write_timeout);
+            AbandonSession(session);
+            return;
         }
         if (!record) {
             if (!bbt_co_await WaitSession(session->writer_wait, Clock::now() + 50ms, [&] {
@@ -1611,7 +1669,7 @@ bbt_co_async bool Server::State::Write(
     while (offset < bytes.size()) {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (closing) {
+            if (closing || session->closed) {
                 return false;
             }
         }
@@ -1639,9 +1697,8 @@ bbt_co_async bool Server::State::Write(
 }
 
 /**
- * commit 后切到独立流期限 min(stream_start + max_stream_lifetime, 之后每次
- * 写再取 stream_write_timeout 较早者)。commit 后源错误/超时/peer EOF 取消
- * 源并关闭连接（不重发、不写 trailer），只留本地诊断责任。
+ * commit 后改用独立的流总期限；每次写再受 stream_write_timeout 限制。
+ * commit 后源错误、超时或连接关闭时取消源，不尝试补写终止块。
  */
 bbt_co_async bool Server::State::WriteStream(
     const std::shared_ptr<Session>& session,
@@ -1710,12 +1767,18 @@ bbt_co_async bool Server::State::WriteStream(
         record->diag.Update(diagnostic_detail::RelationPhase::Streaming, bbt::co::GetLocalCoroutineId());
 #endif
     }
-    const auto stream_deadline = std::min(Clock::now() + streaming.max_stream_lifetime, record->deadline);
+    const auto stream_deadline = Clock::now() + streaming.max_stream_lifetime;
     if (!bbt_co_await WriteStreamChunk(session, start.first_chunk, stream_deadline)) {
         CancelSource(record);
         return false;
     }
-    for (;;) {
+    while (!detail::CheckCall(stream_deadline)) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (session->closed) {
+                break;
+            }
+        }
         auto next = result<std::optional<std::string>>::err(MakeError(ErrorCode::InternalError, "stream next failed"));
         try {
             next = bbt_co_await record->source->Next({stream_deadline});
@@ -1746,6 +1809,8 @@ bbt_co_async bool Server::State::WriteStream(
             return false;
         }
     }
+    CancelSource(record);
+    return false;
 }
 
 bbt_co_async bool Server::State::WriteStreamChunk(
@@ -1754,6 +1819,7 @@ bbt_co_async bool Server::State::WriteStreamChunk(
     bbt::co::Deadline deadline)
 {
     if (data.empty()) {
+        bbtco_yield;
         return true;
     }
     if (data.size() > streaming.max_chunk_bytes) {
