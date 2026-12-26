@@ -392,6 +392,104 @@ void TestScalarBoundaries()
 }
 
 /**
+ * 字符串严格 UTF-8 校验：编码与解码两端均拒绝非法字节序，Bytes 仍允许任意二进制。
+ */
+void TestStringUtf8Validation()
+{
+
+    /**
+     * 合法 UTF-8（含多字节字符与嵌入 NUL）可正常编解码。
+     */
+    const std::string valid_samples[] = {
+        "",
+        "ascii-ok",
+        "\xC3\xA9",
+        "\xE4\xB8\xAD\xE6\x96\x87",
+        "\xF0\x9F\x98\x80",
+        std::string("a\0b", 3),
+    };
+    for (const auto& text : valid_samples) {
+        auto enc = Enc(std::tuple<std::string>{text});
+        CHECK(enc);
+        if (enc) {
+            auto dec = Dec<std::string>(enc.value());
+            CHECK(dec);
+            if (dec)
+                CHECK(std::get<0>(dec.value()) == text);
+            auto at = DecodeAt<std::string>(enc.value(), 0);
+            CHECK(at);
+            if (at)
+                CHECK(at.value() == text);
+        }
+    }
+
+    /**
+     * 非法 UTF-8：过长编码、UTF-16 代理区、超 U+10FFFF、截断序列、孤立续字节。
+     */
+    const std::vector<std::vector<std::uint8_t>> invalid_utf8 = {
+        {0xC0, 0xAF},
+        {0xED, 0xA0, 0x80},
+        {0xED, 0xBF, 0xBF},
+        {0xF4, 0x90, 0x80, 0x80},
+        {0xE2, 0x82},
+        {0x80},
+    };
+    for (const auto& raw : invalid_utf8) {
+        const std::string bad_str(reinterpret_cast<const char*>(raw.data()), raw.size());
+        auto enc_one = EncodeOne(bad_str);
+        CHECK(!enc_one);
+        if (!enc_one)
+            CHECK(enc_one.error().code == ErrorCode::ProtocolError);
+
+        auto enc_tup = Enc(std::tuple<std::string>{bad_str});
+        CHECK(!enc_tup);
+        if (!enc_tup)
+            CHECK(enc_tup.error().code == ErrorCode::ProtocolError);
+
+        auto dec_one = DecodeOne<std::string>(static_cast<std::uint8_t>(WireType::String), raw.data(), raw.size());
+        CHECK(!dec_one);
+        if (!dec_one)
+            CHECK(dec_one.error().code == ErrorCode::ProtocolError);
+
+        std::vector<std::uint8_t> framed;
+        PutU32(framed, 1);
+        framed.push_back(static_cast<std::uint8_t>(WireType::String));
+        PutU32(framed, static_cast<std::uint32_t>(raw.size()));
+        framed.insert(framed.end(), raw.begin(), raw.end());
+
+        auto dec_tup = Dec<std::string>(framed);
+        CHECK(!dec_tup);
+        if (!dec_tup)
+            CHECK(dec_tup.error().code == ErrorCode::ProtocolError);
+
+        auto dec_at = DecodeAt<std::string>(framed, 0);
+        CHECK(!dec_at);
+        if (!dec_at)
+            CHECK(dec_at.error().code == ErrorCode::ProtocolError);
+
+        /* WireType::Bytes 不受 UTF-8 约束，任意原始字节可无损往返。 */
+        auto enc_bytes = Enc(std::tuple<std::vector<std::uint8_t>>{raw});
+        CHECK(enc_bytes);
+        if (enc_bytes) {
+            auto dec_bytes = Dec<std::vector<std::uint8_t>>(enc_bytes.value());
+            CHECK(dec_bytes);
+            if (dec_bytes)
+                CHECK(std::get<0>(dec_bytes.value()) == raw);
+        }
+    }
+
+    /* DecodeOne 空指针边界：len==0 合法，len>0 返回 ProtocolError。 */
+    auto empty_str = DecodeOne<std::string>(static_cast<std::uint8_t>(WireType::String), nullptr, 0);
+    CHECK(empty_str && empty_str.value().empty());
+    auto null_str = DecodeOne<std::string>(static_cast<std::uint8_t>(WireType::String), nullptr, 3);
+    CHECK(!null_str && null_str.error().code == ErrorCode::ProtocolError);
+    auto empty_bytes = DecodeOne<std::vector<std::uint8_t>>(static_cast<std::uint8_t>(WireType::Bytes), nullptr, 0);
+    CHECK(empty_bytes && empty_bytes.value().empty());
+    auto null_bytes = DecodeOne<std::vector<std::uint8_t>>(static_cast<std::uint8_t>(WireType::Bytes), nullptr, 2);
+    CHECK(!null_bytes && null_bytes.error().code == ErrorCode::ProtocolError);
+}
+
+/**
  * @}
  * @name 5. DecodeTuple count 严格匹配 @{
  */
@@ -520,6 +618,7 @@ int main()
     TestGoldenDecode();
     TestDecodeAt();
     TestScalarBoundaries();
+    TestStringUtf8Validation();
     TestTupleCountMismatch();
     TestSchemaAndSeam();
     TestProtoCodecSeam();

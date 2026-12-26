@@ -32,6 +32,8 @@ template <class T> inline result<std::vector<std::uint8_t>> EncodeOne(const T& v
                 out.push_back(static_cast<std::uint8_t>(u >> (8 * i)));
         }
     } else if constexpr (wt == WireType::String) {
+        if (!bbt::infra::detail::IsValidUtf8(value))
+            return result<std::vector<std::uint8_t>>::err(Bad("invalid UTF-8"));
         out.insert(out.end(), value.begin(), value.end());
     } else {
         out.insert(out.end(), value.begin(), value.end());
@@ -50,6 +52,8 @@ template <class T> inline result<T> DecodeOne(std::uint8_t type, const std::uint
     static_assert(float_size_supported_v<D>, "rpc payload: float positional argument must be 4 or 8 bytes");
     if (type != static_cast<std::uint8_t>(wire_type_v<D>))
         return result<T>::err(MakeError(ErrorCode::TypeMismatch, "rpc payload argument type mismatch"));
+    if (len > 0 && data == nullptr)
+        return result<T>::err(Bad("null payload pointer"));
     if constexpr (std::is_same_v<D, bool>) {
         if (len != 1 || data[0] > 1)
             return result<T>::err(Bad("invalid bool"));
@@ -84,9 +88,13 @@ template <class T> inline result<T> DecodeOne(std::uint8_t type, const std::uint
         }
         return result<T>::ok(out);
     } else if constexpr (std::is_same_v<D, std::string>) {
-        return result<T>::ok(std::string(reinterpret_cast<const char*>(data), len));
+        const std::string_view text =
+            len == 0 ? std::string_view{} : std::string_view(reinterpret_cast<const char*>(data), len);
+        if (!bbt::infra::detail::IsValidUtf8(text))
+            return result<T>::err(Bad("invalid UTF-8"));
+        return result<T>::ok(std::string(text));
     } else {
-        return result<T>::ok(std::vector<std::uint8_t>(data, data + len));
+        return result<T>::ok(len == 0 ? std::vector<std::uint8_t>{} : std::vector<std::uint8_t>(data, data + len));
     }
 }
 

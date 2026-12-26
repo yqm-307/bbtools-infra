@@ -230,7 +230,7 @@ namespace detail {
 /**
  * @brief 严格 UTF-8 良构检查：拒绝截断序列、过长编码、代理区与 >U+10FFFF 码点。
  */
-bool IsValidUtf8(std::string_view s) noexcept;
+BBT_INFRA_API bool IsValidUtf8(std::string_view s) noexcept;
 
 // clang-format off
 }

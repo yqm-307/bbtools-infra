@@ -316,10 +316,34 @@ void CaseCommonPositionalUtf8AndBounds()
         !rpc::DecodeTuple<std::int64_t, std::string, bool>(with_trailing, std::make_index_sequence<3>{}),
         "DecodeTuple accepted trailing garbage");
 
-    auto enc_bad = rpc::EncodeTuple(std::make_tuple(std::string("\xed\xa0\x80", 3)), std::make_index_sequence<1>{});
-    Require(bool(enc_bad), "EncodeTuple bad utf8");
-    auto dec_bad = rpc::DecodeTuple<std::string>(enc_bad.value(), std::make_index_sequence<1>{});
-    Require(!bool(dec_bad), "PositionalCodec<string> accepted invalid UTF-8 surrogate (asymmetric with Codec<string>)");
+    for (const auto& s : bad_utf8) {
+        const std::string bad_str(reinterpret_cast<const char*>(s.data()), s.size());
+        auto enc_bad = rpc::EncodeTuple(std::make_tuple(bad_str), std::make_index_sequence<1>{});
+        Require(
+            !bool(enc_bad) && enc_bad.error().code == ErrorCode::ProtocolError,
+            "PositionalCodec<string> EncodeTuple accepted invalid UTF-8");
+
+        std::vector<std::uint8_t> framed;
+        rpc::PutU32(framed, 1);
+        framed.push_back(static_cast<std::uint8_t>(rpc::WireType::String));
+        rpc::PutU32(framed, static_cast<std::uint32_t>(s.size()));
+        framed.insert(framed.end(), s.begin(), s.end());
+
+        auto dec_bad = rpc::DecodeTuple<std::string>(framed, std::make_index_sequence<1>{});
+        Require(
+            !bool(dec_bad) && dec_bad.error().code == ErrorCode::ProtocolError,
+            "PositionalCodec<string> DecodeTuple accepted invalid UTF-8");
+        auto dec_at_bad = rpc::DecodeAt<std::string>(framed, 0);
+        Require(
+            !bool(dec_at_bad) && dec_at_bad.error().code == ErrorCode::ProtocolError,
+            "PositionalCodec<string> DecodeAt accepted invalid UTF-8");
+    }
+
+    const std::vector<std::uint8_t> raw_bytes{0xed, 0xa0, 0x80};
+    auto enc_raw = rpc::EncodeTuple(std::make_tuple(raw_bytes), std::make_index_sequence<1>{});
+    Require(bool(enc_raw), "PositionalCodec<bytes> EncodeTuple failed on raw binary");
+    auto dec_raw = rpc::DecodeTuple<std::vector<std::uint8_t>>(enc_raw.value(), std::make_index_sequence<1>{});
+    Require(bool(dec_raw) && std::get<0>(dec_raw.value()) == raw_bytes, "PositionalCodec<bytes> roundtrip mismatch");
 }
 
 void CaseConfigFingerprintCollision()
