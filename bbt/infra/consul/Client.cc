@@ -285,7 +285,7 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
         if (m_state->immediate) {
-            outcome = result<T>::err(*m_state->reason);
+            outcome = result<T>::err(m_state->reason);
         }
         if (outcome) {
             ++m_state->stats.succeeded_total;
@@ -347,7 +347,7 @@ bbt_co_domain_only Client::Client(std::shared_ptr<State> state) noexcept :
 
 Client::~Client() noexcept
 {
-    (void)Close();
+    _BeginClose();
 }
 
 bbt_co_async result<void> Client::Register(ServiceRegistration registration)
@@ -576,22 +576,53 @@ result<void> Client::Close(std::optional<Error> reason)
     if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "consul: Close requires coroutine context"));
     }
+    _BeginClose(std::move(reason));
+    return result<void>::ok();
+}
+
+void Client::_BeginClose(std::optional<Error> reason) noexcept
+try {
     const auto state = m_state;
     bool close_http;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
-        if (!state->reason) {
-            state->reason = bbt::infra::detail::SettleCloseError(reason, "consul: client closed by owner");
-        }
-        state->closed.store(true);
+        state->SealLocked(std::move(reason));
         state->immediate = true;
         close_http = state->BeginHttpCloseLocked();
     }
     state->NotifyClose();
-    if (close_http) {
-        state->CompleteHttpClose();
+    if (!close_http) {
+        return;
     }
-    return result<void>::ok();
+    if (bbt::co::IsInCoroutineContext()) {
+        state->CompleteHttpClose();
+        return;
+    }
+
+    bool dispatched = false;
+    try {
+        bbtco_noexcept(&dispatched) [state]() {
+            state->CompleteHttpClose();
+        };
+    } catch (...) {
+
+        /**
+         * 构造任务本身可能分配失败。
+         */
+    }
+    if (!dispatched) {
+
+        /**
+         * 在途协程可接手；否则最后一个 HTTP owner 释放时由析构兜底。
+         */
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->http_close_started = false;
+    }
+} catch (...) {
+
+    /**
+     * 析构不传播关闭路径中的异常。
+     */
 }
 
 bbt_co_async result<void> Client::Shutdown(bbt::co::Deadline deadline, std::optional<Error> reason)
@@ -599,7 +630,6 @@ bbt_co_async result<void> Client::Shutdown(bbt::co::Deadline deadline, std::opti
     if (deadline == bbt::co::Deadline::max()) {
         return result<void>::err(InvalidArgument("Shutdown requires a finite deadline"));
     }
-    using namespace bbt::infra::detail;
     if (!bbt::co::IsInCoroutineContext()) {
         return result<void>::err(MakeError(ErrorCode::InvalidContext, "consul: Shutdown requires coroutine context"));
     }
@@ -614,10 +644,7 @@ bbt_co_async result<void> Client::Shutdown(bbt::co::Deadline deadline, std::opti
                 MakeError(ErrorCode::InvalidContext, "consul: Shutdown would wait on its own operation"));
         }
         already_immediate = state->immediate;
-        if (!state->reason) {
-            state->reason = SettleCloseError(reason, "consul: client closed by owner");
-        }
-        state->closed.store(true);
+        state->SealLocked(std::move(reason));
         close_http = state->BeginHttpCloseLocked();
     }
     if (close_http) {
@@ -626,7 +653,7 @@ bbt_co_async result<void> Client::Shutdown(bbt::co::Deadline deadline, std::opti
     std::unique_lock<std::mutex> lock(state->mutex);
     for (;;) {
         if (state->immediate && !already_immediate) {
-            return result<void>::err(*state->reason);
+            return result<void>::err(state->reason);
         }
         if (state->SettledLocked() && state->http_closed) {
             break;
@@ -635,7 +662,8 @@ bbt_co_async result<void> Client::Shutdown(bbt::co::Deadline deadline, std::opti
             return result<void>::err(MakeError(ErrorCode::TimedOut, "consul: Shutdown deadline expired"));
         }
         lock.unlock();
-        auto waited = WaitCloseSlice(state->close_signal, NextCloseSlice(deadline));
+        auto waited =
+            bbt::infra::detail::WaitCloseSlice(state->close_signal, bbt::infra::detail::NextCloseSlice(deadline));
         if (!waited) {
             return result<void>::err(std::move(waited).error());
         }
@@ -645,7 +673,7 @@ bbt_co_async result<void> Client::Shutdown(bbt::co::Deadline deadline, std::opti
     auto settled = bbt_co_await state->http->Shutdown(deadline);
     lock.lock();
     if (state->immediate && !already_immediate) {
-        return result<void>::err(*state->reason);
+        return result<void>::err(state->reason);
     }
     return settled;
 }
@@ -654,6 +682,9 @@ std::optional<Error> Client::CloseReason() const noexcept
 {
     const auto state = m_state;
     std::lock_guard<std::mutex> lock(state->mutex);
+    if (!state->closed.load()) {
+        return std::nullopt;
+    }
     return state->reason;
 }
 

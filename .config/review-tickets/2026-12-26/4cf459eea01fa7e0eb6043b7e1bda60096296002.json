@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-26",
+  "commit": "4cf459eea01fa7e0eb6043b7e1bda60096296002",
+  "base": "15d70baf1f1707e0d76573b845dacda96607f64b",
+  "result": "pass",
+  "reviewer": "独立 reviewer (acpx reviewer)",
+  "summary": "修复 Issue #223：保留 CoRuntimeOnly 契约下 consul::Client::Close()/Shutdown() 对原生线程返回 InvalidContext 的行为，同时对齐 http::Client::_BeginClose 让 ~Client() 在非协程析构路径无条件封口 State、唤醒等待方并通过 bbtco_noexcept 将专属 HTTP Client 关闭派发至受管协程；同步补入 Test_infra_consul 非协程析构回归并修正 Qual_adversarial_probes 验收探针。独立只读审查 PASS（0 P0 / 0 P1 / 2 P2 / 1 P3）。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读审查核对 15d70baf1f17..4cf459eea01f 全部差异、close-options-contract.md 契约、State::reason 首因固定与未关闭不泄漏、_BeginClose/CompleteHttpClose/Shutdown/OpScope 锁序与并发边界、bbt_co_domain_only 注解及新增回归与探针区分度；review_prep.py 预筛 0 候选；结论 PASS（0 P0 / 0 P1 / 2 P2 / 1 P3）。本地验证 Qual_adversarial_probes 两项 consul 探针 PASS、已注册 Consul 测试全通、pre-commit 12/12 PASS。",
+      "evidence": {
+        "reviewer": "独立 reviewer (acpx reviewer)，单轮只读核验 4cf459eea01fa7e0eb6043b7e1bda60096296002",
+        "scope": "15d70baf1f1707e0d76573b845dacda96607f64b..4cf459eea01fa7e0eb6043b7e1bda60096296002，共 6 个文件（bbt/infra/consul/Client.{cc,hpp}、detail/ClientState.{cc,hpp}、tests/consul/Test_infra_consul.cc、tests/qual/Qual_adversarial_probes.cc）。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-404",
+        "priority": "P2",
+        "path": "bbt/infra/consul/detail/ClientState.cc",
+        "line": 91,
+        "summary": "CompleteHttpClose() 异常路径未显式将 http_close_started 复位为 false（依赖最后一个 HTTP owner 析构兜底）；后续可在 catch 中复位以允许在途协程重试关闭。"
+      },
+      {
+        "rule_id": "R-407",
+        "priority": "P2",
+        "path": "bbt/infra/consul/Client.cc",
+        "line": 603,
+        "summary": "bbtco_noexcept 派发闭包持有 shared_ptr<State>（CoRuntimeOnly），在调度器退出或任务拒绝入队时闭包可能落在原生线程释放；防御性析构不承诺跨线程析构域，后续可进一步明确该边界。"
+      },
+      {
+        "rule_id": "R-501",
+        "priority": "P3",
+        "path": "bbt/infra/consul/Client.hpp",
+        "line": 120,
+        "summary": "公开析构函数注释可后续同步注明非协程析构路径的防御性封口行为。"
+      }
+    ]
+  }
+}
