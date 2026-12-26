@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-26",
+  "commit": "289559bf82f9890160a3ef8e9be3edcc054a849c",
+  "base": "14b4e44aa71bec555192ee3a8b0753b3ccba7b90",
+  "result": "pass",
+  "reviewer": "独立 reviewer (acpx reviewer)",
+  "summary": "发布资格评估 Runner 与 tests/qual 套件完成三轮独立只读审查与定向复核，P0/P1 全部归零；bbt/infra 与 .github/workflows 零修改，默认 BBT_INFRA_QUAL_SUITE=OFF 不新增任何 CTest。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "首轮审查定位 4 项 P1 与 8 项 P2；二轮复核 b2b5ccb 确认 C++ 协程任务寿命（shared_ptr<atomic_bool> + 关闭 Engine 后等待收口）、部分 --only 不可冒充完整 PASS、对抗清单对账及 Stable/Experimental 轨道隔离已闭环，并指出变异 JUnit <error> 与 interop 子进程退出码回传两项残留；三轮复核 d9a5c40 与 289559b 确认 classify_mutation_junit 拒绝 <error>、混合错误及 CTest 级 Timeout，interop 具备 select 限时读与 10s 收口校验并回传 Stable Blocker，终审 PASS（0 P0 / 0 P1）。review_prep.py 对 14b4e44..289559b 预筛 0 候选（3 项词法/clang-tidy 覆盖说明）；单元测试 10/10 (-W error::ResourceWarning) 与既有 CI 136/136 回归全通。",
+      "evidence": {
+        "reviewer": "独立 reviewer (acpx reviewer)，三轮复核覆盖初审及 b2b5ccb/d9a5c40/289559b",
+        "scope": "14b4e44aa71bec555192ee3a8b0753b3ccba7b90..289559bf82f9890160a3ef8e9be3edcc054a849c，共 18 个文件（CMakeLists.txt、tests/CMakeLists.txt、tests/qual/*、scripts/qual/*）；未改动 bbt/infra/ 与 .github/workflows/。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-502",
+        "priority": "P2",
+        "path": "tests/qual/Qual_stateful_pools.cc",
+        "line": 444,
+        "summary": "收口阶段已统一在全退出路径顺序调用各服务 Shutdown，但当前忽略各 Shutdown 返回值、仅核对最终连接残留；后续可累加 Shutdown 错误并在无模型失败时上抛。"
+      },
+      {
+        "rule_id": "R-604",
+        "priority": "P2",
+        "path": "tests/qual/QualFuzzMain.cc",
+        "line": 21,
+        "summary": "覆盖引导位图按全局唯一边数统计并受哈希碰撞影响，已覆盖崩溃/UB/泄漏与多千条边探索；后续可拆分为单样本新边与语料库增长事件计数。"
+      }
+    ]
+  }
+}

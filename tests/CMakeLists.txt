@@ -2,6 +2,9 @@
 if(BBT_INFRA_MIXED_SOAK)
     add_subdirectory(mixed_soak)
 endif()
+if(BBT_INFRA_QUAL_SUITE)
+    add_subdirectory(qual)
+endif()
 
 add_subdirectory(common)
 add_subdirectory(diagnostic)

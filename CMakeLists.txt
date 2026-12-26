@@ -50,6 +50,7 @@ endif()
 option(BBT_INFRA_CONFIG "构建 config 动态配置模块" ${_bbt_module_default})
 option(BBT_INFRA_MONGO "构建 Mongo 模块（需显式 driver 前缀）" ${_bbt_module_default})
 option(BBT_INFRA_MIXED_SOAK "Build the manual same-process mixed soak test" OFF)
+option(BBT_INFRA_QUAL_SUITE "Build the on-demand qualification/fuzz/adversarial binaries" OFF)
 
 include(cmake/SharedVariants.cmake)
 if(_bbt_shared)
