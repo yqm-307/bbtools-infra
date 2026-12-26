@@ -141,6 +141,31 @@ BOOST_AUTO_TEST_CASE(value_fingerprint_stable)
     BOOST_CHECK_EQUAL(v1.Fingerprint(), v3.Fingerprint());
     BOOST_CHECK(v1.Fingerprint() != v4.Fingerprint());
     BOOST_CHECK_EQUAL(v1.Fingerprint().size(), 16u);
+    for (const char c : v1.Fingerprint()) {
+        BOOST_CHECK((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    }
+
+    /* 定长前缀规范编码必须区分含换行、等号、NUL 字节与不同切分的映射。 */
+    const auto newline_injected = Map({{"a", "1\nb=2"}});
+    BOOST_CHECK(newline_injected.Fingerprint() != v1.Fingerprint());
+
+    const auto eq_in_key = Map({{"a=1", "2"}});
+    const auto eq_in_val = Map({{"a", "1=2"}});
+    BOOST_CHECK(eq_in_key.Fingerprint() != eq_in_val.Fingerprint());
+
+    const auto split_ab_c = Map({{"ab", "c"}});
+    const auto split_a_bc = Map({{"a", "bc"}});
+    BOOST_CHECK(split_ab_c.Fingerprint() != split_a_bc.Fingerprint());
+
+    const auto nul_val = Map({{"a", std::string("1\0b", 3)}});
+    const auto two_keys = Map({{"a", "1"}, {"b", ""}});
+    const auto one_key = Map({{"a", "1"}});
+    BOOST_CHECK(nul_val.Fingerprint() != two_keys.Fingerprint());
+    BOOST_CHECK(nul_val.Fingerprint() != one_key.Fingerprint());
+
+    const auto empty_map = Map({});
+    const auto empty_entry = Map({{"", ""}});
+    BOOST_CHECK(empty_map.Fingerprint() != empty_entry.Fingerprint());
 }
 
 BOOST_AUTO_TEST_CASE(memory_source_versions)
