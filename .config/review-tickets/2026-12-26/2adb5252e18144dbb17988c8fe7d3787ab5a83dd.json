@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-26",
+  "commit": "2adb5252e18144dbb17988c8fe7d3787ab5a83dd",
+  "base": "15d70baf1f1707e0d76573b845dacda96607f64b",
+  "result": "pass",
+  "reviewer": "独立 reviewer (acpx reviewer)",
+  "summary": "修复 Issues #215、#217、#219：RPC 握手在 !i_own_epoch 分支补齐双向 connection_nonce 校验并拒绝不匹配入站握手；Tcp::WriteFrameBytes 改为 64 KiB 分块写与多块部分写确定错误分类（RequestPhase::Writing），补齐 PendingWrite::Phase（Writing/reply_ready/write_settled）状态仲裁并在 FailPendingOnLinkLoss 保留已暂存可信回复交由 writer 按真实写出字节数裁决，写路径异常无可靠字节数时归类为不带阶段的 OutcomeUnknown；握手缓冲按 FramePendingLimit 分段喂入并在移交 ReaderLoop 时完整保留同批尾部；修复 Qual_adversarial_probes 惰性求值错误。三轮独立只读审查（R1 948f17a -> R2 9df9a3b -> R3 2adb525）PASS（0 P0 / 0 P1 / 2 P2 / 2 P3）。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "三轮独立只读核验（R1 948f17a -> R2 9df9a3b -> R3 2adb525）：R1 P1-01/P2-01/P2-02/P3-01 与 R2 P1-R2-01/P2-R2-01/P3-R2-01 全部闭环，R2 P2-R2-02 核心覆盖已落地；R3 独立定向执行 v2s_writing_reply_arbitration、v2s_partial_write、v2s_hook_write_throw、v2s_handshake_coalesced_big_pinned 4/4 PASS，结论 PASS（0 P0 / 0 P1 / 2 P2 / 1 新增 P3 + 1 存量设计债 P3）。本地验证 Qual_adversarial_probes 4/4 RPC 探针 PASS、CTest ^rpc 100/100 PASS、check-bbtools-docs.py PASS、pre-commit 12/12 PASS、0 新增编译警告。",
+      "evidence": {
+        "reviewer": "独立 reviewer (acpx reviewer)，三轮单轮只读核验（R1 948f17a，R2 9df9a3b，R3 2adb525）",
+        "scope": "15d70baf1f1707e0d76573b845dacda96607f64b..2adb5252e18144dbb17988c8fe7d3787ab5a83dd（bbt/infra/rpc/detail/{Handshake,Inbound,RpcSession,Session,SessionOwner,SessionState,Tcp}.{cc,hpp}、docs/guides/rpc-net.md、tests/qual/Qual_adversarial_probes.cc、tests/rpc/CMakeLists.txt、tests/rpc/Test_rpc_v2_session.cc）。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-603",
+        "priority": "P2",
+        "path": "tests/rpc/Test_rpc_v2_session.cc",
+        "line": 1737,
+        "summary": "P2-R3-01：v2s_writing_reply_arbitration 中 EOF/Kill 场景在观察到 session->dead 后即释放 writer，理论上可能先于 FailPendingOnLinkLoss 完成；重复回复与 awaiting_write_settled 也可进一步收紧为等待 reader 退出或下一轮 CoRead / 受控注册点。"
+      },
+      {
+        "rule_id": "R-604",
+        "priority": "P2",
+        "path": "tests/rpc/Test_rpc_v2_session.cc",
+        "line": 1789,
+        "summary": "P2-R3-02：暂存回复后未完整写出的组合测试覆盖了 Call 直错/EOF 与 SendAccepted 直错，后续可补第 4 组合 SendAccepted + EOF/Kill + 未完整写出。"
+      },
+      {
+        "rule_id": "R-208",
+        "priority": "P3",
+        "path": "bbt/infra/rpc/detail/SessionState.hpp",
+        "line": 163,
+        "summary": "P3-R3-01 & P3-R2-02：awaiting_write_settled 观察位及 PendingWrite 联合状态机仲裁分散在 SessionState/Inbound/RpcSession/SessionOwner，后续可收敛至具名 detail 支撑类型与 SessionTestAccess。"
+      }
+    ]
+  }
+}
