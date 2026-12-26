@@ -129,19 +129,43 @@ result<std::string> SerializeRequest(const ClientRequest& request, const std::st
     }
 }
 
-result<void> Http11Connection::WriteRequest(const std::string& bytes, bbt::co::Deadline deadline)
+bbt_co_async result<void> Http11Connection::WriteRequest(const std::string& bytes, bbt::co::Deadline deadline)
 {
-    if (const auto gate = CheckCall(deadline)) {
-        return result<void>::err(CallError(gate, "write rejected before submission", false));
+    std::size_t total_sent = 0;
+    std::size_t chunk = 256 * 1024;
+    std::error_code error;
+    while (total_sent < bytes.size()) {
+        if (const auto gate = CheckCall(deadline)) {
+            if (total_sent == 0) {
+                return result<void>::err(CallError(gate, "write rejected before submission", false));
+            }
+            error = gate;
+            break;
+        }
+        const auto count = std::min(chunk, bytes.size() - total_sent);
+        const auto [sent, cause] = bbt_co_await m_connection->CoWrite(bytes.substr(total_sent, count), {deadline});
+        total_sent += sent;
+
+        /**
+         * 单次接纳上限可低于默认值；只有本次未发出任何字节才能缩块重试。
+         */
+        if (cause == std::errc::no_buffer_space && sent == 0 && count > 1) {
+            chunk = count / 2;
+            continue;
+        }
+        if (cause || sent != count) {
+            error = cause;
+            break;
+        }
     }
-    const auto [sent, error] = m_connection->CoWrite(bytes, {deadline});
-    if (!error && sent == bytes.size())
+    const bool committed = total_sent == bytes.size();
+    if (!error && committed) {
         return result<void>::ok();
-    const bool committed = sent == bytes.size();
+    }
     auto failure = CallError(error, "write did not complete", committed);
     if (!committed) {
         failure.request_phase = RequestPhase::Writing;
-        if (sent > 0 && failure.code != ErrorCode::Cancelled) {
+        if (total_sent > 0 && failure.code != ErrorCode::Cancelled) {
             failure.code = ErrorCode::OutcomeUnknown;
         }
     }
@@ -244,7 +268,8 @@ bbt_co_async result<Http11Connection::ExchangeResult> Http11Connection::Exchange
     const std::string& serialized,
     const PhaseDeadlines& deadlines)
 {
-    if (auto written = WriteRequest(serialized, StageDeadline(deadlines.write_timeout, deadlines.total)); !written) {
+    if (auto written = bbt_co_await WriteRequest(serialized, StageDeadline(deadlines.write_timeout, deadlines.total));
+        !written) {
         return R::err(std::move(written.error()));
     }
     return ReadResponse(request, deadlines);

@@ -1,6 +1,7 @@
 #include "TestSupport.hpp"
 #include <bbt/infra/http/Server.hpp>
 #include <bbt/infra/http/detail/ServerTestAccess.hpp>
+#include <bbt/infra/net/detail/TestHooks.hpp>
 #include <boost/beast/http.hpp>
 #include "../net/ProcessRuntimeTestMain.hpp"
 
@@ -1175,6 +1176,127 @@ void PipelineStreamOrder(EngineHosts& hosts)
     bbt_co_await host.Finish();
 }
 
+void StreamLifetimeAfterCommit(EngineHosts& hosts)
+{
+    using Clock = std::chrono::steady_clock;
+    auto good = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, {}, "first"}, {Pause("second"), Eof()});
+    auto expires = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, {}, "first"}, {Pause("late"), Eof()});
+    auto incoming_deadline = std::make_shared<std::atomic<bbt::co::Deadline>>();
+    http::ServerOptions options;
+    options.limits.incoming_timeout = 300ms;
+    options.limits.max_inflight = 1;
+    http::StreamingOptions streaming;
+    streaming.max_stream_lifetime = 1200ms;
+    ServerFixture host(
+        hosts,
+        Route([good, expires, incoming_deadline](IncomingCallContext ctx, http::IncomingRequest request) {
+            incoming_deadline->store(ctx.deadline);
+            return Stream(request.target == "/finish" ? good : expires);
+        }),
+        options,
+        streaming);
+
+    Peer finishing(host.address);
+    finishing.Send("GET /finish HTTP/1.1\r\nHost: a\r\n\r\n");
+    CHECK(WaitUntil([&] { return good->pauses.load() == 1; }));
+    CHECK(WaitUntil([&] { return Clock::now() >= incoming_deadline->load() + 50ms; }));
+    CHECK(host.server->Stats().streaming_active == 1 && good->cancels == 0);
+    good->Release();
+    const auto complete = finishing.Read();
+    CHECK(finishing.Eof());
+    CHECK(host.server->Stats().streaming_completed_total == 1);
+
+    Peer expiring(host.address);
+    const auto sent_at = Clock::now();
+    expiring.Send("GET /expire HTTP/1.1\r\nHost: a\r\n\r\n");
+    CHECK(WaitUntil([&] { return expires->pauses.load() == 1; }));
+    CHECK(WaitUntil([&] { return Clock::now() >= incoming_deadline->load() + 50ms; }));
+    CHECK(host.server->Stats().streaming_active == 1 && expires->cancels == 0);
+    const auto truncated = expiring.Drain(3s);
+    CHECK(expiring.Eof());
+    CHECK(WaitUntil([&] { return expires->cancels.load() == 1; }));
+    const auto elapsed = Clock::now() - sent_at;
+    CHECK(elapsed >= streaming.max_stream_lifetime && elapsed < streaming.max_stream_lifetime + 1s);
+    bbt_co_await host.Finish();
+
+    CHECK(complete.status_code == 200);
+    CHECK(complete.body == "firstsecond");
+    CHECK(truncated.find("HTTP/1.1 200") == 0u);
+    CHECK(truncated.find("5\r\nfirst\r\n") != std::string::npos);
+    CHECK(truncated.find("0\r\n\r\n") == std::string::npos);
+}
+
+bbt_co_async void StreamWithPartialNextRequest(EngineHosts& hosts)
+{
+    enum class End { Timeout, Shutdown, Close };
+    const std::string partial = "GET /partial HTTP/1.1\r\nHost: a\r\n";
+    http::ServerOptions options;
+    options.limits.incoming_timeout = 300ms;
+    options.limits.max_inflight = 2;
+
+    for (const auto end : {End::Timeout, End::Shutdown, End::Close}) {
+        auto body = ListBody::Make({http::StreamStart::Mode::Chunked, 200, {}, {}, "first"}, {Pause("second"), Eof()});
+        ServerFixture host(
+            hosts, Route([body](IncomingCallContext, http::IncomingRequest) { return Stream(body); }), options);
+        auto waits = std::make_shared<std::atomic<unsigned>>(0);
+        Access::ArmHook(*host.engine, net::HookPoint::BeforeDataWaiter, [waits] { ++*waits; });
+
+        Peer peer(host.address);
+        CHECK(WaitUntil([&] { return waits->load() >= 1; }));
+        peer.Send("GET /stream HTTP/1.1\r\nHost: a\r\n\r\n");
+        CHECK(WaitUntil([&] { return body->pauses.load() == 1 && waits->load() >= 2; }));
+
+        /* 流头已提交；用读等待次数确认后续半包已被消费。 */
+        const auto before_partial = waits->load();
+        peer.Send(partial);
+        CHECK(WaitUntil([&] { return waits->load() > before_partial; }));
+
+        std::future<result<void>> shutdown;
+        if (end == End::Shutdown) {
+            shutdown = SubmitCo([server = host.server] { return bbt_co_await server->Shutdown(Until(3s).deadline); });
+        }
+        if (end == End::Close) {
+            CHECK(host.server->Close());
+            CHECK(body->cancels == 1);
+        } else {
+
+            /**
+             * reader 须先退出：超时后只剩 accept 与 writer，Shutdown 后只剩 writer。
+             */
+            CHECK(WaitUntil(
+                [&] { return body->cancels != 0 || host.server->Stats().tasks == (end == End::Timeout ? 2u : 1u); }));
+            CHECK(host.server->Stats().streaming_active == 1 && body->cancels == 0);
+            body->Release();
+        }
+
+        const auto response = peer.Drain();
+        CHECK(peer.Eof());
+        CHECK(response.find("HTTP/1.1 200") == 0u);
+        const auto header_end = response.find("\r\n\r\n");
+        CHECK(header_end != std::string::npos);
+        CHECK(
+            response.substr(header_end + 4)
+            == (end == End::Close ? "5\r\nfirst\r\n" : "5\r\nfirst\r\n6\r\nsecond\r\n0\r\n\r\n"));
+        if (shutdown.valid()) {
+            CHECK(Get(shutdown));
+        }
+        if (end == End::Timeout) {
+            const auto before_connect = waits->load();
+            Peer slow(host.address);
+            CHECK(WaitUntil([&] { return waits->load() > before_connect; }));
+            const auto before_first = waits->load();
+            slow.Send(partial);
+            CHECK(WaitUntil([&] { return waits->load() > before_first; }));
+            CHECK(slow.Drain().empty());
+            CHECK(slow.Eof());
+        }
+        CHECK(host.server->Stats().requests == 1);
+        CHECK(host.server->Stats().streaming_completed_total == (end == End::Close ? 0u : 1u));
+        bbt_co_await host.Finish();
+        CHECK(body->cancels == (end == End::Close ? 1u : 0u));
+    }
+}
+
 int Run(int argc, char** argv)
 {
     Watchdog watchdog;
@@ -1210,6 +1332,10 @@ int Run(int argc, char** argv)
                 LifecycleDrain(hosts);
             } else if (name == "stream_lifetime") {
                 StreamLifetime(hosts);
+            } else if (name == "stream_lifetime_after_commit") {
+                StreamLifetimeAfterCommit(hosts);
+            } else if (name == "stream_partial_next_request") {
+                bbt_co_await StreamWithPartialNextRequest(hosts);
             } else if (name == "stream_start_deadline") {
                 StartDeadline(hosts);
             } else if (name == "stream_eof_deadline") {

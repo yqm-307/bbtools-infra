@@ -112,7 +112,7 @@ public:
     std::shared_ptr<net::IConnection> Net() const noexcept { return m_connection; }
 
 private:
-    result<void> WriteRequest(const std::string& bytes, bbt::co::Deadline write_deadline);
+    bbt_co_async result<void> WriteRequest(const std::string& bytes, bbt::co::Deadline write_deadline);
     result<ExchangeResult> ReadResponse(const ClientRequest& request, const PhaseDeadlines& deadlines);
 
     std::shared_ptr<net::IConnection> m_connection;
