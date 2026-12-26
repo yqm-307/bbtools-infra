@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-26",
+  "commit": "055f53138ca894a0d4226b0dfa9e59600eabfb72",
+  "base": "15d70baf1f1707e0d76573b845dacda96607f64b",
+  "result": "pass",
+  "reviewer": "独立 reviewer (acpx reviewer)",
+  "summary": "修复 Issue #221：在 Test_config_watch.cc 首次启动调度器前设置 256 KiB 协程栈消除 ASan+UBSan 栈溢出，将协程工作线程内全部 Boost.Test 断言宏收敛至原生主线程消除 TSan 数据竞争，并补齐 RunTestProcessExit 进程退出边界。独立只读审查 PASS（0 P0 / 0 P1 / 1 存量 P2 / 1 P3）。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读审查逐项核对 15d70baf1f17..055f53138ca8、Boost 1.90 宏组合、协程栈配置与主线程断言交接；确认 18/18 用例与 182/182 静态断言点完整保留且无削弱，所有 Boost.Test 宏均收敛在主线程；结论 PASS（0 P0 / 0 P1）。本地验证 Debug+ASan+UBSan PASS（3.59s）、Debug+TSan PASS（3.58s 及连续 3 次 PASS）、Debug/Release PASS，pre-commit 12/12 PASS。",
+      "evidence": {
+        "reviewer": "独立 reviewer (acpx reviewer)，单轮只读核验 055f53138ca894a0d4226b0dfa9e59600eabfb72",
+        "scope": "15d70baf1f1707e0d76573b845dacda96607f64b..055f53138ca894a0d4226b0dfa9e59600eabfb72，共 1 个文件（tests/config/Test_config_watch.cc）。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-404",
+        "priority": "P2",
+        "path": "tests/config/Test_config_watch.cc",
+        "line": 948,
+        "summary": "基线 15d70ba 存量现象：部分用例在致命断言提前退出时，辅助协程可能仍持有测试局部借用。非本次改动引入，后续可独立清理为拥有型捕获。"
+      },
+      {
+        "rule_id": "R-604",
+        "priority": "P3",
+        "path": "tests/config/Test_config_watch.cc",
+        "line": 85,
+        "summary": "CO_CHECK 转换原 BOOST_CHECK_EQUAL 后仅打印表达式文本，后续可按需补充左右操作数打印以提升失败诊断可读性。"
+      }
+    ]
+  }
+}
