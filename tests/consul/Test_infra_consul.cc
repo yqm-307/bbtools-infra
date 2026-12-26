@@ -977,6 +977,29 @@ void CaseOperationContext(Host& host)
     });
 }
 
+void CaseOffCoroutineDtorCleanup(Host& host)
+{
+    NativeProbe::Run([&](NativeProbe& probe) {
+        auto created_http = http::Client::Create(host.source, {});
+        CHECK(created_http);
+        auto hcli = std::move(created_http).value();
+        consul::Options options;
+        options.agent_url = "http://127.0.0.1:8500";
+        auto created = consul::Client::Create(hcli, std::move(options));
+        CHECK(created);
+        auto client = std::move(created).value();
+        CHECK(client.use_count() == 1);
+        CHECK(!hcli->IsClosed());
+
+        probe.Call([&] {
+            CHECK(!bbt::co::IsInCoroutineContext());
+            client.reset();
+        });
+
+        CHECK(WaitUntil([&] { return hcli->IsClosed(); }, 2s));
+    });
+}
+
 /**
  * 有限排空契约（Shutdown 与立即封口 Close 区分）：首个/并发/协程域 Shutdown 都等待已登记操作离开，
  * 并等专属 HTTP Client 的逻辑结算；Close 仅做立即封口不等待排空。每个子用例先让真实
@@ -1634,6 +1657,7 @@ int Run(int argc, char** argv)
             });
             CaseWireAndErrors(host);
             CaseOperationContext(host);
+            CaseOffCoroutineDtorCleanup(host);
             CaseCloseContract(host);
         }
         if (mode != Mode::protocol) {

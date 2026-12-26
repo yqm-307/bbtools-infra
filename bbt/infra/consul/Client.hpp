@@ -267,6 +267,7 @@ private:
     struct State;
     class OpScope;
     bbt_co_domain_only explicit Client(std::shared_ptr<State> state) noexcept;
+    void _BeginClose(std::optional<Error> reason = std::nullopt) noexcept;
 
     std::shared_ptr<State> m_state;
 };
