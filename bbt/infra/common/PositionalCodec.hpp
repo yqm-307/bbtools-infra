@@ -167,6 +167,9 @@ inline constexpr bool float_size_supported_v = !std::is_floating_point_v<D> || s
 
 /**
  * @brief 单标量编码为 payload 字节（不含 tag/length，由 EncodeTuple 追加）。
+ *
+ * std::string 按 WireType::String 编码并校验严格 UTF-8（非法返回 ProtocolError）；
+ * 任意二进制字节使用 std::vector<std::uint8_t>（WireType::Bytes）。
  * @tparam T 标量类型，须满足 scalar_supported_v
  * @param value 待编码标量
  * @return 按 WireType 规则排列的字节；不支持的宽度在编译期被 static_assert 拒绝
@@ -177,12 +180,12 @@ template <class T> result<std::vector<std::uint8_t>> EncodeOne(const T& value);
  * @brief 单标量解码。
  *
  * type 必须等于 T 的 wire tag（否则 TypeMismatch），长度必须匹配标量宽度
- * （否则 ProtocolError）。
+ * （否则 ProtocolError）；std::string 校验严格 UTF-8（非法返回 ProtocolError）。
  * @tparam T 目标标量类型，须满足 scalar_supported_v
  * @param type 线上的 WireType 字节
  * @param data payload 起始地址（不含 tag/length）
  * @param len payload 字节数
- * @return 解码值或类型/长度错误
+ * @return 解码值或类型/长度/UTF-8 错误
  */
 template <class T> result<T> DecodeOne(std::uint8_t type, const std::uint8_t* data, std::size_t len);
 
