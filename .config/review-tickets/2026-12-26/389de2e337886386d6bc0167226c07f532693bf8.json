@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-26",
+  "commit": "389de2e337886386d6bc0167226c07f532693bf8",
+  "base": "15d70baf1f1707e0d76573b845dacda96607f64b",
+  "result": "pass",
+  "reviewer": "独立 reviewer (acpx reviewer)",
+  "summary": "修复 Issues #216、#218、#220：Http11Connection::WriteRequest 改为 256 KiB 分块写并在 no_buffer_space 且 sent==0 时折半退避；HTTP/1.1 Server 流式响应在响应头提交后改用独立的 max_stream_lifetime，后续未接纳请求超时通过 FinishUnadmittedRequest 仅停止继续读取而不撤销前序已接纳流；ValidHost 严格拒绝 :0 与前导零端口，ScanRequestHead 跨分片拒绝请求头 obs-fold 并校验精确 max_header_bytes 边界；同步更新 docs/guides/http-net.md。两轮独立只读审查（R1 b9c781e -> R2 389de2e）PASS（0 P0 / 0 P1 / 1 项已接受存量 P2 / 1 项非阻断文档 P3）。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "两轮独立只读审查：R1 核验 15d70ba..b9c781e 检出 P1 F-01 及 P2 F-02/F-03/F-04 与边界回归 F-05；R2 针对 b9c781e..389de2e 完整复核全部退出路径、锁与生命周期不变量、缩块退避与精确头长边界回归（含 http.net.stream_partial_next_request）及文档同步，确认 F-01/F-03/F-04/F-05 闭环，F-02 按既有契约接受保留；结论 PASS（0 P0 / 0 P1）。本地验证 Qual_adversarial_probes 4/4 HTTP 探针 PASS、CTest ^http 86/86 PASS、check-bbtools-docs.py PASS、pre-commit 12/12 PASS。",
+      "evidence": {
+        "reviewer": "独立 reviewer (acpx reviewer)，两轮单轮只读核验（R1 b9c781e，R2 389de2e）",
+        "scope": "15d70baf1f1707e0d76573b845dacda96607f64b..389de2e337886386d6bc0167226c07f532693bf8（bbt/infra/http/Server.cc、bbt/infra/http/detail/Http11.cc、docs/guides/http-net.md、tests/http/CMakeLists.txt、tests/http/Test_http_net_{regressions,server,streaming}.cc）。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-104",
+        "priority": "P2",
+        "path": "bbt/infra/http/detail/Http11.cc",
+        "line": 161,
+        "summary": "F-02（已接受存量兼容事项）：部分写出后遇到非取消错误仍按 docs/guides/http-net.md:210 既有契约映射为 OutcomeUnknown（带 RequestPhase::Writing），取消保持原码；本轮不改动既有公共错误分类。"
+      },
+      {
+        "rule_id": "R-305",
+        "priority": "P3",
+        "path": "docs/guides/http-net.md",
+        "line": 159,
+        "summary": "F-06（非阻断文档建议）：指南第 172、176 行提及 peer EOF 触发流取消，后续可细化区分异常断连/半包 EOF 与完整请求后的干净读半关闭（第 159 行仍允许排空回复）。"
+      }
+    ]
+  }
+}
