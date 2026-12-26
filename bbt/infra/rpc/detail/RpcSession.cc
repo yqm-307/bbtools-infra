@@ -330,7 +330,7 @@ void SessionCore::WriterLoop()
             /**
              * 写路径异常没有可靠字节数，不冒充已提交或确定未提交。
              */
-            failure = write_attempted ? Err(ErrorCode::TransportError, "write path threw without a byte count")
+            failure = write_attempted ? Err(ErrorCode::OutcomeUnknown, "write path threw without a byte count")
                                       : Err(ErrorCode::InternalError, "write path threw before commit");
         }
 
@@ -363,6 +363,14 @@ void SessionCore::FailPendingOnLinkLoss()
                     error = ErrPhase(
                         ErrorCode::OutcomeUnknown, "session lost after commit", RequestPhase::RequestCommitted);
                 } else if (pending->phase == PendingWrite::Phase::Writing) {
+                    if (pending->reply_ready) {
+
+                        /**
+                         * 可信回复已暂存；保留登记交由 writer 按真实写出字节数完成最终仲裁。
+                         */
+                        ++it;
+                        continue;
+                    }
 
                     /**
                      * 写协程仍在 socket 写调用内：不能阻塞 Close，也无法证明整帧已提交或未提交。
@@ -415,7 +423,8 @@ void SessionCore::Kill(std::error_code reason)
 
     /**
      * 先于底层 connection->Close 结算在途 pending：已提交 → OutcomeUnknown+RequestCommitted，
-     * 写中 → OutcomeUnknown（不带 RequestCommitted，也不阻塞等待 event loop），未认领 → Closed。
+     * 无暂存回复的写中 → OutcomeUnknown（不带 RequestCommitted，也不阻塞等待 event loop），
+     * 已有暂存回复的写中保留给 writer 按真实写出字节数仲裁，未认领 → Closed。
      */
     FailPendingOnLinkLoss();
 

@@ -26,6 +26,7 @@ target_compile_options(Test_rpc_v2_session PRIVATE -Wall -Wextra -Wpedantic)
 foreach(_case v2s_roundtrip v2s_registered_route v2s_bidirectional v2s_send_acceptance
         v2s_ordering v2s_ordering_ledger v2s_close_negative_timeout v2s_server_cross_engine
         v2s_overload v2s_lane_fairness v2s_disconnect v2s_deadline v2s_partial_write
+        v2s_writing_reply_arbitration
         v2s_handshake_raw v2s_handshake_coalesced
         v2s_handshake_coalesced_big
         v2s_handshake_coalesced_big_pinned

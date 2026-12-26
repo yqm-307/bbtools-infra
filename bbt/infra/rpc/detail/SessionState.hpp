@@ -158,13 +158,14 @@ class SessionCore final : public std::enable_shared_from_this<SessionCore> {
 public:
     /**
      * 认领、完整写出与终态均在 pending_mu 下发布。Writing 由 writer 独占，
-     * 早到回复暂存于 outcome，不设 done；写失败可覆盖该暂存值。
+     * 早到回复暂存于 outcome 并置 reply_ready，不设 done；最终由 writer 按真实写出字节数仲裁。
      */
     struct PendingWrite {
         enum class Phase { Queued, Writing, Committed, Withdrawn };
         Phase phase{Phase::Queued};
         bool done{false};
         bool reply_ready{false};
+        bool awaiting_write_settled{false};
         bbt::co::sync::CoSignal write_settled;
         std::shared_ptr<bbt::co::sync::CoWaiter> waiter = bbt::co::sync::CoWaiter::Create();
     };
@@ -233,8 +234,12 @@ public:
     bool Submit(std::size_t stack, std::function<void()> fn);
 
     /**
-     * 唯一「失败在途」入口：幂等（dead.exchange），丢弃出站队列、请求关闭
-     * 连接并结算未终结 pending；正在写的交给 writer 按真实字节数结算。
+     * 唯一「失败在途」入口：幂等（dead.exchange），立即封口且不等待 writer。
+     * 出站队列项直接丢弃并归还其 writes_outstanding；已出队在写项的写责任仍由
+     * writer 归还。在途 pending 先于底层连接关闭结算：Queued → Closed，
+     * Committed → OutcomeUnknown+RequestCommitted，无暂存回复的 Writing →
+     * OutcomeUnknown 并唤醒 waiter/write_settled；已有暂存回复（reply_ready）的
+     * Writing 保留登记，交由 writer 按真实写出字节数完成最终仲裁。
      * owner 关闭原因统一由 Call/Send 的调用方可见返回点附加。
      */
     void Kill(std::error_code reason);

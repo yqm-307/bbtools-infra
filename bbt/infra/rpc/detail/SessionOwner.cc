@@ -477,12 +477,14 @@ bbt_co_async auto TakePendingOutcome(
         /**
          * 同一 deadline 已触发写结算；只等最终字节数，不再等回复，也不续写预算。
          */
+        pending->awaiting_write_settled = true;
         lock.unlock();
         const auto settled = bbt_co_await pending->write_settled.Wait();
         if (settled != WaitStatus::Completed) {
             status = settled;
         }
         lock.lock();
+        pending->awaiting_write_settled = false;
     }
     phase = pending->phase;
     if (pending->done) {

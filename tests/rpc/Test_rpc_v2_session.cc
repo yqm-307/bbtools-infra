@@ -1343,6 +1343,7 @@ public:
     std::atomic<int> writes{0};
     std::atomic<int> write_attempts{0};
     std::function<std::error_code(int, const bbt::co::WaitOptions&)> before_write;
+    std::function<void(int, const bbt::co::WaitOptions&)> after_write;
     bool closed{false};
 
     void Enqueue(net::Buffer outcome)
@@ -1446,6 +1447,9 @@ public:
             written.append(data);
         }
         ++writes;
+        if (after_write) {
+            after_write(attempt, options);
+        }
         return {data.size(), {}};
     }
 
@@ -1542,6 +1546,411 @@ void PartialWriteRetiresLink()
         Get(writer);
         CHECK(conn->IsClosed() && session->dead.load());
         CHECK(conn->write_attempts.load() == 2 && conn->Written().size() == 64 * 1024);
+        CHECK(session->OutstandingWrites() == 0 && session->responsibilities.load() == 0);
+    }
+}
+
+void WritingReplyArbitration()
+{
+    constexpr std::string_view target = "tcp://127.0.0.1:1";
+    const auto make_response_frame = [](std::uint64_t epoch,
+                                        const rpc::Request& request,
+                                        bool success,
+                                        std::string payload_text,
+                                        std::optional<Error> error = std::nullopt) {
+        rpc::SessionFrame frame;
+        frame.kind = rpc::FrameKind::Response;
+        frame.traffic = request.Traffic();
+        frame.reply = rpc::ReplyMode::Required;
+        frame.session_epoch = epoch;
+        frame.request_id = request.RequestId();
+        frame.service = request.Service();
+        frame.method = request.Method();
+        frame.request_schema = request.RequestSchema();
+        frame.response_schema = request.ResponseSchema();
+        frame.has_outcome = true;
+        frame.success = success;
+        if (success) {
+            frame.payload.assign(payload_text.begin(), payload_text.end());
+        } else {
+            CHECK(error.has_value());
+            frame.error = std::move(*error);
+        }
+        return frame;
+    };
+    const auto make_send_accepted = [](std::uint64_t epoch, const std::string& message_id) {
+        rpc::SessionFrame frame;
+        frame.kind = rpc::FrameKind::SendAccepted;
+        frame.traffic = rpc::TrafficClass::System;
+        frame.reply = rpc::ReplyMode::None;
+        frame.session_epoch = epoch;
+        frame.message_id = message_id;
+        frame.has_outcome = true;
+        frame.success = true;
+        return frame;
+    };
+    const auto new_session = [&](const std::shared_ptr<ScriptedConnection>& conn, int responsibilities) {
+        auto owner = std::make_shared<rpc::SessionOwnerState>();
+        auto session = std::make_shared<rpc::SessionCore>();
+        session->owner = owner;
+        session->connection = conn;
+        session->epoch = 1;
+        session->responsibilities.store(responsibilities);
+        owner->by_endpoint.emplace(target, session);
+        return std::pair{std::move(owner), std::move(session)};
+    };
+
+    /**
+     * 1. 早到合法回复 + 重复回复被忽略 → writer 完整写出后原回复发布一次（Call 与 SendAccepted）。
+     */
+    {
+        auto conn = std::make_shared<ScriptedConnection>();
+        auto release_chunk = bbt::co::sync::CoSignal::Create();
+        conn->before_write = [release_chunk](int attempt, const bbt::co::WaitOptions& options) {
+            if (attempt == 2) {
+                CHECK(bbt_co_await release_chunk->Wait(options) == bbt::co::WaitStatus::Completed);
+            }
+            return std::error_code{};
+        };
+        auto [owner, session] = new_session(conn, 3);
+        auto writer = SubmitCo([session] {
+            session->WriterLoop();
+            session->ExitDone();
+        });
+        auto reader = SubmitCo([session] {
+            session->ReaderLoop();
+            session->ExitDone();
+        });
+
+        auto request = MakeCall("early-ok-call", 0, "");
+        request.SetPayload(std::vector<std::uint8_t>(128 * 1024, 0x31));
+        const auto first_reply = make_response_frame(1, request, true, "first-trusted-reply");
+        const auto duplicate_reply =
+            make_response_frame(1, request, false, "", MakeError(ErrorCode::Overloaded, "duplicate"));
+        auto pending = SubmitCo([owner, target, request = std::move(request)]() mutable {
+            return rpc::detail::SessionOwnerCall(owner, target, std::move(request), UntilMs(5s));
+        });
+        CHECK(WaitUntil([&] { return conn->write_attempts.load() == 2; }));
+        conn->Enqueue(OneShotBuffer(Framed(first_reply) + Framed(duplicate_reply)));
+        CHECK(WaitUntil([&] {
+            std::lock_guard<std::mutex> lock(session->pending_mu);
+            const auto it = session->calls.find("early-ok-call");
+            return it != session->calls.end() && it->second->reply_ready && !it->second->done;
+        }));
+        CHECK(pending.wait_for(0s) != std::future_status::ready);
+
+        release_chunk->Notify();
+        const auto outcome = Get(pending);
+        CHECK(outcome);
+        CHECK(outcome.value().RequestId() == "early-ok-call");
+        CHECK(std::string(outcome.value().Payload().begin(), outcome.value().Payload().end()) == "first-trusted-reply");
+
+        session->Kill(std::make_error_code(std::errc::connection_reset));
+        Get(writer);
+        Get(reader);
+        CHECK(session->OutstandingWrites() == 0 && session->responsibilities.load() == 0);
+    }
+    {
+        auto conn = std::make_shared<ScriptedConnection>();
+        auto release_chunk = bbt::co::sync::CoSignal::Create();
+        conn->before_write = [release_chunk](int attempt, const bbt::co::WaitOptions& options) {
+            if (attempt == 2) {
+                CHECK(bbt_co_await release_chunk->Wait(options) == bbt::co::WaitStatus::Completed);
+            }
+            return std::error_code{};
+        };
+        auto [owner, session] = new_session(conn, 3);
+        auto writer = SubmitCo([session] {
+            session->WriterLoop();
+            session->ExitDone();
+        });
+        auto reader = SubmitCo([session] {
+            session->ReaderLoop();
+            session->ExitDone();
+        });
+
+        auto send = MakeSend("early-ok-send", 0, "");
+        send.SetPayload(std::vector<std::uint8_t>(128 * 1024, 0x32));
+        const auto first_ack = make_send_accepted(1, "early-ok-send");
+        auto duplicate_ack = make_send_accepted(1, "early-ok-send");
+        duplicate_ack.success = false;
+        duplicate_ack.error = MakeError(ErrorCode::Overloaded, "duplicate");
+        auto pending = SubmitCo([owner, target, send = std::move(send)]() mutable {
+            return rpc::detail::SessionOwnerSend(owner, target, std::move(send), SendUntil(5s, true));
+        });
+        CHECK(WaitUntil([&] { return conn->write_attempts.load() == 2; }));
+        conn->Enqueue(OneShotBuffer(Framed(first_ack) + Framed(duplicate_ack)));
+        CHECK(WaitUntil([&] {
+            std::lock_guard<std::mutex> lock(session->pending_mu);
+            const auto it = session->sends.find("early-ok-send");
+            return it != session->sends.end() && it->second->reply_ready && !it->second->done;
+        }));
+        CHECK(pending.wait_for(0s) != std::future_status::ready);
+
+        release_chunk->Notify();
+        CHECK(Get(pending));
+
+        session->Kill(std::make_error_code(std::errc::connection_reset));
+        Get(writer);
+        Get(reader);
+        CHECK(session->OutstandingWrites() == 0 && session->responsibilities.load() == 0);
+    }
+
+    /**
+     * 2. 早到合法回复（成功 / 远端 Overloaded / SendAccepted）→ 立即 EOF 触发 Kill →
+     *    writer 确认完整写出后仍交付可信回复，不被失联清扫覆盖为 OutcomeUnknown。
+     */
+    for (int variant = 0; variant != 3; ++variant) {
+        auto conn = std::make_shared<ScriptedConnection>();
+        auto in_after_write = std::make_shared<std::atomic<bool>>(false);
+        auto release_after_write = bbt::co::sync::CoSignal::Create();
+        conn->after_write = [in_after_write, release_after_write](int attempt, const bbt::co::WaitOptions&) {
+            if (attempt == 2) {
+                in_after_write->store(true);
+                CHECK(bbt_co_await release_after_write->Wait({Clock::now() + 5s}) == bbt::co::WaitStatus::Completed);
+            }
+        };
+        auto [owner, session] = new_session(conn, 3);
+        auto writer = SubmitCo([session] {
+            session->WriterLoop();
+            session->ExitDone();
+        });
+        auto reader = SubmitCo([session] {
+            session->ReaderLoop();
+            session->ExitDone();
+        });
+
+        if (variant < 2) {
+            const std::string id = variant == 0 ? "early-eof-ok" : "early-eof-overloaded";
+            auto request = MakeCall(id, 0, "");
+            request.SetPayload(std::vector<std::uint8_t>(100 * 1024, 0x42));
+            const auto reply =
+                variant == 0
+                    ? make_response_frame(1, request, true, "reply-before-eof")
+                    : make_response_frame(1, request, false, "", MakeError(ErrorCode::Overloaded, "remote overloaded"));
+            auto pending = SubmitCo([owner, target, request = std::move(request)]() mutable {
+                return rpc::detail::SessionOwnerCall(owner, target, std::move(request), UntilMs(5s));
+            });
+            CHECK(WaitUntil([&] { return in_after_write->load(); }));
+            conn->Enqueue(OneShotBuffer(Framed(reply)));
+            conn->CloseScript();
+            CHECK(WaitUntil([&] { return session->dead.load(); }));
+            {
+                std::lock_guard<std::mutex> lock(session->pending_mu);
+                const auto it = session->calls.find(id);
+                CHECK(it != session->calls.end() && it->second->reply_ready && !it->second->done);
+            }
+            CHECK(pending.wait_for(0s) != std::future_status::ready);
+
+            release_after_write->Notify();
+            const auto outcome = Get(pending);
+            if (variant == 0) {
+                CHECK(outcome);
+                CHECK(
+                    std::string(outcome.value().Payload().begin(), outcome.value().Payload().end())
+                    == "reply-before-eof");
+            } else {
+                CHECK(!outcome);
+                CHECK(outcome.error().code == ErrorCode::Overloaded);
+                CHECK(outcome.error().request_phase == bbt::infra::RequestPhase::ReplyTerminal);
+            }
+        } else {
+            auto send = MakeSend("early-eof-send", 0, "");
+            send.SetPayload(std::vector<std::uint8_t>(100 * 1024, 0x43));
+            const auto ack = make_send_accepted(1, "early-eof-send");
+            auto pending = SubmitCo([owner, target, send = std::move(send)]() mutable {
+                return rpc::detail::SessionOwnerSend(owner, target, std::move(send), SendUntil(5s, true));
+            });
+            CHECK(WaitUntil([&] { return in_after_write->load(); }));
+            conn->Enqueue(OneShotBuffer(Framed(ack)));
+            conn->CloseScript();
+            CHECK(WaitUntil([&] { return session->dead.load(); }));
+            {
+                std::lock_guard<std::mutex> lock(session->pending_mu);
+                const auto it = session->sends.find("early-eof-send");
+                CHECK(it != session->sends.end() && it->second->reply_ready && !it->second->done);
+            }
+            CHECK(pending.wait_for(0s) != std::future_status::ready);
+
+            release_after_write->Notify();
+            const auto outcome = Get(pending);
+            CHECK(outcome);
+        }
+
+        Get(writer);
+        Get(reader);
+        CHECK(session->OutstandingWrites() == 0 && session->responsibilities.load() == 0);
+    }
+
+    /**
+     * 3. 暂存早到回复后 writer 确认未完整写出（直错与 EOF/Kill 交错、Call 与 SendAccepted）：
+     *    必须保留确定写失败（RequestPhase::Writing），不得误发布伪造早到成功。
+     */
+    for (int variant = 0; variant != 3; ++variant) {
+        auto conn = std::make_shared<ScriptedConnection>();
+        auto release_chunk = bbt::co::sync::CoSignal::Create();
+        const bool trigger_eof = variant == 1;
+        conn->before_write = [release_chunk, trigger_eof](int attempt, const bbt::co::WaitOptions& options) {
+            if (attempt == 1) {
+                return std::error_code{};
+            }
+            CHECK(attempt == 2);
+            CHECK(bbt_co_await release_chunk->Wait(options) == bbt::co::WaitStatus::Completed);
+            return trigger_eof ? std::error_code{} : std::make_error_code(std::errc::connection_reset);
+        };
+        auto [owner, session] = new_session(conn, 3);
+        auto writer = SubmitCo([session] {
+            session->WriterLoop();
+            session->ExitDone();
+        });
+        auto reader = SubmitCo([session] {
+            session->ReaderLoop();
+            session->ExitDone();
+        });
+
+        if (variant < 2) {
+            const std::string id = trigger_eof ? "spoof-eof-call" : "spoof-reset-call";
+            auto request = MakeCall(id, 0, "");
+            request.SetPayload(std::vector<std::uint8_t>(128 * 1024, 0x51));
+            const auto spoofed = make_response_frame(1, request, true, "spoofed-early-ok");
+            auto pending = SubmitCo([owner, target, request = std::move(request)]() mutable {
+                return rpc::detail::SessionOwnerCall(owner, target, std::move(request), UntilMs(5s));
+            });
+            CHECK(WaitUntil([&] { return conn->write_attempts.load() == 2; }));
+            CHECK(conn->Written().size() == 64 * 1024);
+            conn->Enqueue(OneShotBuffer(Framed(spoofed)));
+            if (trigger_eof) {
+                conn->CloseScript();
+                CHECK(WaitUntil([&] { return session->dead.load(); }));
+            } else {
+                CHECK(WaitUntil([&] {
+                    std::lock_guard<std::mutex> lock(session->pending_mu);
+                    const auto it = session->calls.find(id);
+                    return it != session->calls.end() && it->second->reply_ready && !it->second->done;
+                }));
+            }
+            release_chunk->Notify();
+            const auto outcome = Get(pending);
+            CHECK(!outcome);
+            CHECK(outcome.error().code == (trigger_eof ? ErrorCode::Closed : ErrorCode::TransportError));
+            CHECK(outcome.error().request_phase == bbt::infra::RequestPhase::Writing);
+        } else {
+            auto send = MakeSend("spoof-reset-send", 0, "");
+            send.SetPayload(std::vector<std::uint8_t>(128 * 1024, 0x52));
+            const auto spoofed = make_send_accepted(1, "spoof-reset-send");
+            auto pending = SubmitCo([owner, target, send = std::move(send)]() mutable {
+                return rpc::detail::SessionOwnerSend(owner, target, std::move(send), SendUntil(5s, true));
+            });
+            CHECK(WaitUntil([&] { return conn->write_attempts.load() == 2; }));
+            CHECK(conn->Written().size() == 64 * 1024);
+            conn->Enqueue(OneShotBuffer(Framed(spoofed)));
+            CHECK(WaitUntil([&] {
+                std::lock_guard<std::mutex> lock(session->pending_mu);
+                const auto it = session->sends.find("spoof-reset-send");
+                return it != session->sends.end() && it->second->reply_ready && !it->second->done;
+            }));
+            release_chunk->Notify();
+            const auto outcome = Get(pending);
+            CHECK(!outcome);
+            CHECK(outcome.error().code == ErrorCode::TransportError);
+            CHECK(outcome.error().request_phase == bbt::infra::RequestPhase::Writing);
+        }
+
+        Get(writer);
+        Get(reader);
+        CHECK(conn->Written().size() == 64 * 1024);
+        CHECK(session->OutstandingWrites() == 0 && session->responsibilities.load() == 0);
+    }
+
+    /**
+     * 4. 调用方等待超时并进入 write_settled 二次等待后遇到 Kill（Call 与 SendAccepted）：
+     *    调用方不必等待 writer 释放即及时返回 OutcomeUnknown，writer 随后独立收口。
+     */
+    for (const bool is_send : {false, true}) {
+        auto conn = std::make_shared<ScriptedConnection>();
+        auto release_chunk = bbt::co::sync::CoSignal::Create();
+        conn->before_write = [release_chunk](int attempt, const bbt::co::WaitOptions&) {
+            if (attempt == 1) {
+                return std::error_code{};
+            }
+            CHECK(attempt == 2);
+            CHECK(bbt_co_await release_chunk->Wait({Clock::now() + 5s}) == bbt::co::WaitStatus::Completed);
+            return std::make_error_code(std::errc::timed_out);
+        };
+        auto [owner, session] = new_session(conn, 2);
+        auto writer = SubmitCo([session] {
+            session->WriterLoop();
+            session->ExitDone();
+        });
+
+        if (!is_send) {
+            auto request = MakeCall("wait-settle-call", 0, "");
+            request.SetPayload(std::vector<std::uint8_t>(128 * 1024, 0x61));
+            auto pending = SubmitCo([owner, target, request = std::move(request)]() mutable {
+                return rpc::detail::SessionOwnerCall(owner, target, std::move(request), UntilMs(100ms));
+            });
+            CHECK(WaitUntil([&] { return conn->write_attempts.load() == 2; }));
+            CHECK(WaitUntil([&] {
+                std::lock_guard<std::mutex> lock(session->pending_mu);
+                const auto it = session->calls.find("wait-settle-call");
+                return it != session->calls.end() && it->second->awaiting_write_settled;
+            }));
+            CHECK(pending.wait_for(0s) != std::future_status::ready);
+            session->Kill(std::make_error_code(std::errc::connection_reset));
+            const auto outcome = Get(pending);
+            CHECK(!outcome && outcome.error().code == ErrorCode::OutcomeUnknown);
+            CHECK(!outcome.error().request_phase.has_value());
+        } else {
+            auto send = MakeSend("wait-settle-send", 0, "");
+            send.SetPayload(std::vector<std::uint8_t>(128 * 1024, 0x62));
+            auto pending = SubmitCo([owner, target, send = std::move(send)]() mutable {
+                return rpc::detail::SessionOwnerSend(owner, target, std::move(send), SendUntil(100ms, true));
+            });
+            CHECK(WaitUntil([&] { return conn->write_attempts.load() == 2; }));
+            CHECK(WaitUntil([&] {
+                std::lock_guard<std::mutex> lock(session->pending_mu);
+                const auto it = session->sends.find("wait-settle-send");
+                return it != session->sends.end() && it->second->awaiting_write_settled;
+            }));
+            CHECK(pending.wait_for(0s) != std::future_status::ready);
+            session->Kill(std::make_error_code(std::errc::connection_reset));
+            const auto outcome = Get(pending);
+            CHECK(!outcome && outcome.error().code == ErrorCode::OutcomeUnknown);
+            CHECK(!outcome.error().request_phase.has_value());
+        }
+
+        release_chunk->Notify();
+        Get(writer);
+        CHECK(session->OutstandingWrites() == 0 && session->responsibilities.load() == 0);
+    }
+
+    /**
+     * 5. 已进入实际写调用后抛出异常没有可靠字节数：分类为不带阶段的 OutcomeUnknown，
+     *    不退化为确定未完整写出的 TransportError，也不冒充已提交。
+     */
+    for (const int throw_attempt : {1, 2}) {
+        auto conn = std::make_shared<ScriptedConnection>();
+        conn->before_write = [throw_attempt](int attempt, const bbt::co::WaitOptions&) -> std::error_code {
+            if (attempt == throw_attempt) {
+                throw std::runtime_error("simulated write path throw");
+            }
+            return {};
+        };
+        auto [owner, session] = new_session(conn, 2);
+        auto writer = SubmitCo([session] {
+            session->WriterLoop();
+            session->ExitDone();
+        });
+        auto request = MakeCall("write-throw-" + std::to_string(throw_attempt), 0, "");
+        request.SetPayload(std::vector<std::uint8_t>(128 * 1024, 0x71));
+        auto pending = SubmitCo([owner, target, request = std::move(request)]() mutable {
+            return rpc::detail::SessionOwnerCall(owner, target, std::move(request), UntilMs(5s));
+        });
+        const auto outcome = Get(pending);
+        CHECK(!outcome && outcome.error().code == ErrorCode::OutcomeUnknown);
+        CHECK(!outcome.error().request_phase.has_value());
+        Get(writer);
+        CHECK(conn->IsClosed() && session->dead.load());
         CHECK(session->OutstandingWrites() == 0 && session->responsibilities.load() == 0);
     }
 }
@@ -6263,6 +6672,8 @@ int RunCase(const std::string& mode)
         Deadline();
     } else if (mode == "v2s_partial_write") {
         PartialWriteRetiresLink();
+    } else if (mode == "v2s_writing_reply_arbitration") {
+        WritingReplyArbitration();
     } else if (mode == "v2s_handshake_raw") {
         HandshakeRaw();
     } else if (mode == "v2s_handshake_coalesced") {
