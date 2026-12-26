@@ -970,19 +970,19 @@ void PhysicalCancel(ClientHost& native)
     f.Close();
 }
 
-void LargePostAndBufferedResponse(EngineHosts& engines)
+bbt_co_async void CheckPostEcho(EngineHosts& engines, std::int64_t outbound, std::size_t payload_size)
 {
     auto& host = *engines.emplace_back(std::make_unique<EngineHost>());
     net::EngineConfig config;
     config.runtime_progress = net::RuntimeProgress::Independent;
     config.options.num_event_loop = 1;
-    config.options.max_outbound_bytes = 1024 * 1024;
+    config.options.max_outbound_bytes = outbound;
     std::error_code error;
     config.listen_addresses = {net::Address::Ip("127.0.0.1", 0, error)};
     CHECK(!error);
     host.Start(std::move(config));
 
-    std::string payload(1200 * 1024, 'a');
+    std::string payload(payload_size, 'a');
     for (std::size_t i = 0; i < payload.size(); ++i) {
         payload[i] = static_cast<char>('a' + i % 23);
     }
@@ -1005,6 +1005,18 @@ void LargePostAndBufferedResponse(EngineHosts& engines)
     CHECK(reply.value().status_code == 200);
     CHECK(reply.value().body.size() == payload.size());
     CHECK(reply.value().body == payload);
+    host.RequestClose();
+    CHECK(WaitUntil([&] { return host.Returned(); }));
+}
+
+bbt_co_async void LargePostAndBufferedResponse(EngineHosts& engines)
+{
+    bbt_co_await CheckPostEcho(engines, 1024 * 1024, 1200 * 1024);
+
+    /**
+     * 容量低于客户端和服务端的初始写块，两侧都必须减半重试。
+     */
+    bbt_co_await CheckPostEcho(engines, 8 * 1024, 40 * 1024);
 }
 
 int Run(int argc, char** argv)
@@ -1064,7 +1076,7 @@ int Run(int argc, char** argv)
             } else if (mode == "abandon_holds_inflight") {
                 AbandonHoldsInflight(engines);
             } else if (mode == "large_post_and_buffered_response") {
-                LargePostAndBufferedResponse(engines);
+                bbt_co_await LargePostAndBufferedResponse(engines);
             } else if (mode == "failed_dial_releases_budget") {
                 FailedDialReleasesBudget(native->host);
             } else if (mode == "source_connect_only") {

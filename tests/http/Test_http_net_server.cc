@@ -596,7 +596,10 @@ void HostPorts(EngineHosts& hosts)
 void ObsFoldAndBodyBoundary(EngineHosts& hosts)
 {
     auto hits = std::make_shared<std::atomic<unsigned>>(0);
-    ServerFixture host(hosts, CountingEcho(hits));
+    http::ServerOptions options;
+    options.limits.max_header_bytes = 128;
+    options.max_target_bytes = 64;
+    ServerFixture host(hosts, CountingEcho(hits), options);
     const std::string head = "GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: first";
     {
         Peer peer(host.address);
@@ -632,6 +635,35 @@ void ObsFoldAndBodyBoundary(EngineHosts& hosts)
         CHECK(response.substr(head_end + 4, body.size()) == body);
         CHECK(response.find("HTTP/1.1 400", head_end + 4) == head_end + 4 + body.size());
         CHECK(hits->load() == 1u);
+    }
+
+    const std::string prefix = "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nX-Pad: ";
+    const std::string terminator = "\r\n\r\n";
+    const auto padded = prefix + std::string(options.limits.max_header_bytes - prefix.size() - terminator.size(), 'x');
+    {
+        Peer peer(host.address);
+        peer.Send(padded + terminator);
+        CHECK(peer.ReadToClose().find("HTTP/1.1 200") == 0u);
+        CHECK(hits->load() == 2u);
+    }
+    {
+        Peer peer(host.address);
+        peer.Send(padded + 'x' + terminator);
+        CHECK(peer.ReadToClose().empty());
+        CHECK(hits->load() == 2u);
+    }
+    {
+        auto waits = std::make_shared<std::atomic<unsigned>>(0);
+        Access::ArmHook(*host.engine, net::HookPoint::BeforeDataWaiter, [waits] { ++*waits; });
+        Peer peer(host.address);
+        CHECK(WaitUntil([&] { return waits->load() != 0; }, 2s));
+        const auto before = waits->load();
+        peer.Send(padded + "\r\n\r");
+        CHECK(WaitUntil([&] { return waits->load() > before; }, 2s));
+        CHECK(hits->load() == 2u);
+        peer.Send("\n");
+        CHECK(peer.ReadToClose().find("HTTP/1.1 200") == 0u);
+        CHECK(hits->load() == 3u);
     }
     bbt_co_await host.Finish();
 }

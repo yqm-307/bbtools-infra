@@ -16,6 +16,7 @@
 #include <bbt/infra/common/detail/CloseWait.hpp>
 #include <bbt/infra/http/detail/Http11.hpp>
 #include <bbt/infra/http/detail/ServerTestAccess.hpp>
+#include <bbt/infra/net/Error.hpp>
 #include <bbt/infra/net/interface/IConnection.hpp>
 #ifdef BBT_INFRA_ENABLE_DIAGNOSTICS
 #include <bbt/infra/diagnostic/detail/RelationScope.hpp>
@@ -457,7 +458,7 @@ private:
 
     bbt_co_async void Accept();
     bbt_co_async bool WaitAdmission(const std::shared_ptr<Session>& session, bbt::co::Deadline deadline);
-    bool IsSealed(const std::shared_ptr<Session>& session);
+    void FinishUnadmittedRequest(const std::shared_ptr<Session>& session);
     bbt_co_async void ReaderLoop(const std::shared_ptr<Session>& session);
 
     bool Dispatch(
@@ -1078,6 +1079,12 @@ bbt_co_async void Server::State::Accept()
 bbt_co_async bool Server::State::WaitAdmission(const std::shared_ptr<Session>& session, bbt::co::Deadline deadline)
 {
     for (;;) {
+        if (const auto gate = detail::CheckCall(deadline)) {
+            if (gate != std::errc::timed_out) {
+                AbandonSession(session);
+            }
+            return false;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (stopping || session->closed || session->no_more_requests) {
@@ -1086,9 +1093,6 @@ bbt_co_async bool Server::State::WaitAdmission(const std::shared_ptr<Session>& s
             if (inflight < options.limits.max_inflight) {
                 return true;
             }
-        }
-        if (Clock::now() >= deadline) {
-            return false;
         }
         if (!bbt_co_await WaitSession(session->reader_wait, deadline, [&] {
                 return stopping || session->closed || session->no_more_requests
@@ -1100,10 +1104,19 @@ bbt_co_async bool Server::State::WaitAdmission(const std::shared_ptr<Session>& s
     }
 }
 
-bool Server::State::IsSealed(const std::shared_ptr<Session>& session)
+/**
+ * 未接纳请求超时不撤销已接纳序号。reader 是唯一入队者；它退出后，
+ * ReaderExit 唤醒 writer 排空队列。没有回复责任的连接立即关闭。
+ */
+void Server::State::FinishUnadmittedRequest(const std::shared_ptr<Session>& session)
 {
-    std::lock_guard<std::mutex> lock(mutex);
-    return stopping || session->closed;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (session->closed || (!closing && (stopping || !session->queue.empty()))) {
+            return;
+        }
+    }
+    AbandonSession(session);
 }
 
 /**
@@ -1122,11 +1135,7 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
         }
         const auto deadline = Clock::now() + options.limits.incoming_timeout;
         if (!bbt_co_await WaitAdmission(session, deadline)) {
-
-            /**
-             * 新请求尚未开始解析；接纳等待超时不应截断 writer 已提交的流。
-             * 协程取消已由 WaitAdmission 收口。
-             */
+            FinishUnadmittedRequest(session);
             return;
         }
         wire::request_parser<wire::string_body> parser;
@@ -1135,7 +1144,6 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
         std::size_t head_cursor = 0;
         auto head_scan = HeadScan::Incomplete;
         bool checked_header = false;
-        bool parsed = false;
 
         /* 已向本条请求的 parser 交付过字节 */
         bool started = false;
@@ -1143,18 +1151,16 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (session->closed || stopping) {
-
-                    /**
-                     * 封口：不发回复，交给 writer 排空已接纳序号
-                     */
-                    break;
+                    return;
                 }
             }
             if (const auto gate = detail::CheckCall(deadline)) {
-                if (gate == std::errc::timed_out && !started && pending.empty()) {
-                    return;
+                if (gate == std::errc::timed_out) {
+                    FinishUnadmittedRequest(session);
+                } else {
+                    AbandonSession(session);
                 }
-                break;
+                return;
             }
             if (!pending.empty() && head_scan == HeadScan::Incomplete) {
                 head_scan = ScanRequestHead(pending, options.limits.max_header_bytes, head_cursor);
@@ -1166,7 +1172,8 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
                     return;
                 }
                 if (head_scan == HeadScan::TooLarge) {
-                    break;
+                    AbandonSession(session);
+                    return;
                 }
             }
             if (!pending.empty() && head_scan == HeadScan::Complete) {
@@ -1175,11 +1182,8 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
                 pending.erase(0, consumed);
                 started = started || consumed != 0;
                 if (error && error != wire::error::need_more) {
-
-                    /**
-                     * 帧损坏：放弃整条连接
-                     */
-                    break;
+                    AbandonSession(session);
+                    return;
                 }
                 if (parser.is_header_done() && !checked_header) {
 
@@ -1194,7 +1198,6 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
                     parser.eager(true);
                 }
                 if (parser.is_done()) {
-                    parsed = true;
                     break;
                 }
                 if (consumed) {
@@ -1204,12 +1207,25 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
             }
             auto [read_data, read_error] = session->connection->CoRead({deadline});
             if (bool(read_error)) {
+                if (read_error == std::errc::timed_out) {
+                    const auto status = session->connection->Status();
+                    if (!status.closed && !status.read_error) {
+                        FinishUnadmittedRequest(session);
+                        return;
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (session->closed) {
+                        return;
+                    }
+                }
 
                 /**
                  * 干净 EOF：本条请求尚未开始，已接纳序号交给 writer 排空后
                  * 关连接；半包 EOF/读错误才是帧损坏，整条连接明确放弃。
                  */
-                if (!started && pending.empty()) {
+                if (read_error == net::NetErrc::Eof && !started && pending.empty()) {
                     return;
                 }
                 AbandonSession(session);
@@ -1217,16 +1233,6 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
             }
             read_data.AppendTo(pending);
             bbtco_yield;
-        }
-        if (!parsed) {
-
-            /**
-             * 封口只让 reader 退出（writer 继续排空）；解析/读取错误整条断开。
-             */
-            if (!IsSealed(session)) {
-                AbandonSession(session);
-            }
-            return;
         }
         if (!ValidRequestHead(parser.get(), options.max_target_bytes)) {
             AbandonSession(session);
@@ -1246,16 +1252,14 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
          * 其它连接抢占额度而丢失，也不会把「正在读」误算成已授权请求。
          */
         std::shared_ptr<RequestRecord> record;
-        bool sealed_after_parse = false;
         for (;;) {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (session->closed || stopping) {
-                    sealed_after_parse = true;
                     ++requests_rejected_total;
-                    break;
+                    return;
                 }
-                if (inflight < options.limits.max_inflight) {
+                if (inflight < options.limits.max_inflight && Clock::now() < deadline) {
                     record = std::make_shared<RequestRecord>();
                     record->seq = session->next_seq++;
                     record->deadline = deadline;
@@ -1275,18 +1279,9 @@ bbt_co_async void Server::State::ReaderLoop(const std::shared_ptr<Session>& sess
                     std::lock_guard<std::mutex> lock(mutex);
                     ++requests_rejected_total;
                 }
-                if (!IsSealed(session)) {
-                    AbandonSession(session);
-                }
+                FinishUnadmittedRequest(session);
                 return;
             }
-        }
-        if (sealed_after_parse) {
-
-            /**
-             * 封口在解析后到达：丢弃本条，已接纳序号仍由 writer 排空
-             */
-            return;
         }
         if (!Dispatch(session, record, std::move(request))) {
             AbandonSession(session);

@@ -62,7 +62,7 @@ target_link_libraries(Test_http_net_streaming PRIVATE bbt::infra_http_net)
 target_compile_options(Test_http_net_streaming PRIVATE -Wall -Wextra -Wpedantic)
 foreach(_case stream_wire stream_variant_buffered stream_disallowed stream_commit_boundary
         stream_peer_abort stream_slow_reader stream_lifecycle stream_lifetime stream_lifetime_after_commit
-        stream_start_deadline
+        stream_partial_next_request stream_start_deadline
         stream_eof_deadline stream_close_in_handler response_header_parity stream_pipeline_order)
     add_test(NAME http.net.${_case} COMMAND Test_http_net_streaming ${_case})
     set_tests_properties(http.net.${_case} PROPERTIES TIMEOUT 30 LABELS "unit")
