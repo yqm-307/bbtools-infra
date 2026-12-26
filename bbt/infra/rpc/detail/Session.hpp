@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <bbt/coroutine/sync/WaitTypes.hpp>
 
@@ -93,10 +94,23 @@ struct HandshakeTraffic {
 };
 
 /**
+ * 握手成功后，reader 按 decoder、tail、新读入字节的顺序消费。
+ */
+struct HandshakeReadAhead {
+    explicit HandshakeReadAhead(std::size_t max_frame_bytes) :
+        decoder(max_frame_bytes)
+    {
+    }
+
+    SessionFrameDecoder decoder;
+    std::vector<std::uint8_t> tail;
+};
+
+/**
  * @brief 在借用的连接上跑一次 RPC 握手。
  *
  * 调用方须在受管协程内保持连接存活，并负责关闭。返回选定的 epoch，
- * `out_decoder` 保留握手后同批余帧。
+ * `read_ahead` 保留握手后同批余帧。
  */
 result<std::uint64_t> InboundHandshakeOnConnection(
     net::IConnection& connection,
@@ -104,7 +118,7 @@ result<std::uint64_t> InboundHandshakeOnConnection(
     std::uint64_t proposal,
     std::uint64_t nonce,
     std::string& out_peer_identity,
-    SessionFrameDecoder& out_decoder,
+    HandshakeReadAhead& read_ahead,
     bbt::co::Deadline deadline,
     HandshakeTraffic traffic = {});
 
@@ -114,7 +128,7 @@ result<std::uint64_t> OutboundHandshakeOnConnection(
     std::uint64_t proposal,
     std::uint64_t nonce,
     std::string& out_peer_identity,
-    SessionFrameDecoder& out_decoder,
+    HandshakeReadAhead& read_ahead,
     bbt::co::Deadline deadline,
     HandshakeTraffic traffic = {});
 

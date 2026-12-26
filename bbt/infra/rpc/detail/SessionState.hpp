@@ -50,6 +50,10 @@ class SessionCore;
 class SessionOwnerState;
 class ServerState;
 
+namespace detail {
+struct HandshakeReadAhead;
+}
+
 /**
  * 内部期限统一使用单调时钟
  */
@@ -214,9 +218,9 @@ public:
     };
 
     /**
-     * 只在启动 reader 前移交握手 decoder。
+     * 只在启动 reader 前移交握手 decoder 与同批尾部。
      */
-    void TakeHandshakeDecoder(SessionFrameDecoder&& handshake_decoder);
+    void TakeHandshakeReadAhead(detail::HandshakeReadAhead&& read_ahead);
     void NoteOperationStarted(TrafficClass traffic);
     void NoteEnqueueFailed(TrafficClass traffic);
     void NoteOperationFinished(TrafficClass traffic);
@@ -323,6 +327,7 @@ public:
 private:
     /* reader 独占接收缓存和 decoder。 */
     SessionFrameDecoder decoder{kRpcV2DefaultMaxFrameBytes};
+    std::vector<std::uint8_t> handshake_tail;
 
     /*
      * 入站顺序台账（仅唯一 reader 协程访问，不加锁）。

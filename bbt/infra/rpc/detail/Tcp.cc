@@ -1,5 +1,8 @@
 #include <bbt/infra/rpc/detail/Tcp.hpp>
+#include <bbt/infra/common/detail/CloseWait.hpp>
 #include <bbt/infra/net/interface/IConnection.hpp>
+
+#include <algorithm>
 
 namespace bbt::infra::rpc {
 namespace detail {
@@ -84,14 +87,36 @@ result<void> WriteFrameBytes(
     bbt::co::Deadline deadline,
     const char* message)
 {
+
+    /* 单 writer 等本块结算后再提交下一块，避免写队列容量限制整帧大小。 */
+    constexpr std::size_t kWriteChunkBytes = 64 * 1024;
     const auto total = bytes.size();
-    const auto [sent, cause] = connection.CoWrite(std::move(bytes), {deadline});
-    if (!cause && sent == total)
+    std::size_t total_sent = 0;
+    std::error_code cause;
+    do {
+        const auto count = std::min(total - total_sent, kWriteChunkBytes);
+        auto [sent, write_error] =
+            connection.CoWrite(count == total ? std::move(bytes) : bytes.substr(total_sent, count), {deadline});
+        total_sent += sent;
+        cause = write_error;
+        if (cause || sent != count || total_sent == total)
+            break;
+
+        /**
+         * CoWrite 的快路径可能不等待；未提交的新块仍须遵守本帧的期限与取消。
+         */
+        if (bbt::infra::detail::IsCurrentCoroutineCancelRequested()) {
+            cause = std::make_error_code(std::errc::operation_canceled);
+        } else if (bbt::co::Deadline::clock::now() >= deadline) {
+            cause = std::make_error_code(std::errc::timed_out);
+        }
+    } while (!cause);
+    if (!cause && total_sent == total)
         return result<void>::ok();
-    auto error = TcpCallError(cause, message, sent == total);
+    auto error = TcpCallError(cause, message, total_sent == total);
     if (!error.request_phase.has_value())
         error.request_phase = RequestPhase::Writing;
-    if (sent > 0 && sent < total && error.code != ErrorCode::Cancelled) {
+    if (total_sent > 0 && total_sent < total && error.code != ErrorCode::Cancelled) {
         error.code = ErrorCode::OutcomeUnknown;
     }
     return result<void>::err(std::move(error));

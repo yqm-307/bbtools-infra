@@ -3,6 +3,7 @@
  */
 #include <bbt/infra/rpc/detail/SessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
+#include <bbt/infra/rpc/detail/SessionCodecInternal.hpp>
 
 #include <algorithm>
 #include <cassert>
@@ -451,10 +452,10 @@ bool SessionCore::ExitDone()
     return true;
 }
 
-void SessionCore::TakeHandshakeDecoder(SessionFrameDecoder&& handshake_decoder)
+void SessionCore::TakeHandshakeReadAhead(detail::HandshakeReadAhead&& read_ahead)
 {
-    decoder = std::move(handshake_decoder);
-    decoder.SetHelloPhase(false);
+    decoder = std::move(read_ahead.decoder);
+    handshake_tail = std::move(read_ahead.tail);
 }
 
 void SessionCore::NoteOperationStarted(TrafficClass traffic)
@@ -534,35 +535,55 @@ WaitStatus SessionCore::WaitPending(const PendingWrite& pending, bbt::co::Deadli
 
 void SessionCore::ReaderLoop()
 {
-    for (;;) {
-        if (dead.load()) {
-            return;
-        }
-
-        /**
-         * 先耗 decoder 缓存（含握手移交的合包余帧），再阻塞 Read。
-         */
-        for (;;) {
+    const auto drain = [&] {
+        while (!dead.load()) {
             const auto pending_bytes = decoder.PendingBytes();
             auto next = decoder.Next();
             if (!next) {
                 RejectProtocol("inbound frame decode rejected");
-                return;
+                return false;
             }
             if (!next.value().has_value()) {
-                break;
+                return true;
             }
             DispatchInbound(*next.value(), pending_bytes - decoder.PendingBytes());
-            if (dead.load()) {
-                return;
+        }
+        return false;
+    };
+    const auto pending_limit = detail::FramePendingLimit(owner->options.MaxFrameBytes(), false);
+
+    /* drain 后至多留一帧的未完成前缀，剩余容量始终能继续推进。 */
+    constexpr std::size_t kReadChunkBytes = 32 * 1024;
+    const auto consume = [&](const std::uint8_t* data, std::size_t size) {
+        while (size != 0) {
+            const auto take = std::min({size, kReadChunkBytes, pending_limit - decoder.PendingBytes()});
+            if (!decoder.Feed(data, take)) {
+                RejectProtocol("inbound frame feed rejected");
+                return false;
+            }
+            data += take;
+            size -= take;
+            if (!drain()) {
+                return false;
             }
         }
+        return true;
+    };
+
+    /**
+     * 握手同批余字节先于后续 CoRead；保留单 reader 的流序。
+     */
+    {
+        const auto tail = std::exchange(handshake_tail, {});
+        if (!drain() || !consume(tail.data(), tail.size())) {
+            return;
+        }
+    }
+    while (!dead.load()) {
         auto [read_data, read_error] = connection->CoRead({RpcClock::time_point::max()});
         if (!read_error) {
             for (const auto& seg : read_data.Segments()) {
-                const auto fed = decoder.Feed(reinterpret_cast<const std::uint8_t*>(seg.data), seg.size);
-                if (!fed) {
-                    RejectProtocol("inbound frame feed rejected");
+                if (!consume(reinterpret_cast<const std::uint8_t*>(seg.data), seg.size)) {
                     return;
                 }
             }

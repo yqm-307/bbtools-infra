@@ -567,11 +567,17 @@ void Roundtrip()
     }
     b.ProcessAdmitted(Echo);
     CHECK(Get(boot));
-    auto second = SubmitCo([&] { return bbt_co_await a.client.Call(b.Target(), MakeCall("c2", 2, "k1"), UntilMs()); });
+    const std::vector<std::uint8_t> payload(1300 * 1024, 0x5A);
+    auto second = SubmitCo([&] {
+        auto request = MakeCall("c2", 2, "k1");
+        request.SetPayload(payload);
+        return bbt_co_await a.client.Call(b.Target(), std::move(request), UntilMs());
+    });
     CHECK(WaitUntil([&] { return b.calls.load() == 2; }));
     b.ProcessAdmitted(Echo);
     const auto result = Get(second);
     CHECK(result && result.value().RequestId() == "c2");
+    CHECK(result.value().Payload() == payload);
     CHECK(WaitUntil([&] { return b.server.Stats().service.finished == 2; }));
     const auto stats = a.client.Stats();
     CHECK(stats.sessions == 1 && stats.links == 1);
@@ -1478,11 +1484,11 @@ void HandshakeCoalescedBigPinned()
      * selected epoch 与 server nonce 才能构造合法 echo——握手互锁决定
      * 第二帧输入不能预编，只能「先读回写再投递」，而投递天然单批。
      */
-    rpc::SessionFrameDecoder decoder(8 * 1024 * 1024);
+    rpc::detail::HandshakeReadAhead read_ahead(options.MaxFrameBytes());
     auto future = SubmitCo([&]() -> bbt::infra::result<std::uint64_t> {
         std::string peer_identity;
         return rpc::detail::InboundHandshakeOnConnection(
-            conn, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
+            conn, options, 11, 0x1234, peer_identity, read_ahead, Clock::now() + 10s);
     });
 
     /**
@@ -1536,7 +1542,7 @@ void HandshakeCoalescedBigPinned()
      * 握手 decoder 移交：同批余字节经数据限额补喂后，192KiB Call 完整
      * 可解（声明>64KiB 若在握手限额下早被拒）。
      */
-    auto pipelined = decoder.Next();
+    auto pipelined = read_ahead.decoder.Next();
     CHECK(pipelined && pipelined.value().has_value());
     CHECK(pipelined.value().value().kind == rpc::FrameKind::Call);
     CHECK(pipelined.value().value().request_id == "pinned-big");
@@ -1602,7 +1608,7 @@ void HandshakeStashTailPreserved()
     const std::string batch = Framed(peer_hello) + Framed(echo) + Framed(call);
     conn.Enqueue(OneShotBuffer(batch));
 
-    rpc::SessionFrameDecoder decoder(8 * 1024 * 1024);
+    rpc::detail::HandshakeReadAhead read_ahead(options.MaxFrameBytes());
     auto future = SubmitCo([&]() -> bbt::infra::result<std::uint64_t> {
         std::string peer_identity;
 
@@ -1610,7 +1616,7 @@ void HandshakeStashTailPreserved()
          * proposal=11 / nonce=0x1234
          */
         return rpc::detail::InboundHandshakeOnConnection(
-            conn, options, 11, 0x1234, peer_identity, decoder, Clock::now() + 10s);
+            conn, options, 11, 0x1234, peer_identity, read_ahead, Clock::now() + 10s);
     });
     const auto result = Get(future);
     CHECK(result && result.value() == 11);
@@ -1619,7 +1625,7 @@ void HandshakeStashTailPreserved()
      * 尾部完整保留：decoder（数据态）Next() 直接解出 192KiB Call——旧赋值
      * 覆盖下 stash 尾部丢失，该帧永远解不出。
      */
-    auto pipelined = decoder.Next();
+    auto pipelined = read_ahead.decoder.Next();
     CHECK(pipelined && pipelined.value().has_value());
     CHECK(pipelined.value().value().kind == rpc::FrameKind::Call);
     CHECK(pipelined.value().value().request_id == "stash-tail");

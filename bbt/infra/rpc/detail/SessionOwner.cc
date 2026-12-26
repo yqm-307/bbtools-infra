@@ -68,7 +68,7 @@ result<std::shared_ptr<SessionCore>> InstallSession(
     std::shared_ptr<SessionOwnerState> owner,
     std::shared_ptr<SessionCore> session,
     const std::string& endpoint_key,
-    SessionFrameDecoder&& decoder,
+    detail::HandshakeReadAhead&& read_ahead,
     const std::shared_ptr<SessionOwnerState::Establishing>& establishing,
     const std::shared_ptr<ServerState>& inbound = {})
 {
@@ -120,7 +120,7 @@ result<std::shared_ptr<SessionCore>> InstallSession(
         if (!endpoint_key.empty()) {
             owner->by_endpoint[endpoint_key] = session;
         }
-        session->TakeHandshakeDecoder(std::move(decoder));
+        session->TakeHandshakeReadAhead(std::move(read_ahead));
         if (session->outbound) {
             session->server = owner->inbound_server;
         }
@@ -215,9 +215,9 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     std::string peer_identity;
     const auto proposal = owner->NextEpoch();
     const auto nonce = owner->NextNonce();
-    SessionFrameDecoder decoder(owner->options.MaxFrameBytes());
+    detail::HandshakeReadAhead read_ahead(owner->options.MaxFrameBytes());
     auto epoch = detail::OutboundHandshakeOnConnection(
-        *connection, owner->options, proposal, nonce, peer_identity, decoder, deadline, {owner->handshake_bytes});
+        *connection, owner->options, proposal, nonce, peer_identity, read_ahead, deadline, {owner->handshake_bytes});
     if (!epoch) {
         (void)connection->Close();
         return R::err(epoch.error());
@@ -228,7 +228,7 @@ result<std::shared_ptr<SessionCore>> EstablishOutbound(
     session->peer_identity = std::move(peer_identity);
     session->outbound = true;
     session->epoch = epoch.value();
-    return InstallSession(owner, session, endpoint_key, std::move(decoder), establishing);
+    return InstallSession(owner, session, endpoint_key, std::move(read_ahead), establishing);
 }
 
 /**
@@ -338,14 +338,14 @@ void detail::ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<n
     std::string peer_identity;
     const auto proposal = owner->NextEpoch();
     const auto nonce = owner->NextNonce();
-    SessionFrameDecoder decoder(owner->options.MaxFrameBytes());
+    detail::HandshakeReadAhead read_ahead(owner->options.MaxFrameBytes());
     auto epoch = detail::InboundHandshakeOnConnection(
         *connection,
         owner->options,
         proposal,
         nonce,
         peer_identity,
-        decoder,
+        read_ahead,
         deadline,
         {owner->handshake_bytes, &server->bytes_transferred[LaneIndex(TrafficClass::System)]});
 
@@ -367,7 +367,7 @@ void detail::ServeInbound(std::shared_ptr<ServerState> server, std::shared_ptr<n
         !gate) {
         return;
     }
-    (void)InstallSession(owner, session, {}, std::move(decoder), nullptr, server);
+    (void)InstallSession(owner, session, {}, std::move(read_ahead), nullptr, server);
 }
 
 namespace {
