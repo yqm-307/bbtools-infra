@@ -584,7 +584,7 @@ void Resp3TypedLive()
 
 /**
  * 相同 RESP3 回复上的顶层与元素属性不参与 typed 投影，raw 则保留两层属性。
- * 对端在同一 fd 上验证后续 PING，不依赖 Redis DEBUG 命令。
+ * 在同一连接上验证普通投影可继续发命令，尾随 Push 溢出退役后仍返回完整的类型化回复。
  */
 void Resp3AttributeProjection()
 {
@@ -600,6 +600,14 @@ void Resp3AttributeProjection()
         }
         CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"PING"}));
         CHECK(Peer::Send(fd, "+PONG\r\n"));
+        CHECK(Peer::ReadCommand(fd) == std::vector<std::string>({"HGETALL", "hash"}));
+        std::string burst = "|0\r\n%1\r\n$1\r\nf\r\n|0\r\n$1\r\nv\r\n";
+        for (int i = 0; i < 65; ++i) {
+            burst += ">1\r\n+push\r\n";
+        }
+        CHECK(Peer::Send(fd, burst));
+        char extra;
+        CHECK(::recv(fd, &extra, 1, 0) == 0);
     });
     Host host;
     auto cli = MakeHandshake(host, peer.address, Resp3Handshake());
@@ -628,6 +636,10 @@ void Resp3AttributeProjection()
     CHECK(ping && ping.value().GetText() == "PONG");
     CHECK(session.GetState() == SessionState::Leased);
     CHECK(session.Close());
+    const auto hash = host.Call([&] { return bbt_co_await cli->HGetAll("hash", Until()); });
+    const redis::HashEntries expected{{"f", "v"}};
+    CHECK(hash && hash.value() == expected);
+    ExpectCode(host.Call([&] { return bbt_co_await cli->Ping(Until()); }), ErrorCode::TransportError);
     cli.reset();
     peer.Join();
     host.Finish();

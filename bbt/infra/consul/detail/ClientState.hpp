@@ -67,16 +67,18 @@ private:
 
     bbt_co_domain_only std::shared_ptr<HealthDeliveryPause> TakeHealthDeliveryPause();
 
+    void SealLocked(std::optional<Error>&& cause) noexcept;
+
     bool SettledLocked() const noexcept { return closed.load() && inflight == 0; }
 
     /**
      * Graceful 等已接纳操作离开后才关闭专属 HTTP Client；Immediate 立即中断交换，
      * 但操作的状态和 owner 仍保留到各自安全退出。
      */
-    bbt_co_domain_only bool BeginHttpCloseLocked();
+    bool BeginHttpCloseLocked() noexcept;
 
     bbt_co_domain_only void CompleteHttpClose() noexcept;
-    bbt_co_domain_only void NotifyClose() noexcept;
+    void NotifyClose() noexcept;
 
     const std::shared_ptr<bbt::infra::http::Client> http;
     const Options options;
@@ -100,7 +102,8 @@ private:
 
     bool http_close_started{false};
 
-    std::optional<Error> reason;
+    /* 预备默认首因，析构封口不依赖分配；仅在封口后发布。 */
+    Error reason = MakeError(ErrorCode::Closed, "consul: client closed by owner");
 };
 
 // clang-format off

@@ -1141,29 +1141,32 @@ void CaseConsulOffCoroutineDtorCleanup()
     hopts.base_url = "http://127.0.0.1:8500";
     auto hcli_res = http::Client::Create(host.source, hopts);
     Require(bool(hcli_res), "consul_http_create");
+    auto hcli = std::move(hcli_res).value();
     consul::Options opts;
     opts.agent_url = "http://127.0.0.1:8500";
-    auto cli_res = consul::Client::Create(std::move(hcli_res.value()), opts);
+    auto cli_res = consul::Client::Create(hcli, opts);
     Require(bool(cli_res), "consul_create");
     auto client = std::move(cli_res.value());
+    Require(client.use_count() == 1 && !hcli->IsClosed(), "consul_dtor_requires_last_handle_and_open_http");
 
-    bool closed_after_native_close = false;
+    bool native_close_rejected = false;
     std::atomic_bool closer_done{false};
-    std::thread native_closer([&]() {
-        (void)client->Close();
-        closed_after_native_close = client->Stats().closed;
+    std::thread native_closer([&, client = std::move(client)]() mutable {
+        const auto closed = client->Close();
+        native_close_rejected =
+            !closed && closed.error().code == ErrorCode::InvalidContext && !client->IsClosed() && !hcli->IsClosed();
+        client.reset();
         closer_done.store(true, std::memory_order_release);
     });
     ScopedJoin closer_guard{native_closer, closer_done};
     JoinNonBlocking(native_closer, closer_done);
 
-    (void)client->Close();
-    client.reset();
-    host.Close();
-
-    Require(
-        closed_after_native_close,
-        "consul::Client::Close() rejected native-thread cleanup, causing ~Client() off-coroutine leak (Client.cc:339,568)");
+    Require(native_close_rejected, "consul::Client::Close() must reject native calls without sealing");
+    const auto deadline = Clock::now() + 2s;
+    while (!hcli->IsClosed() && Clock::now() < deadline) {
+        YieldPause(1ms);
+    }
+    Require(hcli->IsClosed(), "native Consul destruction did not close the retained HTTP client");
 }
 #endif
 

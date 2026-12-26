@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-26",
+  "commit": "1865dde4e5f4855d083869a654d3883e6fbdb8a7",
+  "base": "15d70baf1f1707e0d76573b845dacda96607f64b",
+  "result": "pass",
+  "reviewer": "独立 reviewer (acpx reviewer)",
+  "summary": "修复 Issue #222：MCP StdioTransport 遇到超长行时在 ReaderLoop 清空缓存持续丢弃至行尾并在 DispatchLine 直接拒绝为标准 JSON-RPC -32700（绝不执行截断前缀）；McpHttpTransport::SplitAuthority 自身校验 1..65535 无前导零 ASCII 端口，对请求与白名单条目均独立生效；Test_mcp_http_transport 补齐 RunTestProcessExit 进程退出边界。独立只读审查 PASS（0 P0 / 0 P1 / 1 P2 / 2 P3）。",
+  "checks": [
+    {
+      "id": "llm-review",
+      "kind": "attested",
+      "status": "pass",
+      "summary": "独立只读审查核对 15d70baf1f17..1865dde4e5f4 全部差异、Issue #222 原文、stdio 封口/计数/背压取消不变量、SplitAuthority 全边界矩阵与 R-004 同根路径及测试退出边界；review_prep.py 预筛 0 候选；结论 PASS（0 P0 / 0 P1 / 1 P2 / 2 P3）。本地验证未修改的 Qual_adversarial_probes 两项 MCP 探针 PASS、Debug MCP 17/17 PASS、ASan HTTP/SSE 10/10 PASS，pre-commit 12/12 PASS。",
+      "evidence": {
+        "reviewer": "独立 reviewer (acpx reviewer)，单轮只读核验 1865dde4e5f4855d083869a654d3883e6fbdb8a7",
+        "scope": "15d70baf1f1707e0d76573b845dacda96607f64b..1865dde4e5f4855d083869a654d3883e6fbdb8a7，共 6 个文件（bbt/infra/mcp/{Http,Stdio}Transport.{cc,hpp}、tests/mcp/Test_mcp_{http,stdio}_transport.cc）。"
+      }
+    }
+  ],
+  "merge_review": {
+    "unresolved_p1": [],
+    "explained_p1": [],
+    "notes": [
+      {
+        "rule_id": "R-104",
+        "priority": "P2",
+        "path": "bbt/infra/mcp/StdioTransport.cc",
+        "line": 552,
+        "summary": "若 MCP core 已处于 Closed 但 transport 尚未封口，超长行分支直接返回 -32700 而未先观察 core Closed 状态；后续可在超长行分支前检查核心已关闭状态以统一自收口行为。"
+      },
+      {
+        "rule_id": "R-604",
+        "priority": "P3",
+        "path": "tests/mcp/Test_mcp_stdio_transport.cc",
+        "line": 465,
+        "summary": "可补充恰好等于 max_line_bytes 与 max_line_bytes+1 临界字节及 CRLF 边界断言。"
+      },
+      {
+        "rule_id": "R-604",
+        "priority": "P3",
+        "path": "tests/mcp/Test_mcp_http_transport.cc",
+        "line": 500,
+        "summary": "当前 loopback 测试覆盖了非法端口拒绝；后续可补充直接单测 SplitAuthority/HostOk 以与下层 http::Server 校验进一步解耦。"
+      }
+    ]
+  }
+}

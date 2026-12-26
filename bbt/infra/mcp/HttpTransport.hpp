@@ -76,9 +76,10 @@ namespace bbt::infra::mcp {
  */
 struct McpHttpOptions {
 
-    /**
+    /*
      * Host 白名单（必须非空）：匹配配置的监听（如 {"127.0.0.1:PORT","localhost:PORT"}，
      * 匹配 host[:port]、大小写不敏感、剥离 [v6] 括号与尾随点）；空 → Create InvalidArgument。
+     * 显式端口须为 1–65535 的 ASCII 十进制且无前导零；不合法的条目不参与匹配。
      * 同一门禁里的 Origin 白名单是显式浏览器 allowlist：空表表示「允许无 Origin，
      * 拒绝任何给出的 Origin」；命中按精确值比较（大小写敏感）。
      */

@@ -29,7 +29,15 @@ bbt_co_domain_only std::chrono::milliseconds Client::State::ReadBudgetForQuery(b
     return std::min(options.request_timeout, budget);
 }
 
-bbt_co_domain_only bool Client::State::BeginHttpCloseLocked()
+void Client::State::SealLocked(std::optional<Error>&& cause) noexcept
+{
+    if (!closed.load() && cause) {
+        reason = std::move(*cause);
+    }
+    closed.store(true);
+}
+
+bool Client::State::BeginHttpCloseLocked() noexcept
 {
     if (!closed.load() || (!immediate && inflight != 0) || http_close_started) {
         return false;
@@ -81,18 +89,29 @@ bbt_co_domain_only std::shared_ptr<HealthDeliveryPause> ClientTestAccess::PauseH
 }
 
 bbt_co_domain_only void Client::State::CompleteHttpClose() noexcept
-{
-    (void)http->Close(MakeError(ErrorCode::Closed, "consul: owned http client closed"));
+try {
+    const auto outcome = http->Close(MakeError(ErrorCode::Closed, "consul: owned http client closed"));
     {
         std::lock_guard<std::mutex> lock(mutex);
-        http_closed = true;
+        http_closed = bool(outcome);
+        http_close_started = http_closed;
     }
     NotifyClose();
+} catch (...) {
+
+    /**
+     * 未确认 HTTP 已封口；最后一个 HTTP owner 释放时仍有析构兜底。
+     */
 }
 
-bbt_co_domain_only void Client::State::NotifyClose() noexcept
-{
+void Client::State::NotifyClose() noexcept
+try {
     close_signal->Notify();
+} catch (...) {
+
+    /**
+     * 等待方仍会按期限分片复查关闭谓词。
+     */
 }
 
 // clang-format off

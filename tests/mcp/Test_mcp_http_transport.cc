@@ -28,6 +28,7 @@
  * （detail/Server.hpp 的 CreateSession/ProtocolLimits）。
  */
 #include "../http/TestSupport.hpp"
+#include "../net/ProcessRuntimeTestMain.hpp"
 #undef CHECK
 
 #include <arpa/inet.h>
@@ -610,6 +611,8 @@ void HeaderSecurityMatrix(http_net_test::EngineHosts& hosts)
 {
     McpHost host{hosts, [](std::uint16_t port) {
                      mcp::McpHttpOptions options = DefaultOptions(port);
+                     options.allowed_hosts = {
+                         "127.0.0.1", "localhost", "[::1]", "explicit.test:8080", "empty-port.test:"};
                      options.allowed_origins = {"https://allowed.example"};
                      options.max_body_bytes = 64;
                      return options;
@@ -688,15 +691,46 @@ void HeaderSecurityMatrix(http_net_test::EngineHosts& hosts)
     }
 
     /**
-     * Host 不在白名单 → 421。
+     * Host 语法与白名单独立校验：无端口条目允许任意合法端口，有端口则精确匹配。
      */
-    {
+    const auto host_status = [&](const std::string& authority) {
+        const std::string ping = R"({"jsonrpc":"2.0","id":9,"method":"ping"})";
         Peer peer(host.port);
         peer.Send(
-            "POST /mcp HTTP/1.1\r\nHost: other.invalid:1\r\n"
-            "Accept: application/json, text/event-stream\r\n"
-            "Content-Length: 2\r\n\r\n{}");
-        CHECK(StatusOf(peer.ReadResponse()) == 421);
+            "POST /mcp HTTP/1.1\r\nHost: " + authority
+            + "\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\n"
+              "MCP-Protocol-Version: 2025-11-25\r\nContent-Length: "
+            + std::to_string(ping.size()) + "\r\n\r\n" + ping);
+        const auto response = peer.ReadResponse();
+        if (response.empty())
+            return peer.Eof() ? 0 : -1;
+        return StatusOf(response);
+    };
+    for (const char* authority :
+         {"localhost",
+          "localhost:1",
+          "localhost:8080",
+          "localhost:65535",
+          "127.0.0.1:8080",
+          "[::1]",
+          "[::1]:8080",
+          "explicit.test:8080"}) {
+        CHECK(host_status(authority) == 200);
+    }
+    for (const char* authority : {"other.invalid:1", "explicit.test", "explicit.test:8081", "empty-port.test"}) {
+        CHECK(host_status(authority) == 421);
+    }
+    for (const char* authority : {"localhost:0", "localhost:080", "[::1]:0"}) {
+        const auto status = host_status(authority);
+        CHECK(status == 400 || status == 421);
+    }
+
+    /**
+     * HTTP 层可能在到达 MCP 前关连接；必须观察到断连，不把读超时当作拒绝。
+     */
+    for (const char* authority : {"localhost:", "localhost:65536", "localhost:abc", "::1"}) {
+        const auto status = host_status(authority);
+        CHECK(status == 0 || status == 400 || status == 421);
     }
 
     /**
@@ -1513,11 +1547,7 @@ void CloseAndShutdown(http_net_test::EngineHosts& hosts)
     host.StopEngine();
 }
 
-// clang-format off
-}
-// clang-format on
-
-int main(int argc, char** argv)
+int Run(int argc, char** argv)
 {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s <case>\n", argv[0]);
@@ -1571,4 +1601,13 @@ int main(int argc, char** argv)
         return result;
     std::printf("case=%s checks=%d failures=%d\n", name.c_str(), g_checks.load(), g_failures.load());
     return g_failures == 0 ? 0 : 1;
+}
+
+// clang-format off
+}
+// clang-format on
+
+int main(int argc, char** argv)
+{
+    return bbt_net_test::RunTestProcessExit([&] { return Run(argc, argv); });
 }
