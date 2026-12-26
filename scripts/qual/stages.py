@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -240,8 +241,9 @@ PROFILE_CONFIG["deep"]["sanitizer_expected"] = list(PROFILE_CONFIG["standard"]["
 PROFILE_CONFIG["deep"]["sanitizer_exp_regex"] = PROFILE_CONFIG["standard"]["sanitizer_exp_regex"]
 PROFILE_CONFIG["deep"]["sanitizer_exp_expected"] = list(PROFILE_CONFIG["standard"]["sanitizer_exp_expected"])
 
-# Targets needed for cross-module sanitizer runs (standard/quick/deep).
-SANITIZER_BUILD_TARGETS = [
+# Targets needed for cross-module sanitizer runs, strictly split by Stable vs Experimental
+# so an Experimental build regression never blocks Stable qualification.
+SANITIZER_BUILD_TARGETS_STABLE = [
     "Test_net_sanitizer_probe",
     "Test_net_contract_regressions",
     "Test_net_tls",
@@ -255,13 +257,16 @@ SANITIZER_BUILD_TARGETS = [
     "Test_rpc_v2_session",
     "Test_redis_net_contract",
     "Test_mongo_unit",
+    "Qual_lsan_probe",
+]
+
+SANITIZER_BUILD_TARGETS_EXP = [
     "Test_mcp_json",
     "Test_mcp_protocol",
     "Test_mcp_server",
     "Test_mcp_registry",
     "Test_mcp_http_transport",
     "Test_infra_consul",
-    "Qual_lsan_probe",
 ]
 
 # Curated clang-tidy checks filtering out repo-convention noise (_Member naming, int*1024 widening).
@@ -438,9 +443,15 @@ def run_stage_static(
             sarif_path.write_text(json.dumps(sarif, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             extra_artifacts["sarif"] = "static-clang-tidy.sarif"
 
-            # clang-tidy exits 0 on clean/warnings-only and 1 on errors; timeout or unexpected non-zero without
-            # parsed diagnostics indicates tool invocation failure (fail-closed INVALID).
-            if tidy_res.timed_out or (tidy_res.returncode not in (0, 1)) or (tidy_res.returncode != 0 and not findings):
+            # clang-tidy exits 0 on clean/warnings-only and 1 on errors; timeout, unexpected exit code,
+            # compiler/parse diagnostic error, or nonzero exit without findings all fail closed as INVALID.
+            has_diag_error = any(f.get("level") == "error" or f.get("rule") == "clang-diagnostic-error" for f in findings)
+            if (
+                tidy_res.timed_out
+                or (tidy_res.returncode not in (0, 1))
+                or has_diag_error
+                or (tidy_res.returncode != 0 and not findings)
+            ):
                 checks.append(CheckRecord(
                     name="static.clang_tidy.invocation",
                     stage="static",
@@ -448,7 +459,10 @@ def run_stage_static(
                     severity="blocker",
                     status="INVALID",
                     duration_s=time.monotonic() - t1,
-                    detail=f"clang-tidy invocation failed (rc={tidy_res.returncode} timed_out={tidy_res.timed_out})",
+                    detail=(
+                        f"clang-tidy invocation/parse error (rc={tidy_res.returncode} "
+                        f"timed_out={tidy_res.timed_out} diag_error={has_diag_error})"
+                    ),
                     log_file="logs/static/clang-tidy.log",
                 ))
             else:
@@ -851,7 +865,7 @@ def run_stage_sanitizers(
             ))
             continue
 
-        b_res = locked_cmake_build(bdir, SANITIZER_BUILD_TARGETS, timeout=900.0, log_path=logs / f"{mode}-build.log")
+        b_res = locked_cmake_build(bdir, SANITIZER_BUILD_TARGETS_STABLE, timeout=900.0, log_path=logs / f"{mode}-build.log")
         if b_res.returncode != 0:
             checks.append(CheckRecord(
                 name=f"sanitizers.{mode}.build",
@@ -860,10 +874,24 @@ def run_stage_sanitizers(
                 severity="blocker",
                 status="FAIL",
                 duration_s=time.monotonic() - t0,
-                detail=f"{mode} build failed (rc={b_res.returncode})",
+                detail=f"{mode} stable build failed (rc={b_res.returncode})",
                 log_file=f"logs/sanitizers/{mode}-build.log",
             ))
             continue
+
+        b_exp = locked_cmake_build(bdir, SANITIZER_BUILD_TARGETS_EXP, timeout=600.0, log_path=logs / f"{mode}-build-exp.log")
+        exp_build_ok = b_exp.returncode == 0
+        if not exp_build_ok:
+            checks.append(CheckRecord(
+                name=f"sanitizers.{mode}.build_experimental",
+                stage="sanitizers",
+                track="experimental",
+                severity="blocker",
+                status="FAIL",
+                duration_s=time.monotonic() - t0,
+                detail=f"{mode} experimental build failed (rc={b_exp.returncode})",
+                log_file=f"logs/sanitizers/{mode}-build-exp.log",
+            ))
 
         # 1) Calibration probes (MUST detect known faults at exit 86; otherwise INVALID!)
         probe_bin = bdir / "bbt_infra_net" / "net_tests" / "Test_net_sanitizer_probe"
@@ -912,20 +940,22 @@ def run_stage_sanitizers(
             ))
 
             # Run pure non-runtime tests under LSan (detect_leaks=1), strictly split by track.
-            for label, track, pure_rx, pure_expected in (
+            lsan_plans = [
                 (
                     "asan_lsan_non_runtime",
                     "stable",
                     r"^(config\.unit|rpc\.net\.v2_framing|rpc\.net\.v2_malformed)$",
                     ["config.unit", "rpc.net.v2_framing", "rpc.net.v2_malformed"],
                 ),
-                (
+            ]
+            if exp_build_ok:
+                lsan_plans.append((
                     "asan_lsan_non_runtime_exp",
                     "experimental",
                     r"^(mcp\.json|mcp\.protocol)$",
                     ["mcp.json", "mcp.protocol"],
-                ),
-            ):
+                ))
+            for label, track, pure_rx, pure_expected in lsan_plans:
                 pure_reg = _ctest_registered_names(bdir, pure_rx)
                 pure_junit = logs / f"junit-{label}.xml"
                 tp2 = time.monotonic()
@@ -999,33 +1029,34 @@ def run_stage_sanitizers(
         ))
 
         # 3) Experimental mcp/consul suite run separately so Experimental never blocks Stable
-        exp_rx = cfg["sanitizer_exp_regex"]
-        exp_expected = cfg["sanitizer_exp_expected"]
-        exp_reg = _ctest_registered_names(bdir, exp_rx)
-        exp_junit = logs / f"junit-{mode}-experimental.xml"
-        te = time.monotonic()
-        er = run_cmd(
-            [
-                "ctest", "--test-dir", str(bdir), "-j1", "--no-tests=error",
-                "-R", exp_rx, "--timeout", "90", "--output-on-failure",
-                "--output-junit", str(exp_junit),
-            ],
-            env=extra_env,
-            timeout=180.0,
-            log_path=logs / f"ctest-{mode}-experimental.log",
-        )
-        ok_exp, det_exp, rec_exp = reconcile_junit(exp_expected, exp_reg, exp_junit)
-        checks.append(CheckRecord(
-            name=f"sanitizers.{mode}.experimental",
-            stage="sanitizers",
-            track="experimental",
-            severity="blocker",
-            status="PASS" if (er.returncode == 0 and ok_exp) else "FAIL",
-            duration_s=time.monotonic() - te,
-            detail=det_exp,
-            log_file=f"logs/sanitizers/ctest-{mode}-experimental.log",
-            metrics=rec_exp,
-        ))
+        if exp_build_ok:
+            exp_rx = cfg["sanitizer_exp_regex"]
+            exp_expected = cfg["sanitizer_exp_expected"]
+            exp_reg = _ctest_registered_names(bdir, exp_rx)
+            exp_junit = logs / f"junit-{mode}-experimental.xml"
+            te = time.monotonic()
+            er = run_cmd(
+                [
+                    "ctest", "--test-dir", str(bdir), "-j1", "--no-tests=error",
+                    "-R", exp_rx, "--timeout", "90", "--output-on-failure",
+                    "--output-junit", str(exp_junit),
+                ],
+                env=extra_env,
+                timeout=180.0,
+                log_path=logs / f"ctest-{mode}-experimental.log",
+            )
+            ok_exp, det_exp, rec_exp = reconcile_junit(exp_expected, exp_reg, exp_junit)
+            checks.append(CheckRecord(
+                name=f"sanitizers.{mode}.experimental",
+                stage="sanitizers",
+                track="experimental",
+                severity="blocker",
+                status="PASS" if (er.returncode == 0 and ok_exp) else "FAIL",
+                duration_s=time.monotonic() - te,
+                detail=det_exp,
+                log_file=f"logs/sanitizers/ctest-{mode}-experimental.log",
+                metrics=rec_exp,
+            ))
 
     blind_spots.extend([
         BlindSpot(
@@ -1189,23 +1220,40 @@ def _run_external_peer_interop(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         env=srv_env,
         start_new_session=True,
     )
     http_port = 0
     tls_port = 0
+    server_started = False
     try:
         deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and proc.poll() is None:
-            line = proc.stdout.readline() if proc.stdout else ""
-            if line.startswith("INTEROP_READY "):
-                parts = line.strip().split()
-                if len(parts) == 3:
-                    http_port = int(parts[1])
-                    tls_port = int(parts[2])
+        buf = b""
+        stdout_fd = proc.stdout.fileno() if proc.stdout else -1
+        while time.monotonic() < deadline and stdout_fd >= 0:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([stdout_fd], [], [], min(0.25, remaining))
+            if not ready:
+                if proc.poll() is not None:
                     break
-        if http_port <= 0 or tls_port <= 0:
+                continue
+            chunk = os.read(stdout_fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("INTEROP_READY "):
+                    parts = line.split()
+                    if len(parts) == 3:
+                        http_port = int(parts[1])
+                        tls_port = int(parts[2])
+                        server_started = True
+                        break
+            if server_started:
+                break
+        if not server_started or http_port <= 0 or tls_port <= 0:
             checks.append(CheckRecord(
                 name="interop.external_peer_server",
                 stage="adversarial",
@@ -1213,7 +1261,7 @@ def _run_external_peer_interop(
                 severity="blocker",
                 status="FAIL",
                 duration_s=time.monotonic() - t0,
-                detail="failed to start Qual_adversarial_probes --interop-server",
+                detail="failed to start Qual_adversarial_probes --interop-server within 10s",
             ))
             return
 
@@ -1286,16 +1334,49 @@ def _run_external_peer_interop(
             detail="verified CA+SAN TLS echo + wrong-SAN reject ok" if not tls_err else tls_err,
         ))
     finally:
+        td_t0 = time.monotonic()
+        teardown_timed_out = False
+        server_stderr = ""
         try:
             if proc.stdin:
                 proc.stdin.close()
-            proc.wait(timeout=5.0)
+            # Child allows 5s TLS settlement + 2s HTTP shutdown; grant 10s before hard kill.
+            proc.wait(timeout=10.0)
         except Exception:  # noqa: BLE001
+            teardown_timed_out = True
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
             proc.wait()
+        try:
+            if proc.stderr:
+                raw_err = proc.stderr.read()
+                server_stderr = (raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else raw_err).strip()
+        except OSError:
+            pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if server_started:
+            server_ok = (not teardown_timed_out) and (proc.returncode == 0)
+            detail = (
+                "interop server exited cleanly (rc=0)"
+                if server_ok
+                else f"rc={proc.returncode} timed_out={teardown_timed_out} stderr={server_stderr[:160]}"
+            )
+            checks.append(CheckRecord(
+                name="interop.external_peer_server_teardown",
+                stage="adversarial",
+                track="stable",
+                severity="blocker",
+                status="PASS" if server_ok else "FAIL",
+                duration_s=time.monotonic() - td_t0,
+                detail=detail,
+            ))
 
 
 def run_stage_adversarial(
@@ -1376,10 +1457,11 @@ def run_stage_adversarial(
 
     listed_map = {name: (track, kind) for name, track, kind in parsed_cases}
     missing_cases = sorted(set(expected_cases) - set(listed_map))
+    extra_cases = sorted(set(listed_map) - set(expected_cases))
     mismatched_meta = sorted(
         name for name, meta in expected_cases.items() if name in listed_map and listed_map[name] != meta
     )
-    if malformed_lines or missing_cases or mismatched_meta or len(listed_map) != len(parsed_cases):
+    if malformed_lines or missing_cases or extra_cases or mismatched_meta or len(listed_map) != len(parsed_cases):
         checks.append(CheckRecord(
             name="adversarial.inventory_reconcile",
             stage="adversarial",
@@ -1387,7 +1469,7 @@ def run_stage_adversarial(
             severity="blocker",
             status="INVALID",
             detail=(
-                f"malformed={len(malformed_lines)} missing={missing_cases[:5]} "
+                f"malformed={len(malformed_lines)} missing={missing_cases[:5]} extra={extra_cases[:5]} "
                 f"meta_mismatch={mismatched_meta[:5]} dups={len(parsed_cases) - len(listed_map)}"
             ),
         ))
@@ -1848,6 +1930,58 @@ MUTATION_SPECS = [
 ]
 
 
+def classify_mutation_junit(
+    reg_names: list[str],
+    mut_junit: Path,
+    returncode: int | None,
+    timed_out: bool,
+    regex: str,
+) -> tuple[str, str]:
+    """Classify a mutated CTest run fail-closed: only genuine testcase <failure> counts as KILLED.
+
+    Any timeout, missing/malformed JUnit, skipped testcase, inventory mismatch, or JUnit <error>
+    (even when mixed with <failure>) is rejected as INVALID rather than a mutation kill.
+    """
+    if not reg_names:
+        return "INVALID", "registered test list for mutation is empty"
+    if timed_out:
+        return "INVALID", f"mutated run timed out (regex={regex})"
+    if not mut_junit.is_file():
+        return "INVALID", f"mutated_rc={returncode} missing JUnit report"
+    try:
+        root = ET.parse(mut_junit).getroot()
+    except ET.ParseError as exc:
+        return "INVALID", f"malformed mutated JUnit XML: {exc}"
+
+    executed: list[str] = []
+    failed: list[str] = []
+    errored: list[str] = []
+    skipped: list[str] = []
+    for tc in root.iter("testcase"):
+        tname = tc.attrib.get("name", "")
+        executed.append(tname)
+        status_attr = tc.attrib.get("status", "")
+        if tc.find("skipped") is not None or status_attr == "notrun":
+            skipped.append(tname)
+        elif tc.find("error") is not None or status_attr == "error":
+            errored.append(tname)
+        elif tc.find("failure") is not None or status_attr == "fail":
+            failed.append(tname)
+
+    if sorted(executed) != sorted(reg_names) or skipped:
+        return (
+            "INVALID",
+            f"reconcile mismatch executed={len(executed)} reg={len(reg_names)} skipped={len(skipped)}",
+        )
+    if errored:
+        return "INVALID", f"execution error testcase(s) {errored} cannot count as mutation kill"
+    if returncode != 0 and failed:
+        return "PASS", f"KILLED by {failed} ({len(executed)}/{len(reg_names)} ran)"
+    if returncode == 0 and not failed:
+        return "FAIL", f"SURVIVED ({len(executed)}/{len(reg_names)} passed, regex={regex})"
+    return "INVALID", f"inconsistent mutated outcome rc={returncode} failed={failed}"
+
+
 def run_stage_mutation(
     env: EnvConfig,
     cfg: dict[str, Any],
@@ -1980,40 +2114,9 @@ def run_stage_mutation(
                     timeout=90.0,
                     log_path=logs / f"{mid}-test.log",
                 )
-                # Mutated run must execute the exact same registered tests with zero skips;
-                # only a genuine testcase failure counts as KILLED (CTest/no-tests errors -> INVALID).
-                mut_status = "INVALID"
-                mut_detail = f"mutated_rc={mt.returncode} timed_out={mt.timed_out} missing/invalid JUnit"
-                if not mt.timed_out and mut_junit.is_file():
-                    try:
-                        root = ET.parse(mut_junit).getroot()
-                        executed_m: list[str] = []
-                        failed_m: list[str] = []
-                        skipped_m: list[str] = []
-                        for tc in root.iter("testcase"):
-                            tname = tc.attrib.get("name", "")
-                            executed_m.append(tname)
-                            if tc.find("skipped") is not None or tc.attrib.get("status") == "notrun":
-                                skipped_m.append(tname)
-                            elif (
-                                tc.find("failure") is not None
-                                or tc.find("error") is not None
-                                or tc.attrib.get("status") == "fail"
-                            ):
-                                failed_m.append(tname)
-                        if sorted(executed_m) == sorted(reg_mut) and not skipped_m:
-                            if mt.returncode != 0 and failed_m:
-                                mut_status = "PASS"
-                                mut_detail = f"KILLED by {failed_m} ({len(executed_m)}/{len(reg_mut)} ran)"
-                            elif mt.returncode == 0 and not failed_m:
-                                mut_status = "FAIL"
-                                mut_detail = f"SURVIVED ({len(executed_m)}/{len(reg_mut)} passed, regex={spec['ctest_regex']})"
-                            else:
-                                mut_detail = f"inconsistent rc={mt.returncode} failed={failed_m}"
-                        else:
-                            mut_detail = f"reconcile mismatch executed={len(executed_m)} reg={len(reg_mut)} skipped={len(skipped_m)}"
-                    except ET.ParseError as exc:
-                        mut_detail = f"malformed mutated JUnit XML: {exc}"
+                mut_status, mut_detail = classify_mutation_junit(
+                    reg_mut, mut_junit, mt.returncode, mt.timed_out, spec["ctest_regex"]
+                )
                 checks.append(CheckRecord(
                     name=f"mutation.{mid}",
                     stage="mutation",

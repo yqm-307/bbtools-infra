@@ -29,6 +29,7 @@ from common import (  # noqa: E402
 )
 from reporting import compute_scorecard, write_evidence_bundle  # noqa: E402
 from run_qualification import main as qual_main, resolve_stages  # noqa: E402
+from stages import _run_external_peer_interop, classify_mutation_junit  # noqa: E402
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -392,6 +393,86 @@ class TestQualificationRunner(unittest.TestCase):
             self.assertEqual(rc3, 2)
             self.assertFalse(uncreated_build.exists())
             self.assertFalse(uncreated_out.exists())
+
+    def test_classify_mutation_junit_rejects_errors_and_skips(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bbt-qual-mutj-") as tmp_s:
+            j = Path(tmp_s) / "mut.xml"
+            reg = ["t1", "t2"]
+
+            # Clean assertion failure -> KILLED (PASS)
+            j.write_text(
+                '<testsuite tests="2">'
+                '<testcase name="t1" status="run"/>'
+                '<testcase name="t2" status="fail"><failure message="assert"/></testcase>'
+                "</testsuite>",
+                encoding="utf-8",
+            )
+            st, det = classify_mutation_junit(reg, j, returncode=8, timed_out=False, regex="t[12]")
+            self.assertEqual(st, "PASS")
+            self.assertIn("KILLED", det)
+
+            # All passed -> SURVIVED (FAIL)
+            j.write_text(
+                '<testsuite tests="2"><testcase name="t1" status="run"/><testcase name="t2" status="run"/></testsuite>',
+                encoding="utf-8",
+            )
+            st, det = classify_mutation_junit(reg, j, returncode=0, timed_out=False, regex="t[12]")
+            self.assertEqual(st, "FAIL")
+            self.assertIn("SURVIVED", det)
+
+            # Error-only testcase MUST be INVALID (never KILLED)
+            j.write_text(
+                '<testsuite tests="2">'
+                '<testcase name="t1" status="run"/>'
+                '<testcase name="t2" status="error"><error message="runner crash"/></testcase>'
+                "</testsuite>",
+                encoding="utf-8",
+            )
+            st, _ = classify_mutation_junit(reg, j, returncode=8, timed_out=False, regex="t[12]")
+            self.assertEqual(st, "INVALID")
+
+            # Mixed failure + error MUST still be INVALID
+            j.write_text(
+                '<testsuite tests="2">'
+                '<testcase name="t1" status="fail"><failure message="assert"/></testcase>'
+                '<testcase name="t2" status="error"><error message="crash"/></testcase>'
+                "</testsuite>",
+                encoding="utf-8",
+            )
+            st, _ = classify_mutation_junit(reg, j, returncode=8, timed_out=False, regex="t[12]")
+            self.assertEqual(st, "INVALID")
+
+            # Skipped testcase or timeout -> INVALID
+            j.write_text(
+                '<testsuite tests="2"><testcase name="t1" status="fail"><failure/></testcase>'
+                '<testcase name="t2"><skipped/></testcase></testsuite>',
+                encoding="utf-8",
+            )
+            st, _ = classify_mutation_junit(reg, j, returncode=8, timed_out=False, regex="t[12]")
+            self.assertEqual(st, "INVALID")
+            st2, _ = classify_mutation_junit(reg, j, returncode=None, timed_out=True, regex="t[12]")
+            self.assertEqual(st2, "INVALID")
+
+    def test_interop_server_nonzero_teardown_propagates_fail(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bbt-qual-interop-") as tmp_s:
+            tmp = Path(tmp_s)
+            fake_srv = tmp / "fake_interop.sh"
+            fake_srv.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "print('INTEROP_READY 1 1', flush=True)\n"
+                "sys.stdin.read()\n"
+                "print('DETAIL interop_tls_task_did_not_settle', file=sys.stderr, flush=True)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            fake_srv.chmod(0o755)
+            checks: list[CheckRecord] = []
+            _run_external_peer_interop(fake_srv, tmp / "logs", checks)
+            td = [c for c in checks if c.name == "interop.external_peer_server_teardown"]
+            self.assertEqual(len(td), 1)
+            self.assertEqual(td[0].status, "FAIL")
+            self.assertIn("rc=1", td[0].detail)
 
 
 if __name__ == "__main__":
