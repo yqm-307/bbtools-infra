@@ -1,10 +1,12 @@
 #define BOOST_TEST_DYN_LINK
 #define BOOST_TEST_MAIN
+#define BOOST_TEST_NO_MAIN
 #include <boost/test/included/unit_test.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -12,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -22,6 +25,8 @@
 #include <bbt/infra/config/FileSource.hpp>
 #include <bbt/infra/config/MemorySource.hpp>
 #include <bbt/infra/config/Watch.hpp>
+
+#include "tests/net/ProcessRuntimeTestMain.hpp"
 
 using namespace bbt::infra::config;
 using bbt::infra::ErrorCode;
@@ -41,29 +46,80 @@ using bbt::co::SCHE_START_OPT_SCHE_THREAD;
 bool EnsureRuntime()
 {
     auto& sched = Scheduler::GetInstance();
-    if (!sched->IsInitialized())
+    if (!sched->IsInitialized()) {
+
+        /**
+         * 为 sanitizer 插桩后的测试与轮询协程留足栈空间。
+         */
+        g_bbt_coroutine_config->m_cfg_stack_size = 256 * 1024;
         sched->Start(SCHE_START_OPT_SCHE_THREAD);
+    }
     return sched->IsInitialized();
 }
+
+std::string AssertionMessage(const char* expression, int line)
+{
+    return std::string(__FILE__) + ':' + std::to_string(line) + ": " + expression;
+}
+
+class CoRequirementFailed : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+void Require(bool passed, const char* expression, int line)
+{
+    if (!passed)
+        throw CoRequirementFailed(AssertionMessage(expression, line));
+}
+
+struct CoTestResult {
+    void Check(bool passed, const char* expression, int line, const std::string& detail = {})
+    {
+        if (!passed)
+            failures.push_back(AssertionMessage(expression, line) + (detail.empty() ? "" : ": " + detail));
+    }
+
+    std::vector<std::string> failures;
+    std::string message;
+    std::exception_ptr error;
+};
+
+#define CO_REQUIRE(...) Require(static_cast<bool>((__VA_ARGS__)), #__VA_ARGS__, __LINE__)
+#define CO_CHECK(...) checks.Check(static_cast<bool>((__VA_ARGS__)), #__VA_ARGS__, __LINE__)
 
 template <class F> void OnCo(F run)
 {
     BOOST_REQUIRE(EnsureRuntime());
-    auto done = std::make_shared<std::promise<void>>();
+    auto done = std::make_shared<std::promise<CoTestResult>>();
     auto future = done->get_future();
     bool registered = false;
     bbtco_noexcept(&registered) [done, run = std::move(run)]() {
+        CoTestResult checks;
         try {
-            run();
-            done->set_value();
+            run(checks);
         } catch (...) {
-            done->set_exception(std::current_exception());
+            checks.error = std::current_exception();
         }
+        done->set_value(std::move(checks));
     };
     BOOST_REQUIRE(registered);
     if (future.wait_for(std::chrono::seconds{20}) != std::future_status::ready)
         std::terminate();
-    future.get();
+
+    /* Boost.Test 的日志状态只在原生主线程访问。 */
+    const auto checks = future.get();
+    if (!checks.message.empty())
+        BOOST_TEST_MESSAGE(checks.message);
+    for (const auto& failure : checks.failures)
+        BOOST_ERROR(failure);
+    if (checks.error) {
+        try {
+            std::rethrow_exception(checks.error);
+        } catch (const CoRequirementFailed& error) {
+            BOOST_FAIL(error.what());
+        }
+    }
 }
 
 Value Map(std::initializer_list<std::pair<std::string, std::string>> kv)
@@ -118,7 +174,7 @@ std::string MakeTempPath(const char* name)
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     const int fd = ::mkstemp(buf.data());
-    BOOST_REQUIRE(fd >= 0);
+    CO_REQUIRE(fd >= 0);
     ::close(fd);
     return std::string(buf.data());
 }
@@ -127,7 +183,7 @@ void WriteFile(const std::string& path, const std::string& content)
 {
     std::ofstream f(path, std::ios::trunc);
     f << content;
-    BOOST_REQUIRE(f.good());
+    CO_REQUIRE(f.good());
 }
 
 std::string MakeTempFile(const char* name, const std::string& content)
@@ -261,7 +317,7 @@ BOOST_AUTO_TEST_CASE(watch_create_outside_coroutine_does_not_poll)
 
 BOOST_AUTO_TEST_CASE(watch_initial_dedup_update_memory)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"server.port", "8080"}}));
 
@@ -269,52 +325,52 @@ BOOST_AUTO_TEST_CASE(watch_initial_dedup_update_memory)
     WatchOptions opt;
     opt.poll_interval = std::chrono::milliseconds(10);
     auto wres = Watcher::Create(source, [log](const WatchEvent& e) { log->Add(e); }, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
     /**
      * 初始快照
      */
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
     auto e0 = log->At(0);
-    BOOST_CHECK(e0.kind == WatchEventKind::Initial);
-    BOOST_CHECK(e0.snapshot.version == 1u);
+    CO_CHECK(e0.kind == WatchEventKind::Initial);
+    CO_CHECK(e0.snapshot.version == 1u);
 
     /**
      * 重复版本去重：多拍轮询后仍只有 Initial
      */
     bbtco_sleep(60);
-    BOOST_CHECK(log->Size() == 1u);
+    CO_CHECK(log->Size() == 1u);
 
     /**
      * 版本更新
      */
     source->Set(Map({{"server.port", "9090"}}));
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 2; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 2; }, 2000));
     auto e1 = log->At(1);
-    BOOST_CHECK(e1.kind == WatchEventKind::Updated);
-    BOOST_CHECK(e1.snapshot.version == 2u);
+    CO_CHECK(e1.kind == WatchEventKind::Updated);
+    CO_CHECK(e1.snapshot.version == 2u);
     auto port = e1.snapshot.value.GetInt64("server.port");
-    BOOST_REQUIRE(port);
-    BOOST_CHECK_EQUAL(port.value(), 9090);
+    CO_REQUIRE(port);
+    CO_CHECK(port.value() == 9090);
 
     (void)watcher->Close();
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(watcher->IsClosed());
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
     const auto stats = watcher->Stats();
-    BOOST_CHECK(stats.closed);
-    BOOST_CHECK(!stats.callback_inflight);
-    BOOST_CHECK_GE(stats.polls_total, 2U);
-    BOOST_CHECK_EQUAL(stats.deliveries_total, 2U);
-    BOOST_CHECK_EQUAL(stats.initial_delivered, 1U);
-    BOOST_CHECK_EQUAL(stats.updates_delivered, 1U);
+    CO_CHECK(stats.closed);
+    CO_CHECK(!stats.callback_inflight);
+    CO_CHECK(stats.polls_total >= 2U);
+    CO_CHECK(stats.deliveries_total == 2U);
+    CO_CHECK(stats.initial_delivered == 1U);
+    CO_CHECK(stats.updates_delivered == 1U);
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_no_callback_after_close)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"a", "1"}}));
 
@@ -322,23 +378,23 @@ BOOST_AUTO_TEST_CASE(watch_no_callback_after_close)
     WatchOptions opt;
     opt.poll_interval = std::chrono::milliseconds(10);
     auto wres = Watcher::Create(source, [log](const WatchEvent& e) { log->Add(e); }, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
 
     (void)watcher->Close();
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(watcher->IsClosed());
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
 
     /**
      * 关闭后更新源 → 晚到变更不得再回调消费者；轮询协程已退出。
      */
     source->Set(Map({{"a", "2"}}));
     bbtco_sleep(60);
-    BOOST_CHECK(log->Size() == 1u);
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(log->Size() == 1u);
+    CO_CHECK(watcher->IsClosed());
     });
 }
 
@@ -348,17 +404,17 @@ BOOST_AUTO_TEST_CASE(watch_no_callback_after_close)
  */
 BOOST_AUTO_TEST_CASE(watch_close_during_inflight_read_drops_pending_event)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<GateSource>();
     auto log = std::make_shared<EventLog>();
     WatchOptions opt;
     opt.poll_interval = std::chrono::milliseconds(5);
     auto wres = Watcher::Create(source, [log](const WatchEvent& e) { log->Add(e); }, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
-    BOOST_CHECK(log->At(0).kind == WatchEventKind::Initial);
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
+    CO_CHECK(log->At(0).kind == WatchEventKind::Initial);
 
     /**
      * 武装：下一拍在 Read 内（投递之前）Close(Close)。
@@ -366,104 +422,104 @@ BOOST_AUTO_TEST_CASE(watch_close_during_inflight_read_drops_pending_event)
     source->closer.store(watcher.get(), std::memory_order_release);
     source->close_on_read.store(source->reads.load() + 1, std::memory_order_release);
 
-    BOOST_REQUIRE(WaitUntil([&] { return watcher->IsClosed(); }, 3000));
+    CO_REQUIRE(WaitUntil([&] { return watcher->IsClosed(); }, 3000));
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
 
     /**
      * 交错确实发生在 tick 内（读→投递之间的窗口）
      */
-    BOOST_CHECK(source->close_requested_from_tick.load());
+    CO_CHECK(source->close_requested_from_tick.load());
 
     /**
      * 待投递的更新事件被丢弃：消费者只收到 Initial
      */
-    BOOST_CHECK_EQUAL(log->Size(), 1u);
+    CO_CHECK(log->Size() == 1u);
 
     /**
      * 循环协程已退出：有界窗口内源不再被读取
      */
     const int reads_after_close = source->reads.load();
     const bool ticked_again = WaitUntil([&] { return source->reads.load() > reads_after_close; }, 100);
-    BOOST_CHECK(!ticked_again);
-    BOOST_CHECK_EQUAL(log->Size(), 1u);
+    CO_CHECK(!ticked_again);
+    CO_CHECK(log->Size() == 1u);
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_failure_recovery_file)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     const std::string path = MakeTempFile("cfg_watch", "version = 1\nserver.port = 8080\n");
     auto fsrc = FileSource::Create(path, "app", "server");
-    BOOST_REQUIRE(fsrc);
+    CO_REQUIRE(fsrc);
     auto source = std::static_pointer_cast<ISource>(fsrc.value());
 
     auto log = std::make_shared<EventLog>();
     WatchOptions opt;
     opt.poll_interval = std::chrono::milliseconds(10);
     auto wres = Watcher::Create(source, [log](const WatchEvent& e) { log->Add(e); }, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
     /**
      * 初始
      */
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
-    BOOST_CHECK(log->At(0).kind == WatchEventKind::Initial);
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
+    CO_CHECK(log->At(0).kind == WatchEventKind::Initial);
 
     /**
      * 删除文件 → Failed（NotFound），不发布伪成功快照
      */
     ::unlink(path.c_str());
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 2; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 2; }, 2000));
     auto e_fail = log->At(1);
-    BOOST_CHECK(e_fail.kind == WatchEventKind::Failed);
-    BOOST_CHECK(static_cast<int>(e_fail.error.code) == static_cast<int>(ErrorCode::NotFound));
+    CO_CHECK(e_fail.kind == WatchEventKind::Failed);
+    CO_CHECK(static_cast<int>(e_fail.error.code) == static_cast<int>(ErrorCode::NotFound));
 
     /**
      * 失败去重：持续失败不重复通知
      */
     bbtco_sleep(60);
-    BOOST_CHECK(log->Size() == 2u);
+    CO_CHECK(log->Size() == 2u);
 
     /**
      * 恢复 → Recovered
      */
     WriteFile(path, "version = 2\nserver.port = 9090\n");
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 3; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 3; }, 2000));
     auto e_rec = log->At(2);
-    BOOST_CHECK(e_rec.kind == WatchEventKind::Recovered);
-    BOOST_CHECK(e_rec.snapshot.version == 2u);
+    CO_CHECK(e_rec.kind == WatchEventKind::Recovered);
+    CO_CHECK(e_rec.snapshot.version == 2u);
 
     /**
      * 格式错误 → Failed（ProtocolError），不发布伪成功
      */
     WriteFile(path, "version = abc\n");
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 4; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 4; }, 2000));
     auto e_mal = log->At(3);
-    BOOST_CHECK(e_mal.kind == WatchEventKind::Failed);
-    BOOST_CHECK(static_cast<int>(e_mal.error.code) == static_cast<int>(ErrorCode::ProtocolError));
+    CO_CHECK(e_mal.kind == WatchEventKind::Failed);
+    CO_CHECK(static_cast<int>(e_mal.error.code) == static_cast<int>(ErrorCode::ProtocolError));
 
     (void)watcher->Close();
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(watcher->IsClosed());
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
     const auto stats = watcher->Stats();
-    BOOST_CHECK(stats.closed);
-    BOOST_CHECK(!stats.callback_inflight);
-    BOOST_CHECK_GE(stats.polls_total, 4U);
-    BOOST_CHECK_GE(stats.poll_failures_total, 2U);
-    BOOST_CHECK_EQUAL(stats.deliveries_total, 4U);
-    BOOST_CHECK_EQUAL(stats.initial_delivered, 1U);
-    BOOST_CHECK_EQUAL(stats.failures_delivered, 2U);
-    BOOST_CHECK_EQUAL(stats.recoveries_delivered, 1U);
+    CO_CHECK(stats.closed);
+    CO_CHECK(!stats.callback_inflight);
+    CO_CHECK(stats.polls_total >= 4U);
+    CO_CHECK(stats.poll_failures_total >= 2U);
+    CO_CHECK(stats.deliveries_total == 4U);
+    CO_CHECK(stats.initial_delivered == 1U);
+    CO_CHECK(stats.failures_delivered == 2U);
+    CO_CHECK(stats.recoveries_delivered == 1U);
     ::unlink(path.c_str());
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_close_stops_loop_and_releases_source)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto destroyed = std::make_shared<std::atomic_bool>(false);
     auto source = std::make_shared<TrackedSource>(destroyed);
     auto log = std::make_shared<EventLog>();
@@ -474,7 +530,7 @@ BOOST_AUTO_TEST_CASE(watch_close_stops_loop_and_releases_source)
      */
     opt.poll_interval = std::chrono::milliseconds(200);
     auto wres = Watcher::Create(source, [log](const WatchEvent& e) { log->Add(e); }, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
     /**
@@ -482,7 +538,7 @@ BOOST_AUTO_TEST_CASE(watch_close_stops_loop_and_releases_source)
      */
     source.reset();
 
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
 
     /**
      * 初始投递后循环已进入 200ms 挂起；再等 100ms，确保 Close 命中挂起点。
@@ -492,56 +548,56 @@ BOOST_AUTO_TEST_CASE(watch_close_stops_loop_and_releases_source)
     /**
      * 收前：源仍由句柄持有
      */
-    BOOST_CHECK(!destroyed->load());
+    CO_CHECK(!destroyed->load());
 
     (void)watcher->Close();
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(watcher->IsClosed());
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
 
     /**
      * 关闭后源不再被读取（循环已退出，有界负向检查）。
      */
-    const int reads_after_close = log->Size();
+    const auto reads_after_close = log->Size();
     bbtco_sleep(50);
-    BOOST_CHECK_EQUAL(log->Size(), reads_after_close);
+    CO_CHECK(log->Size() == reads_after_close);
 
     /**
      * 释放句柄 → 源的强引用（Impl 持有）随之释放，由调用方线程析构。
      */
     watcher.reset();
-    BOOST_REQUIRE(WaitUntil([&] { return destroyed->load(); }, 1000));
-    BOOST_CHECK(destroyed->load());
+    CO_REQUIRE(WaitUntil([&] { return destroyed->load(); }, 1000));
+    CO_CHECK(destroyed->load());
 
     /**
      * 收尾后运行时仍常驻（进程寿命）
      */
-    BOOST_CHECK(EnsureRuntime());
+    CO_CHECK(EnsureRuntime());
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_close_release_requires_finite_deadline)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"a", "1"}}));
     auto wres = Watcher::Create(source, [](const WatchEvent&) {}, WatchOptions{});
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
     auto early = bbt_co_await watcher->Shutdown(bbt::co::Deadline::max());
-    BOOST_REQUIRE(!early);
-    BOOST_CHECK(static_cast<int>(early.error().code) == static_cast<int>(ErrorCode::InvalidArgument));
+    CO_REQUIRE(!early);
+    CO_CHECK(static_cast<int>(early.error().code) == static_cast<int>(ErrorCode::InvalidArgument));
 
     (void)watcher->Close();
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_close_from_callback_then_shutdown)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"a", "1"}}));
 
@@ -596,41 +652,41 @@ BOOST_AUTO_TEST_CASE(watch_close_from_callback_then_shutdown)
             }
         },
         opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
     probe->watcher.store(watcher.get(), std::memory_order_release);
     probe->create_returned.store(true, std::memory_order_release);
 
-    BOOST_REQUIRE(WaitUntil([&] { return probe->close_from_callback_done.load(); }, 3000));
-    BOOST_CHECK(probe->close_from_callback_code.load() == static_cast<int>(ErrorCode::InvalidContext));
+    CO_REQUIRE(WaitUntil([&] { return probe->close_from_callback_done.load(); }, 3000));
+    CO_CHECK(probe->close_from_callback_code.load() == static_cast<int>(ErrorCode::InvalidContext));
 
     /**
      * 逻辑封口立即为真
      */
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(watcher->IsClosed());
 
     /**
      * 外部等协程真退出：返回即循环已停，此后源不再被读、回调不再发生。
      */
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
     bbtco_sleep(60);
-    BOOST_CHECK(probe->calls.load() == 1);
+    CO_CHECK(probe->calls.load() == 1);
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_shutdown_does_not_wait_for_source_read)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<BlockableSource>();
     auto log = std::make_shared<EventLog>();
     WatchOptions opt;
     opt.poll_interval = std::chrono::milliseconds(10);
     auto wres = Watcher::Create(source, [log](const WatchEvent& e) { log->Add(e); }, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
-    BOOST_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return log->Size() >= 1; }, 2000));
 
     /**
      * 关门让下一拍 Read 卡在协程内，再封口：协程在 PollTick 里无法退出。
@@ -640,24 +696,24 @@ BOOST_AUTO_TEST_CASE(watch_shutdown_does_not_wait_for_source_read)
     /**
      * 已进入下一拍 Read
      */
-    BOOST_REQUIRE(WaitUntil([&] { return source->reads.load() >= 2; }, 2000));
+    CO_REQUIRE(WaitUntil([&] { return source->reads.load() >= 2; }, 2000));
     (void)watcher->Close();
 
     /**
      * 逻辑封口；协程仍卡在 Read 里
      */
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(watcher->IsClosed());
 
     auto timed_out = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds(150));
-    BOOST_REQUIRE(timed_out);
+    CO_REQUIRE(timed_out);
 
     source->gate.store(false, std::memory_order_release);
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
 
     const int reads_at_stop = source->reads.load();
     bbtco_sleep(50);
-    BOOST_CHECK_EQUAL(source->reads.load(), reads_at_stop);
+    CO_CHECK(source->reads.load() == reads_at_stop);
     });
 }
 
@@ -672,7 +728,7 @@ BOOST_AUTO_TEST_CASE(watch_shutdown_does_not_wait_for_source_read)
  */
 BOOST_AUTO_TEST_CASE(probe_initial_callback_before_watcher_published)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     constexpr int kIterations = 400;
     int saw_callback_before_return = 0;
     int saw_null_watcher = 0;
@@ -713,7 +769,7 @@ BOOST_AUTO_TEST_CASE(probe_initial_callback_before_watcher_published)
                 }
             },
             opt);
-        BOOST_REQUIRE(wres);
+        CO_REQUIRE(wres);
         auto watcher = std::move(wres).value();
         probe->watcher.store(watcher.get(), std::memory_order_release);
         probe->create_returned.store(true, std::memory_order_release);
@@ -732,18 +788,20 @@ BOOST_AUTO_TEST_CASE(probe_initial_callback_before_watcher_published)
 
         (void)watcher->Close();
         auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds(5));
-        BOOST_REQUIRE(stopped);
+        CO_REQUIRE(stopped);
     }
 
-    BOOST_TEST_MESSAGE(
-        "iterations=" << kIterations << " first_call_seen=" << first_call_seen << " callback_before_create_return="
-                      << saw_callback_before_return << " first_call_saw_null_watcher=" << saw_null_watcher);
+    std::ostringstream message;
+    message << "iterations=" << kIterations << " first_call_seen=" << first_call_seen
+            << " callback_before_create_return=" << saw_callback_before_return
+            << " first_call_saw_null_watcher=" << saw_null_watcher;
+    checks.message = message.str();
 
     /**
      * 修复后契约：首回调可见已发布的 Watcher*（或回调本身发生在 Create
      * 返回前——该位本身不违契约，仅记录交错形态）。
      */
-    BOOST_CHECK_EQUAL(saw_null_watcher, 0);
+    CO_CHECK(saw_null_watcher == 0);
     });
 }
 
@@ -788,7 +846,7 @@ private:
  */
 BOOST_AUTO_TEST_CASE(watch_shutdown_timeout_keeps_responsibility)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"a", "1"}}));
 
@@ -796,54 +854,54 @@ BOOST_AUTO_TEST_CASE(watch_shutdown_timeout_keeps_responsibility)
     WatchOptions opt;
     opt.poll_interval = std::chrono::milliseconds(10);
     auto wres = Watcher::Create(source, [cb](const WatchEvent& e) { (*cb)(e); }, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
-    BOOST_REQUIRE(WaitUntil([&] { return cb->entered.load(std::memory_order_acquire); }, 3000));
+    CO_REQUIRE(WaitUntil([&] { return cb->entered.load(std::memory_order_acquire); }, 3000));
 
     const auto t0 = CloseNowMs();
     auto timed_out = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::milliseconds{250});
     const auto elapsed = CloseNowMs() - t0;
-    BOOST_REQUIRE(!timed_out);
-    BOOST_CHECK(timed_out.error().code == ErrorCode::TimedOut);
-    BOOST_CHECK_GE(elapsed, 200);
-    BOOST_CHECK_LT(elapsed, 3000);
+    CO_REQUIRE(!timed_out);
+    CO_CHECK(timed_out.error().code == ErrorCode::TimedOut);
+    CO_CHECK(elapsed >= 200);
+    CO_CHECK(elapsed < 3000);
 
     /**
      * 封口已生效且首因可读；在途回调责任仍在（未汇合、未升级）。
      */
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(watcher->IsClosed());
     auto reason = watcher->CloseReason();
-    BOOST_REQUIRE(reason.has_value());
-    BOOST_CHECK_EQUAL(static_cast<int>(reason->code), static_cast<int>(ErrorCode::Closed));
-    BOOST_CHECK_EQUAL(cb->left_at.load(std::memory_order_acquire), 0);
+    CO_REQUIRE(reason.has_value());
+    CO_CHECK(static_cast<int>(reason->code) == static_cast<int>(ErrorCode::Closed));
+    CO_CHECK(cb->left_at.load(std::memory_order_acquire) == 0);
 
     cb->Release();
-    BOOST_REQUIRE(WaitUntil([&] { return cb->left_at.load(std::memory_order_acquire) != 0; }, 3000));
+    CO_REQUIRE(WaitUntil([&] { return cb->left_at.load(std::memory_order_acquire) != 0; }, 3000));
 
     /* 责任归零后同一对象 Shutdown 成功，且不覆盖首因。 */
     auto graceful = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2});
-    BOOST_REQUIRE(graceful);
+    CO_REQUIRE(graceful);
     auto after = watcher->CloseReason();
-    BOOST_REQUIRE(after.has_value());
-    BOOST_CHECK_EQUAL(static_cast<int>(after->code), static_cast<int>(reason->code));
-    BOOST_CHECK_EQUAL(after->message, reason->message);
+    CO_REQUIRE(after.has_value());
+    CO_CHECK(static_cast<int>(after->code) == static_cast<int>(reason->code));
+    CO_CHECK(after->message == reason->message);
 
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
-    BOOST_REQUIRE(stopped);
-    BOOST_CHECK_EQUAL(cb->calls.load(), 1);
+    CO_REQUIRE(stopped);
+    CO_CHECK(cb->calls.load() == 1);
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_shutdown_interrupted_by_close)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"a", "1"}}));
     auto cb = std::make_shared<PausedCallback>();
     auto created = Watcher::Create(source, [cb](const WatchEvent& e) { (*cb)(e); }, WatchOptions{});
-    BOOST_REQUIRE(created);
+    CO_REQUIRE(created);
     auto watcher = std::move(created).value();
-    BOOST_REQUIRE(WaitUntil([&] { return cb->entered.load(); }, 3000));
+    CO_REQUIRE(WaitUntil([&] { return cb->entered.load(); }, 3000));
 
     const auto first = bbt::infra::MakeError(ErrorCode::Cancelled, "first shutdown");
     std::optional<result<void>> stopped;
@@ -853,7 +911,7 @@ BOOST_AUTO_TEST_CASE(watch_shutdown_interrupted_by_close)
         stopped.emplace(bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}, first));
         done.store(true, std::memory_order_release);
     };
-    BOOST_REQUIRE(registered);
+    CO_REQUIRE(registered);
     const bool draining = WaitUntil([&] { return watcher->IsClosed(); }, 2000);
     const auto closed = watcher->Close(bbt::infra::MakeError(ErrorCode::Closed, "later close"));
     const bool interrupted = WaitUntil([&] { return done.load(std::memory_order_acquire); }, 1500);
@@ -863,16 +921,16 @@ BOOST_AUTO_TEST_CASE(watch_shutdown_interrupted_by_close)
     if (!WaitUntil([&] { return done.load(std::memory_order_acquire); }, 5000))
         std::terminate();
 
-    BOOST_CHECK(draining);
-    BOOST_CHECK(closed);
-    BOOST_CHECK(interrupted);
-    BOOST_REQUIRE(!retry);
-    BOOST_CHECK(retry.error().code == ErrorCode::TimedOut);
-    BOOST_CHECK(sealed_with_callback);
-    BOOST_REQUIRE(stopped && !*stopped);
-    BOOST_CHECK(stopped->error().code == first.code);
-    BOOST_CHECK_EQUAL(stopped->error().message, first.message);
-    BOOST_CHECK(bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
+    CO_CHECK(draining);
+    CO_CHECK(closed);
+    CO_CHECK(interrupted);
+    CO_REQUIRE(!retry);
+    CO_CHECK(retry.error().code == ErrorCode::TimedOut);
+    CO_CHECK(sealed_with_callback);
+    CO_REQUIRE(stopped && !*stopped);
+    CO_CHECK(stopped->error().code == first.code);
+    CO_CHECK(stopped->error().message == first.message);
+    CO_CHECK(bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
     });
 }
 
@@ -882,7 +940,7 @@ BOOST_AUTO_TEST_CASE(watch_shutdown_interrupted_by_close)
  */
 BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"a", "1"}}));
 
@@ -890,9 +948,9 @@ BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
     WatchOptions opt;
     opt.poll_interval = std::chrono::milliseconds(10);
     auto wres = Watcher::Create(source, [cb](const WatchEvent& e) { (*cb)(e); }, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
-    BOOST_REQUIRE(WaitUntil([&] { return cb->entered.load(std::memory_order_acquire); }, 3000));
+    CO_REQUIRE(WaitUntil([&] { return cb->entered.load(std::memory_order_acquire); }, 3000));
 
     std::atomic_bool stop_pulse{false};
     std::atomic_bool pulse_done{false};
@@ -911,8 +969,8 @@ BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
          */
         pulse_done.store(true, std::memory_order_release);
     };
-    BOOST_REQUIRE(pulse_registered);
-    BOOST_REQUIRE(WaitUntil([&] { return pulse_started.load(std::memory_order_acquire); }, 3000));
+    CO_REQUIRE(pulse_registered);
+    CO_REQUIRE(WaitUntil([&] { return pulse_started.load(std::memory_order_acquire); }, 3000));
 
     std::optional<bbt::infra::result<void>> close_result;
     std::atomic_bool close_done{false};
@@ -923,40 +981,40 @@ BOOST_AUTO_TEST_CASE(watch_close_options_co_graceful_does_not_block_workers)
         close_returned_at.store(CloseNowMs(), std::memory_order_release);
         close_done.store(true, std::memory_order_release);
     };
-    BOOST_REQUIRE(close_registered);
+    CO_REQUIRE(close_registered);
 
     /**
      * 等待期间：Close 未返回（在等回调），pulse 持续推进（worker 未被占住）。
      */
     const int pulses_before = pulses.load(std::memory_order_relaxed);
     bbtco_sleep(250);
-    BOOST_CHECK(!close_done.load(std::memory_order_acquire));
-    BOOST_CHECK_GE(pulses.load(std::memory_order_relaxed) - pulses_before, 20);
+    CO_CHECK(!close_done.load(std::memory_order_acquire));
+    CO_CHECK(pulses.load(std::memory_order_relaxed) - pulses_before >= 20);
 
     cb->Release();
-    BOOST_REQUIRE(WaitUntil([&] { return close_done.load(std::memory_order_acquire); }, 5000));
+    CO_REQUIRE(WaitUntil([&] { return close_done.load(std::memory_order_acquire); }, 5000));
     stop_pulse.store(true, std::memory_order_release);
 
     /**
      * pulse 协程仍持有本栈局部（stop_pulse/pulses/pulse_done）的引用：
      * 用原子完成位等它退出后测试帧才可销毁。
      */
-    BOOST_REQUIRE(WaitUntil([&] { return pulse_done.load(std::memory_order_acquire); }, 5000));
-    BOOST_REQUIRE(close_result.has_value());
-    BOOST_REQUIRE(*close_result);
+    CO_REQUIRE(WaitUntil([&] { return pulse_done.load(std::memory_order_acquire); }, 5000));
+    CO_REQUIRE(close_result.has_value());
+    CO_REQUIRE(*close_result);
 
     const auto left_at = cb->left_at.load(std::memory_order_acquire);
-    BOOST_REQUIRE_NE(left_at, 0);
-    BOOST_CHECK_GE(close_returned_at.load(std::memory_order_acquire), left_at);
-    BOOST_CHECK(watcher->IsClosed());
+    CO_REQUIRE(left_at != 0);
+    CO_CHECK(close_returned_at.load(std::memory_order_acquire) >= left_at);
+    CO_CHECK(watcher->IsClosed());
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_poll_exception_publishes_reason)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
         using namespace std::chrono_literals;
         auto source = std::make_shared<MemorySource>("app", "server");
         source->Set(Map({{"a", "1"}}));
@@ -964,18 +1022,18 @@ BOOST_AUTO_TEST_CASE(watch_poll_exception_publishes_reason)
             source,
             [](const WatchEvent&) { throw std::runtime_error("test poll callback failure"); },
             WatchOptions{1h, true});
-        BOOST_REQUIRE(created);
+        CO_REQUIRE(created);
         auto watcher = std::move(created).value();
-        BOOST_REQUIRE(WaitUntil([&] { return watcher->IsClosed(); }, 3000));
+        CO_REQUIRE(WaitUntil([&] { return watcher->IsClosed(); }, 3000));
         const auto reason = watcher->CloseReason();
-        BOOST_REQUIRE(reason);
-        BOOST_CHECK(reason->code == ErrorCode::InternalError);
+        CO_REQUIRE(reason);
+        CO_CHECK(reason->code == ErrorCode::InternalError);
     });
 }
 
 BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     using namespace std::chrono_literals;
 
     auto source = std::make_shared<MemorySource>("app", "server");
@@ -988,9 +1046,9 @@ BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
             throw std::runtime_error("test callback failure");
         },
         WatchOptions{1h, true});
-    BOOST_REQUIRE(created);
+    CO_REQUIRE(created);
     auto watcher = std::move(created).value();
-    BOOST_REQUIRE(WaitUntil([&] { return cb->entered.load(); }, 3000));
+    CO_REQUIRE(WaitUntil([&] { return cb->entered.load(); }, 3000));
 
     auto co_result = std::make_shared<std::atomic_int>(0);
     bool registered = false;
@@ -999,16 +1057,16 @@ BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
         co_result->store(closed ? 1 : -1);
     };
     const bool sealed = registered && WaitUntil([&] { return watcher->IsClosed(); }, 3000);
-    BOOST_CHECK_EQUAL(co_result->load(), 0);
+    CO_CHECK(co_result->load() == 0);
     cb->Release();
-    BOOST_REQUIRE(sealed);
+    CO_REQUIRE(sealed);
 
     auto options = std::chrono::steady_clock::now() + 3s;
     const auto released = bbt_co_await watcher->Shutdown(options);
-    BOOST_CHECK_MESSAGE(released, (released ? "" : released.error().message));
-    BOOST_REQUIRE(WaitUntil([&] { return co_result->load() != 0; }, 3000));
-    BOOST_CHECK_EQUAL(co_result->load(), 1);
-    BOOST_CHECK_EQUAL(cb->calls.load(), 1);
+    checks.Check(static_cast<bool>(released), "released", __LINE__, released ? "" : released.error().message);
+    CO_REQUIRE(WaitUntil([&] { return co_result->load() != 0; }, 3000));
+    CO_CHECK(co_result->load() == 1);
+    CO_CHECK(cb->calls.load() == 1);
     });
 }
 
@@ -1018,7 +1076,7 @@ BOOST_AUTO_TEST_CASE(watch_throwing_callback_releases_close_waiters)
  */
 BOOST_AUTO_TEST_CASE(watch_close_options_self_wait_rejected)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"a", "1"}}));
 
@@ -1044,21 +1102,21 @@ BOOST_AUTO_TEST_CASE(watch_close_options_self_wait_rejected)
             done.store(true, std::memory_order_release);
         },
         opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
     raw.store(watcher.get(), std::memory_order_release);
 
-    BOOST_REQUIRE(WaitUntil([&] { return done.load(std::memory_order_acquire); }, 3000));
-    BOOST_CHECK(open_before.load(std::memory_order_acquire));
-    BOOST_REQUIRE(graceful_in_cb.has_value());
-    BOOST_REQUIRE(!*graceful_in_cb);
-    BOOST_CHECK(graceful_in_cb->error().code == ErrorCode::InvalidContext);
-    BOOST_REQUIRE(immediate_in_cb.has_value());
-    BOOST_REQUIRE(*immediate_in_cb);
+    CO_REQUIRE(WaitUntil([&] { return done.load(std::memory_order_acquire); }, 3000));
+    CO_CHECK(open_before.load(std::memory_order_acquire));
+    CO_REQUIRE(graceful_in_cb.has_value());
+    CO_REQUIRE(!*graceful_in_cb);
+    CO_CHECK(graceful_in_cb->error().code == ErrorCode::InvalidContext);
+    CO_REQUIRE(immediate_in_cb.has_value());
+    CO_REQUIRE(*immediate_in_cb);
 
-    BOOST_CHECK(watcher->IsClosed());
+    CO_CHECK(watcher->IsClosed());
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5});
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
     });
 }
 
@@ -1067,21 +1125,21 @@ BOOST_AUTO_TEST_CASE(watch_close_options_self_wait_rejected)
  */
 BOOST_AUTO_TEST_CASE(watch_close_options_rejects_unbounded_graceful)
 {
-    OnCo([] {
+    OnCo([](CoTestResult& checks) {
     auto source = std::make_shared<MemorySource>("app", "server");
     source->Set(Map({{"a", "1"}}));
     WatchOptions opt;
     opt.poll_interval = std::chrono::milliseconds(10);
     auto wres = Watcher::Create(source, [](const WatchEvent&) {}, opt);
-    BOOST_REQUIRE(wres);
+    CO_REQUIRE(wres);
     auto watcher = std::move(wres).value();
 
     auto r = bbt_co_await watcher->Shutdown(bbt::co::Deadline::max());
-    BOOST_REQUIRE(!r);
-    BOOST_CHECK(r.error().code == ErrorCode::InvalidArgument);
+    CO_REQUIRE(!r);
+    CO_CHECK(r.error().code == ErrorCode::InvalidArgument);
 
-    BOOST_CHECK(!watcher->IsClosed());
-    BOOST_CHECK(!watcher->CloseReason());
+    CO_CHECK(!watcher->IsClosed());
+    CO_CHECK(!watcher->CloseReason());
 
     std::optional<bbt::infra::result<void>> co_release;
     std::atomic_bool co_done{false};
@@ -1091,16 +1149,19 @@ BOOST_AUTO_TEST_CASE(watch_close_options_rejects_unbounded_graceful)
         co_release.emplace(bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
         co_done.store(true, std::memory_order_release);
     };
-    BOOST_REQUIRE(co_registered);
-    BOOST_REQUIRE(WaitUntil([&] { return co_done.load(std::memory_order_acquire); }, 3000));
-    BOOST_REQUIRE(co_release.has_value());
-    BOOST_REQUIRE(*co_release);
-    BOOST_CHECK(watcher->IsClosed());
+    CO_REQUIRE(co_registered);
+    CO_REQUIRE(WaitUntil([&] { return co_done.load(std::memory_order_acquire); }, 3000));
+    CO_REQUIRE(co_release.has_value());
+    CO_REQUIRE(*co_release);
+    CO_CHECK(watcher->IsClosed());
 
     auto stopped = bbt_co_await watcher->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{1});
-    BOOST_REQUIRE(stopped);
+    CO_REQUIRE(stopped);
     });
 }
+
+#undef CO_CHECK
+#undef CO_REQUIRE
 
 BOOST_AUTO_TEST_CASE(watch_close_entries_reject_native_borrow_without_sealing)
 {
@@ -1146,4 +1207,10 @@ BOOST_AUTO_TEST_CASE(watch_close_entries_reject_native_borrow_without_sealing)
     BOOST_CHECK(!stopped && stopped.error().code == ErrorCode::InvalidContext);
     BOOST_REQUIRE(finished.wait_for(std::chrono::seconds{8}) == std::future_status::ready);
     BOOST_CHECK(finished.get());
+}
+
+int main(int argc, char* argv[])
+{
+    return bbt_net_test::RunTestProcessExit(
+        [&] { return boost::unit_test::unit_test_main(&init_unit_test_suite, argc, argv); });
 }
