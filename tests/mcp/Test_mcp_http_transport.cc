@@ -720,15 +720,11 @@ void HeaderSecurityMatrix(http_net_test::EngineHosts& hosts)
     for (const char* authority : {"other.invalid:1", "explicit.test", "explicit.test:8081", "empty-port.test"}) {
         CHECK(host_status(authority) == 421);
     }
-    for (const char* authority : {"localhost:0", "localhost:080", "[::1]:0"}) {
-        const auto status = host_status(authority);
-        CHECK(status == 400 || status == 421);
-    }
-
     /**
      * HTTP 层可能在到达 MCP 前关连接；必须观察到断连，不把读超时当作拒绝。
      */
-    for (const char* authority : {"localhost:", "localhost:65536", "localhost:abc", "::1"}) {
+    for (const char* authority :
+         {"localhost:0", "localhost:080", "[::1]:0", "localhost:", "localhost:65536", "localhost:abc", "::1"}) {
         const auto status = host_status(authority);
         CHECK(status == 0 || status == 400 || status == 421);
     }

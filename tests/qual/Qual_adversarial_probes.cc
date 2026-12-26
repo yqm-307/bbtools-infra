@@ -1066,7 +1066,11 @@ void CaseMcpHttpHostBypass()
                              "Content-Length: "
                              + std::to_string(body.size()) + "\r\n\r\n" + body;
     (void)SendAllRaw(fd, wire);
-    auto resp = RecvSomeRaw(fd);
+    std::string resp(4096, '\0');
+    const ssize_t n = ::recv(fd, resp.data(), resp.size(), 0);
+    const int recv_errno = n < 0 ? errno : 0;
+    const bool closed_reject = (n == 0) || (n < 0 && recv_errno == ECONNRESET);
+    resp.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
     ::close(fd);
 
     (void)bbt_co_await transport->Shutdown(TimeAfter(2000ms));
@@ -1076,9 +1080,9 @@ void CaseMcpHttpHostBypass()
     host.Close();
 
     Require(
-        resp.find("HTTP/1.1 421") == 0 || resp.find("HTTP/1.1 400") == 0,
+        closed_reject || resp.find("HTTP/1.1 421") == 0 || resp.find("HTTP/1.1 400") == 0,
         "McpHttpTransport HostOk + Server ValidHost accepted invalid Host port 'localhost:0' (HttpTransport.cc:564-608): "
-            + resp.substr(0, 80));
+            + (n < 0 ? ("recv_errno=" + std::to_string(recv_errno)) : resp.substr(0, 80)));
 }
 
 void CaseMcpStdioOversizedLineTruncation()
