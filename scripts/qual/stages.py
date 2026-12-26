@@ -1961,11 +1961,17 @@ def classify_mutation_junit(
         tname = tc.attrib.get("name", "")
         executed.append(tname)
         status_attr = tc.attrib.get("status", "")
+        failure_node = tc.find("failure")
+        fail_msg = failure_node.attrib.get("message", "").strip().lower() if failure_node is not None else ""
+        fail_type = failure_node.attrib.get("type", "").strip().lower() if failure_node is not None else ""
+        is_ctest_timeout = failure_node is not None and (
+            fail_msg == "timeout" or fail_type == "timeout" or "timeout" in fail_type
+        )
         if tc.find("skipped") is not None or status_attr == "notrun":
             skipped.append(tname)
-        elif tc.find("error") is not None or status_attr == "error":
+        elif tc.find("error") is not None or status_attr == "error" or is_ctest_timeout:
             errored.append(tname)
-        elif tc.find("failure") is not None or status_attr == "fail":
+        elif failure_node is not None or status_attr == "fail":
             failed.append(tname)
 
     if sorted(executed) != sorted(reg_names) or skipped:

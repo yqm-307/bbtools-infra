@@ -442,7 +442,29 @@ class TestQualificationRunner(unittest.TestCase):
             st, _ = classify_mutation_junit(reg, j, returncode=8, timed_out=False, regex="t[12]")
             self.assertEqual(st, "INVALID")
 
-            # Skipped testcase or timeout -> INVALID
+            # CTest-level --timeout emits <failure message="Timeout" /> -> MUST be INVALID
+            j.write_text(
+                '<testsuite tests="2">'
+                '<testcase name="t1" status="run"/>'
+                '<testcase name="t2" status="fail"><failure message="Timeout" /></testcase>'
+                "</testsuite>",
+                encoding="utf-8",
+            )
+            st_to, _ = classify_mutation_junit(reg, j, returncode=8, timed_out=False, regex="t[12]")
+            self.assertEqual(st_to, "INVALID")
+
+            # Mixed real assertion failure + CTest-level Timeout -> MUST still be INVALID
+            j.write_text(
+                '<testsuite tests="2">'
+                '<testcase name="t1" status="fail"><failure message="assert"/></testcase>'
+                '<testcase name="t2" status="fail"><failure message="Timeout" /></testcase>'
+                "</testsuite>",
+                encoding="utf-8",
+            )
+            st_mix, _ = classify_mutation_junit(reg, j, returncode=8, timed_out=False, regex="t[12]")
+            self.assertEqual(st_mix, "INVALID")
+
+            # Skipped testcase or outer timeout -> INVALID
             j.write_text(
                 '<testsuite tests="2"><testcase name="t1" status="fail"><failure/></testcase>'
                 '<testcase name="t2"><skipped/></testcase></testsuite>',
