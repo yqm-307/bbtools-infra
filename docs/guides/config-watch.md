@@ -55,7 +55,7 @@ Boost 1.90 的 `boost/property_tree/ini_parser.hpp`（`read_ini`）是成熟能�
 ## 版本与去重
 
 - `MemorySource::Set` 版本单调 +1；显式版本必须严格大于当前版本，否则 `InvalidArgument`。
-- `revision` = `Value::Fingerprint()`（FNV-1a 64 作用于排序后 `"k=v\n"` 规范序列化，十六进制）；
+- `revision` = `Value::Fingerprint()`（FNV-1a 64 流式作用于按键排序后的定长前缀规范编码：u64 LE 条目数 + 逐项 u64 LE 键长/键字节/值长/值字节，十六进制小写）；
   `observed_at` 只是观测元数据，**不参与去重**。
 - watch 去重键为 `(version, revision)`：二者均未变即重复版本，不通知；失败期间持续失败不重复通知；
   失败后首次成功发 `Recovered` 并重置基准；恢复后的新 `(version, revision)` 再发 `Updated`。

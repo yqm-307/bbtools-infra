@@ -84,9 +84,11 @@ public:
     BBT_INFRA_API result<double> GetDouble(std::string_view key) const;
 
     /**
-     * @brief 内容指纹：FNV-1a 64 作用于按键排序后逐行的 key=value 换行序列化，十六进制小写。
+     * @brief 内容指纹：FNV-1a 64 流式作用于按键排序后的定长前缀规范编码，十六进制小写。
      *
-     * 用作快照的 revision/etag；同一 Value 恒得同一指纹，不依赖墙钟。
+     * 规范编码为 u64 LE 条目数后接逐项 [u64 LE 键长][键字节][u64 LE 值长][值字节]，
+     * 对含 '='、'\n'、'\0' 等任意键值字节均为单射，避免分隔符碰撞；
+     * 用作快照的 revision/etag，同一 Value 恒得同一指纹，不依赖墙钟。
      */
     BBT_INFRA_API std::string Fingerprint() const noexcept;
 
@@ -94,8 +96,6 @@ private:
     /**
      * 实现辅助留在类内：本仓要求 namespace 不超过三层，bbt::infra::config 已占用第三层。
      */
-    static std::uint64_t Fnv1a64(std::string_view data) noexcept;
-    static std::string Fnv1a64Hex(std::string_view data);
     static bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept;
 
     Map m_entries;

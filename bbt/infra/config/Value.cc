@@ -4,6 +4,38 @@
 
 namespace bbt::infra::config {
 
+namespace {
+
+constexpr std::uint64_t kFnv1a64Offset = 14695981039346656037ULL;
+constexpr std::uint64_t kFnv1a64Prime = 1099511628211ULL;
+
+void Fnv1a64Update(std::uint64_t& hash, std::string_view data) noexcept
+{
+    for (const unsigned char c : data)
+        hash = (hash ^ static_cast<std::uint64_t>(c)) * kFnv1a64Prime;
+}
+
+void Fnv1a64UpdateU64Le(std::uint64_t& hash, std::uint64_t value) noexcept
+{
+    for (int i = 0; i < 8; ++i) {
+        const auto byte = static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFu);
+        hash = (hash ^ static_cast<std::uint64_t>(byte)) * kFnv1a64Prime;
+    }
+}
+
+std::string FormatHex64(std::uint64_t hash)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 0; i < 16; ++i)
+        out[static_cast<std::size_t>(i)] = kHex[(hash >> (4 * (15 - i))) & 0xF];
+    return out;
+}
+
+// clang-format off
+}
+// clang-format on
+
 Value Value::FromMap(Map entries) noexcept
 {
     Value value;
@@ -14,24 +46,6 @@ Value Value::FromMap(Map entries) noexcept
 bool Value::Has(std::string_view key) const noexcept
 {
     return Find(key) != nullptr;
-}
-
-std::uint64_t Value::Fnv1a64(std::string_view data) noexcept
-{
-    std::uint64_t hash = 14695981039346656037ULL;
-    for (const unsigned char c : data)
-        hash = (hash ^ static_cast<std::uint64_t>(c)) * 1099511628211ULL;
-    return hash;
-}
-
-std::string Value::Fnv1a64Hex(std::string_view data)
-{
-    const std::uint64_t hash = Fnv1a64(data);
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out(16, '0');
-    for (int i = 0; i < 16; ++i)
-        out[static_cast<std::size_t>(i)] = kHex[(hash >> (4 * (15 - i))) & 0xF];
-    return out;
 }
 
 bool Value::EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept
@@ -110,14 +124,15 @@ result<double> Value::GetDouble(std::string_view key) const
 
 std::string Value::Fingerprint() const noexcept
 {
-    std::string canonical;
+    std::uint64_t hash = kFnv1a64Offset;
+    Fnv1a64UpdateU64Le(hash, static_cast<std::uint64_t>(m_entries.size()));
     for (const auto& entry : m_entries) {
-        canonical += entry.first;
-        canonical += '=';
-        canonical += entry.second;
-        canonical += '\n';
+        Fnv1a64UpdateU64Le(hash, static_cast<std::uint64_t>(entry.first.size()));
+        Fnv1a64Update(hash, entry.first);
+        Fnv1a64UpdateU64Le(hash, static_cast<std::uint64_t>(entry.second.size()));
+        Fnv1a64Update(hash, entry.second);
     }
-    return Fnv1a64Hex(canonical);
+    return FormatHex64(hash);
 }
 
 // clang-format off
