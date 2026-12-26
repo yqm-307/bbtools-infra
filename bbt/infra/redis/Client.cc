@@ -1063,7 +1063,7 @@ private:
                 return result<RespValue>::err(SettleCommandError(std::move(drained.error()), phase, sent));
             }
         }
-        if (typed_reply && resp3) {
+        if (typed_reply && handshake.protocol == RedisProtocol::Resp3) {
             redis_detail::StripReplyAttributes(decoded.value());
         }
         const auto& value = WithoutAttributes(decoded.value());
