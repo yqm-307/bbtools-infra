@@ -840,7 +840,7 @@ void Framing()
      * 同批输入「4 字节前缀 + 超限 body」——body 字节不得先复制进
      * 缓冲（ADR §5.2：检查长度后才允许分配 body）；拒绝后 PendingBytes
      * 只剩合法前缀本身，terminal 保持。
-     * 总输入 2044 ≤ pending 上限 2052，故不会先撞 pending 总界——唯一能
+     * 总输入 2044 小于握手 pending 上限，故不会先撞 pending 总界——唯一能
      * 区分「复制 body 前校验」与「整个 Feed 后校验」的路径。
      */
     {
@@ -1110,72 +1110,50 @@ void Framing()
     }
 
     /**
-     * 未决缓冲硬上限（分配/复制前检查，不实际分配大额）：小额 max_frame
-     * 下，前缀声明恰好界内但 body 未喂满时连续 Feed 到达上限即终态。
-     * 字节流必须是合法 wire：喂过帧界的字节属于下一帧，其 4B 前缀照常
-     * 参与校验——用合法小帧流水线把 pending 精确推到 2052 再越界。
+     * 合法小帧合包可以填满握手期的未决缓冲，超出的字节必须在复制前拒绝。
      */
     {
-
-        /**
-         * max_frame_bytes = 1024。
-         */
         rpc::SessionFrameDecoder dec(1024);
-
-        /**
-         * 上限 = 4 + 2*1024 = 2052。喂入一个 1024B 声明前缀 + 不足 body 的
-         * 合法开头（buffer=4+512），未超上限，不拒绝。
-         */
-        std::uint8_t pre[4];
-        rpc::EncodeFramePrefix(1024, pre);
-        CHECK(dec.Feed(pre, 4));
-        const std::vector<std::uint8_t> partial(512, 0xEE);
-        CHECK(dec.Feed(partial.data(), partial.size()));
-
-        /**
-         * 补满首帧剩余 512B body 后再接第二帧前缀——帧界对齐，声明 1020
-         * ≤1024 合法且占满 pending：4+1024+4+1020=2052 ≤ 2052。
-         */
-        std::vector<std::uint8_t> more(512, 0xDD);
-        rpc::EncodeFramePrefix(1020, pre);
-        more.insert(more.end(), pre, pre + 4);
-
-        /**
-         * 第二帧 body 1020B
-         */
-        more.resize(more.size() + 1020, 0xBB);
-        CHECK(dec.Feed(more.data(), more.size()));
-        CHECK(dec.PendingBytes() == 2052);
-
-        /**
-         * 再喂 1B → 2053 > 2052 → 分配前拒绝并进 terminal。
-         */
-        const std::uint8_t one = 0xAA;
+        constexpr std::size_t pending_limit = 4 * 1024;
+        const auto framed = rpc::EncodeFramedSessionFrame(ValidHello(), 1024);
+        CHECK(framed);
+        const auto& bytes = framed.value();
+        std::vector<std::uint8_t> stream;
+        while (stream.size() + bytes.size() <= pending_limit) {
+            stream.insert(stream.end(), bytes.begin(), bytes.end());
+        }
+        const auto tail_size = pending_limit - stream.size();
+        stream.insert(stream.end(), bytes.begin(), bytes.begin() + tail_size);
+        CHECK(dec.Feed(stream));
+        CHECK(dec.PendingBytes() == pending_limit);
+        const auto one = bytes[tail_size];
         ExpectCode(dec.Feed(&one, 1), ErrorCode::ProtocolError);
+        CHECK(dec.PendingBytes() == pending_limit);
         CHECK(dec.IsTerminal());
         ExpectCode(dec.Feed(&one, 1), ErrorCode::ProtocolError);
         ExpectCode(dec.Next(), ErrorCode::ProtocolError);
     }
     {
 
-        /**
-         * 合法流水线不误拒：两个完整 Send 帧（均 ≤1024）同一 Feed 到达。
-         */
-        auto f1 = rpc::EncodeFramedSessionFrame(valid, 1024);
-        auto f2 = rpc::EncodeFramedSessionFrame(valid, 1024);
-        CHECK(f1 && f2);
-
-        /**
-         * max_frame_bytes = 1024。
-         */
+        /* 数据阶段的单次 Feed 可以包含多条小帧，仍须按序逐帧交付。 */
+        auto message = valid;
+        message.payload.assign(800, 0x5A);
+        std::vector<std::uint8_t> stream;
+        for (int i = 0; i < 4; ++i) {
+            message.message_id = std::to_string(i);
+            const auto frame = rpc::EncodeFramedSessionFrame(message, 1024);
+            CHECK(frame);
+            stream.insert(stream.end(), frame.value().begin(), frame.value().end());
+        }
         rpc::SessionFrameDecoder dec(1024);
-        std::vector<std::uint8_t> stream(f1.value());
-        stream.insert(stream.end(), f2.value().begin(), f2.value().end());
+        dec.SetHelloPhase(false);
         CHECK(dec.Feed(stream));
-        auto a = dec.Next();
-        auto b = dec.Next();
-        CHECK(a && a.value().has_value());
-        CHECK(b && b.value().has_value());
+        for (int i = 0; i < 4; ++i) {
+            auto frame = dec.Next();
+            CHECK(frame && frame.value().has_value());
+            CHECK(frame.value()->message_id == std::to_string(i));
+        }
+        CHECK(dec.PendingBytes() == 0);
         CHECK(!dec.IsTerminal());
     }
 

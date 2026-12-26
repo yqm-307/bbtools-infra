@@ -52,8 +52,8 @@ result<void> ParseTcpEndpoint(const std::string& endpoint, std::string& out_host
 Error TcpCallError(std::error_code cause, const char* message, bool committed);
 
 /**
- * @brief 写整帧并按已发前缀结算。零字节未提交，部分发送为未知结果，全部发送成功。
- * 调用方取消保留原取消码；连接作废仍由会话负责。
+ * @brief 写整帧并按交给 socket 的字节数结算。未写完整为 Writing，保留确定错误，
+ * 调用方必须退休连接。仅完整写出后的错误按 RequestCommitted 结算；取消保留原取消码。
  */
 result<void> WriteFrameBytes(
     net::IConnection& connection,
