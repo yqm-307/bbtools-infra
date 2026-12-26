@@ -25,11 +25,12 @@ target_link_libraries(Test_rpc_v2_session PRIVATE bbt::infra_rpc_net Boost::head
 target_compile_options(Test_rpc_v2_session PRIVATE -Wall -Wextra -Wpedantic)
 foreach(_case v2s_roundtrip v2s_registered_route v2s_bidirectional v2s_send_acceptance
         v2s_ordering v2s_ordering_ledger v2s_close_negative_timeout v2s_server_cross_engine
-        v2s_overload v2s_lane_fairness v2s_disconnect v2s_deadline
+        v2s_overload v2s_lane_fairness v2s_disconnect v2s_deadline v2s_partial_write
+        v2s_writing_reply_arbitration
         v2s_handshake_raw v2s_handshake_coalesced
         v2s_handshake_coalesced_big
         v2s_handshake_coalesced_big_pinned
-        v2s_handshake_stash_tail
+        v2s_handshake_stash_tail v2s_inbound_wrong_nonce v2s_handshake_pending_limit
         v2s_handshake_prefix_reject v2s_close_drain v2s_close_reason
         v2s_close_reason_pending v2s_close_graceful_timeout v2s_close_self_wait
         v2s_co_start_roundtrip v2s_co_start_close_race v2s_co_start_registration_rollback

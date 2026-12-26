@@ -287,6 +287,33 @@ void SessionCore::DispatchInbound(const SessionFrame& frame, std::size_t wire_by
         ++stats.dropped;
         return;
     }
+
+    const auto publish_reply = [&](auto& table, const std::string& key, const auto& pending, auto outcome) {
+        {
+            std::lock_guard<std::mutex> lock(pending_mu);
+            const auto it = table.find(key);
+            if (it == table.end() || it->second != pending) {
+                return;
+            }
+            pending->outcome = std::move(outcome);
+
+            /**
+             * 对端可能先于本地 writer 恢复；仅暂存首个回复，等完整写出后再发布。
+             */
+            if (pending->phase == PendingWrite::Phase::Writing) {
+                pending->reply_ready = true;
+                return;
+            }
+            pending->done = true;
+            table.erase(it);
+        }
+        pending->waiter->Notify();
+    };
+    const auto can_match = [](const auto& pending) {
+        const auto phase = pending->phase;
+        return !pending->reply_ready
+               && (phase == PendingWrite::Phase::Writing || phase == PendingWrite::Phase::Committed);
+    };
     switch (frame.kind) {
     case FrameKind::Response: {
         std::shared_ptr<PendingCall> pending;
@@ -297,7 +324,7 @@ void SessionCore::DispatchInbound(const SessionFrame& frame, std::size_t wire_by
             /**
              * 同名的新调用可能仍在队列中，此时收到的回复不属于它。
              */
-            if (it != calls.end() && it->second->phase == PendingWrite::Phase::Committed) {
+            if (it != calls.end() && can_match(it->second)) {
                 pending = it->second;
             }
         }
@@ -327,19 +354,7 @@ void SessionCore::DispatchInbound(const SessionFrame& frame, std::size_t wire_by
             return result<Response>::err(
                 ErrPhase(ErrorCode::ProtocolError, "response missing outcome", RequestPhase::ReplyTerminal));
         }();
-        {
-            std::lock_guard<std::mutex> lock(pending_mu);
-
-            /**
-             * 解码期间等待方或关闭方可能已结算，发布时再认领原登记。
-             */
-            if (!ErasePending(calls, frame.request_id, pending)) {
-                return;
-            }
-            pending->outcome = std::move(outcome);
-            pending->done = true;
-        }
-        pending->waiter->Notify();
+        publish_reply(calls, frame.request_id, pending, std::move(outcome));
         return;
     }
     case FrameKind::SendAccepted: {
@@ -347,7 +362,7 @@ void SessionCore::DispatchInbound(const SessionFrame& frame, std::size_t wire_by
         {
             std::lock_guard<std::mutex> lock(pending_mu);
             auto it = sends.find(frame.message_id);
-            if (it != sends.end() && it->second->phase == PendingWrite::Phase::Committed) {
+            if (it != sends.end() && can_match(it->second)) {
                 pending = it->second;
             }
         }
@@ -364,15 +379,7 @@ void SessionCore::DispatchInbound(const SessionFrame& frame, std::size_t wire_by
             return result<void>::err(
                 ErrPhase(ErrorCode::ProtocolError, "send-accepted missing outcome", RequestPhase::ReplyTerminal));
         }();
-        {
-            std::lock_guard<std::mutex> lock(pending_mu);
-            if (!ErasePending(sends, frame.message_id, pending)) {
-                return;
-            }
-            pending->outcome = std::move(outcome);
-            pending->done = true;
-        }
-        pending->waiter->Notify();
+        publish_reply(sends, frame.message_id, pending, std::move(outcome));
         return;
     }
     case FrameKind::Call:

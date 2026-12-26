@@ -366,8 +366,9 @@ void CaseRpcSmallFrameCoalescedPipeline()
     auto feed = decoder.Feed(coalesced.data(), coalesced.size());
     Require(
         bool(feed),
-        "SessionFrameDecoder rejected valid coalesced frames in one chunk (max_frame_bytes=1024, chunk="
-            + std::to_string(coalesced.size()) + "): " + feed.error().message);
+        feed ? std::string{}
+             : "SessionFrameDecoder rejected valid coalesced frames in one chunk (max_frame_bytes=1024, chunk="
+                   + std::to_string(coalesced.size()) + "): " + feed.error().message);
 }
 
 #ifdef BBT_QUAL_HAS_MONGO

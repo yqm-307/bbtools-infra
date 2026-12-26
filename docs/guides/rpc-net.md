@@ -64,6 +64,7 @@ auto completed = bbt_co_await item.reply->Complete(std::move(response));
   - 请求已提交后失联或超时 → `OutcomeUnknown`，`Error.request_phase` 保留阶段事实。
 - RPC 只在 fencing 导致本地接纳失败时最多重选一次 link，不重发已入队帧，也不做业务重试、协议升级或降级。无序 Call 提交前取消可撤回；已入队的有序 Call 和等待远端确认的 Send 在取消后仍由 writer 结算，取消不会撤销对端业务。
 - 有序 Call 入队后，调用方超时只结束等待；writer 在自己的有限写期限内继续处理该帧，以免后继帧出现序号缺口。
+- 如果等待先结束而 writer 仍可能写完整帧，错误不带 `request_phase`，不能推断未提交。已知帧未写完整且连接退休时，写错误保留原分类并标记 `Writing`。
 - 等待基础设施失败返回 `RuntimeUnavailable`；错误等待域返回 `InvalidContext`；私有单等待位冲突为 `InternalError`。已提交时保留 `RequestCommitted` 阶段，不能据此断言远端未执行。
 
 ## 装配与启动

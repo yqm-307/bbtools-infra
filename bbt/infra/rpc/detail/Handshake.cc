@@ -3,6 +3,7 @@
  */
 #include <bbt/infra/rpc/detail/SessionState.hpp>
 #include <bbt/infra/rpc/detail/Session.hpp>
+#include <bbt/infra/rpc/detail/SessionCodecInternal.hpp>
 
 #include <iterator>
 #include <algorithm>
@@ -14,11 +15,6 @@ namespace bbt::infra::rpc {
 
 namespace {
 
-/*
- * ReadHandshakeFrame 的增量补喂块大小：两次 Next() 之间 decoder 缓冲只
- * 容纳不完整单帧（声明≤64KiB+4），32KiB 块使 buffer+take 恒小于握手
- * pending 界（4+2*64KiB），合法帧头不触硬界、非法大声明仍在解码点被拒。
- */
 constexpr std::size_t kHandshakeFeedChunk = 32 * 1024;
 
 /**
@@ -55,10 +51,14 @@ struct HandshakeStash {
 result<SessionFrame> ReadHandshakeFrame(
     net::IConnection& channel,
     SessionFrameDecoder& decoder,
+    std::size_t pending_limit,
     bbt::co::Deadline deadline,
     HandshakeStash& stash,
     detail::HandshakeTraffic traffic)
 {
+    const auto feed_size = [&](std::size_t available) {
+        return std::min({available, kHandshakeFeedChunk, pending_limit - decoder.PendingBytes()});
+    };
     const auto next = [&] {
         const auto pending = decoder.PendingBytes();
         auto frame = decoder.Next();
@@ -117,7 +117,7 @@ result<SessionFrame> ReadHandshakeFrame(
          * 批同规则）；解出首个帧即停，未喂余量留在 stash 交调用方裁决。
          */
         while (!stash.Empty()) {
-            const std::size_t take = std::min(stash.bytes.size(), kHandshakeFeedChunk);
+            const std::size_t take = feed_size(stash.bytes.size());
             const auto fed = decoder.Feed(stash.bytes.data(), take);
             if (!fed) {
                 return result<SessionFrame>::err(Err(ErrorCode::ProtocolError, "handshake stash decode rejected"));
@@ -134,20 +134,19 @@ result<SessionFrame> ReadHandshakeFrame(
         auto [read_data, read_error] = channel.CoRead({deadline});
         if (!read_error) {
 
-            /**
+            /*
              * 同一 Read 批不整批先按 hello_phase Feed——分段内按
              * kHandshakeFeedChunk 块补喂，每块后尝试解帧；解出首个握手帧即
              * 停喂，本批未喂字节排在 decoder 余量之后移交 stash（由调用方
              * 在边界验证后按数据态补喂）。decoder 缓冲在两次 Next 之间只
-             * 容纳不完整的单帧（≤64KiB+4），单块补喂不会触达握手 pending
-             * 界；合法最终 HelloAck+大首数据帧合包因此不被误拒。
+             * 容纳不完整的单帧，按剩余容量补喂，避免小帧配置误拒合包。
              */
             const auto& segments = read_data.Segments();
             for (std::size_t si = 0; si < segments.size(); ++si) {
                 const auto* base = reinterpret_cast<const std::uint8_t*>(segments[si].data);
                 std::size_t offset = 0;
                 while (offset < segments[si].size) {
-                    const std::size_t take = std::min(segments[si].size - offset, kHandshakeFeedChunk);
+                    const std::size_t take = feed_size(segments[si].size - offset);
                     const auto fed = decoder.Feed(base + offset, take);
                     if (!fed) {
                         return result<SessionFrame>::err(
@@ -186,22 +185,27 @@ result<SessionFrame> ReadHandshakeFrame(
 }
 
 /**
- * 验证最终握手帧完成后的边界：切数据态并把 stash 余字节按数据限额
- * 一次性补喂回 decoder。调用前提：ack/echo 已逐项验证——此后这些字节
- * 按数据帧上限判定（数据 pending 界 4+2*max_frame 可容纳整批）。握手
- * 中途的 stash 补喂不经过本函数：ReadHandshakeFrame 内按
- * kHandshakeFeedChunk 增量消耗，超界 stash 不会撞握手 pending 硬界。
+ * 验证最终 ack 后才按数据限额补喂。超出 decoder 容量的尾部仍归
+ * read-ahead 持有，reader 在下一次 CoRead 前按流序耗尽它。
  */
-result<void> CommitStashAfterFinalAck(SessionFrameDecoder& decoder, HandshakeStash& stash)
+result<void> CommitStashAfterFinalAck(
+    detail::HandshakeReadAhead& read_ahead,
+    HandshakeStash& stash,
+    std::size_t max_frame_bytes)
 {
+    auto& decoder = read_ahead.decoder;
     decoder.SetHelloPhase(false);
     if (stash.Empty()) {
         return result<void>::ok();
     }
-    const auto fed = decoder.Feed(stash.bytes.data(), stash.bytes.size());
-    stash.bytes.clear();
+    const auto take = std::min(stash.bytes.size(), detail::FramePendingLimit(max_frame_bytes, false));
+    const auto fed = decoder.Feed(stash.bytes.data(), take);
     if (!fed) {
         return result<void>::err(Err(ErrorCode::ProtocolError, "handshake stash decode rejected"));
+    }
+    if (take < stash.bytes.size()) {
+        stash.bytes.erase(stash.bytes.begin(), stash.bytes.begin() + take);
+        read_ahead.tail = std::move(stash.bytes);
     }
     return result<void>::ok();
 }
@@ -254,8 +258,7 @@ SessionFrame MakeHelloAck(const ClientOptions& options, std::uint64_t epoch, std
 /**
  * 出站方向（拨号侧）：写 Hello → 读 Hello → epoch owner 决定 epoch →
  * 写 HelloAck → 读 HelloAck echo。identity 较小一侧是 epoch owner。
- * 成功时 out_decoder 收编握手 decoder（含未耗尽的合包余帧），供 session
- * live reader 继续消费（余帧移交）。
+ * 成功时 read_ahead 移交未耗尽的合包余帧，供 session reader 继续消费。
  */
 result<std::uint64_t> detail::OutboundHandshakeOnConnection(
     net::IConnection& channel,
@@ -263,7 +266,7 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
     std::uint64_t proposal,
     std::uint64_t nonce,
     std::string& out_peer_identity,
-    SessionFrameDecoder& out_decoder,
+    HandshakeReadAhead& read_ahead,
     bbt::co::Deadline deadline,
     HandshakeTraffic traffic)
 {
@@ -273,8 +276,9 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
     if (auto wrote = WriteHandshakeFrame(channel, hello, deadline, options.MaxFrameBytes(), traffic); !wrote) {
         return R::err(wrote.error());
     }
-    SessionFrameDecoder decoder(options.MaxFrameBytes());
-    auto peer_hello = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
+    auto& decoder = read_ahead.decoder;
+    const auto pending_limit = FramePendingLimit(options.MaxFrameBytes(), true);
+    auto peer_hello = ReadHandshakeFrame(channel, decoder, pending_limit, deadline, stash, traffic);
     if (!peer_hello) {
         return R::err(peer_hello.error());
     }
@@ -304,7 +308,7 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
      * 第一帧取出时若有同批余字节（合包 HelloAck 前缀/数据帧等），留在
      * stash——ReadHandshakeFrame 内按握手限额增量补喂，不整批硬喂。
      */
-    auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
+    auto peer_ack = ReadHandshakeFrame(channel, decoder, pending_limit, deadline, stash, traffic);
     if (!peer_ack) {
         return R::err(peer_ack.error());
     }
@@ -315,39 +319,24 @@ result<std::uint64_t> detail::OutboundHandshakeOnConnection(
     if (ack.peer_identity != remote.peer_identity) {
         return R::err(Err(ErrorCode::ProtocolError, "HelloAck identity mismatch"));
     }
-    if (i_own_epoch) {
-        if (ack.session_epoch != epoch || ack.connection_nonce != nonce) {
-            return R::err(Err(ErrorCode::ProtocolError, "HelloAck echo mismatch"));
-        }
-
-        /**
-         * 验证完成的边界：切数据态后 stash 余字节按数据限额补喂。
-         */
-        if (auto committed = CommitStashAfterFinalAck(decoder, stash); !committed) {
-            return R::err(committed.error());
-        }
-        out_decoder = std::move(decoder);
-        return R::ok(epoch);
+    if (ack.connection_nonce != nonce || (i_own_epoch && ack.session_epoch != epoch)) {
+        return R::err(Err(ErrorCode::ProtocolError, "HelloAck echo mismatch"));
     }
-
-    /**
-     * 对端是 epoch owner：原样 echo selected epoch。
-     */
-    epoch = ack.session_epoch;
-    auto echo = MakeHelloAck(options, epoch, remote.connection_nonce);
-    if (auto wrote = WriteHandshakeFrame(channel, echo, deadline, options.MaxFrameBytes(), traffic); !wrote) {
-        return R::err(wrote.error());
+    if (!i_own_epoch) {
+        epoch = ack.session_epoch;
+        auto echo = MakeHelloAck(options, epoch, remote.connection_nonce);
+        if (auto wrote = WriteHandshakeFrame(channel, echo, deadline, options.MaxFrameBytes(), traffic); !wrote) {
+            return R::err(wrote.error());
+        }
     }
-    if (auto committed = CommitStashAfterFinalAck(decoder, stash); !committed) {
+    if (auto committed = CommitStashAfterFinalAck(read_ahead, stash, options.MaxFrameBytes()); !committed) {
         return R::err(committed.error());
     }
-    out_decoder = std::move(decoder);
     return R::ok(epoch);
 }
 
 /**
  * 入站方向（接纳侧）：读 Hello → 写 Hello → 同样规则。
- * out_decoder 同 OutboundHandshake：成功时收编含余帧的握手 decoder。
  */
 result<std::uint64_t> detail::InboundHandshakeOnConnection(
     net::IConnection& channel,
@@ -355,14 +344,15 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
     std::uint64_t proposal,
     std::uint64_t nonce,
     std::string& out_peer_identity,
-    SessionFrameDecoder& out_decoder,
+    HandshakeReadAhead& read_ahead,
     bbt::co::Deadline deadline,
     HandshakeTraffic traffic)
 {
     using R = result<std::uint64_t>;
     HandshakeStash stash;
-    SessionFrameDecoder decoder(options.MaxFrameBytes());
-    auto peer_hello = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
+    auto& decoder = read_ahead.decoder;
+    const auto pending_limit = FramePendingLimit(options.MaxFrameBytes(), true);
+    auto peer_hello = ReadHandshakeFrame(channel, decoder, pending_limit, deadline, stash, traffic);
     if (!peer_hello) {
         return R::err(peer_hello.error());
     }
@@ -386,45 +376,26 @@ result<std::uint64_t> detail::InboundHandshakeOnConnection(
         if (auto wrote = WriteHandshakeFrame(channel, ack, deadline, options.MaxFrameBytes(), traffic); !wrote) {
             return R::err(wrote.error());
         }
-        auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
-        if (!peer_ack) {
-            return R::err(peer_ack.error());
-        }
-        if (peer_ack.value().kind != FrameKind::HelloAck || peer_ack.value().session_epoch != epoch
-            || peer_ack.value().connection_nonce != nonce || peer_ack.value().peer_identity != remote.peer_identity) {
-            return R::err(Err(ErrorCode::ProtocolError, "HelloAck echo mismatch"));
-        }
-
-        /**
-         * 验证完成边界：切数据态，stash 余字节按数据限额补喂。
-         */
-        if (auto committed = CommitStashAfterFinalAck(decoder, stash); !committed) {
-            return R::err(committed.error());
-        }
-        out_decoder = std::move(decoder);
-        return R::ok(epoch);
     }
-
-    /**
-     * 对端是 epoch owner：先读 selected epoch，再 echo。
-     */
-    auto peer_ack = ReadHandshakeFrame(channel, decoder, deadline, stash, traffic);
+    auto peer_ack = ReadHandshakeFrame(channel, decoder, pending_limit, deadline, stash, traffic);
     if (!peer_ack) {
         return R::err(peer_ack.error());
     }
-    if (peer_ack.value().kind != FrameKind::HelloAck || peer_ack.value().connection_nonce != nonce
-        || peer_ack.value().peer_identity != remote.peer_identity) {
+    const auto& ack = peer_ack.value();
+    if (ack.kind != FrameKind::HelloAck || ack.connection_nonce != nonce || ack.peer_identity != remote.peer_identity
+        || (i_own_epoch && ack.session_epoch != epoch)) {
         return R::err(Err(ErrorCode::ProtocolError, "HelloAck echo mismatch"));
     }
-    epoch = peer_ack.value().session_epoch;
-    auto echo = MakeHelloAck(options, epoch, remote.connection_nonce);
-    if (auto wrote = WriteHandshakeFrame(channel, echo, deadline, options.MaxFrameBytes(), traffic); !wrote) {
-        return R::err(wrote.error());
+    if (!i_own_epoch) {
+        epoch = ack.session_epoch;
+        auto echo = MakeHelloAck(options, epoch, remote.connection_nonce);
+        if (auto wrote = WriteHandshakeFrame(channel, echo, deadline, options.MaxFrameBytes(), traffic); !wrote) {
+            return R::err(wrote.error());
+        }
     }
-    if (auto committed = CommitStashAfterFinalAck(decoder, stash); !committed) {
+    if (auto committed = CommitStashAfterFinalAck(read_ahead, stash, options.MaxFrameBytes()); !committed) {
         return R::err(committed.error());
     }
-    out_decoder = std::move(decoder);
     return R::ok(epoch);
 }
 

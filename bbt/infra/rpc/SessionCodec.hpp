@@ -390,7 +390,7 @@ public:
 
     /**
      * @brief 握手阶段边界（默认 true）：前缀按 min(max_frame_bytes,64KiB) 提前拒绝，
-     * 未决缓冲限 4+2*min(max,64KiB)；转 false 后恢复数据帧边界。
+     * 未决缓冲有独立硬上限，并留出有界的合包空间；转 false 后恢复数据帧边界。
      * 已知余帧移交时另见 PendingBytes/TakePending。
      * @param hello_phase 是否仍处握手阶段
      */

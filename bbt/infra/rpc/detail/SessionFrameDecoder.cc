@@ -26,15 +26,10 @@ private:
      */
     std::size_t DeclaredLimit() const noexcept
     {
-        return hello_phase ? std::min(max_frame_bytes, kRpcV2HelloMaxFrameBytes) : max_frame_bytes;
+        return std::min(max_frame_bytes, hello_phase ? kRpcV2HelloMaxFrameBytes : kRpcV2MaxFrameBytes);
     }
 
-    /**
-     * 未决字节硬上限：前缀 + 两帧当前阶段上限（容纳合法流水线：同一 recv 内
-     * 至少两个完整帧 + 一帧前缀）。握手态整体缓冲天然 ≤4+2*64KiB，大声明
-     * 前缀在复制 body 前已被 DeclaredLimit 拒绝。
-     */
-    std::size_t PendingLimit() const noexcept { return 4 + 2 * std::min(DeclaredLimit(), kRpcV2MaxFrameBytes); }
+    std::size_t PendingLimit() const noexcept { return detail::FramePendingLimit(max_frame_bytes, hello_phase); }
 
 private:
     std::size_t max_frame_bytes;
@@ -78,23 +73,23 @@ result<void> SessionFrameDecoder::Feed(const std::uint8_t* data, std::size_t siz
     if (data == nullptr && size != 0)
         return result<void>::err(MakeError(ErrorCode::InvalidArgument, "null feed data with non-zero size"));
 
-    /**
-     * 分配/复制前检查未决字节硬上限（随阶段收窄：握手态 4+2*min(max,64KiB)）。
+    /*
+     * 分配/复制前检查未决字节硬上限（握手期更紧）。
      * 缓冲可合法超过首帧声明长度——流水线帧是正常形态，由 Next() 逐帧取走。
      */
-    if (size > m_impl->PendingLimit() || m_impl->buffer.size() + size > m_impl->PendingLimit()) {
+    const auto pending_limit = m_impl->PendingLimit();
+    if (m_impl->buffer.size() > pending_limit || size > pending_limit - m_impl->buffer.size()) {
         m_impl->terminal_error = MakeError(ErrorCode::ProtocolError, "pending decode bytes exceed hard limit");
         return result<void>::err(*m_impl->terminal_error);
     }
 
-    /**
+    /*
      * 逐帧复制：每一帧先拼齐 4 字节前缀并按当前阶段 DeclaredLimit 校验，
      * 校验通过才复制其 body（ADR §5.2：检查长度后才允许分配 body）。覆盖
      * 三种落点：首帧前缀、完整帧后的流水线帧前缀（同批或跨 Feed 分批）、
      * 以及前缀已齐未验的防御路径——超限声明在任一位置都只保留前缀字节、
      * body 永不入缓冲。
-     * 缓冲不变量（Session 层每解出一帧即 Next/TakePending）：完整帧只能
-     * 出现在缓冲头部，其后至多是同一个未完成帧。
+     * 完整帧按流序留在缓冲头部，其后至多有一个未完成帧（握手 stash 除外）。
      *
      * 未消费的输入下标
      */

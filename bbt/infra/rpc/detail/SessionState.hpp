@@ -50,6 +50,10 @@ class SessionCore;
 class SessionOwnerState;
 class ServerState;
 
+namespace detail {
+struct HandshakeReadAhead;
+}
+
 /**
  * 内部期限统一使用单调时钟
  */
@@ -153,12 +157,16 @@ private:
 class SessionCore final : public std::enable_shared_from_this<SessionCore> {
 public:
     /**
-     * 入队和等待共用同一操作对象。认领与撤回均在 pending_mu 下裁定。
+     * 认领、完整写出与终态均在 pending_mu 下发布。Writing 由 writer 独占，
+     * 早到回复暂存于 outcome 并置 reply_ready，不设 done；最终由 writer 按真实写出字节数仲裁。
      */
     struct PendingWrite {
-        enum class Phase { Queued, Committed, Withdrawn };
+        enum class Phase { Queued, Writing, Committed, Withdrawn };
         Phase phase{Phase::Queued};
         bool done{false};
+        bool reply_ready{false};
+        bool awaiting_write_settled{false};
+        bbt::co::sync::CoSignal write_settled;
         std::shared_ptr<bbt::co::sync::CoWaiter> waiter = bbt::co::sync::CoWaiter::Create();
     };
 
@@ -214,9 +222,9 @@ public:
     };
 
     /**
-     * 只在启动 reader 前移交握手 decoder。
+     * 只在启动 reader 前移交握手 decoder 与同批尾部。
      */
-    void TakeHandshakeDecoder(SessionFrameDecoder&& handshake_decoder);
+    void TakeHandshakeReadAhead(detail::HandshakeReadAhead&& read_ahead);
     void NoteOperationStarted(TrafficClass traffic);
     void NoteEnqueueFailed(TrafficClass traffic);
     void NoteOperationFinished(TrafficClass traffic);
@@ -226,9 +234,13 @@ public:
     bool Submit(std::size_t stack, std::function<void()> fn);
 
     /**
-     * 唯一「失败在途」入口：幂等（dead.exchange），丢弃出站队列、请求关闭
-     * 连接、结算全部未终结 pending。关闭原因不在此附加——统一由 Call/Send
-     * 调用方可见的返回点读取 owner 原因后附加。
+     * 唯一「失败在途」入口：幂等（dead.exchange），立即封口且不等待 writer。
+     * 出站队列项直接丢弃并归还其 writes_outstanding；已出队在写项的写责任仍由
+     * writer 归还。在途 pending 先于底层连接关闭结算：Queued → Closed，
+     * Committed → OutcomeUnknown+RequestCommitted，无暂存回复的 Writing →
+     * OutcomeUnknown 并唤醒 waiter/write_settled；已有暂存回复（reply_ready）的
+     * Writing 保留登记，交由 writer 按真实写出字节数完成最终仲裁。
+     * owner 关闭原因统一由 Call/Send 的调用方可见返回点附加。
      */
     void Kill(std::error_code reason);
 
@@ -257,9 +269,9 @@ private:
     void NoteWriteSettled(OutItem& item, result<void> outcome);
 
     /**
-     * 按操作对象结算本条写失败。ID 可在 Call 与 Send 之间重名。
+     * 按操作对象发布写终态；ID 可在 Call 与 Send 之间重名。
      */
-    void FailItemPending(const OutItem& item, const Error& error);
+    void SettleItemPending(const OutItem& item, const std::optional<Error>& failure);
     void FailPendingOnLinkLoss();
     void NoteFrameDropped(TrafficClass traffic);
     void NoteFrameTransferred(TrafficClass traffic, std::size_t bytes);
@@ -323,6 +335,7 @@ public:
 private:
     /* reader 独占接收缓存和 decoder。 */
     SessionFrameDecoder decoder{kRpcV2DefaultMaxFrameBytes};
+    std::vector<std::uint8_t> handshake_tail;
 
     /*
      * 入站顺序台账（仅唯一 reader 协程访问，不加锁）。
