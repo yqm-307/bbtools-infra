@@ -549,9 +549,16 @@ private:
             Impl& m_self;
         } admitted_scope{*this};
 
-        auto outcome = m_session->HandleFrame(
-            oversized ? std::string_view(raw).substr(0, m_options.max_line_bytes)
-                      : std::string_view(raw).substr(begin, end - begin));
+        if (oversized) {
+            const ProtocolFailure failure{JsonRpcErrorCode::ParseError, "frame exceeds max_line_bytes", std::nullopt};
+            if (Enqueue(MakeErrorResponse(std::nullopt, failure).Serialize() + "\n") == EnqueueResult::Cancelled) {
+                CancelIo();
+                return false;
+            }
+            return true;
+        }
+
+        auto outcome = m_session->HandleFrame(std::string_view(raw).substr(begin, end - begin));
         if (outcome) {
             if (outcome.value().has_response && Enqueue(outcome.value().response + "\n") == EnqueueResult::Cancelled) {
                 CancelIo();
@@ -639,14 +646,13 @@ private:
                         }
                         line.clear();
                         oversized = false;
-                    } else if (line.size() < m_options.max_line_bytes) {
-                        line.push_back(c);
-                    } else {
-
-                        /**
-                         * 超限截断：保留前缀喂 core → 标准 -32700
-                         */
-                        oversized = true;
+                    } else if (!oversized) {
+                        if (line.size() < m_options.max_line_bytes) {
+                            line.push_back(c);
+                        } else {
+                            line.clear();
+                            oversized = true;
+                        }
                     }
                 }
                 continue;

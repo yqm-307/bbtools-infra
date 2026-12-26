@@ -63,9 +63,7 @@ struct StdioOptions {
      */
     std::size_t max_pending_bytes = 4U << 20;
 
-    /**
-     * 单行装配上限；超限保留前缀截断喂 core → 标准 -32700（内存有界，不伪造协议帧）。
-     */
+    /* 单行字节上限（不含换行符）；超限整行丢弃，遇换行返回 -32700，EOF 不分派残行。 */
     std::size_t max_line_bytes = (1U << 20) + 1;
 
     /**

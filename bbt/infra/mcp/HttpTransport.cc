@@ -609,6 +609,7 @@ private:
     {
         host = value;
         port = {};
+        auto port_separator = std::string_view::npos;
         if (!value.empty() && value.front() == '[') {
             const auto end = value.find(']');
             if (end == std::string_view::npos)
@@ -617,13 +618,24 @@ private:
             if (end + 1 < value.size()) {
                 if (value[end + 1] != ':')
                     return false;
-                port = value.substr(end + 2);
+                port_separator = end + 1;
             }
         } else {
-            const auto colon = value.find(':');
-            if (colon != std::string_view::npos) {
-                host = value.substr(0, colon);
-                port = value.substr(colon + 1);
+            port_separator = value.find(':');
+            if (port_separator != std::string_view::npos)
+                host = value.substr(0, port_separator);
+        }
+        if (port_separator != std::string_view::npos) {
+            port = value.substr(port_separator + 1);
+            if (port.empty() || port.front() == '0')
+                return false;
+            unsigned port_num = 0;
+            for (const unsigned char digit : port) {
+                if (digit < '0' || digit > '9')
+                    return false;
+                port_num = port_num * 10 + (digit - '0');
+                if (port_num > 65535)
+                    return false;
             }
         }
         if (!host.empty() && host.back() == '.')

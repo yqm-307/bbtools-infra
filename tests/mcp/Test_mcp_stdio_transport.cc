@@ -439,7 +439,7 @@ void TestLargeResponseAndBackpressure()
 }
 
 /**
- * T3：超长行有界截断 + 错误帧不污染后续请求
+ * 超长行整行拒绝，错误帧不污染后续请求。
  */
 void TestOversizedLineDoesNotCorruptDispatch()
 {
@@ -452,9 +452,9 @@ void TestOversizedLineDoesNotCorruptDispatch()
     auto transport = std::move(McpStdioTransport::Start(server, options).value());
 
     /**
-     * 超长垃圾行
+     * 超长行的前缀是完整请求，也不能分派。
      */
-    WriteAll(pipes.req[1], std::string(200U << 10, 'a') + "\n");
+    WriteAll(pipes.req[1], DiscoverFrame("oversized") + std::string(200U << 10, ' ') + "\n");
 
     /**
      * 同通道后续合法请求
@@ -467,10 +467,13 @@ void TestOversizedLineDoesNotCorruptDispatch()
         const auto err = ParseLine(lines[0]);
         const auto ok = ParseLine(lines[1]);
 
-        /**
-         * 超长行 → 标准解析错误（截断喂 core，不伪造帧）；id 无法确定 → null。
-         */
-        CHECK(err.Find("error") && err.Find("id") && err.Find("id").value().IsNull());
+        /* 超长行 → 标准解析错误，不关联前缀里的 id。 */
+        const auto error = err.Find("error");
+        CHECK(error && err.Find("id") && err.Find("id").value().IsNull() && !err.Find("result"));
+        if (error) {
+            const auto code = error.value().Find("code");
+            CHECK(code && code.value().AsInt64() && code.value().AsInt64().value() == -32700);
+        }
 
         /**
          * 错误帧不错关联：后续请求按自己的 id 正常应答，恰好一次终态。
@@ -496,6 +499,7 @@ void TestEofTeardownEvidenceAndFdReuse()
     StdioOptions options;
     options.stdin_fd = pipes.req[0];
     options.stdout_fd = pipes.res[1];
+    options.max_line_bytes = 64U << 10;
     auto transport = std::move(McpStdioTransport::Start(server, options).value());
 
     WriteAll(pipes.req[1], DiscoverFrame("e1") + "\n");
@@ -503,13 +507,16 @@ void TestEofTeardownEvidenceAndFdReuse()
     CHECK(lines.size() == 1);
 
     /**
-     * 客户端关 stdin → EOF → transport 自行走收口序列。
+     * 超长残行无换行符，EOF 直接收口，不分派残行。
      */
+    WriteAll(pipes.req[1], DiscoverFrame("unterminated") + std::string(200U << 10, ' '));
     ::close(pipes.req[1]);
     WaitSealed(transport, 5000);
     CHECK(transport->Shutdown(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
     CheckCleanEvidence(transport->LastCloseEvidence(), true);
     CHECK(transport->LastCloseEvidence().abandoned_frames == 0);
+    const auto stats = transport->Stats();
+    CHECK(stats.frames_read_total == 1 && stats.frames_written_total == 1);
 
     /**
      * 物理 fd：transport 不归属也不关闭（返回当刻两者仍可用）。
